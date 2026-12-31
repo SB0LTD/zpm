@@ -1052,6 +1052,11 @@ pub const Lower = struct {
     pub fn load(l: *Lower, ty: Ty, r: Ref, vol: bool) Error!V {
         // Offsets of more than 2 GB fit no instruction.
         const p = if (r.off == @as(i32, @truncate(r.off))) r else Ref{ .p = try l.bin(.add, l.ptr, r.p, try l.con(l.ptr, r.off)), .loose = r.loose };
+        if (l.isTorn(ty, p)) {
+            const t = try l.temp(ty.size(), ty.size());
+            try l.copy(t, p, ty.size());
+            return l.load(ty, t, false);
+        }
         if (l.pieces(ty, p)) |n| {
             const t: Ty = .int(ty.size());
             if (n == t.size()) return l.conv(.bitcast, ty, t, try l.load(t, .{ .p = p.p, .off = p.off }, vol));
@@ -1069,6 +1074,11 @@ pub const Lower = struct {
     }
     pub fn store(l: *Lower, ty: Ty, r: Ref, x: V, vol: bool) Error!void {
         const p = if (r.off == @as(i32, @truncate(r.off))) r else Ref{ .p = try l.bin(.add, l.ptr, r.p, try l.con(l.ptr, r.off)), .loose = r.loose };
+        if (l.isTorn(ty, p)) {
+            const t = try l.temp(ty.size(), ty.size());
+            try l.store(ty, t, x, false);
+            return l.copy(p, t, ty.size());
+        }
         if (l.pieces(ty, p)) |n| {
             const t: Ty = .int(ty.size());
             const y = if (ty == t) x else try l.conv(.bitcast, t, ty, x);
@@ -1082,6 +1092,10 @@ pub const Lower = struct {
             return;
         }
         _ = try l.add(.{ .op = .store, .ty = ty, .a = p.p, .imm = p.off, .c = x, .flags = .{ .@"volatile" = vol or l.volatile_locals } });
+    }
+    /// A vector where the processor cannot load or store one: it goes through an aligned place.
+    fn isTorn(l: *const Lower, ty: Ty, r: Ref) bool {
+        return l.m.o.strict_align and r.loose != 0 and ty.isVec();
     }
     /// How many bytes at once an access of this type may take at `r`, if not all as they are: where
     /// every access has to be aligned, and for the floats of ARM, whose registers cannot be loaded
@@ -1201,10 +1215,12 @@ pub const Lower = struct {
     }
 
     /// Reads a value of type `ty`; what is not a value stays where it is.
-    pub fn read(l: *Lower, ty: Type, r: Ref) Error!Value {
+    pub fn read(l: *Lower, ty: Type, at_: Ref) Error!Value {
+        const r = if (ty.loose == .none) at_ else l.placed(at_, ty.loose.bytes());
         return l.readRep(l.repOf(ty), r, ty.is_volatile);
     }
-    pub fn write(l: *Lower, ty: Type, r: Ref, x: Value) Error!void {
+    pub fn write(l: *Lower, ty: Type, to: Ref, x: Value) Error!void {
+        const r = if (ty.loose == .none) to else l.placed(to, ty.loose.bytes());
         const rep = l.repOf(ty);
         if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at, try l.sizeOf(ty))) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));

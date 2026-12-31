@@ -67,8 +67,9 @@ const is_pointer = 256;
 
 /// A type as descriptors have it, and what they leave out.
 const Split = struct { ty: Type, flags: u32 };
-fn split(m: *Module, of: Type) Error!Split {
+fn split(m: *Module, given: Type) Error!Split {
     const t = &m.u.types;
+    const of = try t.plain(given);
     var flags: u32 = if (t.isRef(of)) is_reference else 0;
     const x = t.deref(of);
     var q = x;

@@ -847,7 +847,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             vla.end(p, &lengths, true);
             const t = try read;
             try p.expect(.r_paren);
-            return vla.finish(p, &lengths, kept.said(p, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), p.written), where);
+            return vla.finish(p, &lengths, kept.said(p, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t.tight() }), p.written), where);
         },
         .kw___builtin_offsetof => return builtins.offsetOf(p, false),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {

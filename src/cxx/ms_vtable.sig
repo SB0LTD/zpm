@@ -393,7 +393,7 @@ fn resultClass(u: *Unit, f: u32) ?u32 {
 /// How the result of `f` becomes that of `g`, which it overrides.
 fn moveOf(u: *Unit, f: u32, g: u32) Error!Move {
     if (f == g or u.funcOf(f).role == .destructor) return .{};
-    if (u.types.node(u.decl(f).ty).a == u.types.node(u.decl(g).ty).a) return .{};
+    if (u.types.same(u.types.node(u.decl(f).ty).a, u.types.node(u.decl(g).ty).a)) return .{};
     const loc = u.decl(f).loc;
     const other = "'{s}' returns something else than the function it overrides";
     const from = resultClass(u, f) orelse return u.fail(loc, other, u.decl(f).name);

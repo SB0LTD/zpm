@@ -121,7 +121,7 @@ fn qualifies(p: *Parser, from: Type, to: Type) bool {
             .pointer, .member_ptr => if (k == .member_ptr and t.node(a).b != t.node(b).b) return false,
             .array => if (t.node(a).b != t.node(b).b and !t.node(b).flags.unknown) return false,
             // A function that does not throw is also one that may.
-            .func => return isNoexceptOf(p, a, b),
+            .func => return t.same(a.bare(), b.bare()) or isNoexceptOf(p, a, b),
             else => return false,
         }
         a = t.node(a).a;
@@ -140,7 +140,7 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
     const t = &p.u.types;
     const a = t.node(from);
     const b = t.node(to);
-    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref and a.convention == b.convention;
+    return a.flags.noexcept and !b.flags.noexcept and t.same(a.a, b.a) and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref and a.convention == b.convention;
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.
@@ -301,7 +301,7 @@ fn reference(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     const cv_from = t.cvOf(x.ty);
     const cv_to = t.cvOf(r);
     // Related: the same class or a base, or types that differ in qualifiers.
-    const same = (try t.withoutCv(x.ty)) == (try t.withoutCv(r));
+    const same = t.same(try t.withoutCv(x.ty), try t.withoutCv(r));
     const steps: ?u8 = if (same) 0 else try baseSteps(p, x.ty, r, x.loc);
     const similar = steps == null and (qualifies(p, x.ty.bare(), r.bare()) and t.kind(r) != .record);
     if (steps != null or similar) {
@@ -543,7 +543,7 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
         const x = t.deref(a.to);
         const y = t.deref(b.to);
         if (t.isRef(a.to) and t.isRef(b.to)) {
-            const same = (t.withoutCv(x) catch x) == (t.withoutCv(y) catch y);
+            const same = t.same(t.withoutCv(x) catch x, t.withoutCv(y) catch y);
             const cx = t.cvOf(x);
             const cy = t.cvOf(y);
             if (same) {

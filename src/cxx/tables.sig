@@ -161,7 +161,7 @@ fn isIncomplete(m: *const Module, ty: Type) bool {
 pub fn infoOf(m: *Module, of: Type) Error!*Global {
     const u = m.u;
     if (u.target.msvc()) return ms_tables.descriptorOf(m, of);
-    const ty = try u.types.withoutCv(of);
+    const ty = try u.types.withoutCv(try u.types.plain(of));
     const key = Module.keyOf(.type_info, ty.id, 0);
     if (m.known.get(key)) |g| return m.globals.at(g);
     var w: Where = .{ .binding = .once };

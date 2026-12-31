@@ -18,6 +18,11 @@ const Size = types.Types.Size;
 
 /// Of a complete type; an error at `loc` for the others.
 pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
+    var z = try ownSize(u, t, loc);
+    if (t.loose != .none) z.alignment = @min(z.alignment, t.loose.bytes());
+    return z;
+}
+fn ownSize(u: *Unit, t: Type, loc: u32) Error!Size {
     if (u.types.scalarSize(t)) |z| return z;
     switch (u.types.kind(t)) {
         .member_ptr => return ms_layout.memberPointer(u, t),

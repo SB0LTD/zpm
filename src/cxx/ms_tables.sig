@@ -61,7 +61,7 @@ pub fn tableOf(m: *Module, d: u32, what: ms_mangle.Mangler.Table, index: u32, pa
 /// The std::type_info of a type; const and volatile do not count.
 pub fn descriptorOf(m: *Module, of: Type) Error!*Global {
     const u = m.u;
-    const ty = try u.types.withoutCv(of);
+    const ty = try u.types.withoutCv(try u.types.plain(of));
     const key = Module.keyOf(.type_info, ty.id, 0);
     if (m.known.get(key)) |g| return m.globals.at(g);
     _ = try convert_.needClass(m.p, ty, 0);

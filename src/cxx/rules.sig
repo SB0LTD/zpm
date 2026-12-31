@@ -558,7 +558,7 @@ pub fn generic(p: *Parser) Error!u32 {
     while (p.eat(.comma)) {
         var fits = false;
         var is_default = false;
-        if (p.eat(.kw_default)) is_default = true else fits = (try decls.typeId(p)) == ty;
+        if (p.eat(.kw_default)) is_default = true else fits = u.types.same(try decls.typeId(p), ty);
         try p.expect(.colon);
         if (fits and chosen != none) return p.fail("two of the types are the same");
         if (fits) chosen = p.pos;

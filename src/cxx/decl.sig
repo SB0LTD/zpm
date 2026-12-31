@@ -1067,7 +1067,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
 
 /// `typeof_unqual`: without `const` and `volatile`, which an array has in its elements.
 fn unqualified(u: *unit.Unit, ty: Type) Error!Type {
-    if (u.types.kind(ty) != .array) return ty.bare();
+    if (u.types.kind(ty) != .array) return .{ .id = ty.id, .loose = ty.loose };
     const n = u.types.node(ty).*;
     const e = try unqualified(u, n.a);
     if (e == n.a) return ty.bare();
@@ -1444,6 +1444,8 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         .pointer => t = try objc_decl.outParameter(p, t),
         else => {},
     }
+    // The function puts it where it wants.
+    t = t.tight();
     var x: unit.Decl = .{ .kind = .parameter, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .a = c.count };
     if (p.eat(.equal)) x.init_tokens = try p.skipInitializer();
     c.count += 1;
@@ -2197,14 +2199,38 @@ fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
     return false;
 }
 
-fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access, own_alignment: u32, shape: u32) Error!void {
+/// The type `t` of a typedef with an alignment of its own. Memory behind a pointer to a smaller one is
+/// read as its type says.
+fn loosened(p: *Parser, t: Type, own_alignment: u32, where: u32) Error!Type {
     const u = p.u;
+    if (own_alignment == 0 or u.types.isDependent(t)) return t;
+    const cares = u.options.strict_align or switch (u.target.arch) {
+        .arm, .thumb, .riscv64, .riscv32, .mips, .mipsel, .mips64, .mips64el, .sparc, .sparc64, .bpfel, .bpfeb => true,
+        else => false,
+    };
+    if (!cares) return t;
+    const of = u.types.cvOf(t);
+    switch (u.types.kind(of)) {
+        .void, .func, .lref, .rref, .auto, .decltype_auto => return t,
+        else => {},
+    }
+    if (own_alignment < 8) {
+        const class = u.classType(of);
+        if (class != null and !u.classOf(class.?).complete) return u.types.withLoose(t, .of(own_alignment));
+        if (own_alignment < (try layout.sizeOf(u, of.tight(), where)).alignment) return u.types.withLoose(t, .of(own_alignment));
+    }
+    return if (of.loose == .none) t else u.types.withLoose(t, .none);
+}
+
+fn declareAlias(p: *Parser, name: Sym, spelled: Type, where: u32, access: unit.Access, own_alignment: u32, shape: u32) Error!void {
+    const u = p.u;
+    const t = try loosened(p, spelled, own_alignment, where);
     // The same again is allowed, outside of classes.
     var d = u.nextSame(u.named(p.scope, name));
     while (d != none) : (d = u.nextSame(u.decl(d).next)) {
         const x = u.decl(d);
         if (x.kind == .alias) {
-            if (x.ty == t) return modules.again(u, d);
+            if (u.types.same(x.ty, t)) return modules.again(u, d);
             return p.failAt(where, "'{s}' was declared as another type", name);
         }
         // typedef struct S S;
@@ -2213,11 +2239,6 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
     const own = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
     kept.declared(p, own, shape);
     try kept.item(p, .{ .kind = .alias, .a = own, .loc = where, .scope = p.scope });
-    // Memory behind a pointer is read as its type says.
-    if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
-        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .loongarch64, .powerpc64, .powerpc64le => {},
-        else => return p.failAt(where, "a type with a smaller alignment is not supported for this processor", none),
-    };
     // typedef struct { } S; gives the class its name for linkage.
     if (u.types.declOf(t)) |c| {
         const y = u.decl(c);
@@ -2597,7 +2618,7 @@ fn declareAround(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Acce
         const both_c = p.c_linkage and x.flags.c_linkage and !s.attributes.overloadable;
         if (!sameSignature(p, x.ty, ty) and !both_c) continue;
         if (!sameConditions(p, old, &s.attributes)) continue;
-        if (role == .conversion and u.types.node(x.ty).a != u.types.node(ty).a) continue;
+        if (role == .conversion and !u.types.same(u.types.node(x.ty).a, u.types.node(ty).a)) continue;
         const constraint = u.funcOf(old).requires_tokens;
         // A friend with a constraint is another function for every instance of its class, [temp.friend].
         if (!constraint.empty() and x.b != (if (s.flags.friend) p.class else none) and isInInstance(u, if (x.b != none) x.b else p.class)) continue;
@@ -2633,7 +2654,7 @@ fn declareAround(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Acce
             if (results and !o.reading and o.body == none and o.body_tokens.empty()) x.ty = old_c.fuller(p, x.ty, ty);
         }
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
-        if (u.types.node(x.ty).a != u.types.node(ty).a and role != .constructor and role != .destructor) {
+        if (!u.types.same(u.types.node(x.ty).a, u.types.node(ty).a) and role != .constructor and role != .destructor) {
             const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result or (u.options.c and old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a));
             if (!waiting) return p.failAt(d.loc, "'{s}' was declared with another result type", name);
         }
@@ -2930,10 +2951,10 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     if (old != none and !(local and !s.flags.@"extern")) {
         const x = u.decl(old);
         try modules.again(u, old);
-        const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.node(x.ty).a == u.types.node(d.ty).a;
+        const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.same(u.types.node(x.ty).a, u.types.node(d.ty).a);
         const again = if (s.flags.constexpr and u.types.kind(d.ty) != .auto) try u.types.withCv(d.ty, true, false) else d.ty;
         const same = u.options.c and old_c.compatible(p, x.ty, again);
-        if (x.ty != again and !same and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
+        if (!u.types.same(x.ty, again) and !same and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
         if (grows) x.ty = d.ty else if (same) x.ty = old_c.fuller(p, x.ty, again);
         x.loc = d.loc;
         // The definition of a static member, or of what `extern` announced.
@@ -2954,6 +2975,8 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     if (old != none) return p.failAt(d.loc, "'{s}' is declared twice", n.sym);
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there", n.sym);
     var ty = d.ty;
+    // Its place in the frame is as good as any.
+    if (local and !s.flags.static and !s.flags.thread_local and u.types.kind(ty) != .array) ty = ty.tight();
     if (s.flags.constexpr) ty = try u.types.withCv(ty, true, false);
     var flags = flagsOf(p, s);
     try vla.checkDeclared(p, ty, flags, local, d.loc);

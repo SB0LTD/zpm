@@ -491,7 +491,8 @@ fn toOwner(p: *Parser, e: u32, arrow: bool, own: u32, where: u32) Error!u32 {
     const from = if (arrow) t.pointee(x.ty) else x.ty;
     const c = u.classType(from) orelse return e;
     if (c == own or !lookup.derives(u, c, own)) return e;
-    const to = try t.withCv(u.decl(own).ty, from.is_const, from.is_volatile);
+    var to = try t.withCv(u.decl(own).ty, from.is_const, from.is_volatile);
+    to.loose = from.loose;
     return p.make(.{
         .op = .cast,
         .sub = @backingInt(unit.CastKind.implicit),
@@ -893,7 +894,7 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
         }
         if (!variable) try needSize(p, t.pointee(ta), x.loc);
         if (t.kind(tb) == .pointer) {
-            if (k != .minus or (try t.withoutCv(t.pointee(ta))) != (try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
+            if (k != .minus or !t.same(try t.withoutCv(t.pointee(ta)), try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
             y.a = a;
             y.b = b;
             y.ty = differenceType(p);
@@ -938,7 +939,7 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
     const t = &u.types;
     const ta = u.tree(a).ty.bare();
     const tb = u.tree(b).ty.bare();
-    if (ta == tb) return ta;
+    if (t.same(ta, tb)) return t.looser(ta, tb);
     if (objc.isObject(u, ta) and objc.isObject(u, tb)) {
         const up = objc.fit(u, ta, tb) orelse .unrelated;
         const down = objc.fit(u, tb, ta) orelse .unrelated;
@@ -961,7 +962,8 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
             const nx = try t.withoutCv(x);
             const ny = try t.withoutCv(y);
             if (t.kind(x) != .func and old_c.compatible(p, nx, ny)) {
-                return t.pointer(try t.withCv(old_c.fuller(p, nx, ny), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
+                const to = try t.withCv(old_c.fuller(p, nx, ny), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile);
+                return t.pointer(try t.withLoose(to, cx.loose.least(cy.loose)));
             }
             if (t.kind(x) == .func and old_c.compatible(p, nx, ny)) return t.pointer(old_c.fuller(p, nx, ny));
             u.log.note(.warning, where, "these pointers have nothing in common", none);
@@ -1089,8 +1091,8 @@ fn conditional(p: *Parser, x: *const Tree) Error!Tree {
         if (e.op == .throw) y.ty = .basic(.void);
         return y;
     }
-    if (xb.ty == xc.ty and xb.category == xc.category) {
-        y.ty = xb.ty;
+    if (t.same(xb.ty, xc.ty) and xb.category == xc.category) {
+        y.ty = t.looser(xb.ty, xc.ty);
         y.category = xb.category;
         return y;
     }
@@ -2154,7 +2156,7 @@ fn listType(p: *Parser, xs: []const u32, where: u32) Error!Type {
         const x = u.tree(e).*;
         if (x.op == .braced or t.kind(x.ty) == .overloaded or t.kind(x.ty) == .void) return p.failAt(where, "the type of this list is not clear", none);
         const one = (try t.decay(x.ty)).bare();
-        if (of != types.no_type and of != one) return p.failAt(where, "the elements of this list have several types", none);
+        if (of != types.no_type and !t.same(of, one)) return p.failAt(where, "the elements of this list have several types", none);
         of = one;
     }
     if (of == types.no_type) return p.failAt(where, "the type of an empty list is not known", none);
@@ -2205,6 +2207,7 @@ fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
     r.is_volatile = pattern.is_volatile;
     r.is_restrict = pattern.is_restrict;
     r.own = pattern.own;
+    r.loose = pattern.loose;
     return r;
 }
 

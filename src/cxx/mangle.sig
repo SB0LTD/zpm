@@ -843,8 +843,9 @@ pub const Mangler = struct {
         return m.remember(key);
     }
 
-    pub fn typeName(m: *Mangler, t: Type) Error!void {
+    pub fn typeName(m: *Mangler, given: Type) Error!void {
         const u = m.u;
+        const t = try u.types.plain(given);
         const k = u.types.kind(t);
         // An array has none of its own: those of the elements are written with the elements.
         if (t.hasCv() or t.is_restrict) {

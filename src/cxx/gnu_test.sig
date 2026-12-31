@@ -163,6 +163,96 @@ test "GNU C: transparent unions, alignments of typedefs" {
     try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "needs -mgeneral-regs-only");
 }
 
+test "GNU C: typedefs with a smaller alignment, where every access has to be aligned" {
+    try t.runsStrict(c_test.c17,
+        \\typedef unsigned u32u __attribute__((aligned(1)));
+        \\typedef unsigned long long u64h __attribute__((aligned(2)));
+        \\typedef double du __attribute__((aligned(1)));
+        \\struct S { int a; long long b; short c[3]; };
+        \\typedef struct S Su __attribute__((aligned(1)));
+        \\struct F { char c; u32u v; u32u t[2]; };
+        \\struct __attribute__((packed)) P { char c; unsigned arr[3]; };
+        \\_Static_assert(sizeof(struct F) == 13 && _Alignof(struct F) == 1 && _Alignof(u32u) == 1 && _Alignof(u64h) == 2 && sizeof(u32u[2]) == 8, "");
+        \\_Static_assert(_Generic((u32u *)0, unsigned *: 1, default: 0) && __builtin_types_compatible_p(u32u *, unsigned *), "");
+        \\static _Alignas(16) char mem[128];
+        \\static u32u odd = 3;
+        \\static unsigned get(const void *p) { return *(const u32u *)p; }
+        \\static void put(u32u *p, u32u v) { *p = v; }
+        \\unsigned *same(unsigned *);
+        \\u32u *same(u32u *p) { *p += 1; return p; }
+        \\int main(void) {
+        \\  char *m = mem + 1;
+        \\  put((u32u *)m, 0x01020304);
+        \\  if (get(m) != 0x01020304 || mem[1] != 4 || mem[4] != 1) return 1;
+        \\  u32u *p = (u32u *)m;
+        \\  p[1] = 5; p[1] += 6; ++p[1]; p[1]++;
+        \\  if (p[1] != 13 || *(p + 1) != 13) return 2;
+        \\  __typeof__(*p) *q = p; __auto_type r = p + 1; __auto_type v = *p;
+        \\  *q = *r; same(p);
+        \\  if (*p != 14 || v != 0x01020304 || p[0] - p[1] != 1 || r - p != 1) return 3;
+        \\  Su *s = (Su *)(m + 8), *z = (Su *)(m + 40);
+        \\  s->a = 1; s->b = 2; s->c[1] = 3;
+        \\  struct S own = *s;
+        \\  *z = own;
+        \\  z->c[own.a]++;
+        \\  if (z->a != 1 || z->b != 2 || z->c[1] != 4 || s->c[own.a] != 3) return 4;
+        \\  *(du *)(m + 80) = 1.5; *(du *)(m + 80) *= 2;
+        \\  if (*(du *)(m + 80) != 3) return 5;
+        \\  u64h *h = (u64h *)(m + 89);
+        \\  *h = 1ull << 40; *h |= 1;
+        \\  if (*h != (1ull << 40) + 1) return 6;
+        \\  struct F f = { 1, 2, { 3, 4 } };
+        \\  f.v += f.t[1]; f.t[f.c] = f.v;
+        \\  if (f.v != 6 || f.t[1] != 6 || (unsigned long)&f.v - (unsigned long)&f != 1) return 7;
+        \\  struct P k = { 1, { 2, 3, 4 } };
+        \\  for (int i = 0; i < 3; i++) k.arr[i] += i;
+        \\  if (k.arr[0] + k.arr[1] * 10 + k.arr[2] * 100 != 642) return 8;
+        \\  unsigned n = 7;
+        \\  *(n ? &n : p) = 8; *(n == 7 ? &n : p) = 9;
+        \\  if (n != 8 || *p != 9) return 9;
+        \\  odd *= n;
+        \\  u32u local = odd;
+        \\  return local != 24;
+        \\}
+    , &.{});
+}
+test "C++: typedefs with a smaller alignment, where every access has to be aligned" {
+    try t.runsStrict(.{},
+        \\using u32u __attribute__((aligned(1))) = unsigned;
+        \\struct B { int a; long long b; };
+        \\struct S : B { short c; };
+        \\typedef S Su __attribute__((aligned(1)));
+        \\static_assert(__is_same(u32u, unsigned) && __is_same(u32u *, unsigned *) && alignof(u32u) == 1);
+        \\template <class T> struct Is { static constexpr int n = 0; };
+        \\template <> struct Is<unsigned *> { static constexpr int n = 1; };
+        \\static_assert(Is<u32u *>::n == 1);
+        \\template <class T> int both(T, T) { return sizeof(T); }
+        \\unsigned *next(unsigned *);
+        \\u32u *next(u32u *p) { return p + 1; }
+        \\int kind(const void *) { return 1; }
+        \\int kind(unsigned *) { return 2; }
+        \\alignas(16) char mem[96];
+        \\int main() {
+        \\  u32u *p = reinterpret_cast<u32u *>(mem + 3);
+        \\  u32u &r = *p;
+        \\  r = 5; r += 2;
+        \\  const auto &c = *p; auto *a = p; auto v = *p;
+        \\  if (c != 7 || *a != 7 || v != 7) return 1;
+        \\  unsigned n = 1;
+        \\  if (both(p, &n) != sizeof(p) || kind(p) != 2 || next(p) - p != 1) return 2;
+        \\  (v == 7 ? *p : n) = 4;
+        \\  if (r != 4 || n != 1) return 3;
+        \\  Su *s = reinterpret_cast<Su *>(mem + 9), *z = reinterpret_cast<Su *>(mem + 41);
+        \\  s->a = 1; s->b = 2; s->c = 3;
+        \\  S own = *s;
+        \\  own.b++;
+        \\  *z = own;
+        \\  *s = *z;
+        \\  return s->b != 3 || z->a != 1 || s->c != 3;
+        \\}
+    , &.{});
+}
+
 test "always_inline without the optimizer" {
     const src =
         \\static inline __attribute__((always_inline)) int two(int x) { return x + 2; }

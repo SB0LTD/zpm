@@ -99,13 +99,46 @@ pub const Kind = enum(u8) {
 /// Who keeps the object that a pointer of Objective-C points to, where the compiler counts (ARC).
 pub const Own = enum(u2) { strong, weak, autoreleasing, unsafe };
 
+/// What an object is a multiple of in memory when a typedef says that it is less than its type wants:
+/// `typedef unsigned u32u __attribute__((aligned(1)))`. Only where the processor cares (decl.sig). It
+/// goes with the type through pointers, arrays, `typeof` and `auto`, and makes no other type:
+/// `Types.same` compares without it, and names, parameters and template arguments are `Types.plain`.
+pub const Loose = enum(u2) {
+    none,
+    one,
+    two,
+    four,
+
+    /// 0: as the type wants.
+    pub fn bytes(x: Loose) u32 {
+        return switch (x) {
+            .none => 0,
+            .one => 1,
+            .two => 2,
+            .four => 4,
+        };
+    }
+    /// Of an alignment below 8.
+    pub fn of(n: u32) Loose {
+        return if (n >= 4) .four else if (n >= 2) .two else .one;
+    }
+    fn isBelow(x: Loose, y: Loose) bool {
+        return x != .none and (y == .none or x.bytes() < y.bytes());
+    }
+    pub fn least(x: Loose, y: Loose) Loose {
+        return if (x.isBelow(y)) x else y;
+    }
+};
+
 pub const Type = packed struct(u32) {
     is_restrict: bool = false,
     is_volatile: bool = false,
     is_const: bool = false,
     /// Of variables that hold objects; values have none.
     own: Own = .strong,
-    id: u27,
+    /// Of places too.
+    loose: Loose = .none,
+    id: u25,
 
     pub fn basic(k: Kind) Type {
         return .{ .id = @backingInt(k) };
@@ -113,6 +146,12 @@ pub const Type = packed struct(u32) {
     /// Without its own const and volatile.
     pub fn bare(t: Type) Type {
         return .{ .id = t.id };
+    }
+    /// As its type wants it in memory.
+    pub fn tight(t: Type) Type {
+        var r = t;
+        r.loose = .none;
+        return r;
     }
     pub fn hasCv(t: Type) bool {
         return t.is_const or t.is_volatile;
@@ -133,7 +172,7 @@ pub const Type = packed struct(u32) {
 };
 
 /// Kept at a place that has no type.
-pub const no_type: Type = .{ .id = std.math.maxInt(u27) };
+pub const no_type: Type = .{ .id = std.math.maxInt(u25) };
 
 pub const Flags = packed struct(u8) {
     unknown: bool = false,
@@ -243,6 +282,8 @@ pub const Types = struct {
     args: base.List(Arg),
     lists: base.List(ArgList),
     list_table: []u32,
+    /// Some type is `loose`.
+    has_loose: bool = false,
 
     fn tableFor(a: *base.Arena, n: u32) Error![]u32 {
         var size: u32 = 1024;
@@ -456,12 +497,13 @@ pub const Types = struct {
 
     /// The parameters' own const and volatile are no part of the type.
     pub fn func(s: *Types, result: Type, params: []const Type, f: Func) Error!Type {
+        const gives = result.tight();
         var dependent = s.node(result).dependent or f.noexcept_expr != none;
         var open = s.node(result).open_pack;
         const at = s.params.len;
         _ = try s.params.add(@intCast(params.len));
         for (params) |param_| {
-            const p = try s.withoutVariables(param_);
+            const p = try s.plain(try s.withoutVariables(param_));
             const n = s.node(p);
             dependent = dependent or n.dependent;
             open = open or n.open_pack;
@@ -476,7 +518,7 @@ pub const Types = struct {
             .flags = .{ .unknown = f.unsaid, .variadic = f.variadic, .noexcept = f.noexcept, .ref = f.ref },
             .cv = f.cv,
             .convention = f.convention,
-            .a = result,
+            .a = gives,
             .b = known,
             .hi = f.noexcept_expr,
             .dependent = dependent,
@@ -532,6 +574,7 @@ pub const Types = struct {
                 r.is_const = t.is_const;
                 r.is_volatile = t.is_volatile;
                 r.is_restrict = t.is_restrict;
+                r.loose = t.loose;
                 return r;
             },
             else => return t,
@@ -586,8 +629,11 @@ pub const Types = struct {
         return x.kind == y.kind and x.ty == y.ty and x.x == y.x and x.lo == y.lo and x.hi == y.hi;
     }
 
-    pub fn list(s: *Types, xs: []const Arg) Error!Args {
-        if (xs.len == 0) return 0;
+    pub fn list(s: *Types, given: []const Arg) Error!Args {
+        if (given.len == 0) return 0;
+        const first = try s.args.addAll(given);
+        const xs = s.args.items[first..][0..given.len];
+        for (xs) |*x| x.ty = try s.plain(x.ty);
         var h: u32 = @intCast(xs.len);
         for (xs) |x| {
             h = mix(mix(h, @backingInt(x.kind)), x.ty.raw());
@@ -601,9 +647,9 @@ pub const Types = struct {
             const e = s.lists.at(s.list_table[i]);
             if (e.hash != h or e.len != xs.len) continue;
             for (s.args.items[e.first..][0..e.len], xs) |x, y| if (!sameArg(x, y)) continue :next;
+            s.args.len = first;
             return s.list_table[i];
         }
-        const first = try s.args.addAll(xs);
         const id = try s.lists.add(.{ .first = first, .len = @intCast(xs.len), .hash = h });
         s.list_table[i] = id;
         return id;
@@ -800,14 +846,87 @@ pub const Types = struct {
                 m.a = e;
                 return s.intern(m);
             },
-            else => return .{ .id = t.id, .is_const = t.is_const or c, .is_volatile = t.is_volatile or v, .is_restrict = t.is_restrict, .own = t.own },
+            else => return .{ .id = t.id, .is_const = t.is_const or c, .is_volatile = t.is_volatile or v, .is_restrict = t.is_restrict, .own = t.own, .loose = t.loose },
         }
+    }
+    /// `t` whose objects are a multiple of so much; an array has it in its elements.
+    pub fn withLoose(s: *Types, t: Type, loose: Loose) Error!Type {
+        if (loose != .none) s.has_loose = true;
+        if (s.kind(t) != .array) {
+            var r = t;
+            r.loose = loose;
+            return r;
+        }
+        var n = s.node(t).*;
+        n.a = try s.withLoose(n.a, loose);
+        var r = t;
+        r.id = (try s.intern(n)).id;
+        return r;
+    }
+    /// The type without any `loose`, at the top or behind pointers.
+    pub fn plain(s: *Types, t: Type) Error!Type {
+        if (!s.has_loose or t == no_type) return t;
+        var r = t.tight();
+        switch (s.kind(t)) {
+            .pointer, .lref, .rref, .member_ptr, .array, .func, .expansion => {},
+            else => return r,
+        }
+        var n = s.node(t).*;
+        const a = try s.plain(n.a);
+        if (a == n.a) return r;
+        n.a = a;
+        r.id = (try s.intern(n)).id;
+        return r;
+    }
+    /// Whether the two are one type when `loose` does not count.
+    pub fn same(s: *const Types, a: Type, b: Type) bool {
+        if (a == b) return true;
+        if (!s.has_loose or a == no_type or b == no_type) return false;
+        var x = a.tight();
+        var y = b.tight();
+        while (x != y) {
+            const n = s.node(x).*;
+            var m = s.node(y).*;
+            // Everything but what they are made of.
+            const id = x.id;
+            x.id = y.id;
+            if (x != y) return false;
+            x.id = id;
+            switch (n.kind) {
+                .pointer, .lref, .rref, .member_ptr, .array, .func, .expansion => {},
+                else => return false,
+            }
+            const inner = m.a;
+            m.a = n.a;
+            if (!std.meta.eql(n, m)) return false;
+            x = n.a.tight();
+            y = inner.tight();
+        }
+        return true;
+    }
+    /// Of two types that are the `same`, the one that promises less about memory.
+    pub fn looser(s: *const Types, a: Type, b: Type) Type {
+        var x = a;
+        var y = b;
+        while (x != y) {
+            if (x.loose != y.loose) return if (y.loose.isBelow(x.loose)) b else a;
+            if (x.id == y.id) return a;
+            switch (s.kind(x)) {
+                .pointer, .lref, .rref, .member_ptr, .array, .func => {},
+                else => return a,
+            }
+            if (s.kind(y) != s.kind(x)) return a;
+            x = s.node(x).a;
+            y = s.node(y).a;
+        }
+        return a;
     }
     /// Without const and volatile at the top, for arrays without those of the elements.
     pub fn withoutCv(s: *Types, t: Type) Error!Type {
         if (s.kind(t) != .array) return t.bare();
         const n = s.node(t).*;
-        const e = try s.withoutCv(n.a);
+        var e = try s.withoutCv(n.a);
+        e.loose = n.a.loose;
         if (e == n.a) return t.bare();
         var m = n;
         m.a = e;
@@ -855,6 +974,28 @@ pub const Types = struct {
         };
     }
 };
+
+test "a smaller alignment goes with a type and makes no other" {
+    const testkit = @import("testkit.sig");
+    var a: base.Arena = .{ .mem = &testkit.memory };
+    var s = try Types.init(&a, .{}, small);
+    const int: Type = .basic(.int);
+    const one = try s.withLoose(int, .one);
+    const p = try s.pointer(one);
+    const q = try s.pointer(int);
+    try std.testing.expect(p != q and s.same(p, q) and s.same(try s.pointer(p), try s.pointer(q)) and !s.same(p, try s.pointer(.basic(.uint))));
+    try std.testing.expect(!s.same(p, try s.pointer(try s.withCv(int, true, false))) and !s.same(p, int) and !s.same(try s.array(one, 2), try s.array(int, 3)));
+    try std.testing.expect(try s.plain(p) == q and try s.plain(try s.array(p, 3)) == try s.array(q, 3));
+    try std.testing.expect(s.looser(p, q) == p and s.looser(q, p) == p);
+    try std.testing.expect((try s.withCv(one, true, false)).loose == .one and one.bare() == int);
+    // Parameters and template arguments have none.
+    try std.testing.expect(try s.func(int, &.{p}, .{}) == try s.func(one, &.{q}, .{}));
+    const l = try s.list(&.{.{ .kind = .type, .ty = q }});
+    const n = s.args.len;
+    try std.testing.expect(try s.list(&.{.{ .kind = .type, .ty = p }}) == l and s.args.len == n);
+    const arr = try s.withLoose(try s.array(int, 4), .two);
+    try std.testing.expect(s.node(arr).a.loose == .two and s.node(try s.withoutCv(try s.withCv(arr, true, false))).a.loose == .two);
+}
 
 pub const small: Caps = .{ .types = 20_000, .params = 20_000, .args = 20_000, .lists = 10_000 };
 
