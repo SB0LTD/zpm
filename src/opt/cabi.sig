@@ -399,6 +399,9 @@ pub const State = struct {
     word0: u32 = 10,
     sse0: u32 = 10,
 
+    /// x86-64: where the third of three doubles comes back stands for the top of the x87's stack.
+    pub const third_double = Loc.sse(7);
+
     pub fn init(abi: Abi, variadic: bool) State {
         return .{ .abi = abi, .variadic = variadic, .stack = switch (abi) {
             .win64 => 32,
@@ -635,6 +638,16 @@ pub const State = struct {
             .m68k => if (e.kind == .float) 0 else 2,
             else => if (hard) 16 / e.size else 4,
         };
+        if (s.abi == .sysv) {
+            // rax, rdx, rcx, or xmm0, xmm1 and the x87's stack.
+            var p: Pass = .{ .kind = .parts };
+            if (e.kind == .float) {
+                for ([_]u32{ Loc.sse(0), Loc.sse(1), third_double }, 0..) |r, i| p.add(@intCast(8 * i), 8, r);
+                return p;
+            }
+            for ([_]u32{ 0, 2, 1 }, 0..) |r, i| p.add(@intCast(8 * i), 8, Loc.gp(r));
+            return p;
+        }
         const from: u32 = switch (s.abi) {
             .ppc32 => 3,
             .sparcv8, .sparcv9 => 8,
@@ -711,7 +724,7 @@ pub const State = struct {
         if (t.size > 64) {
             var u = t;
             u.vector = .none;
-            return s.retX86(u);
+            return if (s.abi == .sysv) s.ret(u) else s.retX86(u);
         }
         while (off < t.size) : (off += 16) p.add(off, @min(16, t.size - off), Loc.sse(p.n));
         return p;
