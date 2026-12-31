@@ -210,7 +210,6 @@ on floating point too, where one that is no number loses; `__builtin_ordered_red
 Differences without an error at the place:
 
 - Access (`private`, `protected`) is not checked.
-- Two conversion function templates that fit alike are not ordered: the call is ambiguous.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.

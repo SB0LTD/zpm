@@ -445,7 +445,12 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
             const order = compare(p, &object, &best_object);
             const second = @as(i8, @intFromBool(@backingInt(after.rank) < @backingInt(best.then))) - @as(i8, @intFromBool(@backingInt(after.rank) > @backingInt(best.then)));
             // A function is preferred to one made from a template.
-            const third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            var third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            if (third == 0 and order == 0 and second == 0 and u.decl(f).args != none and f != best.by) {
+                const own = u.decl(f).from;
+                const other = u.decl(best.by).from;
+                if (own != none and other != none and u.decl(own).kind == .template and u.decl(other).kind == .template) third = try deduce.moreSpecialized(p, own, other);
+            }
             const total = if (order != 0) order else if (second != 0) second else third;
             if (total > 0) {
                 best = c;

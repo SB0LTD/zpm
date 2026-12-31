@@ -169,3 +169,11 @@ test "an error in a template names the instances" {
     try refused(src, "'inner<int>'");
     try refused(src, "'A<int>::go'");
 }
+
+test "conversion templates in their order" {
+    try runs(
+        \\struct any { template <class T> operator T *() const { return nullptr; } template <class T> operator T() const { return T(7); } };
+        \\struct ref { int n = 3; template <class T> operator T &() { return n; } template <class T> operator const T *() const { return nullptr; } template <class T> operator T *() const { return (T *)&n; } };
+        \\int main() { any a; int *p = a; int n = a; ref r; const int *q = r; return p == nullptr && n == 7 && q == nullptr ? 0 : 1; }
+    , &.{});
+}
