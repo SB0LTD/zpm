@@ -13,6 +13,7 @@ pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
+pub const protect = @import("protect.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
@@ -127,6 +128,8 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
+    // Last, so that only what is really in memory counts, and nothing moves the looks.
+    if (f.canary) |c| if (try protect.run(f, s, c)) try watch.after("protect");
 }
 
 /// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
@@ -143,6 +146,7 @@ test {
     _ = mem2reg;
     _ = simplify;
     _ = sanitize;
+    _ = protect;
     _ = loops;
     _ = switches;
     _ = vector;

@@ -35,6 +35,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
+| `protect.sig` | the stack protector, for a function with `Func.canary`: a value above its variables, looked at before every return (tail calls too) and, where asked, before calls that only an exception leaves. It chooses the functions as `-fstack-protector`, `-strong` or `-all` do, by what is still in memory, and puts arrays (`Slot.holds`) next to the value |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
