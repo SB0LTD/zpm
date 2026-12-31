@@ -64,6 +64,9 @@
 //!                                                come from lanes of another type of the same size
 //!                                                These six are for vectors only, and only `vector.run` makes
 //!                                                them, for processors with `Options.masks`
+//!   x86              x         y        z        one machine instruction of an x86 with operands in registers,
+//!                                                some of which may be absent. aux: which (x86_vector.sig), imm: its
+//!                                                immediate, ty: of the result, and the only thing the passes know
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -298,6 +301,8 @@ pub const Op = enum(u8) {
     blend,
     // control
     invoke,
+    // one instruction of an x86 (x86_vector.sig)
+    x86,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {

@@ -20,6 +20,7 @@ pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
 pub const regalloc = @import("regalloc.sig");
+pub const x86_vector = @import("x86_vector.sig");
 pub const emit = @import("emit.sig");
 pub const arm64 = @import("arm64.sig");
 pub const loongarch64 = @import("loongarch64.sig");
@@ -152,6 +153,7 @@ test {
     _ = arm32.as;
     _ = select;
     _ = regalloc;
+    _ = x86_vector;
     _ = emit;
     _ = arm64;
     _ = arm64.as;
