@@ -383,7 +383,7 @@ pub fn place(u: *Unit, class: u32) Error!void {
         for (0..n) |i| {
             const v = u.stack.items[mark + i];
             const k = u.classOf(v);
-            const gap = c.vtordisps >> @intCast(i) & 1 != 0;
+            const gap = (c.vtordisps >> @intCast(i)) & 1 != 0;
             if (gap or (before != none and u.classOf(before).ends_empty and k.leads_empty and !c.empty_bases)) {
                 s.size = alignUp(s.size, gap_align) + 4;
                 s.alignment = @max(s.alignment, gap_align);
@@ -467,7 +467,7 @@ fn displaced(u: *Unit, class: u32, vs: []const u32) u64 {
     var all: u64 = 0;
     for (u.basesOf(class)) |b| {
         const k = u.classOf(b.class);
-        for (0..k.nvbases) |i| if (k.vtordisps >> @intCast(i) & 1 != 0) {
+        for (0..k.nvbases) |i| if ((k.vtordisps >> @intCast(i)) & 1 != 0) {
             const v = u.extra.items[k.vbases + 3 * i];
             for (vs, 0..) |w, n| if (w == v) {
                 all |= @as(u64, 1) << @intCast(n);
@@ -475,7 +475,7 @@ fn displaced(u: *Unit, class: u32, vs: []const u32) u64 {
         };
     }
     if (!declares(u, class)) return all;
-    for (vs, 0..) |v, n| if (all >> @intCast(n) & 1 == 0) {
+    for (vs, 0..) |v, n| if ((all >> @intCast(n)) & 1 == 0) {
         var f = u.scope(u.decl(class).inner).first;
         while (f != none) : (f = u.decl(f).sibling) {
             if (!isVirtual(u, f) or u.funcOf(f).pure or u.funcOf(f).role == .destructor) continue;

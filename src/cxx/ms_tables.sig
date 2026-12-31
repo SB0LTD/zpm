@@ -246,7 +246,7 @@ fn locator(m: *Module, a: *base.Arena, g: *const Global) Error!Out {
     var displaced: i64 = 0;
     const c = u.classOf(g.decl).*;
     if (p.through != none) for (0..c.nvbases) |i| {
-        if (u.extra.items[c.vbases + 3 * i] == p.through and c.vtordisps >> @intCast(i) & 1 != 0) displaced = @intCast(p.offset + 4);
+        if (u.extra.items[c.vbases + 3 * i] == p.through and (c.vtordisps >> @intCast(i)) & 1 != 0) displaced = @intCast(p.offset + 4);
     };
     o.int(displaced);
     try o.short(try descriptorOf(m, u.decl(g.decl).ty));

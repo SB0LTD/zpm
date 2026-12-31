@@ -274,7 +274,7 @@ const Builder = struct {
         if (!overrides_ or p.through == none) return a;
         const c = u.classOf(b.whole).*;
         const has = for (0..c.nvbases) |i| {
-            if (u.extra.items[c.vbases + 3 * i] == p.through) break c.vtordisps >> @intCast(i) & 1 != 0;
+            if (u.extra.items[c.vbases + 3 * i] == p.through) break (c.vtordisps >> @intCast(i)) & 1 != 0;
         } else false;
         if (!has) return a;
         const v_at: i64 = @intCast(b.virtualAt(p.through));

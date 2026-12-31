@@ -291,7 +291,7 @@ pub fn setPointers(l: *Lower, d: u32) Error!void {
         try l.store(l.ptr, at(from, @intCast(p.offset)), try l.addr(try l.global(g)), false);
     };
     for (0..c.nvbases) |i| {
-        if (c.vtordisps >> @intCast(i) & 1 == 0) continue;
+        if ((c.vtordisps >> @intCast(i)) & 1 == 0) continue;
         const v = u.extra.items[c.vbases + 3 * i];
         const p = try l.addr(try virtualBase(l, self, d, v));
         const far = try l.bin(.sub, l.ptr, p, self.p);
