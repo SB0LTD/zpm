@@ -221,7 +221,8 @@ Differences without an error at the place:
 - A returned variable is moved, not made in its last place.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
-- Debug information of optimized code tells only of variables in memory. CodeView has no sizes of frames.
+- Debug information of optimized code tells where variables are, in registers too, for x86-64 and ARM64; for other
+  processors only of those in memory. CodeView has no places for the variables of coroutines that stay in memory.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
@@ -233,7 +234,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
+| Coroutines: smaller frames, symmetric transfer elsewhere | 600 |
 | The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 
