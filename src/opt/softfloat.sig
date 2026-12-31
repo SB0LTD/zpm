@@ -84,6 +84,16 @@ pub const Conv = struct {
     pairs: ?[6]u32 = null,
     /// Such a number begins at an even one.
     even: bool = false,
+    /// The processor computes with f32 itself, so only f64 is to go: where a function takes an f32
+    /// and gives one back.
+    single: ?struct {
+        arg: u32,
+        ret: u32,
+        /// It makes them from integers of 64 bits, and those from them.
+        long: bool = true,
+    } = null,
+    /// The float registers that a function may change then.
+    sse_clobber: u32 = 0,
 
     /// Where the arguments go; gives back their bytes on the stack.
     fn places(c: *const Conv, f: *Func, v: V) u32 {
@@ -179,9 +189,10 @@ pub fn run(f: *Func, conv: Conv, libs: anytype) !void {
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
             if (i.ty.isVec() or i.from.isVec()) return error.Unsupported;
+            if (conv.single != null and i.ty != .f64 and i.from != .f64) continue;
             if (i.op == .iconst and i.ty == .f32) i.imm = ir.signExtend(i.imm, 32);
-            i.ty = bitsOf(i.ty);
-            i.from = bitsOf(i.from);
+            if (conv.single == null or i.ty == .f64) i.ty = bitsOf(i.ty);
+            if (conv.single == null or i.from == .f64) i.from = bitsOf(i.from);
             if (i.op == .bitcast and i.ty == i.from) i.op = .copy;
         }
     }
@@ -201,7 +212,7 @@ fn call(f: *Func, v: V, conv: Conv, sym: u32, ty: Ty, args: []const V) Error!voi
     const old = f.insts[v];
     f.insts[v] = .{ .op = .call, .ty = ty, .aux = sym, .info = at, .loc = old.loc, .block = old.block, .prev = old.prev, .next = old.next };
     const ret = if (ty == .i64 and conv.wide != null) conv.wide.?.ret else conv.ret;
-    f.call(v).* = .{ .gp_clobber = conv.gp_clobber, .sse_clobber = 0, .ret = .{ ret, none }, .stack_size = 0, .noreturn_ = 0, .nargs = n };
+    f.call(v).* = .{ .gp_clobber = conv.gp_clobber, .sse_clobber = conv.sse_clobber, .ret = .{ ret, none }, .stack_size = 0, .noreturn_ = 0, .nargs = n };
     for (args, 0..) |x, k| f.args(v)[2 * k] = x;
     f.call(v).stack_size = conv.places(f, v);
     f.has_call = true;
@@ -222,6 +233,34 @@ fn compare(f: *Func, v: V, conv: Conv, libs: anytype, ty: Ty, l: Lib, a: V, b: V
 
 fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
     const i = f.insts[v];
+    if (conv.single) |own| {
+        // What it does itself, and the two functions that have an f32 on one side.
+        if (i.op == .fpext) {
+            const x = if (isVector(own.arg)) i.a else try f.before(v, .{ .op = .bitcast, .ty = .i32, .from = .f32, .a = i.a });
+            try call(f, v, conv, try libs.symbol(.__extendsfdf2), .f64, &.{x});
+            f.args(v)[1] = own.arg;
+            return;
+        }
+        if (i.op == .fptosi and i.ty == .i64 and i.from == .f32 and !own.long) {
+            const x = if (isVector(own.arg)) i.a else try f.before(v, .{ .op = .bitcast, .ty = .i32, .from = .f32, .a = i.a });
+            try call(f, v, conv, try libs.symbol(.__fixsfdi), .i64, &.{x});
+            f.args(v)[1] = own.arg;
+            return;
+        }
+        if (i.op == .fptrunc or (i.op == .sitofp and i.ty == .f32 and i.from == .i64 and !own.long)) {
+            const direct = isVector(own.ret);
+            const c = if (direct) v else try f.before(v, .{});
+            try call(f, c, conv, try libs.symbol(if (i.op == .fptrunc) .__truncdfsf2 else .__floatdisf), if (direct) .f32 else .i32, &.{i.a});
+            f.call(c).ret[0] = own.ret;
+            if (direct) return;
+            const j = &f.insts[v];
+            j.op = .bitcast;
+            j.from = .i32;
+            j.a = c;
+            return;
+        }
+        if (i.ty != .f64 and i.from != .f64) return;
+    }
     switch (i.op) {
         .fadd, .fsub, .fmul, .fdiv => {
             const l: Lib = switch (i.op) {
@@ -347,4 +386,59 @@ test "registers of one byte" {
     try testing.expectEqual(@as(u32, @backingInt(Lib.__ltsf2)), f.insts[c].aux);
     try testing.expectEqual(Loc.gp(24), f.call(c).ret[0]);
     try testing.expectEqual(Loc.gp(18), f.args(c)[3]);
+}
+
+test "a processor with registers for f32 alone" {
+    // double f(float x, double y) { return x * x + y; } and (float) of it, on RISC-V with F.
+    const Loc = ir.Loc;
+    const Libs = struct {
+        pub fn symbol(_: @This(), l: Lib) Error!u32 {
+            return @backingInt(l);
+        }
+    };
+    const testing = std.testing;
+    // With f32 in registers of their own (lp64f) and without (lp64).
+    for ([_]u32{ Loc.sse(10), Loc.gp(10) }) |own| {
+        var mem: [1 << 16]u8 align(16) = undefined;
+        var s: ir.Scratch = .{ .mem = &mem };
+        var f: Func = try .init(&s, .{ .insts = 100, .blocks = 4, .extra = 100, .slots = 4 });
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .f32, .aux = Loc.sse(10) });
+        const y = try f.append(b, .{ .op = .param, .ty = .f64, .aux = Loc.gp(11) });
+        const square = try f.append(b, .{ .op = .fmul, .ty = .f32, .a = x, .b = x });
+        const long = try f.append(b, .{ .op = .fpext, .ty = .f64, .from = .f32, .a = square });
+        const sum = try f.append(b, .{ .op = .fadd, .ty = .f64, .a = long, .b = y });
+        const short = try f.append(b, .{ .op = .fptrunc, .ty = .f32, .from = .f64, .a = sum });
+        const whole = try f.append(b, .{ .op = .fptosi, .ty = .i64, .from = .f32, .a = short });
+        const back = try f.append(b, .{ .op = .sitofp, .ty = .f32, .from = .i64, .a = whole });
+        const at = try f.newExtra(3);
+        f.extra[at..][0..3].* = .{ 1, back, Loc.sse(10) };
+        _ = try f.append(b, .{ .op = .ret, .aux = at });
+        try @import("cfg.sig").analyze(&f, &s);
+        try run(&f, .{
+            .args = .{ Loc.gp(10), Loc.gp(11), Loc.gp(12) },
+            .ret = Loc.gp(10),
+            .gp_clobber = 0xf003_fce2,
+            .sse_clobber = 0xffff_ffff,
+            .single = .{ .arg = own, .ret = own, .long = false },
+        }, Libs{});
+        try testing.expectEqual(ir.Op.fmul, f.insts[square].op);
+        try testing.expectEqual(Ty.f32, f.insts[square].ty);
+        try testing.expectEqual(Ty.i64, f.insts[y].ty);
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__extendsfdf2)), f.insts[long].aux);
+        try testing.expectEqual(Ty.i64, f.insts[long].ty);
+        try testing.expectEqual(own, f.args(long)[1]);
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__adddf3)), f.insts[sum].aux);
+        const c = if (isVector(own)) short else f.insts[short].a;
+        try testing.expectEqual(ir.Op.call, f.insts[c].op);
+        try testing.expectEqual(own, f.call(c).ret[0]);
+        try testing.expectEqual(Loc.gp(10), f.args(c)[1]);
+        try testing.expectEqual(Ty.f32, f.insts[short].ty);
+        try testing.expectEqual(@as(u32, 0xffff_ffff), f.call(c).sse_clobber);
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__fixsfdi)), f.insts[whole].aux);
+        try testing.expectEqual(own, f.args(whole)[1]);
+        const d = if (isVector(own)) back else f.insts[back].a;
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__floatdisf)), f.insts[d].aux);
+        try testing.expectEqual(Loc.gp(10), f.args(d)[1]);
+    }
 }

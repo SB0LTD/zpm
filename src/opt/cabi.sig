@@ -179,6 +179,12 @@ pub const Abi = enum {
             },
         };
     }
+    pub fn isRisc(a: Abi) bool {
+        return switch (a) {
+            .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => true,
+            else => false,
+        };
+    }
     /// Bytes of the floats that RISC-V and LoongArch pass in float registers.
     fn flen(a: Abi) u32 {
         return switch (a) {
