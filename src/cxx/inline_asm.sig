@@ -11,8 +11,8 @@
 //! and what the blocks in between have to destroy is destroyed.
 //!
 //! Not done, with an error at its place: flags as outputs (`=@cc`) are only here for x86 and ARM64,
-//! operands in registers of MMX (`y`) and masks (`k`) nowhere. There is no `asm goto` on WebAssembly
-//! and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! operands in masks (`k`) and in the vector registers of RISC-V, z/Architecture and LoongArch nowhere: the
+//! assembler has no instructions for those. There is no `asm goto` on WebAssembly and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -179,7 +179,7 @@ const Want = struct {
     any_st: bool = false,
     /// eax and edx: together for two words, one of them for less.
     pair: bool = false,
-    /// PowerPC: a register for vectors of 16 bytes.
+    /// PowerPC: a register for vectors of 16 bytes; x86: one of MMX.
     wide: bool = false,
     /// BPF: see asm_more.sig.
     half: bool = false,
@@ -423,6 +423,7 @@ fn parse(l: *Lower, i: u32, which: u32) lower.Error!Want {
             't' => w.st = 0,
             'u' => w.st = 1,
             'f' => w.any_st = true,
+            'y' => w.wide = true,
             'S' => w.gp |= 1 << 6,
             'D' => w.gp |= 1 << 7,
             'Q' => w.gp |= 0xf,
@@ -450,6 +451,7 @@ fn parse(l: *Lower, i: u32, which: u32) lower.Error!Want {
                 switch (text[k]) {
                     'z' => w.sse |= 1,
                     'i', '2', 't' => w.sse |= vectors(l),
+                    'm' => w.wide = true,
                     else => return l.no(i, unknown),
                 }
             },
@@ -747,13 +749,13 @@ fn occupy(l: *Lower, s: *State, it: *const Item) lower.Error!void {
     if (it.out and it.want.both) s.in[k] |= own;
 }
 
-/// PowerPC: which of the registers for vectors the text changes.
+/// PowerPC: which of the registers for vectors the text changes; x86: of those of MMX.
 fn wideClobbers(l: *const Lower, list: []const u32, count: usize) lower.Error!u32 {
     var set: u32 = 0;
     for (list[3 + 3 * count ..][0..list[2]]) |c| {
-        const name = textOf(l.u, c);
-        if (name.len < 2 or name[0] != 'v') continue;
-        const n = std.fmt.parseInt(u5, name[1..], 10) catch continue;
+        const name = std.mem.trimStart(u8, textOf(l.u, c), "%");
+        const own: []const u8 = if (l.m.arch == .x86_64 or l.m.arch == .x86) "mm" else "v";
+        const n = std.fmt.parseInt(u5, std.mem.cutPrefix(u8, name, own) orelse continue, 10) catch continue;
         set |= @as(u32, 1) << n;
     }
     return set;
@@ -904,10 +906,12 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             if (x87Size(l, it) == null) return l.no(it.tree, "only a floating point number can be on the x87 stack");
             continue;
         }
-        if ((w.wide and it.size == 16) or (l.m.arch == .m68k and w.sse != 0 and l.repOf(it.ty) == .x87)) {
-            // PowerPC: v0 to v19 are nobody's between two instructions.
+        const mmx = l.m.arch == .x86_64 or l.m.arch == .x86;
+        if ((w.wide and it.size == @as(u32, if (mmx) 8 else 16)) or (l.m.arch == .m68k and w.sse != 0 and l.repOf(it.ty) == .x87)) {
+            if (mmx and l.m.o.general_only) return l.no(it.tree, "an operand in a register of MMX, and the target or the options allow only general ones");
+            // PowerPC: v0 to v19 are nobody's between two instructions, and those of MMX neither.
             const taken = if (l.m.arch == .m68k) s.clobber[1] | s.in[1] | s.out[1] else try wideClobbers(l, list, count);
-            const free = (if (l.m.arch == .m68k) w.sse else 0xf_ffff) & ~(taken | wide_used);
+            const free = (if (l.m.arch == .m68k) w.sse else if (mmx) 0xff else 0xf_ffff) & ~(taken | wide_used);
             if (free == 0) return l.no(it.tree, too_many);
             const n: u32 = @ctz(free);
             wide_used |= @as(u32, 1) << @intCast(n);
@@ -927,7 +931,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             continue;
         }
         if (w.gp != 0 or w.sse != 0) continue;
-        if (!w.mem) return l.no(it.tree, if (w.wide) "this constraint is only for vectors of 16 bytes" else "this operand must be a constant");
+        if (!w.mem) return l.no(it.tree, if (w.wide) (if (mmx) "this constraint is only for values of 8 bytes" else "this constraint is only for vectors of 16 bytes") else "this operand must be a constant");
         it.mem = true;
     }
     // Those with a single choice, then the others.
@@ -1223,7 +1227,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         .value = if (it.imm) |v| v else if (tiedTo(items, it).want.st) |k|
             .{ .reg = if (k == 0) "st" else try l.format("st({d})", .{k}) }
         else if (tiedTo(items, it).wide) |n_|
-            .{ .reg = try l.format("{s}{d}", .{ @as([]const u8, if (l.m.arch == .m68k) "fp" else "v"), n_ }) }
+            .{ .reg = try l.format("{s}{d}", .{ @as([]const u8, switch (l.m.arch) {
+                .m68k => "fp",
+                .x86_64, .x86 => "mm",
+                else => "v",
+            }), n_ }) }
         else if (it.pushed) |off|
             .{ .mem = .{ .base = try regName(l, Loc.gp(more.pointers(l.m.arch).stack)), .disp = off } }
         else if (it.mem)

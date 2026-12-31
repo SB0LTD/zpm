@@ -172,6 +172,7 @@ pub fn wideText(a: Arch, n: u32, p: u32, store: bool, buf: *[160]u8) error{Unsup
     return switch (a) {
         .m68k => if (store) std.fmt.bufPrint(buf, "\tfmove.x %fp{d}, (%{s})\n", .{ n, at }) else std.fmt.bufPrint(buf, "\tfmove.x (%{s}), %fp{d}\n", .{ at, n }),
         .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {d}, 0, {s}\n", .{ if (store) "stvx" else "lvx", n, at }),
+        .x86_64, .x86 => if (store) std.fmt.bufPrint(buf, "\tmovq %mm{d}, (%{s})\n", .{ n, at }) else std.fmt.bufPrint(buf, "\tmovq (%{s}), %mm{d}\n", .{ at, n }),
         else => return error.Unsupported,
     } catch error.Unsupported;
 }
@@ -424,7 +425,7 @@ pub const Letters = struct {
     /// The top of the x87 stack or the place below; any place of it.
     st: ?u3 = null,
     any_st: bool = false,
-    /// PowerPC: a register for vectors.
+    /// PowerPC: a register for vectors; x86: one of MMX.
     wide: bool = false,
 };
 /// Or null for one that is not supported.
@@ -435,7 +436,7 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
     if (c.flag.len != 0 or c.named.len != 0) return null;
     const x = c.alternatives()[0];
     const r = x.registers;
-    if (r.mmx != 0 or r.mask != 0) return null;
+    if (r.mask != 0) return null;
     var w: Letters = .{
         .gp = if (@popCount(r.general) > 1) r.general & general(a) else r.general,
         .sse = if (@popCount(r.vector) > 1) r.vector & vectors(a) else r.vector,
@@ -448,7 +449,7 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
         .pair = a == .x86 and std.mem.findScalar(u8, text, 'A') != null,
         .st = if (r.x87 == 1) 0 else if (r.x87 == 2) 1 else null,
         .any_st = r.x87 > 2,
-        .wide = x.wide,
+        .wide = x.wide or r.mmx != 0,
     };
     switch (w.form) {
         .range => |y| {
@@ -508,6 +509,7 @@ test "registers of the other processors" {
     try testing.expectEqualStrings("\tfmovs %f2, %f0\n\tfmovs %f3, %f1\n", try moveText(.sparc, Loc.sse(0), Loc.sse(1), 8, &text));
     try testing.expectEqualStrings("\tmov x9, sp\n", try moveText(.aarch64, Loc.gp(9), Loc.gp(31), 8, &text));
     try testing.expectEqualStrings("\tlvx 3, 0, 14\n", try wideText(.powerpc64le, 3, Loc.gp(14), false, &text));
+    try testing.expectEqualStrings("\tmovq %mm2, (%rcx)\n", try wideText(.x86_64, 2, Loc.gp(1), true, &text));
     for ([_][]const u8{ "v0", "v31", "vl", "vxrm" }) |x| try testing.expectEqual(Named{ .nothing = {} }, named(.riscv64, x).?);
     try testing.expectEqual(null, named(.riscv64, "v32"));
     try testing.expectEqual(Named{ .loc = Loc.gp(12) }, named(.powerpc64, "12").?);
@@ -523,7 +525,8 @@ test "letters of the other processors" {
     try testing.expectEqual(@as(?u3, 0), letters(.x86, "=t").?.st);
     try testing.expectEqual(@as(?u3, 1), letters(.x86, "u").?.st);
     try testing.expect(letters(.x86, "fm").?.any_st and letters(.x86, "fm").?.mem);
-    try testing.expectEqual(null, letters(.x86, "y"));
+    try testing.expect(letters(.x86, "y").?.wide and !letters(.x86, "x").?.wide);
+    try testing.expectEqual(null, letters(.x86, "k"));
     try testing.expect(letters(.powerpc64le, "=wa").?.wide and letters(.powerpc64, "v").?.sse == 0);
     const i = letters(.riscv64, "rI").?;
     try testing.expect(i.imm and i.gp == 0xffff_fc00);
