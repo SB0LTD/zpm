@@ -167,7 +167,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
         'r' => merge(&a.registers, .{ .general = allGeneral(arch) }),
         'p' => merge(&a.registers, .{ .general = allGeneral(arch) }),
         else => {
-            const used = switch (arch) {
+            const used: usize = switch (arch) {
                 .x86_64, .x86 => x86(a, text[i..], arch == .x86_64),
                 .aarch64 => armLetter(a, text[i..]),
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),

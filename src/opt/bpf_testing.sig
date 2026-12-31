@@ -217,7 +217,7 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                 c.r[m.d] = if (extend) @bitCast(sign(r, .i32)) else r;
                 if (m.d == as.fp) c.low = @bitCast(r);
             },
-            .hor => c.r[m.d] = x | y << 32,
+            .hor => c.r[m.d] = x | (y << 32),
             .movsx => c.r[m.d] = low(@bitCast(ir.signExtend(@bitCast(y), @intCast(m.off))), m.ty),
             .keep => c.r[m.d] = low(x, m.ty),
             .swap => c.r[m.d] = try t.laneOp(.bswap, m.ty, low(x, m.ty), 0, 0),
