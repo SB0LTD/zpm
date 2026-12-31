@@ -493,6 +493,7 @@ pub const State = struct {
             .o32, .sparcv9, .aapcs64, .aapcs, .aapcs_vfp => if (t.aggregate) 0 else w - t.size,
             // Floats begin their word.
             .n64 => if (t.aggregate or (t.leaves[0].kind == .float and t.size >= 4)) 0 else w - t.size,
+            .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => if (t.aggregate or t.complex) 0 else w - t.size,
             else => w - t.size,
         };
     }
@@ -1032,6 +1033,7 @@ pub const State = struct {
                 p.add(off, size, Loc.gp(a0 + s.gp));
                 s.gp += 1;
             } else p.add(off, size, Loc.stack(s.take(w, w, w)));
+            p.parts[p.n - 1].image = t.aggregate or t.complex;
         }
         return p;
     }
@@ -1914,6 +1916,19 @@ test "ARM with the highest byte first" {
     try testing.expectEqual(@as(u8, 2), v.ret(three).n);
     v.big = true;
     try testing.expectEqual(@as(u8, 3), v.ret(three).n);
+}
+
+test "RISC-V with the highest byte first" {
+    const small: Type = .{ .size = 3, .alignment = 1, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 1, .kind = .int }, .{ .off = 1, .size = 1, .kind = .int }, .{ .off = 2, .size = 1, .kind = .int } } };
+    for ([_]Abi{ .lp64d, .ilp32d }) |abi| {
+        var s: State = .init(abi, false);
+        s.big = true;
+        try testing.expect(s.ret(small).parts[0].image);
+        try testing.expect(s.arg(small, true).parts[0].image);
+        try testing.expect(!s.arg(int(4), true).parts[0].image);
+        try testing.expectEqual(@as(u32, 0), State.inset(abi, small));
+        try testing.expectEqual(abi.word() - 2, State.inset(abi, int(2)));
+    }
 }
 
 test "ARM64: vectors larger than a register" {

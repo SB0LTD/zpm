@@ -924,6 +924,40 @@ test "how to undo the frame" {
     try std.testing.expectEqual(4, c.unwind[3].at);
     try std.testing.expectEqual(c.n, c.unwind[9].at);
 }
+test "with the highest byte first" {
+    for ([_]bool{ false, true }) |high| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        f.big = high;
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(10) });
+        const y = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(11) });
+        const m = try f.append(b, .{ .op = .mulhu, .ty = .i64, .a = x, .b = y });
+        // One byte of a word: the first one is on top.
+        const o = try f.append(b, .{ .op = .swap, .ty = .i8, .a = x, .c = try f.append(b, .{ .op = .trunc, .ty = .i8, .from = .i64, .a = y }) });
+        const z = try f.append(b, .{ .op = .zext, .ty = .i64, .from = .i8, .a = o });
+        const n = try f.newExtra(5);
+        f.extra[n..][0..5].* = .{ 2, m, ir.Loc.gp(10), z, ir.Loc.gp(11) };
+        _ = try f.append(b, .{ .op = .ret, .aux = n });
+        try opt.optimize(&f, &s, .{});
+        try riscv.calls(&f, &lib);
+        var v = f.blocks[f.rpo[0]].first;
+        while (f.insts[v].op != .call) v = f.insts[v].next;
+        const args = f.args(v);
+        // The numbers stand in the pairs a0, a1 and a2, a3; the upper halves are zero.
+        for (0..4) |k| {
+            const zero = f.insts[args[2 * k]].op == .iconst;
+            try std.testing.expectEqual(high == (k % 2 == 0), zero);
+        }
+        try std.testing.expectEqual(!high, f.insts[f.insts[v].next].op == .callres);
+        var p = try code(&s, false);
+        try riscv.generate(&f, &s, .{ .c = false }, &p);
+        try p.finish();
+        var turned: u32 = 0;
+        for (p.m[0..p.n]) |i| turned += @intFromBool(i.op == .xori and i.imm == 24);
+        try std.testing.expectEqual(@as(u32, @intFromBool(high)), turned);
+    }
+}
 test "a naked function is its body" {
     for ([_]bool{ true, false }) |good| {
         var s: ir.Scratch = .{ .mem = &test_mem };
