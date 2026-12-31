@@ -28,6 +28,7 @@ const coroutine = @import("coroutine.sig");
 const target_more = @import("target_more.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_gen = @import("ms_gen.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -144,6 +145,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
     const q: Plan = try .of(l, &y);
     const code = try m.coroutineOf(d);
     try l.parameters(d);
+    if (u.target.msvc()) try ms_gen.ownParameters(l, d);
     l.co.total = code.frame;
     l.loc = y.loc;
 
@@ -226,6 +228,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
     try enterFrame(l, .{ .sym = try m.calleeOf(code) }, p);
     gen_unwind.finish(l, 0);
     if (y.object != none) return gen_stmt.returnStatement(l, &.{ .op = .@"return", .a = y.returned, .loc = y.loc });
+    try l.leave(0);
     return l.returnValue(v);
 }
 /// The name `d` means the object at `r` now.

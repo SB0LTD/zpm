@@ -73,6 +73,8 @@ pub fn on(l: *const Lower) bool {
 /// Functions of the library that throw. The others are asked for without looking.
 pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
+    for ([_][]const u8{ "??2@", "??_U@" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
+    for ([_][]const u8{ "_CxxThrowException", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
     for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
@@ -84,6 +86,8 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
+    // Of Visual C++ the functions around have to know this one's parts; nothing here writes that yet.
+    if (l.u.target.msvc()) return if (under(l, m.cleanups.len) == 0 and !l.quiet) null else l.fail("exceptions of Visual C++ are not supported yet; switch them off with -fno-exceptions");
     const gaps = l.quiet and m.format != .coff and m.arch != .wasm32;
     const first = m.chain.len;
     if (l.unwinding) {
@@ -381,6 +385,7 @@ pub fn forget(l: *Lower, ty: Type) void {
 
 pub fn throw(l: *Lower, x: *const Tree) Error!void {
     const m = l.m;
+    if (l.u.target.msvc()) return l.fail("'throw' for Visual C++ is not supported yet; switch exceptions off with -fno-exceptions");
     if (x.a == none) return raise(l, "__cxa_rethrow", &.{});
     const ty = l.u.tree(x.a).ty.bare();
     const z = try l.measure(ty);
@@ -419,6 +424,7 @@ pub const Open = struct { tree: u32, end: B, depth: u32, first: u32 };
 /// What follows, until `end`, is guarded by the `try` of tree `i`.
 pub fn begin(l: *Lower, i: u32) Error!Open {
     const u = l.u;
+    if (u.target.msvc()) return l.fail("'try' for Visual C++ is not supported yet; switch exceptions off with -fno-exceptions");
     const m = l.m;
     const list = u.list(u.tree(i).b);
     const after = try l.newBlock();

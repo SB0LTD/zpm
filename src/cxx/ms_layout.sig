@@ -271,6 +271,19 @@ fn holds(u: *const Unit, w: u32, w_at: u64, d: u32, at: u64) bool {
 pub fn hasExtendable(c: *const unit.Class) bool {
     return c.own_vptr or c.primary != none;
 }
+/// Where the part of `class` is whose own vbptr it uses.
+pub fn vbptrHolder(u: *const Unit, class: u32) i64 {
+    var r: i64 = 0;
+    var d = class;
+    while (!u.classOf(d).own_vbptr) {
+        const b = for (u.basesOf(d)) |x| {
+            if (!x.virtual and u.classOf(x.class).vbptr != none) break x;
+        } else return 0;
+        r += @intCast(b.offset);
+        d = b.class;
+    }
+    return r;
+}
 pub fn vbptrOffset(u: *const Unit, class: u32) i64 {
     const c = u.classOf(class);
     return if (c.vbptr == none) 0 else c.vbptr;

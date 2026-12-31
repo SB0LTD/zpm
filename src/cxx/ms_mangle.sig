@@ -121,9 +121,28 @@ pub const Mangler = struct {
         if (x.asm_name != none) {
             try m.put(m.u.text(x.asm_name));
         } else if (isPlain(m.u, d)) {
-            try m.put(m.u.text(x.name));
+            try m.plain(d);
         } else try m.encoding(d, v);
         return m.done();
+    }
+    /// What the assembler calls a name of C: on x86 the way it is called is part of it.
+    fn plain(m: *Mangler, d: u32) Error!void {
+        const u = m.u;
+        const x = u.decl(d);
+        const name = u.text(x.name);
+        if (u.target.arch != .x86) return m.put(name);
+        const how = if (x.kind == .function) u.types.conventionOf(x.ty, false) else .cdecl;
+        switch (how) {
+            .stdcall, .fastcall => {},
+            .vectorcall => return m.refuse("a C function with '__vectorcall' is not supported on 32-bit Windows"),
+            else => return m.print("_{s}", .{name}),
+        }
+        var bytes: u64 = 0;
+        for (0..u.types.params_of(x.ty).len) |i| {
+            const p = u.types.params_of(x.ty)[i];
+            bytes += if (u.types.isRef(p)) 4 else std.mem.alignForward(u64, (try layout.sizeOf(u, p, x.loc)).size, 4);
+        }
+        return m.print("{c}{s}@{d}", .{ @as(u8, if (how == .stdcall) '_' else '@'), name, bytes });
     }
 
     /// Names that C knows as well.
@@ -887,8 +906,8 @@ pub const Mangler = struct {
                 if (x.kind == .field) {
                     const how = ms_layout.inheritance(u, u.decl(class.?).ty);
                     try m.kindOf(a, param, dataCode(how));
-                    // The place counts from the pointer to the vbtable where there is one.
-                    try m.number(@as(i64, @intCast(u.fieldOf(a.x).offset)) - if (how == .virtual) try vbptrOf(u, class.?) else 0);
+                    // The place counts from the part that has the pointer to the vbtable.
+                    try m.number(@as(i64, @intCast(u.fieldOf(a.x).offset)) - if (how == .virtual) try holderOf(u, class.?) else 0);
                     if (how == .unspecified) try m.number(0);
                     if (how == .virtual or how == .unspecified) try m.number(0);
                     return;
@@ -1053,9 +1072,9 @@ fn memberCode(how: Inheritance) []const u8 {
 // What only the layout knows.
 const ms_layout = @import("ms_layout.sig");
 const ms_vtable = @import("ms_vtable.sig");
-fn vbptrOf(u: *Unit, class: u32) Error!i64 {
+fn holderOf(u: *Unit, class: u32) Error!i64 {
     try layout.layOut(u, class);
-    return ms_layout.vbptrOffset(u, class);
+    return ms_layout.vbptrHolder(u, class);
 }
 /// Bytes from the start of the vftable that has it first.
 fn virtualSlot(u: *Unit, f: u32, loc: u32) Error!u64 {

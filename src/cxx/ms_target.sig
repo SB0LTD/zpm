@@ -48,7 +48,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try w.print("#define _MSC_VER {d}\n#define _MSC_FULL_VER {d}00000\n", .{ o.msc_version, o.msc_version });
     try w.print("#define _MSVC_LANG {s}\n", .{target.standardValue(o)});
     if (o.rtti) try w.writeAll("#define _CPPRTTI 1\n");
-    if (o.exceptions) try w.writeAll("#define _CPPUNWIND 1\n");
+    // The headers have a way without `try`, but do not take it on their own.
+    try w.writeAll(if (o.exceptions) "#define _CPPUNWIND 1\n" else "#define _HAS_EXCEPTIONS 0\n");
     if (o.char_unsigned) try w.writeAll("#define _CHAR_UNSIGNED 1\n");
     if (o.msvc_dll) try w.writeAll("#define _DLL 1\n");
     switch (t.arch) {

@@ -14,6 +14,7 @@ const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_gen = @import("ms_gen.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -42,6 +43,10 @@ pub fn isOpen(u: *const unit.Unit, f: u32) bool {
 
 /// Ends the life of an object by the destructor of the class it really has. `free`: its memory too.
 pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
+    if (l.u.target.msvc()) {
+        _ = try ms_gen.destroy(l, f, o, if (free) ms_gen.free_memory else 0);
+        return;
+    }
     const n = try vtable.slotOf(l.p, f) + @intFromBool(free);
     const to = try functionAt(l, o, n);
     const rep: Rep = if (l.returnsThis(f, if (free) .deleting else .complete)) l.ptrRep() else .none;
@@ -65,6 +70,7 @@ pub fn related(l: *Lower, r: Ref, from: u32, to: u32) Error!Ref {
 
 /// Virtual base `v` of the object of class `d` at `r`, which may be a part of a larger one.
 pub fn virtualBase(l: *Lower, r: Ref, d: u32, v: u32) Error!Ref {
+    if (l.u.target.msvc()) return ms_gen.virtualBase(l, r, d, v);
     const place = try vtable.basePlace(l.p, d, v);
     const o = try l.addr(r);
     const t = try l.load(l.ptr, .{ .p = o }, false);
@@ -124,7 +130,7 @@ fn maybe(l: *Lower, p: V) Error!Maybe {
 /// Whether variant `v` of constructor or destructor `f` is given a VTT: that of a base whose virtual
 /// bases are somewhere else in every class.
 pub fn takesVtt(l: *Lower, f: u32, v: mangle.Variant) Error!bool {
-    if (v != .base) return false;
+    if (v != .base or l.u.target.msvc()) return false;
     const u = l.u;
     const role = u.funcOf(f).role;
     if (role != .constructor and role != .destructor) return false;
@@ -145,7 +151,7 @@ pub fn vttFor(l: *Lower) Error!V {
 /// Where the VTT of base `sub` at `off` begins in that of class `d`.
 pub fn partOf(l: *Lower, d: u32, sub: u32, off: u64) Error!u32 {
     try layout.layOut(l.u, sub);
-    if (l.u.classOf(sub).nvbases == 0) return 0;
+    if (l.u.classOf(sub).nvbases == 0 or l.u.target.msvc()) return 0;
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const t = try vtable.vtt(l.p, &l.m.work, d);
@@ -155,6 +161,7 @@ pub fn partOf(l: *Lower, d: u32, sub: u32, off: u64) Error!u32 {
 /// Sets the vtable pointers of the object of class `d` that is made or destroyed.
 pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
     const u = l.u;
+    if (u.target.msvc()) return ms_gen.setPointers(l, d);
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const list = try vtable.pointers(l.p, &l.m.work, d);
@@ -196,6 +203,7 @@ pub fn typeId(l: *Lower, x: *const Tree) Error!Ref {
     // Only of an object with virtual functions the program looks which class it has.
     if (y.category == .prvalue or d == null or !u.classOf(d.?).polymorphic) return .{ .p = try infoOf(l, y.ty) };
     const o = try l.address(e);
+    if (u.target.msvc()) return ms_gen.typeId(l, o, d.?, y.op == .unary and y.sub == @backingInt(lex.Kind.star));
     if (y.op == .unary and y.sub == @backingInt(lex.Kind.star)) {
         const bad = try l.newBlock();
         const good = try l.newBlock();
@@ -220,6 +228,12 @@ pub fn dynamicCast(l: *Lower, x: *const Tree) Error!V {
     const o = if (by_pointer) (try l.expr(x.a)).v else try l.address(x.a);
     const from = if (by_pointer) t.pointee(u.tree(x.a).ty) else u.tree(x.a).ty;
     const to = if (by_pointer) t.pointee(x.ty) else x.ty;
+    if (u.target.msvc()) {
+        if (!by_pointer) return ms_gen.dynamicCast(l, o, u.classType(from).?, to, true);
+        const m = try maybe(l, o);
+        try m.give(l, try ms_gen.dynamicCast(l, o, u.classType(from).?, if (t.kind(to) == .void) null else to, false));
+        return m.end(l);
+    }
     if (!by_pointer) {
         const r = try search(l, o, from, to);
         const bad = try l.newBlock();
