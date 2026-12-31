@@ -90,6 +90,8 @@ const Loop = struct {
     ns: usize = 0,
     /// Products of 32 bits that the processor only has as `pairs`.
     only_pairs: bool = false,
+    /// `Options.widen`: without it all elements have one size.
+    widen: bool = false,
 
     fn at(l: *const Loop, x: V) ?usize {
         for (l.v[0..l.n], 0..) |y, i| if (x == y) return i;
@@ -115,7 +117,7 @@ const Loop = struct {
     }
     /// Whether `x` is a load of shorter elements.
     fn isShort(l: *const Loop, x: V) bool {
-        if (x == none) return false;
+        if (x == none or !l.widen) return false;
         const i = &l.f.insts[x];
         return i.block == l.b and i.op == .load and i.ty.isInt() and l.elem != .void and i.ty.size() < l.elem.size();
     }
@@ -138,13 +140,13 @@ pub fn run(f: *Func, s: *Scratch, o: Options) Error!bool {
         const b: B = @intCast(i);
         if (f.blocks[b].order == none or b == 0) continue;
         if (f.blocks[b].succ[0] != b and f.blocks[b].succ[1] != b) continue;
-        var l: Loop = .{ .f = f, .b = b };
+        var l: Loop = .{ .f = f, .b = b, .widen = o.widen };
         if (!understand(&l, o)) {
             // Perhaps it does with one counter for all its pointers.
             if (l.pre == none or o.off.has(.pointers)) continue;
             if (out == null) out = try pointers.outside(f, s);
             const back = try pointers.run(f, b, l.pre, out.?) orelse continue;
-            l = .{ .f = f, .b = b };
+            l = .{ .f = f, .b = b, .widen = o.widen };
             if (!understand(&l, o)) {
                 pointers.undo(f, &back);
                 continue;
@@ -475,6 +477,11 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     var work: usize = 0;
     for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .short or k == .op or k == .ask);
     var unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
+    // Where the rounds are known, no more at once than there are: the vectors would never run.
+    if (l.limit == none) if (f.constOf(l.start)) |first| {
+        const rounds = @divFloor(l.limit_imm -% first, l.unit);
+        while (unroll > 1 and lanes * @as(i64, @intCast(unroll)) >= rounds) unroll /= 2;
+    };
     for (l.v[0..l.n]) |v| if (isPaired(l, v, o)) {
         unroll = @max(unroll, 2);
     };
