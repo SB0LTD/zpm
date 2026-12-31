@@ -76,6 +76,7 @@ test {
     _ = @import("wasm.sig");
     _ = @import("wasm_object.sig");
     _ = @import("wasm_tests.sig");
+    _ = @import("reloc_names.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;

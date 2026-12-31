@@ -156,6 +156,11 @@ pub const Mod = enum(u8) {
     la_pc_lo,
     la_got_hi,
     la_got_lo,
+    /// The upper half of an address: 20 bits, 12 bits.
+    la_pc64_lo,
+    la_pc64_hi,
+    la_got64_lo,
+    la_got64_hi,
     la_ie_hi,
     la_ie_lo,
     la_le_hi,
@@ -474,6 +479,8 @@ pub const Fixup = struct {
     adj: i32 = 0,
     expr: u32,
     line: u32,
+    /// `.reloc` at a label that comes later: where, as an expression. `frag` is not there yet.
+    place: u32 = none,
 };
 
 pub const FragKind = enum(u8) {
@@ -2180,6 +2187,18 @@ pub const Asm = struct {
             a.cur = x.chain;
             try a.flushLiterals();
         }
+        for (0..a.fixups.len) |i| {
+            const f = a.fixups.at(@intCast(i));
+            if (f.place == none) continue;
+            a.line = f.line;
+            const v = try a.eval(f.place);
+            const x = (if (v.plus != none and v.minus == none) a.locate(v.plus) else null) orelse return a.fail("the place of this .reloc is not defined", .{});
+            const off = x.off +% v.off;
+            if (off < 0 or off > 0xffff_ffff) return a.fail(".reloc outside of the section", .{});
+            f.frag = x.frag;
+            f.at = @intCast(off);
+            f.place = none;
+        }
         if (a.arch().isArm32()) try arm.settle(a);
         if (a.arch().isPpc()) try powerpc.settle(a);
         if (a.frame != none) return a.fail("a .cfi_startproc has no .cfi_endproc", .{});
@@ -2821,6 +2840,10 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         if (t.format != .elf) return a.unsupported("MIPS has only ELF", .{});
         a.flags = mips.flags(t.arch, t.release6);
         a.mips.now.six = t.release6;
+        if (o.pic) {
+            a.mips.now.pic = true;
+            a.flags |= 6;
+        }
     }
     if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});

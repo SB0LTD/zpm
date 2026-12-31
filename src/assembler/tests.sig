@@ -1105,3 +1105,49 @@ test "68020" {
     _ = try whole("f: .cfi_startproc; link.w %fp,#0; .cfi_def_cfa 14,8; .cfi_offset 14,-8; jsr g; unlk %fp; .cfi_def_cfa %sp,4; rts; .cfi_endproc; .even; .align 4; .globl f; .type f,@function", m68k_elf);
     for ([_][]const u8{ "move.b %a0,%d0", "movem.b %d0,(%a0)", "lea %d0,%a0", "asl.l #9,%d0", "bra.s 1f; 1:", "bra 4", "move.l ([4,%a0]),%d0", "moveq #300,%d0", "fmove.d #1,%fp0", "fsin.x %fp0", "vadd %d0", "add.l (%a0,%d0*3),%d1", "mulu.l %d1,%d0:%d0", "cas.l %a0,%d0,(%a1)", ".cpu 68000" }) |x| try refused(x, m68k_elf);
 }
+
+/// As the drivers assemble a file with -fPIC.
+fn pic(source: []const u8, target: Target) !types.Output {
+    var diag: types.Diag = .{};
+    return root.assemble(source, .{ .target = target, .pic = true }, &Room.mem, &diag) catch |err| {
+        std.debug.print("{t}, line {d}: {s}\n", .{ target.arch, diag.line, diag.message() });
+        return err;
+    };
+}
+fn expectRelocs(out: types.Output, kinds: []const u32) !void {
+    try testing.expectEqual(kinds.len, out.relocs.len);
+    for (kinds, out.relocs) |k, r| try testing.expectEqual(k, r.kind);
+}
+
+test "start files with -fPIC" {
+    // glibc on MIPS: $gp and every address come from the GOT; nothing says `.abicalls`.
+    try expectRelocs(try pic(
+        \\.text; .globl __start; .type __start,@function; __start:
+        \\.set noreorder; move $0, $31; bal 10f; nop; 10: .cpload $31; move $31, $0; .set reorder
+        \\la $4, main; lw $5, 0($29); addiu $6, $29, 4; and $29, -2 * 4; subu $29, 32
+        \\la $25, __libc_start_main; jalr $25
+        \\hlt: b hlt
+    , mips32), &.{ 5, 6, 9, 9 });
+    // NetBSD on MIPS: a hint at a place that comes later.
+    const hint = try pic(".cpsetup $25, $15, f\n.globl f\nf: ld $25,%call16(g)($28)\n.reloc 1f,R_MIPS_JALR,g\n1: jr $25", mips64);
+    try testing.expectEqual(@as(u32, 37), hint.relocs[hint.relocs.len - 1].kind);
+    // glibc on SPARC.
+    try expectRelocs(try pic(
+        \\.ifndef thunk; .section .text.thunk,"axG",@progbits,thunk,comdat; .align 32; .weak thunk; .hidden thunk; .type thunk, #function; thunk: jmp %o7 + 8; add %o7, %l7, %l7; .previous; .endif
+        \\sethi %hi(_GLOBAL_OFFSET_TABLE_-4), %l7; call thunk; or %l7, %lo(_GLOBAL_OFFSET_TABLE_+4), %l7
+        \\sethi %gdop_hix22(main), %o0; xor %o0, %gdop_lox10(main), %o0; ld [%l7 + %o0], %o0, %gdop(main)
+        \\sethi %hi(x), %o1; ld [%l7 + %lo(x)], %o1
+        \\unimp
+    , .{ .arch = .sparc, .format = .elf }), &.{ 17, 18, 16, 82, 83, 84, 15, 13 });
+    // glibc on PowerPC of 64 bits and of 32.
+    try expectRelocs(try pic(
+        \\.section ".toc","aw"; .L01: .tc .Lstart_addresses[TC],.Lstart_addresses
+        \\.section ".data.rel.ro.local","aw"; .align 3; .Lstart_addresses: .quad 0
+    , p64le), &.{38});
+    _ = try pic(
+        \\.section ".data"; .align 2; .Lstart_addresses: .long _SDA_BASE_; .long main; .size .Lstart_addresses,.-.Lstart_addresses
+        \\.section ".text"; bcl 20,31,got_label ; got_label: ; mflr (13)
+        \\addis 30,13,_GLOBAL_OFFSET_TABLE_-got_label@ha; addis 8,13,.Lstart_addresses-got_label@ha
+        \\addi 30,30,_GLOBAL_OFFSET_TABLE_-got_label@l; lwzu 13, .Lstart_addresses-got_label@l(8); b __libc_start_main@plt
+    , p32);
+}
