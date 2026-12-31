@@ -172,7 +172,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
     const f = l.f;
     const g = m.globals.at(m.indexOf(l.g));
     // What an exception does in it depends on where it is.
-    if (l.guards != 0 or l.strict or l.dynamic or l.va.on or l.volatile_locals) return;
+    if (l.foreign != null or l.guards != 0 or l.strict or l.dynamic or l.va.on or l.volatile_locals) return;
     if (x.throwing.len == x.throwing.items.len) return;
     var wish: whole.Wish = .plain;
     if (g.what == .function) {

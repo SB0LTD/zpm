@@ -116,7 +116,7 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked", "force_align" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
         x.unprotected = x.unprotected or y.unprotected;
@@ -403,7 +403,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     const arch = u.target.arch;
-    const refused = if (eql(u8, n, "regparm")) arch == .x86 else if (eql(u8, n, "force_align_arg_pointer")) arch == .x86 or arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
+    const refused = if (eql(u8, n, "force_align_arg_pointer")) arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
     if (refused) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     // The others only advise.
 }
@@ -505,6 +505,9 @@ fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32)
         x.naked = true;
         // Whoever calls it knows nothing of what it does.
         a.no_inline = true;
+    } else if (eql(u8, n, "force_align_arg_pointer") and p.u.target.arch == .x86) {
+        if (open) return false;
+        x.force_align = true;
     } else if (eql(u8, n, "no_sanitize_thread")) {
         x.no_tsan = true;
     } else if (eql(u8, n, "no_sanitize_coverage")) {
@@ -985,7 +988,7 @@ pub fn conversionType(p: *Parser) Error!Type {
     if (s.ty == types.no_type) return p.fail("a type is expected after 'operator'");
     var how: types.Convention = s.attributes.convention;
     const t = try pointers(p, s.ty, &how);
-    if (how != .usual and p.u.target.hasConventions()) return p.unsupported("a conversion that is called in another way is not supported yet");
+    if (how.isForeign() or (how != .usual and p.u.target.hasConventions())) return p.unsupported("a conversion that is called in another way is not supported yet");
     return t;
 }
 
@@ -2385,6 +2388,11 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         // `int f();` says nothing about the parameters.
         var vague = false;
         var fresh = false;
+        const said = u.types.node(x.ty).convention;
+        const now = u.types.node(ty).convention;
+        if (now == .usual and said != .usual) {
+            if (u.options.c) ty = try u.types.withConvention(ty, said, false);
+        } else if (now != said and @backingInt(now) > @backingInt(types.Convention.vectorcall)) return p.failAt(d.loc, "'{s}' was declared without this way to call it", name);
         if (u.options.c and x.ty != ty) {
             const results = old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a);
             if (results and !old_c.compatible(p, x.ty, ty)) return p.failAt(d.loc, "'{s}' was declared with other parameters", name);

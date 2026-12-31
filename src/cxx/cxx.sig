@@ -116,6 +116,7 @@ test {
     _ = @import("vla_test.sig");
     _ = @import("registers.sig");
     _ = @import("registers_test.sig");
+    _ = @import("state_builtins_test.sig");
     _ = blocks;
     _ = objc;
     _ = encode;

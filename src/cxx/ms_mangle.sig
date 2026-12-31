@@ -450,6 +450,7 @@ pub const Mangler = struct {
             .stdcall => "G",
             .fastcall => "I",
             .vectorcall => "Q",
+            else => return m.refuse("a C++ function that is called as on another system is not supported here"),
         });
     }
 

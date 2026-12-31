@@ -41,6 +41,7 @@ const bindings = @import("bindings.sig");
 const recipes = @import("recipes.sig");
 const ubsan = @import("ubsan.sig");
 const registers = @import("registers.sig");
+const state = @import("state_builtins.sig");
 const cpu = @import("cpu.sig");
 
 const ir = opt.ir;
@@ -1065,9 +1066,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         try x86_vectors.checkCall(l, x.loc, f);
         if (u.memberOf(f) == null and returnsTwice(u, f)) {
             if (u.target.msvc()) return l.no(i, "setjmp is not supported yet");
-            if (l.m.arch == .wasm32) return l.no(i, "functions that return twice, like setjmp, are not supported on WebAssembly");
-            if (l.g.what == .coroutine) return l.no(i, "functions that return twice, like setjmp, are not supported in coroutines");
-            l.twice = true;
+            try state.twice(l, i);
         }
         if (self != null and u.target.msvc() and u.funcOf(f).virtual) {
             if (!c.flags.qualified and gen_virtual.isOpen(u, f)) {
@@ -1256,7 +1255,8 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         },
         .__builtin_frame_address, .__builtin_return_address => {
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
-            if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
+            if (level != .int) return l.no(i, "the level must be a constant");
+            if (level.int != 0) return .{ .v = try state.frameOf(l, i, level.int, b == .__builtin_return_address) };
             const v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) });
             if (b == .__builtin_frame_address or !l.m.o.signed_returns) return .{ .v = v };
             // The signature is between bit 48 and the top, but for bit 55, which says what all of

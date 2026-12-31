@@ -87,7 +87,19 @@ pub const Own = enum {
     powif,
     powil,
     unpredictable,
-    // Code of their own.
+    // Code of their own: state_builtins.sig and variadic.sig.
+    dwarf_cfa,
+    flt_rounds,
+    isfpclass,
+    issignaling,
+    longjmp,
+    ms_va_copy,
+    ms_va_end,
+    ms_va_start,
+    readcyclecounter,
+    setjmp,
+    stack_address,
+    // And here.
     align_down,
     align_up,
     alloca_with_align,

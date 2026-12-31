@@ -59,6 +59,10 @@ fn pointee(t: Target) Type {
 /// Declares `__builtin_va_list` where the program names it.
 pub fn declare(p: *Parser) base.Error!void {
     const u = p.u;
+    // Of functions with `ms_abi`.
+    if (u.target.arch == .x86_64) if (u.symbols.find("__builtin_ms_va_list")) |ms| {
+        _ = try u.declare(.{ .kind = .alias, .name = ms, .loc = 0, .scope = unit.Unit.global, .ty = try u.types.pointer(.basic(.char)) });
+    };
     const name = u.symbols.find("__builtin_va_list") orelse return;
     const t = &u.types;
     const global = unit.Unit.global;
@@ -104,6 +108,12 @@ fn record(p: *Parser, scope: u32, name: []const u8, names: []const []const u8, t
 
 // ---- checks ----
 
+/// A `__builtin_ms_va_list`, by its type.
+pub fn isMs(u: *const unit.Unit, e: u32) bool {
+    const x = u.tree(e);
+    return u.target.arch == .x86_64 and x.category != .prvalue and u.types.kind(x.ty) == .pointer and u.types.kind(u.types.pointee(x.ty)) == .char;
+}
+
 /// The tree that names a list, as the code wants it: the address of the structure where the type is
 /// an array, and a parameter of that type a pointer already; elsewhere the variable.
 pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
@@ -111,6 +121,7 @@ pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
     const t = &u.types;
     const wrong = "a va_list is expected here";
     if (u.va_list == types.no_type) return p.failAt(where, wrong, none);
+    if (u.target.arch == .x86_64 and isMs(u, e)) return e;
     if (isArray(kindOf(u.target))) {
         const v = try convert_.rvalue(p, e);
         const ty = u.tree(v).ty;
@@ -128,7 +139,10 @@ pub fn check(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32)
     const n: usize = if (b == .__builtin_va_copy) 2 else 1;
     // The parameter before `...` says nothing; since C++26 it may be left out.
     if (args.len != n and !(b == .__builtin_va_start and args.len == 2)) return p.failAt(x.loc, few, none);
-    for (args[0..n], out[0..n]) |a, *o| o.* = try list(p, a, x.loc);
+    for (args[0..n], out[0..n]) |a, *o| {
+        if (isArray(kindOf(p.u.target)) and isMs(p.u, a)) return p.failAt(x.loc, "a __builtin_ms_va_list has functions of its own: __builtin_ms_va_start", none);
+        o.* = try list(p, a, x.loc);
+    }
     return checks.builtinCall(p, x, b, out[0..n], .basic(.void));
 }
 
@@ -220,20 +234,21 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
         // No argument is in a register.
         .x86, .m68k => return,
     }
-    switch (l.abi) {
+    const abi = l.foreign orelse l.abi;
+    switch (abi) {
         .win64, .win_arm64 => {
-            const regs: []const u8 = if (l.abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const regs: []const u8 = if (abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
             const home: Ref = .{ .p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), .off = 16 };
             for (regs, 0..) |r, i| if (i >= s.gp) {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
                 try l.store(.i64, at(home, @intCast(8 * i)), v, true);
             };
             // On x86-64 their places are the first 32 bytes of the arguments.
-            if (s.gp < regs.len) l.va.stack = 8 * @as(i64, s.gp) - @as(i64, if (l.abi == .win64) 0 else 64);
+            if (s.gp < regs.len) l.va.stack = 8 * @as(i64, s.gp) - @as(i64, if (abi == .win64) 0 else 64);
         },
         .apple_arm64 => l.va.stack = std.mem.alignForward(u32, s.stack, 8),
         else => {
-            const x86 = l.abi == .sysv;
+            const x86 = abi == .sysv;
             const regs: []const u8 = if (x86) &.{ 7, 6, 2, 1, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
             const floats: u32 = @intCast(8 * regs.len);
             l.va.area = try l.newSlot(floats + 128, 16);
@@ -273,9 +288,17 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) lower.Error!
     return .none;
 }
 
+/// `__builtin_ms_va_start`
+pub fn startMs(l: *Lower, i: u32, e: u32) lower.Error!void {
+    if (!l.va.on or (l.foreign orelse l.abi) != .win64) return l.no(i, "__builtin_ms_va_start stands only in a function with 'ms_abi' and variable arguments");
+    const p = (try l.place(e)).ref;
+    return l.store(l.ptr, p, try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + l.va.stack), false);
+}
+
 fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
     const va = l.va;
     if (!va.on) return l.no(i, "va_start in a function without variable arguments");
+    if (l.foreign) |f| if (f == .win64 or f == .sysv) return l.no(i, "va_start in a function that is called as on another system: __builtin_ms_va_start is for 'ms_abi'");
     const p = try listOf(l, e);
     if (l.abi == .wasm32) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
     const stack = try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + va.stack);
@@ -319,6 +342,15 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const t = try l.abiType(ty, false);
+    if (kindOf(l.u.target) == .sysv and isMs(l.u, x.a)) {
+        const from = (try l.place(x.a)).ref;
+        if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
+        var w: cabi.State = .init(.win64, true);
+        const by_ref = w.arg(t, true).kind == .pointer;
+        const here = try l.load(.i64, from, false);
+        try l.store(.i64, from, try l.binc(.add, .i64, here, 8), false);
+        return own(l, ty, .{ .p = if (by_ref) try l.load(.i64, .{ .p = here }, false) else here });
+    }
     const p = try listOf(l, x.a);
     if (!cabi.vectorInRow(l.m.abi, t)) return l.no(i, "va_arg for this vector is not supported on this processor");
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;

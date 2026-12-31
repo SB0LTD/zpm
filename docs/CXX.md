@@ -279,7 +279,14 @@ is about numbers and pointers; `format` knows the `printf` family by its names, 
 ## C, blocks and Objective-C
 
 `Options.c` makes it a front end of C (`language.sig` has the words, `rules.sig` the conversions, initializers and
-`_Generic`); variable length arrays are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
+`_Generic`). Arrays of variable length are in `vla.sig`: a hidden variable has each length, and the stack goes back when the
+block ends. `registers.sig` has `naked` functions, which are only their `asm`, and `register` variables of the whole file, only
+for registers that no function uses, like the stack pointer. `state_builtins.sig` has `__builtin_setjmp` and other built-in
+functions about the processor and the stack.
+
+`ms_abi`, `sysv_abi`, `regparm` and `pcs` are part of a function's type (`types.Convention`), as `__stdcall` is.
+`Lower.foreign` is the convention of a function that is called as on another system, `Lower.abi` the one of what it calls. In a
+variadic function with `ms_abi` only the `__builtin_ms_va_` functions find the arguments. Blocks (`blocks.sig`, `gen_block.sig`) are closures
 with the layout of Apple's runtime. A block of the function's own is on the stack until somebody copies it.
 
 Objective-C is read by `objc_decl.sig`, `objc_expr.sig` and `objc_stmt.sig`, which make trees of C++: a class is a class

@@ -147,7 +147,28 @@ pub const Flags = packed struct(u8) {
 /// How a function is called where processors have more than one way: 32-bit x86, and
 /// `__vectorcall` with 64 bits. `usual` is what a function has without a word for it: `__cdecl`,
 /// or on Windows `__thiscall` for member functions without `...`.
-pub const Convention = enum(u8) { usual, cdecl, stdcall, fastcall, thiscall, vectorcall };
+///
+/// Those behind `vectorcall` are attributes: the way of Windows on x86-64 elsewhere and the other
+/// way round, the first arguments in eax, edx and ecx on 32-bit x86, floats in general registers on ARM.
+pub const Convention = enum(u8) {
+    usual,
+    cdecl,
+    stdcall,
+    fastcall,
+    thiscall,
+    vectorcall,
+    ms_abi,
+    sysv_abi,
+    regparm1,
+    regparm2,
+    regparm3,
+    aapcs,
+
+    /// The whole function is made for another ABI, not only its calls.
+    pub fn isForeign(c: Convention) bool {
+        return c == .ms_abi or c == .sysv_abi or c == .aapcs;
+    }
+};
 
 pub const Node = struct {
     kind: Kind,
@@ -508,6 +529,14 @@ pub const Types = struct {
     }
     /// `usual` where the word says what goes without saying, or where the processor ignores it.
     fn conventionFor(s: *const Types, c: Convention, member: bool, variadic: bool) Convention {
+        const windows = s.target.os == .windows;
+        switch (c) {
+            .ms_abi => return if (s.target.arch == .x86_64 and !windows) c else .usual,
+            .sysv_abi => return if (s.target.arch == .x86_64 and windows) c else .usual,
+            .aapcs => return if (s.target.arch.isArm()) c else .usual,
+            .regparm1, .regparm2, .regparm3 => return if (s.target.arch == .x86 and !variadic) c else .usual,
+            else => {},
+        }
         if (!s.target.hasConventions()) return if (c == .vectorcall and s.target.msvc() and !variadic) c else .usual;
         // The caller has to know how much it gave.
         if (variadic) return .usual;

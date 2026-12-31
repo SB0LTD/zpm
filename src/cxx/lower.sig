@@ -479,6 +479,8 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
+    // Nor is it copied, or anything into it.
+    l.volatile_locals = l.volatile_locals or l.twice;
     if (l.twice) for (f.insts[0..f.n]) |*i| if (i.op == .load or i.op == .store) {
         i.flags.@"volatile" = true;
     };
@@ -566,6 +568,9 @@ pub const Lower = struct {
     ptr: Ty,
     g: *const Global,
     abi: cabi.Abi,
+    /// How this function itself is called, when that is the way of another system; `abi` is how the
+    /// ones are that it calls.
+    foreign: ?cabi.Abi = null,
     cur: B = 0,
     loc: u32 = 0,
 
@@ -1504,6 +1509,7 @@ pub const Lower = struct {
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
         try l.convention(ty, with_this);
+        if (l.how.isForeign()) l.foreign = ms_member.abiFor(l.abi, l.how);
         var s = l.newState(variadic);
         l.how = .usual;
         l.ret_ty = u.types.node(ty).a;
@@ -1526,13 +1532,23 @@ pub const Lower = struct {
     }
     /// The next `newState` is for a function of type `ty`; reset it afterwards.
     pub fn convention(l: *Lower, ty: Type, is_method: bool) Error!void {
-        if (!l.u.target.msvc() and !l.u.types.target.hasConventions()) return;
+        if (!l.u.target.msvc() and !l.u.types.target.hasConventions() and l.u.types.node(ty).convention == .usual) return;
         try ms_member.checkConvention(l, ty, is_method);
         l.how = l.u.types.conventionOf(ty, is_method);
     }
     /// How arguments go to a function, or come from its caller.
     pub fn newState(l: *const Lower, variadic: bool) cabi.State {
-        if (l.how != .usual) return .init(ms_member.abiFor(l.abi, l.how), variadic);
+        if (l.how != .usual) {
+            var x: cabi.State = .init(ms_member.abiFor(l.abi, l.how), variadic);
+            x.avx = l.how.isForeign() and l.m.features.avx;
+            x.regparm = switch (l.how) {
+                .regparm1 => 1,
+                .regparm2 => 2,
+                .regparm3 => 3,
+                else => 0,
+            };
+            return x;
+        }
         if (l.m.arch != .loongarch64) {
             var x: cabi.State = .init(l.abi, variadic);
             x.avx = l.m.features.avx;
@@ -1932,10 +1948,12 @@ pub const Lower = struct {
             }
         }
         // The number of vector registers in use, for the callee's `va_start`.
-        if (l.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
+        if (s.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
 
-        const c = l.changed();
-        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, l.abi.stackAlign()), .pop = s.pops() };
+        // What it keeps is the matter of its own convention.
+        const theirs = clobbers(s.abi);
+        const c: cpu_.Clobbers = if (l.m.cpu != null) l.changed() else .{ .gp = theirs.gp, .sse = theirs.sse };
+        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, s.abi.stackAlign()), .pop = s.pops() };
         l.touched_gp |= c.gp;
         l.touched_sse |= c.sse;
         var tgt: V = none;

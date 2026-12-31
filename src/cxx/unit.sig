@@ -157,6 +157,8 @@ pub const Linkage = struct {
     /// function that is only its `asm`.
     in_register: bool = false,
     naked: bool = false,
+    /// `force_align_arg_pointer`: the caller, on 32-bit x86, may have aligned the stack to 4 bytes only.
+    force_align: bool = false,
 };
 
 pub const Decl = struct {

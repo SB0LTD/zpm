@@ -5,6 +5,8 @@ const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const decls = @import("decl.sig");
+const exprs = @import("expr.sig");
+const constant = @import("constant.sig");
 const Parser = @import("parser.sig").Parser;
 
 const none = base.none;
@@ -98,11 +100,54 @@ pub fn word(p: *Parser, a: *Attributes, scope: []const u8, n: []const u8) Error!
         a.selectany = true;
         return true;
     }
+    if (try others(p, a, n)) return true;
     if (!t.hasConventions() and !(t.msvc() and eql(u8, n, "vectorcall"))) return false;
     const c = std.meta.stringToEnum(types.Convention, n) orelse return false;
-    if (c == .usual) return false;
+    if (@backingInt(c) > @backingInt(types.Convention.vectorcall) or c == .usual) return false;
+    switch (a.convention) {
+        .regparm1, .regparm2, .regparm3 => {
+            if (c == .cdecl) return true;
+            return p.fail("regparm together with another way to call a function is not supported");
+        },
+        else => {},
+    }
     a.convention = c;
     return true;
+}
+
+/// Ways to call a function that have no keyword.
+fn others(p: *Parser, a: *Attributes, n: []const u8) Error!bool {
+    const where = p.loc();
+    if (eql(u8, n, "ms_abi") or eql(u8, n, "sysv_abi")) {
+        a.convention = if (n[0] == 'm') .ms_abi else .sysv_abi;
+        return true;
+    }
+    if (eql(u8, n, "regparm") and p.at(.l_paren)) {
+        p.next();
+        const k = try constant.unsigned(p, try exprs.constantExpression(p));
+        try p.expect(.r_paren);
+        if (p.u.target.arch != .x86) return true;
+        if (k > 3) return p.failAt(where, "regparm takes a number from 0 to 3", none);
+        if (k == 0) return true;
+        if (a.convention != .usual and a.convention != .cdecl) return p.failAt(where, "regparm together with another way to call a function is not supported", none);
+        a.convention = ([_]types.Convention{ .regparm1, .regparm2, .regparm3 })[@intCast(k - 1)];
+        return true;
+    }
+    if (eql(u8, n, "pcs") and p.at(.l_paren)) {
+        p.next();
+        const s = p.u.text(p.token().sym);
+        if (!p.at(.string_lit)) return p.fail("a string is expected here");
+        p.next();
+        try p.expect(.r_paren);
+        if (!p.u.target.arch.isArm()) return true;
+        if (!eql(u8, s, "\"aapcs\"")) return p.failAt(where, "of 'pcs' only \"aapcs\" is supported", none);
+        a.convention = .aapcs;
+        return true;
+    }
+    for ([_][]const u8{ "aarch64_vector_pcs", "aarch64_sve_pcs", "preserve_most", "preserve_all", "preserve_none", "swiftcall", "swiftasynccall", "regcall", "pascal" }) |x| {
+        if (eql(u8, n, x)) return p.failAt(where, "this way to call a function is not supported", none);
+    }
+    return false;
 }
 
 /// What `__declspec` says about the storage of a variable.
