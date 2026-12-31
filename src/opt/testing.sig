@@ -2529,6 +2529,28 @@ test "a tail call gives its frame back and jumps on ARM64" {
         try std.testing.expectEqual(1, stores);
     }
 }
+test "a call has more constants on the stack than there are registers" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 4, .extra = 200, .slots = 40 });
+    const b = try f.newBlock();
+    const count = 24;
+    var x: [count]V = undefined;
+    for (&x, 0..) |*v, k| v.* = try f.append(b, .{ .op = .iconst, .ty = .f64, .imm = @bitCast(@as(f64, @floatFromInt(k + 1))) });
+    const at = try f.newExtra(ir.Call.words + 2 * count);
+    const v = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 6, .info = at });
+    f.call(v).* = .{ .gp_clobber = 0x07c7, .sse_clobber = 0xffff, .ret = .{ none, none }, .stack_size = 8 * count, .noreturn_ = 0, .nargs = count };
+    for (x, 0..) |y, k| {
+        f.args(v)[2 * k] = y;
+        f.args(v)[2 * k + 1] = ir.Loc.stack(@intCast(8 * k));
+    }
+    f.has_call = true;
+    const n = try f.newExtra(1);
+    f.extra[n] = 0;
+    _ = try f.append(b, .{ .op = .ret, .aux = n });
+    try opt.optimize(&f, &s, .{});
+    try opt.select.run(&f, &s, .{});
+    _ = try opt.regalloc.run(&f, &s, .{ .saved_gp = 0xf808 });
+}
 test "a slot read whole and in halves becomes values" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });

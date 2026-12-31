@@ -1554,6 +1554,11 @@ pub const Lower = struct {
                 }
             },
             .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a, deep),
+            // Not a class of register that Clang knows: all of it is in memory. (_Float16 is one.)
+            .fp16 => {
+                if (l.abi == .sysv) unaligned.* = true;
+                try addLeaf(list, .{ .off = off, .size = 2, .kind = .float, .deep = deep });
+            },
             .vector => {
                 if (sve_.passed(&u.types, ty) != null) return l.fail("a structure with vectors of SVE as an argument or result is not supported");
                 const size: u32 = @intCast(try l.sizeOf(ty));
@@ -2272,10 +2277,11 @@ pub const Lower = struct {
         }
         // The callee stores its float registers, or not.
         if (l.m.arch == .powerpc and vararg) _ = try l.blob(if (s.sse != 0) "\tcrset 6\n" else "\tcrclr 6\n", &.{}, .{});
-        if (r.kind == .parts and (l.m.arch.isPpc() or l.m.arch == .s390x) and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
+        const general = r.kind == .parts and @as(Loc, @bitCast(r.parts[0].loc)).kind == .gp;
+        if (r.kind == .parts and !general and (l.m.arch.isPpc() or l.m.arch == .s390x) and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
         if (r.kind == .parts and r.n > 2 and scalable.next.on) return l.fail("a call with scalable vectors that gives back more than two floats is not supported");
         // As results of the call: the elements of a vector, or 16 bytes of it in each register.
-        const many = l.m.arch == .x86_64 or l.m.arch == .x86 or (l.m.arch == .aarch64 and r.kind == .parts and @as(Loc, @bitCast(r.parts[0].loc)).kind == .gp);
+        const many = l.m.arch == .x86_64 or l.m.arch == .x86 or (general and (l.m.arch == .aarch64 or l.m.arch == .s390x or l.m.arch.isArm() or l.m.arch.isPpc()));
         if (r.kind == .parts and r.n > 2 and !many) return l.callManyFloats(sym, tgt, &r, rt, list.slice(), o, dst);
         const third = l.thirdOf(&r);
         const ret = r.parts[0..if (third != null) 2 else if (r.kind == .parts) r.n else 0];

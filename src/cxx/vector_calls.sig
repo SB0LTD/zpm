@@ -118,7 +118,8 @@ pub fn parameter(l: *Lower, s: *cabi.State, d: u32, ty: types.Type, t: *const ca
             try l.partsIn(s, &pass, image, @intCast(k * one.size));
         }
     } else {
-        const pass = s.arg(t.*, true);
+        var pass = s.arg(t.*, true);
+        if (pass.kind == .stack and t.leaves[0].kind == .int) pass.kind = .parts;
         if (pass.kind != .parts) return error.Unsupported;
         try l.partsIn(s, &pass, image, 0);
     }

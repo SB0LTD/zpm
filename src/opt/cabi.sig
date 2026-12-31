@@ -276,6 +276,8 @@ pub const Vector = struct {
     registers: bool,
     /// Elements of one bit: a vector of bool. `element` says nothing then.
     bits: bool = false,
+    /// The highest byte of a number is first in memory.
+    big: bool = false,
 
     /// In a vector register, with `lane` bytes for each element. `size`: of the register's part that counts.
     fn lanes(v: Vector, leaf: *[1]Leaf, lane: u32, size: u32) Type {
@@ -389,6 +391,11 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
         },
         .aapcs64, .apple_arm64, .win_arm64 => {
             if (v.size > 4) leaf[0].kind = .vector else if (v.result) return fewBytes(v, leaf);
+            if (v.size < 4 and v.big) {
+                // As four bytes of memory, of which these are the first.
+                t = v.lanes(leaf, element, 4);
+                leaf[0].kind = .int;
+            }
             return t;
         },
         .s390x => {

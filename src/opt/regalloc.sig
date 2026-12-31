@@ -699,15 +699,19 @@ pub fn For(comptime T: type) type {
         }
 
         /// Whether a block that hands `v` on makes so many constants at its end that one more could
-        /// find no register: this one waits in memory then, where the copies read it.
+        /// find no register: this one waits in memory then, where the copies read it. A call that has
+        /// it on the stack is the same.
         fn crowded(f: *const Func, short: []const bool, renamed: []const V, v: V, uses: anytype) bool {
             var many = false;
             for (uses) |use| {
                 const u: @TypeOf(use) = .{ .v = if (renamed[use.v] != none) renamed[use.v] else use.v, .k = use.k };
                 if (T.isDirect(f, u.v, u.k)) return false;
-                if (f.insts[u.v].op != .phi) continue;
+                const end = switch (f.insts[u.v].op) {
+                    .phi => f.term(f.preds(f.insts[u.v].block)[u.k]),
+                    .call => if (u.k > 0 and @as(ir.Loc, @bitCast(f.args(u.v)[2 * (u.k - 1) + 1])).kind == .stack) u.v else continue,
+                    else => continue,
+                };
                 var n: u32 = 0;
-                const end = f.term(f.preds(f.insts[u.v].block)[u.k]);
                 var c = f.insts[end].prev;
                 while (c != none and short[c] and (f.insts[c].op == .iconst or f.insts[c].op == .sym)) : (c = f.insts[c].prev) n += 1;
                 if (n >= 3 and ready(f, short, end, v) == null) many = true;
