@@ -149,7 +149,7 @@ pub const Parser = struct {
     /// #pragma STDC FENV_ACCESS: pragmas.sig.
     exact_math: bool = false,
     /// #pragma clang attribute, on an x86: x86_vectors.sig.
-    regions: [256]Region = undefined,
+    regions: [1000]Region = undefined,
     nregions: u32 = 0,
     /// Inside a template instantiation inside a template instantiation ...
     depth: u32 = 0,

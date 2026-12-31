@@ -119,6 +119,7 @@ pub fn region(p: *Parser, text: []const u8) base.Error!void {
             k -= 1;
             if (p.regions[k].end != none or p.regions[k].kind != .attribute or p.regions[k].name != name) continue;
             p.regions[k].end = p.pos;
+            forget(p);
             return;
         }
         return p.fail("this #pragma clang attribute pop has no push");
@@ -153,7 +154,16 @@ pub fn endOptions(p: *Parser) void {
         const r = &p.regions[k];
         if (r.end != none or r.kind == .attribute) continue;
         r.end = p.pos;
-        if (r.kind == .push) return;
+        if (r.kind == .push) break;
+    }
+    forget(p);
+}
+/// Those that are over and said nothing: libc++ has hundreds.
+fn forget(p: *Parser) void {
+    while (p.nregions != 0) {
+        const r = &p.regions[p.nregions - 1];
+        if (r.end == none or r.target != none) return;
+        p.nregions -= 1;
     }
 }
 /// `target`, and the strings in the first parentheses of `rest`: those of `target(` or `__target__(`.

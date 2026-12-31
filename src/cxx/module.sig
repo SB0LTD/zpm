@@ -396,6 +396,8 @@ pub const Config = struct {
     /// For functions that are copied to where they are called; empty: none are. 64 MB is plenty,
     /// and less only means fewer copies.
     inlining: []align(16) u8 = &.{},
+    /// For `inlining`: it is only reserved.
+    commit: ?base.Commit = null,
     lto: lto_.Config = .{},
 };
 
@@ -545,7 +547,7 @@ pub const Module = struct {
             .actions = try .init(a, k.locals),
             .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
-            .inl = if (c.o.optimize) try .init(a, c.inlining, k.globals, k.syms, k.locals) else .{},
+            .inl = if (c.o.optimize) try .init(a, c.inlining, c.commit, k.globals, k.syms, k.locals) else .{},
             .lto = .{ .config = c.lto },
             .ms_slots = try .init(a, if (t.msvc()) k.globals / 8 else 0),
         };
