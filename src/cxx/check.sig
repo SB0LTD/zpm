@@ -1329,7 +1329,8 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         .__builtin_strlen => Of.make(size, &.{text}),
         .__builtin_coro_resume, .__builtin_coro_destroy => Of.make(.basic(.void), &.{void_ptr}),
         .__builtin_coro_done => Of.make(.basic(.bool), &.{void_ptr}),
-        .__builtin_coro_noop => Of.make(void_ptr, &.{}),
+        .__builtin_coro_noop, .__builtin_coro_frame => Of.make(void_ptr, &.{}),
+        .__builtin_coro_size => Of.make(size, &.{}),
         .__builtin_coro_promise => {
             // (address, alignment of the promise, whether the address is that of the promise)
             if (args.len != 3) return p.failAt(x.loc, "this built-in function has another number of arguments", none);

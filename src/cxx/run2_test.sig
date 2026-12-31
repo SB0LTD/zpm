@@ -1076,6 +1076,19 @@ test "coroutines go on with each other on every processor" {
     try compiles(src, .powerpc64le, .elfv2, 3);
 }
 
+test "variables that no stop separates are not in the frame of a coroutine" {
+    try runs(coroutine ++
+        \\gen plain(long n) { co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen busy(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b, e = d + c, f = e + d, g = f + e, h = g + f; n = h + a; co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen kept(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b; co_yield (int)__builtin_coro_size(); co_yield (int)(a + b + c + d); }
+        \\int main() {
+        \\  gen p = plain(1), b = busy(1), k = kept(1); p.next(); b.next(); k.next();
+        \\  if (p.get() != b.get() || k.get() < p.get() + 32) return 1;
+        \\  b.next(); k.next(); return b.get() == 57 && k.get() == 18 ? 0 : 2;
+        \\}
+    , &.{ 90, 90, 90 });
+}
+
 test "coroutines: lambdas, members, templates, references and jumps" {
     try runs(coroutine ++
         \\struct M { int k; gen each(int n) const { for (int i = 1; i <= n; ++i) co_yield k * i; } };

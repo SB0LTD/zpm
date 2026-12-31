@@ -175,8 +175,8 @@ where it goes on. The first two words of the frame (go on, destroy) and the plac
 compilers, so handles can be shared with their objects. Destroying goes on with the body, which sees a flag and leaves
 all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
 (`await_suspend` that returns a handle) is a jump; only on WebAssembly it is a call, and a long
-chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
-both could be better. Refused: more alignment than `new` gives, `alloca`, and a function
+chain needs stack. Numbers and pointers whose address nobody takes and that are not read after a stop stay out of the
+frame; all other variables are there, and the memory is always taken: that could be better. Refused: more alignment than `new` gives, `alloca`, and a function
 in which only a branch that `if constexpr` leaves out has one of the three words.
 
 ## What is an error, and what is not right yet
@@ -255,7 +255,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: smaller frames, their variables in debug information | 600 |
+| Coroutines: no memory where the caller could give it, their variables in debug information | 600 |
 | The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 

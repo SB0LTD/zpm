@@ -349,7 +349,7 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
             'c' => w.gp |= 1 << 1,
             'd' => w.gp |= 1 << 2,
             'A' => {
-                w.gp |= 1 << 0 | 1 << 2;
+                w.gp |= (1 << 0) | (1 << 2);
                 w.pair = true;
             },
             't' => w.st = 0,
@@ -635,7 +635,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
                 if (x87Size(l, it) == null) return l.no(it.tree, "only a floating point number can be on the x87 stack");
                 continue;
             }
-            const both: u32 = 1 << 0 | 1 << 2;
+            const both: u32 = (1 << 0) | (1 << 2);
             const side = if (it.out) &s.out[0] else &s.in[0];
             if (side.* & both != 0) return l.no(it.tree, "two operands of the asm are in one register");
             side.* |= both;
@@ -704,8 +704,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
                 else => return error.Unsupported,
             };
             if (it.want.tied != null) {
-                if (s.in[0] & (1 << 0 | 1 << 2) != 0) return l.no(it.tree, "two operands of the asm are in one register");
-                s.in[0] |= 1 << 0 | 1 << 2;
+                if (s.in[0] & ((1 << 0) | (1 << 2)) != 0) return l.no(it.tree, "two operands of the asm are in one register");
+                s.in[0] |= (1 << 0) | (1 << 2);
             }
             args[n] = .{ halves[0], Loc.gp(0) };
             args[n + 1] = .{ halves[1], Loc.gp(2) };
