@@ -1510,7 +1510,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         n += 1;
     };
     if (conf.dynamic and lay.need > 16) return error.Unsupported;
-    var record = conf.frame or conf.varargs or conf.dynamic or lay.has_call or lay.need > 16;
+    // `enter` has a loop then: in there only x29 can tell unwinders where the frame is.
+    const probes = conf.probe and !conf.adjacent and lay.size >= 2 * 4096;
+    var record = conf.frame or conf.varargs or conf.dynamic or lay.has_call or lay.need > 16 or probes;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
