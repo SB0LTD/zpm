@@ -59,6 +59,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `types.sig` | types, each stored once, so equal types have equal numbers |
 | `unit.sig` | declarations, scopes, trees and the table of template instances |
 | `layout.sig` | sizes, offsets, bases, vtable pointers (Itanium ABI) |
+| `access.sig` | private and protected members where a `requires` or `decltype` can ask |
 | `mangle.sig` | names in object files (Itanium ABI) |
 | `lookup.sig` | names in scopes, classes, by using-directives and by arguments |
 | `parser.sig` | place in the tokens, going back, names, template argument lists, packs |
