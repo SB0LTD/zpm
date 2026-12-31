@@ -207,4 +207,5 @@ pub fn helpers(u: *const Unit, class: u32) struct { any: bool, class: bool } {
 
 test {
     _ = @import("blocks_test.sig");
+    _ = @import("objc_test.sig");
 }
