@@ -230,3 +230,14 @@ test "constant variables for parameters that are references" {
         \\int main() { return by<n>::at() == &n && by<m>::at() == &m && by<v>::at() == &v && !same<by<n>, by<m>> && same<is<n>, is<m>> && same<is<n>, is<4>> && any<n>() == &n && plain<n>(is<4>(), 1) == 4 ? 0 : 1; }
     , &.{});
 }
+
+test "traits look at access" {
+    try runs(
+        \\class A { A(const A &); A &operator=(const A &); ~A(); public: A(); operator int(); }; class B { B(int); friend int main(); operator long(); public: B(); B(const B &) = default; };
+        \\class P { protected: P &operator=(const P &); }; struct Q : P { using P::operator=; }; struct R { R(const R &) = default; private: R(int); }; template <class T> class S { S(); public: S(T); };
+        \\static_assert(!__is_constructible(A, const A &) && !__is_constructible(A) && !__is_assignable(A &, const A &) && !__is_destructible(A) && __is_convertible(A &, int));
+        \\static_assert(__is_constructible(B) && !__is_constructible(B, int) && !__is_convertible(int, B) && __is_constructible(B, B) && !__is_convertible(B, long));
+        \\static_assert(!__is_assignable(P &, P) && __is_assignable(Q &, P) && __is_constructible(R, R) && !__is_constructible(R, int) && !__is_constructible(S<int>) && __is_constructible(S<int>, int));
+        \\int main() { return 0; }
+    , &.{});
+}

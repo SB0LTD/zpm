@@ -213,7 +213,10 @@ on floating point too, where one that is no number loses; `__builtin_ordered_red
 
 Differences without an error at the place:
 
-- Access (`private`, `protected`) is not checked.
+- Access (`private`, `protected`) is only looked at by the traits (`__is_constructible`, `__is_assignable`,
+  `__is_convertible`, `__is_destructible` and those like them), for the function of the class itself. Elsewhere it is not checked:
+  a `requires` or `decltype` that fails with Clang because a member is private succeeds here, and a class whose base has a private
+  copy constructor can be copied.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
