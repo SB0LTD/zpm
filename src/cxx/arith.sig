@@ -191,7 +191,6 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .quad => return x,
             .flt => |t| return l.callNamed(if (t == .f32) "__extendsftf2" else "__extenddftf2", to, &.{x}, &.{from}),
             .x87 => return l.callNamed("__extendxftf2", to, &.{x}, &.{from}),
-            .half => return l.convert(.{ .v = try l.halfToFloat(x.v) }, .{ .flt = .f32 }, to),
             .int => |i| {
                 const wide = i.ty == .i64;
                 const v = if (wide) x.v else try l.resize(x.v, i, .i32);
