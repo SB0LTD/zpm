@@ -378,6 +378,7 @@ fn costOf(f: *const ir.Func, s: *ir.Scratch) Error!u32 {
     g.ns = f.ns;
     g.ptr = f.ptr;
     g.big = f.big;
+    g.apart = false;
     g.has_call = true;
     try opt.optimize(&g, s, .{});
     return whole.cost(&g);

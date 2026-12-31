@@ -770,6 +770,9 @@ pub const Func = struct {
     canary: ?*const Canary = null,
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
+    /// Calls and traps from different places of the source stay two, for whoever reads a trace. Not for
+    /// front ends that know the places only with debug information: the code would depend on it.
+    apart: bool = true,
     /// For the lines of debug information; both may stay empty. When they are full, code just
     /// looks as if it stood at the call around it.
     places: []Place = &.{},
