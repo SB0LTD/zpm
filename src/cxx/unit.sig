@@ -703,6 +703,12 @@ pub const Unit = struct {
         final: Sym,
         main: Sym,
         promise_type: Sym,
+        // Words of Visual C++; ms_syntax.sig.
+        __uuidof: Sym,
+        __if_exists: Sym,
+        __if_not_exists: Sym,
+        __try: Sym,
+        __leave: Sym,
     };
 
     pub fn init(

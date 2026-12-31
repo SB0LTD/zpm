@@ -79,7 +79,7 @@ fn failed(src: []const u8) void {
 }
 
 /// Something in the source has each of these names.
-fn names(target: Target, src: []const u8, wants: []const []const u8) !void {
+pub fn names(target: Target, src: []const u8, wants: []const []const u8) !void {
     errdefer failed(src);
     var x: Program = undefined;
     try x.read(target, src);
@@ -99,6 +99,21 @@ pub fn good(target: Target, src: []const u8) !void {
     var x: Program = undefined;
     try x.read(target, src);
     if (x.bench.log.errors == 0) return;
+    x.print();
+    return error.TestUnexpectedResult;
+}
+
+/// The first error has `part` in it.
+pub fn bad(target: Target, src: []const u8, part: []const u8) !void {
+    errdefer failed(src);
+    var x: Program = undefined;
+    try x.read(target, src);
+    if (x.bench.log.list.len != 0) {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try base.Log.write(x.bench.log.list.items[0], &x.bench.symbols, &w);
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) return;
+    }
     x.print();
     return error.TestUnexpectedResult;
 }

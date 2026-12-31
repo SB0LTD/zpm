@@ -41,6 +41,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define _forceinline inline __attribute__((__always_inline__))
         \\#define _inline inline
         \\#define _declspec __declspec
+        \\#define __assume(x) __builtin_assume(x)
+        \\#define __noop(...) ((int)0)
         \\#define __vectorcall __attribute__((__vectorcall__))
         \\#define _vectorcall __attribute__((__vectorcall__))
         \\

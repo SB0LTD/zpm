@@ -17,6 +17,7 @@ const traits = @import("traits.sig");
 const constraints = @import("constraints.sig");
 const deduce = @import("deduce.sig");
 const comparisons = @import("compare.sig");
+const ms_syntax = @import("ms_syntax.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -335,6 +336,14 @@ fn member(p: *Parser, m: *Members) Error!void {
         .pragma => return decls.pragma(p),
         .kw___extension__ => p.next(),
         else => {},
+    }
+    if (try ms_syntax.condition(p)) |reads| {
+        if (!reads) return;
+        while (!p.at(.r_brace)) {
+            if (p.at(.eof)) return p.fail("'}' is missing");
+            try member(p, m);
+        }
+        return p.next();
     }
     if (try template.abbreviated(p, m.access)) return;
     var s = try decls.specifiers(p, true);

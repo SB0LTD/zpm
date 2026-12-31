@@ -70,6 +70,7 @@ test {
     _ = @import("ms_gen.sig");
     _ = @import("ms_tables.sig");
     _ = @import("ms_intrinsics.sig");
+    _ = @import("ms_syntax.sig");
     _ = @import("ms_test.sig");
     _ = @import("asm_more.sig");
     _ = @import("more_calls.sig");

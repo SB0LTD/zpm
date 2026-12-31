@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const ms_attr = @import("ms_attr.sig");
+const ms_syntax = @import("ms_syntax.sig");
 const bindings = @import("bindings.sig");
 
 const none = base.none;
@@ -1486,6 +1487,14 @@ fn recover(p: *Parser, start: u32) Error!void {
 /// A declaration of a namespace or block.
 pub fn declaration(p: *Parser) Error!void {
     const u = p.u;
+    if (try ms_syntax.condition(p)) |reads| {
+        if (!reads) return;
+        while (!p.at(.r_brace)) {
+            if (p.at(.eof)) return p.fail("'}' is missing");
+            try declaration(p);
+        }
+        return p.next();
+    }
     switch (p.kind()) {
         .semi => return p.next(),
         .pragma => return pragma(p),
