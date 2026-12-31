@@ -181,7 +181,7 @@ test "an error in a template names the instances" {
 test "conversion templates in their order" {
     try runs(
         \\struct any { template <class T> operator T *() const { return nullptr; } template <class T> operator T() const { return T(7); } };
-        \\struct ref { int n = 3; template <class T> operator T &() { return n; } template <class T> operator const T *() const { return nullptr; } template <class T> operator T *() const { return (T *)&n; } };
+        \\struct ref { mutable int n = 3; template <class T> operator T &() const { return n; } template <class T> operator const T *() const { return nullptr; } template <class T> operator T *() const { return (T *)&n; } };
         \\int main() { any a; int *p = a; int n = a; ref r; const int *q = r; return p == nullptr && n == 7 && q == nullptr ? 0 : 1; }
     , &.{});
 }
@@ -257,7 +257,7 @@ test "traits look at access" {
 
 test "a requires looks at access" {
     try runs(
-        \\class A { int n; void f(); A(int); protected: int p; public: A(); int open; void g(); template <class T> static constexpr bool own = requires(T t) { t.n; t.f(); T(1); }; };
+        \\class A { int n; void f(); A(int); protected: int p; public: A() {} int open; void g(); template <class T> static constexpr bool own = requires(T t) { t.n; t.f(); T(1); }; };
         \\class F { int n; friend int main(); }; struct D : A { template <class T> static constexpr bool up = requires(T t) { t.p; }; };
         \\template <class T> concept has_n = requires(T t) { t.n; }; template <class T> concept has_f = requires(T *t) { t->f(); };
         \\template <class T> auto sized(T t, int) -> decltype(t.n, 1) { return 1; } template <class T> int sized(T, long) { return 2; }

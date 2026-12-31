@@ -102,18 +102,7 @@ pub const Speller = struct {
                 if (n.flags.by_expr) return s.unknown();
                 return s.w.print("{s}_BitInt({d})", .{ if (n.flags.unsigned) "unsigned " else "", n.b });
             },
-            .param => {
-                if (s.template != none) {
-                    const x = u.templateOf(s.template).*;
-                    for (0..x.nparams) |i| {
-                        const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
-                        if (((q.depth << 16) | q.index) != n.b) continue;
-                        if (q.decl == none or u.decl(q.decl).name == none) break;
-                        return s.put(u.text(u.decl(q.decl).name));
-                    }
-                }
-                return s.unknown();
-            },
+            .param => return s.parameter(n.b >> 16, n.b & 0xffff),
             .template_id => {
                 try s.qualified(n.b);
                 return s.withArgs(n.hi);
@@ -135,6 +124,20 @@ pub const Speller = struct {
         }
     }
 
+    /// The name of a parameter of `template`. Equal types of several templates are one, with the names of the first.
+    fn parameter(s: *Speller, depth: u32, index: u32) Error!void {
+        const u = s.u;
+        if (s.template == none) return s.unknown();
+        const x = u.templateOf(s.template).*;
+        for (0..x.nparams) |i| {
+            const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
+            if (q.depth != depth or q.index != index) continue;
+            if (q.decl == none or u.decl(q.decl).name == none) break;
+            return s.put(u.text(u.decl(q.decl).name));
+        }
+        return s.unknown();
+    }
+
     /// What stands behind the name.
     fn behind(s: *Speller, ty: Type) Error!void {
         if (s.depth >= deepest) return;
@@ -151,7 +154,11 @@ pub const Speller = struct {
             .array => {
                 if (n.flags.by_expr) {
                     try s.put("[");
-                    try s.unknown();
+                    const e = s.u.tree(n.b);
+                    if (e.op == .name and s.u.decl(e.a).kind == .template_param) {
+                        const q = s.u.paramOf(e.a);
+                        try s.parameter(q.depth, q.index);
+                    } else try s.unknown();
                     try s.put("]");
                 } else if (n.flags.unknown) try s.put("[]") else try s.w.print("[{d}]", .{t.arrayLen(ty)});
                 return s.behind(n.a);
@@ -216,8 +223,8 @@ pub const Speller = struct {
             .pack => return s.withArgs(a.x),
             .expr => {
                 const x = u.tree(if (u.tree(a.x).op == .expansion) u.tree(a.x).a else a.x);
-                if (x.op != .name or u.decl(x.a).name == none) return s.unknown();
-                try s.put(u.text(u.decl(x.a).name));
+                if (x.op != .name or u.decl(x.a).kind != .template_param) return s.unknown();
+                try s.parameter(u.paramOf(x.a).depth, u.paramOf(x.a).index);
                 if (u.tree(a.x).op == .expansion) try s.put("...");
             },
         }

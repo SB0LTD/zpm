@@ -1531,6 +1531,9 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
         if (v == e and !t.isRef(target) and z.op != .construct) {
             z = y.*;
             z.a = v;
+        } else if (z.op == .cast and z.sub == @backingInt(unit.CastKind.implicit) and t.isInteger(target)) {
+            // The program wrote it: warnings.sig looks for those it did not.
+            z.sub = y.sub;
         }
         return z;
     }

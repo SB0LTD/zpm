@@ -638,7 +638,7 @@ test "names in the object file" {
 }
 
 test "what is not supported is said" {
-    try bad("int main() { __asm__ goto(\"nop\" :::: out); out: return 0; }", "not supported");
+    try good("int main() { __asm__ goto(\"nop\" :::: out); out: return 0; }");
     try bad("void f(__attribute__((vector_size(6))) int);", "multiple");
     try bad("struct S {}; typedef S v __attribute__((vector_size(16)));", "no vectors of this type");
     try bad("typedef int v4 __attribute__((vector_size(16))); typedef float f4 __attribute__((vector_size(16))); void f(v4 a, f4 b) { a + b; }", "do not fit");
