@@ -541,6 +541,27 @@ test "C: sums that stop at the end, and shifts of two numbers" {
     , &.{});
 }
 
+test "C: enumerations count, shift and take part in every assignment" {
+    try t.writes(c17,
+        \\typedef enum { A = 1, B = 2, C = 4, big = 256 } many;
+        \\typedef enum { minus = -1, none, one } sign;
+        \\enum __attribute__((packed)) small { s0, s1, s2 };
+        \\static many next(int c) { many q = A; switch (c) { case 1: q |= B; break; case 2: q |= big; break; default: q &= ~A; } return q; }
+        \\int main(void) {
+        \\  many q = A, *p = &q, a[3] = { A, B, C }, *r = a; sign s = one; enum small t = s0; _Atomic many m = A; volatile many w = C;
+        \\  if (next(1) != 3 || next(2) != 257 || next(0) != 0) return 1;
+        \\  q |= B; q += 1; q <<= 2; q ^= 1; q -= 2; q *= 3; q /= 5; q %= 7;
+        \\  if (q != 2) return 2;
+        \\  if (q++ != 2 || ++*p != 4 || q-- != 4 || --q != 2) return 3;
+        \\  s -= 2; if (s != minus || s-- != -1 || s != -2 || s >= 0) return 4;
+        \\  if (++t != s1 || t++ != 1 || t != s2 || sizeof t != 1 || (t += 255) != 1) return 5;
+        \\  m |= C; if (m != 5 || m++ != 5 || ++m != 7) return 6;
+        \\  w >>= 1; *r++ |= C; r[0]++; r[1] *= 2.5;
+        \\  return w != 2 || a[0] != 5 || a[1] != 3 || a[2] != 10;
+        \\}
+    , &.{});
+}
+
 test "C for macOS: before and after main, and what the system may not have" {
     try t.runsOnApple(c17,
         \\void note(int);

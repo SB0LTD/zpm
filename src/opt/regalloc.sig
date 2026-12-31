@@ -686,10 +686,38 @@ pub fn For(comptime T: type) type {
             return !failed;
         }
 
+        /// The constant `v`, where it was already made right before the end of a block.
+        fn ready(f: *const Func, short: []const bool, end: V, v: V) ?V {
+            const d = &f.insts[v];
+            var c = f.insts[end].prev;
+            while (c != none and short[c]) : (c = f.insts[c].prev) {
+                const i = &f.insts[c];
+                if (i.op != .iconst and i.op != .sym) break;
+                if (i.op == d.op and i.ty == d.ty and i.imm == d.imm and i.aux == d.aux and i.a == d.a) return c;
+            }
+            return null;
+        }
+
+        /// Whether a block that hands `v` on makes so many constants at its end that one more could
+        /// find no register: this one waits in memory then, where the copies read it.
+        fn crowded(f: *const Func, short: []const bool, v: V, uses: anytype) bool {
+            var many = false;
+            for (uses) |u| {
+                if (T.isDirect(f, u.v, u.k)) return false;
+                if (f.insts[u.v].op != .phi) continue;
+                var n: u32 = 0;
+                const end = f.term(f.preds(f.insts[u.v].block)[u.k]);
+                var c = f.insts[end].prev;
+                while (c != none and short[c] and (f.insts[c].op == .iconst or f.insts[c].op == .sym)) : (c = f.insts[c].prev) n += 1;
+                if (n >= 3 and ready(f, short, end, v) == null) many = true;
+            }
+            return many;
+        }
+
         /// `v` moves to the stack: written once where it is made, read into a short range at each use.
         fn spill(f: *Func, slot: []u32, short: []bool, renamed: []V, v: V, uses: anytype) Error!void {
             const ty = f.insts[v].ty;
-            const again = f.insts[v].op == .iconst or f.insts[v].op == .sym;
+            const again = (f.insts[v].op == .iconst or f.insts[v].op == .sym) and !crowded(f, short, v, uses);
             if (!again) {
                 const size = @max(ty.size(), f.ptr.size());
                 slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
@@ -713,7 +741,14 @@ pub fn For(comptime T: type) type {
                     continue;
                 }
                 var at = u.v;
-                if (op == .phi) at = f.term(f.preds(f.insts[u.v].block)[u.k]);
+                if (op == .phi) {
+                    at = f.term(f.preds(f.insts[u.v].block)[u.k]);
+                    // One for all the places that get this constant on the way out of the block.
+                    if (again) if (ready(f, short, at, v)) |c| {
+                        f.operand(u.v, u.k).?.* = c;
+                        continue;
+                    };
+                }
                 var i: ir.Inst = if (again) f.insts[v] else .{ .op = .reload, .ty = ty, .aux = v };
                 i.prev = none;
                 i.next = none;

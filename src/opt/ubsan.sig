@@ -406,7 +406,7 @@ pub fn negation(l: anytype, x: Of(@TypeOf(l)).Operand, ty: Of(@TypeOf(l)).SanTyp
     const bad = switch (x.rep) {
         .int => |i| blk: {
             if (overflowCheck(l, i.signed) == null) return;
-            break :blk if (i.signed) try l.cmpc(.eq, i.ty, x.x.v, least(i.bits)) else try l.cmpc(.ne, i.ty, x.x.v, 0);
+            break :blk if (i.signed) try l.cmp(.eq, i.ty, x.x.v, try l.con(i.ty, least(i.bits))) else try l.cmpc(.ne, i.ty, x.x.v, 0);
         },
         .wide => |i| blk: {
             if (overflowCheck(l, i.signed) == null) return;
