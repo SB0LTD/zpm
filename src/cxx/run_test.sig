@@ -140,6 +140,8 @@ const Machine = struct {
     selector: u32 = 0,
     /// Those that handlers have now.
     caught: base.List(u64),
+    /// Other names of functions and variables, and what they name.
+    names: base.List([2][]const u8),
 
     fn init(a: *base.Arena, t: target.Target) !Machine {
         const mem = try a.take(u8, 4 << 20);
@@ -158,6 +160,7 @@ const Machine = struct {
             .thread_ends = try .init(a, 100),
             .notes = try .init(a, 1000),
             .caught = try .init(a, 20),
+            .names = try .init(a, 20),
         };
     }
 
@@ -223,6 +226,7 @@ const Machine = struct {
     }
 
     fn address(m: *Machine, link: []const u8) Failure!u64 {
+        for (m.names.slice()) |x| if (std.mem.eql(u8, x[0], link)) return m.address(x[1]);
         for (m.functions.slice(), 0..) |x, i| if (std.mem.eql(u8, x.link, link)) return code_base + 16 * i;
         for (m.data.slice()) |x| if (std.mem.eql(u8, x.link, link)) return x.at;
         const name = if (m.apple and link.len != 0) link[1..] else link;
@@ -1137,6 +1141,9 @@ const Outcome = struct {
             return false;
         };
         x.machine.syms = x.m.syms.slice();
+        for (x.m.globals.slice()) |*g| if (g.needed) if (g.alias) |to| {
+            _ = try x.machine.names.add(.{ g.link, try x.m.kept(to) });
+        };
         return true;
     }
     fn print(x: *Outcome) void {
