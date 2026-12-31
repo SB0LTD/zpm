@@ -116,6 +116,8 @@ pub const Parser = struct {
     /// Loops and switches around the statement being read; what the innermost switch compares.
     loops: u32 = 0,
     switches: u32 = 0,
+    /// Expressions with statements around the one being read.
+    inside: u32 = 0,
     switch_type: Type = types.no_type,
     /// In the block of a handler; the first `return` of the function; a word of coroutines in what
     /// `if constexpr` leaves out.
@@ -137,6 +139,9 @@ pub const Parser = struct {
     /// What `new` gave them.
     heap: base.List(memory.Memory),
     serial: u32 = 0,
+    /// Static data gets what can be known now: numbers become pointers and back, which a constant
+    /// expression does not allow.
+    folding: bool = false,
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
     /// The names read last, each at the place its first token says: what could be a type or an

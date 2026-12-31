@@ -8,6 +8,7 @@ const lex = @import("lex.sig");
 const pp = @import("pp.sig");
 const types = @import("types.sig");
 const features = @import("features.sig");
+const diagnostic = @import("diagnostic.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
 
@@ -117,10 +118,25 @@ pub const Linkage = struct {
     destructor: ?u16 = null,
     init_priority: u16 = 65535,
     dllexport: bool = false,
+    /// Never gets a stack protector.
+    unprotected: bool = false,
     /// WebAssembly: names outside of the module.
     import_module: Sym = none,
     import_name: Sym = none,
     export_name: Sym = none,
+    /// How a variable of a thread is found, whatever the options say.
+    tls_model: ?@import("cpu.sig").Model = null,
+    /// Like setjmp.
+    returns_twice: bool = false,
+    /// no_sanitize: a set of the optimizer's ubsan.sig, and the others.
+    no_ubsan: u32 = 0,
+    no_tsan: bool = false,
+    no_coverage: bool = false,
+    /// Parameters that are not null, the first as bit 0; the object of a member function counts.
+    /// Only with `features.Options.nonnull`.
+    nonnull: u32 = 0,
+    returns_nonnull: bool = false,
+    nonnull_loc: u32 = 0,
 };
 
 pub const Decl = struct {
@@ -191,6 +207,10 @@ pub const Func = struct {
     explicit_this: bool = false,
     /// Its body is being read.
     reading: bool = false,
+    /// Declared inline only outside of its class.
+    inline_later: bool = false,
+    /// It has a `return` within an expression, `({ return x; })`.
+    returns_inside: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
     /// Parameters: declarations, `nparams` from `params` in `extra`.
@@ -275,6 +295,8 @@ pub const Class = struct {
     abstract: bool = false,
     has_user_constructor: bool = false,
     has_default_init: bool = false,
+    /// Says `friend` somewhere.
+    has_friends: bool = false,
     /// Has `operator<=> = default`.
     ordered: bool = false,
     aggregate: bool = false,
@@ -393,7 +415,8 @@ pub const Template = struct {
 };
 
 /// A made instance or an explicit specialization: (template, arguments) to its declaration.
-const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State };
+/// `by`: the function or class whose text needed it first (trace.sig).
+const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State, by: u32 = none };
 pub const State = enum(u8) { wanted, being_made, made, explicit };
 
 pub const ScopeKind = enum(u8) { global, namespace, class, enumeration, function, block, template, params };
@@ -546,7 +569,8 @@ pub const TreeFlags = packed struct(u8) {
     open_pack: bool = false,
     /// `b` is a list of declarations.
     set: bool = false,
-    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`.
+    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`; a call that is an
+    /// overloaded `=` or `+=`: its operands are computed from right to left.
     alt: bool = false,
     qualified: bool = false,
     /// Its type and conversions are settled.
@@ -613,6 +637,8 @@ pub const Unit = struct {
     target: Target,
     options: features.Options,
     tokens: []const pp.Token,
+    /// `Preprocessor.warnings`; without it nothing is warned about (warnings.sig).
+    warnings: ?*const diagnostic.State = null,
     types: types.Types,
     decls: List(Decl),
     scopes: List(Scope),
@@ -633,6 +659,9 @@ pub const Unit = struct {
     objects: List(constant.Object),
     constants: List(constant.Cell),
     linkages: List(Linkage),
+    /// Of `#pragma weak`.
+    weak_names: [32]Sym = undefined,
+    weak_count: u32 = 0,
     coroutines: List(Coroutine),
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
@@ -837,11 +866,19 @@ pub const Unit = struct {
     /// Adds a declaration as a member of its scope, findable by its name if it has one.
     pub fn declare(u: *Unit, d: Decl) Error!u32 {
         const i = try u.decls.add(d);
+        if (u.weak_count != 0) u.weaken(i);
         const s = u.scope(d.scope);
         if (s.last == none) s.first = i else u.decl(s.last).sibling = i;
         s.last = i;
         if (d.name != none) try u.makeVisible(d.scope, d.name, i);
         return i;
+    }
+    /// Whether the linker knows `d` by its name alone, and `#pragma weak` has that name.
+    pub fn weaken(u: *Unit, d: u32) void {
+        const x = u.decl(d);
+        if (x.name == none or std.mem.indexOfScalar(Sym, u.weak_names[0..u.weak_count], x.name) == null) return;
+        const global_variable = x.kind == .variable and x.scope == global;
+        if (global_variable or (x.flags.c_linkage and (x.kind == .function or x.kind == .variable))) x.flags.weak = true;
     }
     /// A declaration nobody finds by its name.
     pub fn declareUnnamed(u: *Unit, d: Decl) Error!u32 {

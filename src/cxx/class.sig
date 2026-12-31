@@ -336,6 +336,7 @@ fn member(p: *Parser, m: *Members) Error!void {
     }
     if (try template.abbreviated(p, m.access)) return;
     var s = try decls.specifiers(p, true);
+    if (s.flags.friend) u.classOf(p.class).has_friends = true;
     if (p.at(.semi)) {
         p.next();
         // `friend X;`
@@ -698,12 +699,18 @@ fn hasProvided(u: *const Unit, d: u32) bool {
     return false;
 }
 
+/// The type of what `f`, which is copy-like, copies or moves.
+fn source(u: *const Unit, f: u32) types.Type {
+    return u.types.params_of(u.decl(f).ty)[@intFromBool(u.funcOf(f).explicit_this)];
+}
+
 /// Takes one object of the class itself: `X const&`, `X&&` ...
 pub fn isCopyLike(u: *const Unit, f: u32) bool {
     const c = u.memberOf(f) orelse return false;
     const ps = u.types.params_of(u.decl(f).ty);
-    if (ps.len == 0 or !u.types.deref(ps[0]).sameBare(u.decl(c).ty)) return false;
-    for (u.paramsOf(f)[1..]) |x| if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
+    const first: usize = @intFromBool(u.funcOf(f).explicit_this);
+    if (ps.len <= first or !u.types.deref(ps[first]).sameBare(u.decl(c).ty)) return false;
+    for (u.paramsOf(f)[first + 1 ..]) |x| if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
     return true;
 }
 
@@ -745,7 +752,7 @@ pub fn special(p: *Parser, d: u32, which: Which) Error!u32 {
                 if (!needs) return f;
             },
             else => if (isCopyLike(u, f)) {
-                const moves = u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+                const moves = u.types.kind(source(u, f)) == .rref;
                 const wants = which == .move_constructor or which == .move_assignment;
                 if (moves == wants) return f;
                 if (!moves) copy = f;
@@ -848,7 +855,7 @@ fn implicitMembers(p: *Parser, d: u32) Error!void {
         if (x.role == .constructor and u.decl(f).a != none) continue;
         if (!try isEligible(p, f)) continue;
         const copies = isCopyLike(u, f);
-        const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+        const moves = copies and u.types.kind(source(u, f)) == .rref;
         switch (x.role) {
             .constructor => {
                 any_constructor = true;
@@ -961,7 +968,7 @@ pub fn defaultedOutside(p: *Parser, f: u32, where: u32) Error!void {
     const d = u.memberOf(f) orelse return;
     if (!u.classOf(d).complete or u.types.isDependent(u.decl(d).ty)) return;
     const copies = isCopyLike(u, f);
-    const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+    const moves = copies and u.types.kind(source(u, f)) == .rref;
     const w: Which = switch (x.role) {
         .destructor => .destructor,
         .constructor => if (moves) .move_constructor else if (copies) .copy_constructor else if (x.nparams == 0) .default_constructor else return p.failAt(where, "this constructor cannot be defaulted", none),

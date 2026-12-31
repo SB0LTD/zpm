@@ -167,6 +167,8 @@ pub const Message = struct {
 pub const Log = struct {
     list: List(Message),
     errors: u32 = 0,
+    /// Up to this many errors have the notes about instances behind them (trace.sig).
+    traced: u32 = 0,
     quiet: u32 = 0,
     /// Quiet messages that name something this compiler does not support yet: then the failure
     /// says nothing about the program. `blame` makes it an error after all.

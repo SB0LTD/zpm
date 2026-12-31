@@ -19,6 +19,7 @@ const mangle = @import("mangle.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const ubsan = @import("ubsan.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_stmt = @import("gen_stmt.sig");
@@ -66,7 +67,7 @@ pub fn room(l: *Lower, i: u32, ty: Type) Error!Room {
         return .{ .ref = try l.global(g), .ty = ty, .n = k.? };
     }
     const z = try l.measure(ty);
-    const slot = try l.newSlot(z.size, @max(8, z.alignment));
+    const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
     return .{ .ref = try l.slotRef(slot), .slot = slot, .ty = ty, .extended = k != null };
 }
 pub fn made(l: *Lower, r: Room) Error!void {
@@ -132,7 +133,7 @@ fn keep(l: *Lower, e: u32) Error!void {
 /// Gives what is at `p` its first value.
 pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     if (e == none) return;
-    if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try l.address(e), false);
+    if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try ubsan.bound(l, e), false);
     if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
     // A constant may have its first value.
     var to = p;
@@ -945,6 +946,10 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
         }
     }
     const nothing = x.a == none or isNothing(l, x.a);
+    if (placed) {
+        const given = u.list(u.tree(x.b).b);
+        try ubsan.constructed(l, if (given.len > 1) given[1] else none, raw, y.of, constantOf(l, bytes) orelse size);
+    }
     if (nothing and cookie == 0) return .{ .v = raw };
     // If the object cannot be made, the memory goes back.
     const params: []const Type = if (f == none) &.{} else u.types.params_of(u.decl(f).ty);
@@ -962,6 +967,8 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     if (!plain and owned != null and owned.? != none) alignment = 0;
     if (!may_fail) {
         const p = try l.binc(.add, l.ptr, raw, @intCast(cookie));
+        // That of the library gives what is right for every type.
+        if (f != none and !placed) try ubsan.constructed(l, none, p, y.of, size);
         const mark = l.m.cleanups.len;
         if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
         try fill(l, x, .{ .p = p }, ty, n, cookie);
@@ -978,6 +985,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const p = try l.binc(.add, l.ptr, raw, @intCast(cookie));
     try l.store(l.ptr, try l.slotRef(slot), p, false);
     l.full.conditional += 1;
+    try ubsan.constructed(l, none, p, y.of, size);
     const mark = l.m.cleanups.len;
     if (owned) |g| try gen_unwind.keepMemory(l, g, raw, with, array, alignment);
     try fill(l, x, .{ .p = p }, ty, n, cookie);

@@ -157,11 +157,8 @@ pub const Debug = struct {
         // The others print nothing between instructions.
         l.f.vars.wanted = l.m.arch == .x86_64 or l.m.arch == .aarch64;
         const slots = l.f.slots[0..l.f.ns];
-        // All others are in the frame it has the address of.
-        if (l.g.what == .coroutine) {
-            slots[l.co.frame].name = 1;
-            return;
-        }
+        // It has the address of the frame, where most of the others are.
+        if (l.g.what == .coroutine) slots[l.co.frame].name = 1;
         if (l.this_slot != none) slots[l.this_slot].name = 1;
         for (l.m.local_list.slice()) |x| switch (x.where) {
             .slot, .pointer => |s| slots[s].name = 1,
@@ -208,16 +205,16 @@ pub const Debug = struct {
         const first_point = d.points.len;
         if (shown) _ = try d.points.addAll(code.points);
         if (shown and l.this_slot != none) {
-            _ = try d.locals.add(if (framed) try d.inFrame(l, none, .there, l.co.this, slots, first_point) else try d.slot(l, none, .there, l.this_slot, slots, first_point));
+            _ = try d.locals.add(if (framed) try d.inFrame(l, none, .there, l.this_slot, l.co.this, slots, first_point) else try d.slot(l, none, .there, l.this_slot, slots, first_point));
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
             if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
-            var place: Local = if (framed)
-                try d.inFrame(l, x.decl, if (x.where == .pointer and !m.u.types.isRef(y.ty)) .behind else .there, x.framed, slots, first_point)
-            else switch (x.where) {
-                .slot => |s| try d.slot(l, x.decl, .there, s, slots, first_point),
-                .pointer => |s| try d.slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots, first_point),
+            var place: Local = switch (x.where) {
+                .slot, .pointer => |s| blk: {
+                    const how: Local.How = if (x.where == .pointer and !m.u.types.isRef(y.ty)) .behind else .there;
+                    break :blk if (framed) try d.inFrame(l, x.decl, how, s, x.framed, slots, first_point) else try d.slot(l, x.decl, how, s, slots, first_point);
+                },
                 .caller => |off| .{ .decl = x.decl, .how = if (frame.reg != none) .there else .gone, .from = .{ .reg = frame.reg, .off = frame.off + off } },
             };
             place.block = x.block;
@@ -270,9 +267,13 @@ pub const Debug = struct {
         if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
         return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
     }
-    /// The same for what is `off` bytes into the frame of a coroutine.
-    fn inFrame(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, off: u32, from: ir.Anchor, point: u32) Error!Local {
-        if (off == none) return .{ .decl = decl, .how = .gone };
+    /// The same for a coroutine: `off` bytes into its frame, or none if `s` stays where it is.
+    fn inFrame(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, s: u32, off: u32, from: ir.Anchor, point: u32) Error!Local {
+        if (off == none) {
+            // On the stack it is lost when the coroutine stops, and nothing says where that is.
+            if (!l.f.slots[s].apart) return .{ .decl = decl, .how = .gone };
+            return d.slot(l, decl, how, s, from, point);
+        }
         const x = &l.f.slots[l.co.frame];
         var y = try d.slot(l, decl, how, l.co.frame, from, point);
         if (y.how == .moving) {
@@ -815,7 +816,7 @@ fn finished(m: *Module, w: *const Writer) []const u8 {
 fn room(m: *Module) Writer {
     return .fixed(m.work.mem[m.work.pos..]);
 }
-fn typeName(m: *Module, ty: Type) Error![]const u8 {
+pub fn typeName(m: *Module, ty: Type) Error![]const u8 {
     var w = room(m);
     writeType(m.u, &w, ty, 0) catch return error.NoSpace;
     return finished(m, &w);

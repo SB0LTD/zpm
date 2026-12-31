@@ -736,6 +736,9 @@ const Asm = struct {
     v: [32]Val = @splat(@splat(0xdead_beef_dead_beef)),
     wrote_gp: u32 = 0,
     wrote_v: u32 = 0,
+    /// The x87 stack: numbers of 64 bits are enough here.
+    st: [8]f64 = undefined,
+    depth: u32 = 0,
 
     const Reg = struct { n: u8, size: u8, vector: bool = false };
     const Operand = union(enum) { imm: u64, reg: Reg, mem: u64 };
@@ -747,13 +750,30 @@ const Asm = struct {
             if (loc.kind == .gp) x.gp[loc.n] = h.v[0] else x.v[loc.n] = h.v;
         }
         var lines = std.mem.tokenizeAny(u8, text, "\n;");
+        // The label that is jumped to: forwards.
+        var target_label: ?[]const u8 = null;
         while (lines.next()) |line| {
-            const s = std.mem.trim(u8, line, " \t");
+            var s = std.mem.trim(u8, line, " \t");
+            if (std.mem.indexOfScalar(u8, s, ':')) |k| if (std.fmt.parseInt(u32, s[0..k], 10)) |_| {
+                if (target_label) |t| if (std.mem.eql(u8, t, s[0..k])) {
+                    target_label = null;
+                };
+                s = std.mem.trim(u8, s[k + 1 ..], " \t");
+            } else |_| {};
+            if (target_label != null) continue;
+            if (std.mem.cutPrefix(u8, s, if (m.arm) "b " else "jmp ")) |to| {
+                target_label = to[0 .. to.len - 1];
+                continue;
+            }
             if (s.len == 0 or s[0] == '#' or std.mem.startsWith(u8, s, "//")) continue;
             x.step(s) catch |e| {
                 std.debug.print("the machine does not know '{s}' of: {s}\n", .{ s, text });
                 return e;
             };
+        }
+        if (target_label != null or x.depth != 0) {
+            std.debug.print("a jump to nowhere, or something is left on the x87 stack: {s}\n", .{text});
+            return error.Unsupported;
         }
         if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
             std.debug.print("a register is written that the code does not name: {s}\n", .{text});
@@ -770,6 +790,7 @@ const Asm = struct {
     fn step(x: *Asm, s: []const u8) Failure!void {
         const end = std.mem.indexOfAny(u8, s, " \t") orelse s.len;
         const word = s[0..end];
+        if (!x.m.arm and word[0] == 'f') return x.float(word, std.mem.trim(u8, s[end..], " \t"));
         var ops: [3]Operand = undefined;
         var n: usize = 0;
         // Commas inside of brackets do not count.
@@ -831,6 +852,27 @@ const Asm = struct {
             return x.write(ops[1], size, .{ try calc(name, b[0], a[0]), 0, 0, 0 });
         }
         return error.Unsupported;
+    }
+    fn float(x: *Asm, word: []const u8, rest: []const u8) Failure!void {
+        if (std.mem.eql(u8, word, "fldl")) {
+            if (x.depth == x.st.len) return error.Unsupported;
+            x.st[x.depth] = @bitCast((try x.read(try x.operand(rest), 8))[0]);
+            x.depth += 1;
+            return;
+        }
+        if (x.depth == 0) return error.Unsupported;
+        const top = &x.st[x.depth - 1];
+        if (std.mem.eql(u8, word, "fchs")) {
+            top.* = -top.*;
+            return;
+        }
+        if (std.mem.eql(u8, word, "fstpl")) {
+            try x.write(try x.operand(rest), 8, .{ @bitCast(top.*), 0, 0, 0 });
+        } else if (std.mem.eql(u8, word, "fsubp")) {
+            if (x.depth < 2) return error.Unsupported;
+            x.st[x.depth - 2] = top.* - x.st[x.depth - 2];
+        } else if (!std.mem.eql(u8, word, "fstp") or !std.mem.eql(u8, rest, "%st(0)")) return error.Unsupported;
+        x.depth -= 1;
     }
     fn calc(word: []const u8, a: u64, b: u64) Failure!u64 {
         if (std.mem.eql(u8, word, "add")) return a +% b;
@@ -1931,8 +1973,61 @@ test "inline assembly for ARM64" {
     , &.{}, .aarch64);
 }
 
+test "asm goto" {
+    // The way out of a block destroys what is in it, and what the text writes is there on every way.
+    try runsOn(talking ++
+        \\struct G { int n; G(int n) : n(n) {} ~G() { note(n); } };
+        \\int main() {
+        \\  int r = 0;
+        \\  { G g(1); asm goto("jmp %l[b]" : : : : a, b); return 1; }
+        \\a: return 2;
+        \\b:
+        \\  { G g(2); asm goto volatile("nop" : : : "memory" : a); note(3); }
+        \\  asm goto("movl %1, %0; jmp %l3" : "+r"(r) : "r"(7) : : c);
+        \\  return 3;
+        \\c: return r - 7;
+        \\}
+    , &.{ 1, 3, 2 }, .x86_64);
+    try runsOn(talking ++
+        \\struct G { int n; G(int n) : n(n) {} ~G() { note(n); } };
+        \\int main() {
+        \\  int r = 0;
+        \\  { G g(1); asm goto("b %l[b]" : : : : a, b); return 1; }
+        \\a: return 2;
+        \\b:
+        \\  asm goto("mov %w0, %w1; b %l2" : "=r"(r) : "r"(7) : : c);
+        \\  return 3;
+        \\c: return r - 7;
+        \\}
+    , &.{1}, .aarch64);
+    try refused("int main() { asm goto(\"nop\" : : : : ); return 0; }", "needs labels");
+}
+
+test "asm with the x87 stack and with two registers for a value" {
+    try runsOn(
+        \\int main() {
+        \\  double a = 3, b = 5, r;
+        \\  asm("fchs" : "=t"(r) : "0"(a));
+        \\  if (r != -3) return 1;
+        \\  asm("fchs" : "=t"(r) : "0"(a), "u"(b));
+        \\  if (r != -3) return 2;
+        \\  asm("fsubp" : "=t"(r) : "0"(a), "u"(b) : "st(1)");
+        \\  if (r != -2) return 3;
+        \\  asm("fchs" : "+t"(a));
+        \\  if (a != -3) return 4;
+        \\  unsigned __int128 w = ((unsigned __int128)7 << 64) | 9;
+        \\  asm("xchgq %%rax, %%rdx" : "+A"(w));
+        \\  if ((unsigned long)w != 7 || (unsigned long)(w >> 64) != 9) return 5;
+        \\  asm("addq $1, %%rax" : "=A"(w) : "0"(w));
+        \\  return (unsigned long)w != 8;
+        \\}
+    , &.{}, .x86_64);
+    try refused("int main() { double r; asm(\"\" : \"=u\"(r)); return 0; }", "but not the first");
+    try refused("int main() { int r; asm(\"\" : \"=t\"(r)); return 0; }", "floating point number");
+}
+
 test "inline assembly that is wrong or not supported" {
-    try refused("int main() { int x; __asm__(\"\" : \"=A\"(x)); return x; }", "constraint");
+    try refused("int main() { int x; __asm__(\"\" : \"=f\"(x)); return x; }", "constraint");
     try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");
     try refused("int main() { __asm__(\"nop\" : : : \"r77\"); return 0; }", "not known");
     try refused("int n; int main() { __asm__(\"nop\" : : \"i\"(n)); return 0; }", "must be a constant");
@@ -1984,6 +2079,10 @@ test "built-in functions" {
         \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
         \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
         \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(-2) == 2 && __builtin_ffsll(1LL << 40) == 41 && __builtin_parity(7) == 1);
+        \\  int bits = 40, none = 0;
+        \\  if (__builtin_ffs(bits) != 4 || __builtin_ffs(none) != 0 || __builtin_ffsll((long long)bits << 32) != 36 || __builtin_ffsl(none) != 0) return 6;
+        \\  if (__builtin_parity(bits) != 0 || __builtin_parityll(bits + 1) != 1) return 7;
         \\  if (__builtin_is_constant_evaluated()) return 4;
         \\  int n = 3;
         \\  return __builtin_expect(n == 3, 1) ? 0 : 5;
@@ -2490,6 +2589,52 @@ test "attributes for the linker" {
     try std.testing.expect(try x.compile("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", settings[0]));
     try std.testing.expectError(error.Invalid, x.m.finishText());
     try std.testing.expectEqual(1, x.bench.log.errors);
+}
+
+test "weak names: attributes and #pragma weak" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" int before(int);
+        \\#pragma weak before
+        \\#pragma weak behind
+        \\extern "C" { int behind(int); int strong(int); extern int data __attribute__((weak)); }
+        \\bool is_there = behind != nullptr;
+        \\bool other_there = &data;
+        \\int main() { return (before != nullptr ? before(1) : 2) + (behind ? behind(1) : 3) + strong(1); }
+    , settings[0]));
+    try x.m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak before\n", "\t.weak behind\n", "\t.weak data\n" }) |s| try std.testing.expect(std.mem.indexOf(u8, text, s) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\t.weak strong\n") == null);
+    // Both variables get their values when the program runs.
+    try std.testing.expect(x.m.starts != 0);
+    try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
+}
+
+test "static data with numbers as pointers needs no code" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\typedef void (*handler)(int);
+        \\void *const failed = (void *)-1;
+        \\extern const unsigned long ignore, error;
+        \\const unsigned long ignore = (unsigned long)(handler)1, error = (unsigned long)(handler)-1;
+        \\int number;
+        \\char *bytes = reinterpret_cast<char *>(&number);
+        \\struct S { handler h; void *p; } s = { (handler)1, reinterpret_cast<void *>(16) };
+        \\int main() {
+        \\  if (failed != (void *)-1 || ignore != 1 || error != -1UL) return 1;
+        \\  if (s.h != (handler)1 || (unsigned long)s.p != 16) return 2;
+        \\  *bytes = 1;
+        \\  return number == 0 ? 3 : 0;
+        \\}
+    , settings[0]));
+    try std.testing.expectEqual(@as(u32, 0), x.m.starts);
+    // In a constant expression they are not allowed.
+    try std.testing.expect(!try x.compile("constexpr void *p = (void *)1; int main() { return p != nullptr; }", settings[0]));
 }
 
 test "templates of the compiler" {

@@ -14,9 +14,11 @@ const lower = @import("lower.sig");
 const features = @import("features.sig");
 const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
+const ubsan = @import("ubsan.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
+const result = @import("result.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -25,6 +27,7 @@ const none = base.none;
 const Tree = unit.Tree;
 const Lower = lower.Lower;
 const Error = lower.Error;
+const Ref = lower.Ref;
 const Int = lower.Int;
 const Value = lower.Value;
 const Case = lower.Case;
@@ -56,8 +59,16 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
         .empty => {},
         .asm_stmt => {
             const old = l.beginFull();
-            try inline_asm.code(l, i);
+            const way = try inline_asm.code(l, i);
             try l.endFull(old);
+            if (way != none) for (inline_asm.labelsOf(u.list(x.b)), 1..) |d, k| {
+                const there = try l.newBlock();
+                const next = try l.newBlock();
+                try l.branch(try l.cmpc(.eq, .i32, way, @intCast(k)), there, next, 1);
+                l.cur = there;
+                try gotoStatement(l, i, d);
+                l.cur = next;
+            };
         },
         .compound => {
             const depth = l.m.cleanups.len;
@@ -357,6 +368,20 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
         if (!apart) return l.no(i, "two cases of this switch have the same value");
     }
     l.cur = from;
+    if (l.traces(.compare)) {
+        // Of a range its ends.
+        const values = try l.m.work.take(u64, 2 * list.len);
+        for (list, 0..) |c, k| {
+            values[2 * k] = @bitCast(c.lo);
+            values[2 * k + 1] = @bitCast(c.hi);
+        }
+        var n: usize = 0;
+        for (values, 0..) |x_, k| if (k % 2 == 0 or x_ != values[k - 1]) {
+            values[n] = x_;
+            n += 1;
+        };
+        try opt.coverage.chosen(l, rep.int, v.v, values[0..n]);
+    }
     try dispatch(l, v.v, rep.int, list, if (s.default == none) end else s.default);
     l.cur = end;
     return l.leave(outer);
@@ -408,7 +433,14 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     }
     const z = try l.measure(x.ty);
     if (!gen_coroutine.fits(l, @max(x.alignment, z.alignment))) return l.fail("a variable with this alignment in a coroutine is not supported yet");
-    const slot = try l.newSlot(z.size, @max(x.alignment, z.alignment));
+    if (try result.isResult(l, d)) {
+        try l.setLocal(d, .{ .pointer = l.ret_slot });
+        if (x.init != none) try beginAt(l, d, try result.place(l));
+        try l.atEnd(l.ret_slot, x.ty, d);
+        if (lower.needsDestroying(u, x.ty)) l.m.cleanups.at(l.m.cleanups.len - 1).behind = true;
+        return;
+    }
+    const slot = try l.marked(try l.newSlot(z.size, @max(x.alignment, z.alignment)), x.ty);
     try l.setLocal(d, .{ .slot = slot });
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
         // Its value is known as bytes.
@@ -420,13 +452,16 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
 }
 /// Gives variable `d` in `slot` its value. What it refers to lives as long as it does.
 fn begin(l: *Lower, d: u32, slot: u32) Error!void {
+    return beginAt(l, d, try l.slotRef(slot));
+}
+fn beginAt(l: *Lower, d: u32, to: Ref) Error!void {
     const x = l.u.decl(d).*;
     const saved = l.extended;
     defer l.extended = saved;
     l.extended = .{};
     try gen_object.extend(l, x.init, l.u.types.isRef(x.ty));
     const old = l.beginFull();
-    try l.initialize(x.init, .{ .ref = try l.slotRef(slot), .ty = x.ty });
+    try l.initialize(x.init, .{ .ref = to, .ty = x.ty });
     return l.endFull(old);
 }
 
@@ -434,12 +469,16 @@ fn begin(l: *Lower, d: u32, slot: u32) Error!void {
 pub fn resultValue(l: *Lower, e: u32) Error!Value {
     const u = l.u;
     if (e == none) return .none;
-    if (u.types.isRef(l.ret_ty)) return .{ .v = try l.address(e) };
+    if (u.types.isRef(l.ret_ty)) return .{ .v = try ubsan.bound(l, e) };
     if (u.types.kind(l.ret_ty) == .void) {
         try l.discard(e);
         return .none;
     }
-    if (!l.isObject(l.ret_ty)) return l.expr(e);
+    if (!l.isObject(l.ret_ty)) {
+        const v = try l.expr(e);
+        if (u.types.kind(l.ret_ty) == .pointer) try ubsan.returned(l, v);
+        return v;
+    }
     if (l.ret.kind == .pointer) {
         const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
         try l.make(e, .{ .p = to }, l.ret_ty.bare());
@@ -452,9 +491,11 @@ pub fn resultValue(l: *Lower, e: u32) Error!Value {
 
 pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     const old = l.beginFull();
-    var v = try resultValue(l, x.a);
+    // A variable that was made in the place of the result stays there.
+    const d = result.standing(l, x.a);
+    var v: Value = if (d != none) .none else try resultValue(l, x.a);
     try l.endFull(old);
-    try l.unwind(0);
+    try result.leave(l, d);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
     if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };

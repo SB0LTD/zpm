@@ -62,8 +62,12 @@
 //!                                                and .ule for floats, none of which holds for a NaN
 //!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
 //!                                                come from lanes of another type of the same size
-//!                                                These six are for vectors only, and only `vector.run` makes
-//!                                                them, for processors with `Options.masks`
+//!                                                These six are for vectors only, and only for processors with
+//!                                                `Options.masks`
+//!   bits             mask      -        -        what each lane of a mask says, as a number; from: the mask's
+//!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
+//!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
+//!                                                is shorter and enough to know whether any or all are set)
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -297,6 +301,7 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    bits,
     // control
     invoke,
 
@@ -426,7 +431,8 @@ pub const Flags = packed struct(u8) {
     nsw: bool = false,
     /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
     fast: bool = false,
-    /// The memory read never changes while the function runs.
+    /// The memory read never changes while the function runs. Of a store: ThreadSanitizer has been
+    /// told already.
     constant: bool = false,
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.
@@ -509,6 +515,17 @@ pub const Slot = struct {
     name: u32 = 0,
     /// Some of its bytes are values now: what is in memory there says nothing.
     apart: bool = false,
+    /// What the front end put there: something that a program may run over the end of. `buffer`: one
+    /// of characters that is large enough for the oldest kind of stack protector to care.
+    holds: enum(u8) { value, array, buffer } = .value,
+    /// protect.sig: how close to the `top` ones it lies.
+    near: u8 = 0,
+
+    /// Slots with a greater one lie above those with a smaller one.
+    pub fn rank(x: *const Slot) u8 {
+        return if (x.top) ranks - 1 else x.near;
+    }
+    pub const ranks = 5;
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -597,6 +614,76 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Not set: only atomic operations are announced, and where the function begins and ends.
+    accesses: bool = true,
+    /// Null: what is atomic is a call of the library already.
+    atomic: ?Atomic = null,
+
+    /// The operations for 1, 2, 4 and 8 bytes. All of them are as strict as can be.
+    pub const Atomic = struct {
+        /// address, order
+        load: [4]u32,
+        /// address, value, order
+        store: [4]u32,
+        exchange: [4]u32,
+        fetch_add: [4]u32,
+        /// address, what is expected, the new value, order, order where it fails; what was there
+        compare_exchange_val: [4]u32,
+        /// order
+        thread_fence: u32,
+        /// Where numbers go, and where one comes back.
+        args: [5]u32,
+        ret: u32,
+        /// Numbers of 32 bits have copies of their sign above them in a register.
+        extends: bool,
+    };
+};
+
+/// Which functions get a value between their variables and what the caller needs again, and how they
+/// look whether it is still there before they return (protect.sig).
+pub const Canary = struct {
+    which: enum {
+        /// Those with a `buffer`, or with memory from the stack whose size only the program knows.
+        buffers,
+        /// Those with any array, or a variable whose address goes anywhere.
+        strong,
+        all,
+    },
+    /// The function moves its stack pointer.
+    dynamic: bool = false,
+    /// Where the value comes from.
+    from: union(enum) {
+        /// The caller's symbol: a variable of the program.
+        variable: u32,
+        /// The caller's symbol: called, it leaves the value in the register `ret`, and changes only
+        /// what is in `gp_clobber`.
+        code: struct { sym: u32, ret: u32, gp_clobber: u32 },
+    },
+    /// The value in the frame is mixed with the frame's address.
+    mixed: bool = false,
+    /// The function that ends the program.
+    fail: struct {
+        sym: u32,
+        argument: enum {
+            none,
+            /// What was in the frame, without the frame's address.
+            value,
+            /// The address of an empty text.
+            text,
+        } = .none,
+        /// Where the argument goes.
+        loc: u32 = none,
+        /// Bytes of stack for arguments, and how many of them the function takes off.
+        stack: u32 = 0,
+        pop: u32 = 0,
+        gp_clobber: u32,
+        sse_clobber: u32,
+    },
+    /// Calls that do not return, but through which an exception may leave the function, look too.
+    noreturn_: bool = false,
+    /// The caller's symbol of code in front of returns that gives the frame back: the look comes
+    /// before it.
+    last: u32 = none,
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
@@ -656,6 +743,8 @@ pub const Func = struct {
     halves: ?*const Halves = null,
     /// Every access to memory is announced to this library.
     threads: ?*const Threads = null,
+    /// `optimize` protects the function with it.
+    canary: ?*const Canary = null,
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
     /// For the lines of debug information; both may stay empty. When they are full, code just

@@ -3,6 +3,7 @@
 //! the libraries take another way when the answer is no.
 
 const std = @import("std");
+const diagnostic = @import("diagnostic.sig");
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -11,8 +12,12 @@ pub const Options = struct {
     rtti: bool = true,
     char_unsigned: bool = false,
     thread_sanitizer: bool = false,
+    /// Somebody asks which parameters are said not to be null: they are remembered.
+    nonnull: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// The -W flags.
+    warnings: diagnostic.Set = .{},
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -143,6 +148,9 @@ pub const Builtin = enum(u8) {
     __builtin_ctzll,
     __builtin_expect,
     __builtin_extract_return_addr,
+    __builtin_ffs,
+    __builtin_ffsl,
+    __builtin_ffsll,
     __builtin_frame_address,
     __builtin_huge_val,
     __builtin_huge_valf,
@@ -160,6 +168,9 @@ pub const Builtin = enum(u8) {
     __builtin_nanl,
     __builtin_operator_delete,
     __builtin_operator_new,
+    __builtin_parity,
+    __builtin_parityl,
+    __builtin_parityll,
     __builtin_popcount,
     __builtin_popcountl,
     __builtin_popcountll,
@@ -167,6 +178,7 @@ pub const Builtin = enum(u8) {
     __builtin_return_address,
     __builtin_strlen,
     __builtin_sub_overflow,
+    __builtin_thread_pointer,
     __builtin_trap,
     __builtin_unreachable,
     __builtin_va_copy,
@@ -347,6 +359,30 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
     return null;
 }
 
+/// A function that elements.sig knows: for numbers, or for vectors element by element.
+pub const Elementwise = struct {
+    /// Behind `__builtin_elementwise_`.
+    name: []const u8,
+    args: usize,
+    /// It adds the elements of its first argument to the second.
+    sums: bool = false,
+};
+const elementwise_names = [_][]const u8{
+    "abs popcount ceil floor trunc round roundeven rint nearbyint sqrt sin cos tan asin acos atan sinh cosh tanh exp exp2 log log2 log10",
+    "max min pow atan2 fmod copysign",
+    "fma",
+};
+
+pub fn elementwise(full: []const u8) ?Elementwise {
+    if (std.mem.eql(u8, full, "__builtin_ordered_reduce_fadd") or std.mem.eql(u8, full, "__builtin_reduce_assoc_fadd")) return .{ .name = full, .args = 2, .sums = true };
+    const name = std.mem.cutPrefix(u8, full, "__builtin_elementwise_") orelse return null;
+    for (elementwise_names, 1..) |list, n| {
+        var words = std.mem.tokenizeScalar(u8, list, ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return .{ .name = w, .args = n };
+    }
+    return null;
+}
+
 /// Keywords that `__has_builtin` knows as well.
 const keyword_builtins = [_][]const u8{ "__builtin_bit_cast", "__builtin_convertvector", "__builtin_offsetof", "__builtin_va_arg" };
 
@@ -354,7 +390,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
-    if (libraryFunction(name) != null) return true;
+    if (libraryFunction(name) != null or elementwise(name) != null) return true;
     return false;
 }
 
@@ -453,6 +489,9 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "malloc",
         "may_alias",
         "no_sanitize",
+        "no_sanitize_coverage",
+        "no_sanitize_thread",
+        "no_sanitize_undefined",
         "noinline",
         "nonnull",
         "noreturn",
@@ -462,6 +501,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "returns_nonnull",
         "returns_twice",
         "section",
+        "tls_model",
         "unused",
         "used",
         "vector_size",
