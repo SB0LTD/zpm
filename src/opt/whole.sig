@@ -23,6 +23,8 @@ pub const Kept = struct {
     /// Which function it is: a copy of a function in itself has a limit.
     id: u32,
     wish: Wish = .plain,
+    /// Nobody outside the file can name it, and there is one call: the copy replaces it.
+    once: bool = false,
     /// Registers that text in it writes, which the caller has to save then.
     gp: u32 = 0,
     sse: u32 = 0,
@@ -30,6 +32,8 @@ pub const Kept = struct {
 
 /// Above this nobody wants a copy of a function that does not ask for it.
 pub const max_cost = 120;
+/// But this much where the copy is all that stays of it.
+pub const max_once = 400;
 /// And a function with more instructions than this is not looked at.
 pub const max_insts = 1200;
 /// The same for one that has to be copied.
@@ -47,6 +51,36 @@ pub fn cost(f: *const Func) u32 {
         };
     }
     return n;
+}
+
+/// Bytes of the variables that `x` keeps in memory, about. A caller that calls itself would have them in
+/// every frame: more than `max_frame` is only worth it where a copy is small.
+pub fn frameOf(x: inliner.Body) u64 {
+    var n: u64 = 0;
+    for (x.slots) |y| {
+        if (y.size > 16) n += y.size;
+    }
+    return n;
+}
+pub const max_frame = 512;
+
+/// No way through `f`, which is analyzed, leads to a `ret`: it ends the program, throws, or runs on.
+pub fn neverReturns(f: *const Func) bool {
+    for (f.rpo[0..f.nr]) |b| {
+        const t = f.term(b);
+        if (t == none or f.insts[t].op == .ret) return false;
+    }
+    return true;
+}
+/// `call` does not come back: takes away what is behind it. An instruction stays there, since the
+/// place a call returns to has to be in the function for those who look at the stack.
+fn cut(f: *Func, call: V) Error!void {
+    const b = f.insts[call].block;
+    if (f.guarded(b) == call) return;
+    while (f.blocks[b].last != call) f.remove(f.blocks[b].last);
+    f.blocks[b].succ = .{ none, none };
+    f.blocks[b].hint = 0;
+    _ = try f.append(b, .{ .op = .trap, .loc = f.insts[call].loc });
 }
 
 pub const Options = struct {
@@ -83,7 +117,8 @@ const max_calls = 2048;
 /// - `find(sym) Error!?*const Kept`: the function a call goes to,
 /// - `isQuiet(sym) bool`: no exception leaves it,
 /// - `symbols(k) Error![]const u32`: this function's number for each symbol of `k`,
-/// - `took(k) void`: a copy was made.
+/// - `took(k) void`: a copy was made,
+/// - perhaps `isEnd(sym) bool`: the function never returns (`neverReturns`).
 pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error!void {
     if (!f.has_call) return;
     const mark = s.pos;
@@ -104,7 +139,7 @@ pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error
         const i = &f.insts[c.v];
         const sym = i.aux;
         const b = i.block;
-        if (sym == none) continue;
+        if (sym == none or b == none) continue;
         if (f.guarded(b) == c.v) {
             // A copy has calls of its own, which would need the landing pad too.
             if (!host.isQuiet(sym)) continue;
@@ -114,11 +149,16 @@ pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error
             f.blocks[b].succ[1] = none;
             f.blocks[b].hint = 0;
         }
-        const k: *const Kept = try host.find(sym) orelse continue;
+        const found: ?*const Kept = try host.find(sym);
+        if (@hasDecl(@typeInfo(@TypeOf(host)).pointer.child, "isEnd")) if (host.isEnd(sym)) {
+            try cut(f, c.v);
+            continue;
+        };
+        const k = found orelse continue;
         const again = c.again + @intFromBool(k.id == self);
         if (again > 2 or c.depth > 8) continue;
         if (k.id == self and k.cost > 25) continue;
-        if (k.wish != .always and k.cost > worth(f, c.v, k, rare[b], o.small)) continue;
+        if (k.wish != .always and k.cost > worth(f, c.v, k, rare[b], o.small, c.depth == 0)) continue;
         if (f.n + k.body.insts.len > limit and !(k.wish == .always and c.depth == 0)) continue;
         if (!inliner.possible(f, c.v, k.body)) continue;
         const symbols = try host.symbols(k);
@@ -143,7 +183,8 @@ fn spread(f: *const Func, rare: []bool, b: ir.B) void {
 }
 
 /// What a copy at `call` may cost.
-fn worth(f: *const Func, call: V, k: *const Kept, rare: bool, small: bool) u32 {
+fn worth(f: *const Func, call: V, k: *const Kept, rare: bool, small: bool, first: bool) u32 {
+    if (k.once and first and !rare and frameOf(k.body) <= max_frame) return max_once;
     if (small) return 8;
     if (rare) return 6;
     var most: u32 = if (k.wish == .hinted) 65 else 45;
@@ -192,6 +233,57 @@ test "inline over functions" {
             h.taken += 1;
         }
     };
+    // One call, and a body that would be too much for more of them.
+    {
+        var f: Func = try .init(&s, caps);
+        const b = try f.newBlock();
+        const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(7) });
+        const info = try f.newExtra(ir.Call.words + 2);
+        f.extra[info..][0 .. ir.Call.words + 2].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, 1, x, ir.Loc.gp(7) };
+        const r = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 3, .info = info });
+        var k = kept;
+        k.cost = max_once;
+        try std.testing.expect(k.cost > worth(&f, r, &k, false, false, true));
+        k.once = true;
+        try std.testing.expect(k.cost <= worth(&f, r, &k, false, false, true));
+        try std.testing.expect(k.cost > worth(&f, r, &k, false, false, false));
+        try std.testing.expect(k.cost > worth(&f, r, &k, true, false, true));
+    }
+    // One that never returns: nothing is left behind it.
+    {
+        const End = struct {
+            fn find(_: *@This(), _: u32) Error!?*const Kept {
+                return null;
+            }
+            pub fn isEnd(_: *@This(), sym: u32) bool {
+                return sym == 3;
+            }
+            fn isQuiet(_: *@This(), _: u32) bool {
+                return false;
+            }
+            fn symbols(_: *@This(), _: *const Kept) Error![]const u32 {
+                return &.{};
+            }
+            fn took(_: *@This(), _: *const Kept) void {}
+        };
+        var f: Func = try .init(&s, caps);
+        const b = try f.newBlock();
+        const info = try f.newExtra(2 * ir.Call.words);
+        for ([_]u32{ 0, ir.Call.words }) |n| f.extra[info + n ..][0..ir.Call.words].* = .{ 0xfff, 0, none, none, 0, 0, 0, 0 };
+        f.has_call = true;
+        const r = try f.append(b, .{ .op = .call, .aux = 3, .info = info });
+        _ = try f.append(b, .{ .op = .call, .aux = 3, .info = info + ir.Call.words });
+        const e = try f.newExtra(1);
+        f.extra[e] = 0;
+        _ = try f.append(b, .{ .op = .ret, .aux = e });
+        var host: End = .{};
+        try run(&f, &s, 1, .{}, &host);
+        try std.testing.expectEqual(r, f.blocks[b].first);
+        try std.testing.expectEqual(ir.Op.trap, f.insts[f.term(b)].op);
+        try std.testing.expectEqual(f.term(b), f.insts[r].next);
+        try @import("cfg.sig").analyze(&f, &s);
+        try std.testing.expect(neverReturns(&f));
+    }
     for ([_]bool{ false, true }) |quiet| {
         var f: Func = try .init(&s, caps);
         const b = try f.newBlock();

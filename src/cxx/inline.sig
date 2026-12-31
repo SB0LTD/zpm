@@ -33,6 +33,7 @@ pub const Fn = struct {
     blobs: []const Blob,
     /// The symbols of its calls that an exception may leave; none: a call by address.
     throwing: []const u32,
+    never: bool = false,
     state: enum { unknown, busy, quiet, throws } = .unknown,
 };
 
@@ -197,6 +198,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
     if (wish != .always) {
         try opt.optimize(f, s, .{});
         r.kept.cost = whole.cost(f);
+        r.never = whole.neverReturns(f);
         if (r.kept.cost > whole.max_cost) {
             // Too much to copy; it may still be known not to throw.
             x.room.pos = mark;
@@ -230,6 +232,10 @@ const Host = struct {
         const k = &m.inl.fns.at(g.kept).kept;
         if (!m.o.inlining and k.wish != .always) return null;
         return if (k.body.insts.len == 0) null else k;
+    }
+    pub fn isEnd(h: *Host, sym: u32) bool {
+        const g = globalOf(h.l.m, sym) orelse return false;
+        return g.kept != none and h.l.m.inl.fns.at(g.kept).never;
     }
     fn outside(h: *Host, sym: u32, g: ?*const Global) ?*const whole.Kept {
         const m = h.l.m;
