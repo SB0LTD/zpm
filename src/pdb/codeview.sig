@@ -401,7 +401,7 @@ const Writer = struct {
         return if (t.name.len != 0) t.name else "<unnamed-tag>";
     }
     fn uniqueOf(t: *const model.Type) []const u8 {
-        return if (t.name.len != 0) "" else t.unique;
+        return t.unique;
     }
     fn basic(x: *Writer, t: *const model.Type) Error!u32 {
         const known: ?u32 = switch (t.encoding) {

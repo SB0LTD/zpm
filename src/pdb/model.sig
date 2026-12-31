@@ -47,7 +47,8 @@ pub const Type = struct {
     kind: Kind,
     /// Of types with a name: with everything it is in. Empty: it has none.
     name: []const u8 = "",
-    /// Of a class without a name: what tells it from the others.
+    /// Of a class without a name, or with one that another file may give to another class: what tells
+    /// it from the others.
     unique: []const u8 = "",
     /// What it points to, has as elements, returns, is a name for, or counts with.
     of: u32 = none,
