@@ -1945,11 +1945,11 @@ pub const Lower = struct {
         }
         const al: i64 = @max(16, alignment);
         const n = try l.binc(.@"and", .i64, try l.binc(.add, .i64, size, 15 + al), -16);
-        const windows = l.abi == .win64 or l.abi == .win_arm64;
+        const probe = l.m.o.probe or l.abi == .win_arm64;
         const text: []const u8 = if (l.m.arch == .x86_64)
             // Every page in order: Windows gives the stack out that way, and elsewhere a guard page may be there.
             "1:\tcmpq $4096, %rax\n\tjb 2f\n\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tsubq $4096, %rax\n\tjmp 1b\n2:\tsubq %rax, %rsp\n\tleaq @OUT@(%rsp), %rax\n"
-        else if (windows)
+        else if (probe)
             "1:\tcmp x0, #4096\n\tb.lo 2f\n\tsub sp, sp, #4096\n\tldr xzr, [sp]\n\tsub x0, x0, #4096\n\tb 1b\n2:\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n"
         else
             "\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n";

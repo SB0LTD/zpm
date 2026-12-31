@@ -65,6 +65,8 @@ pub const Options = struct {
     function_sections: bool = false,
     data_sections: bool = false,
     omit_frame_pointer: bool = true,
+    /// Large frames and `alloca` touch every page of the stack in turn.
+    probe: bool = false,
     unwind_tables: bool = true,
     /// Without `optimize`, variables stay where a debugger finds them.
     debug_lines: bool = false,
