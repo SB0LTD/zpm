@@ -835,6 +835,11 @@ pub fn spillTy(ty: Ty) Ty {
     return if (ty == .i8 or ty == .i16) .i32 else ty;
 }
 
+/// Where a number of type `ty` is in the bytes of `spillTy(ty)`.
+pub fn inSpill(f: *const Func, ty: Ty) i32 {
+    return if (f.big) @intCast(spillTy(ty).size() - ty.size()) else 0;
+}
+
 pub const Layout = struct {
     /// Bytes from the stack pointer up: outgoing arguments, then the slots in use.
     size: u32,

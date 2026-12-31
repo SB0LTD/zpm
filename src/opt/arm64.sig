@@ -902,7 +902,7 @@ fn E(comptime Sink: type) type {
             } else if (e.r.reg[v] != ra.no_reg) {
                 s = .{ .reg = e.r.reg[v] };
             } else if (e.r.slot[v] != none) {
-                s = .{ .mem = e.slotMem(e.r.slot[v], 0) };
+                s = .{ .mem = e.slotMem(e.r.slot[v], emit.inSpill(e.f, ty)) };
             } else return error.Unsupported;
             try e.push(d, s, ty);
         }
@@ -1558,10 +1558,11 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
-                const p = e.place(v) orelse continue;
+                var p = e.place(v) orelse continue;
                 const ty = f.insts[v].ty;
                 const loc: ir.Loc = @bitCast(f.insts[v].aux);
                 if (loc.kind == .stack) {
+                    if (p == .mem) p.mem.disp += emit.inSpill(f, ty);
                     const args: i32 = if (conf.varargs) 64 else 0;
                     try e.push(p, .{ .mem = .{ .base = fp, .disp = 16 + args + @as(i32, @intCast(loc.n)) } }, ty);
                 } else try e.push(p, .{ .reg = ra.regOf(Target, f.insts[v].aux) }, emit.spillTy(ty));
