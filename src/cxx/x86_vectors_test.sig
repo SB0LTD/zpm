@@ -92,6 +92,15 @@ test "functions for processors that have more" {
         \\int f(int x) { return zero(m128i{x}); }
         \\int main() { return f(1); }
     , "always_inline function 'zero' requires target feature 'sse4.1', but would be inlined into function 'f' that is compiled without support for 'sse4.1'");
+    // As simdjson has it, with a template that is read again behind the region.
+    try compiles("", head ++
+        \\IN("avx") m256 more(m256 a) { return a + a; }
+        \\_Pragma("clang attribute push(__attribute__((target(\"avx2,bmi\"))), apply_to=function)")
+        \\template <class T> T f(T x) { m256 a = {(float)x}; return more(a)[0]; }
+        \\_Pragma("clang attribute pop")
+        \\int main() { return f(1); }
+    , "");
+    try refused("", "#pragma clang attribute pop\nint main() { return 0; }", "has no push");
     try refused("", "__attribute__((target(\"warp\"))) int main() { return 0; }", "not supported: target(\"warp\")");
 }
 

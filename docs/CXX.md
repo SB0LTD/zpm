@@ -187,7 +187,7 @@ template arguments found through an alias template that fixes some of the argume
 arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
 arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
 that depends on a template parameter, `__builtin_reduce_` of floats, those of the `__builtin_ia32_` functions with vectors of 64 bytes or for AMX, AVX10.2,
-AVX512-FP16 and XOP, `#pragma GCC target`, `asm goto`, operands
+AVX512-FP16 and XOP, `asm goto`, operands
 of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
 function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
 arithmetic on `_Float16`. In constants: `_Atomic` classes.

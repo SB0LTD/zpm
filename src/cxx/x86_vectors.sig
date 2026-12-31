@@ -97,6 +97,74 @@ pub fn readTarget(p: *Parser) base.Error!base.Sym {
     return u.symbols.intern(buf[0..len]);
 }
 
+/// `#pragma clang attribute`: what follows these words in it. Of the attributes only `target` matters.
+pub fn region(p: *Parser, text: []const u8) base.Error!void {
+    const u = p.u;
+    if (u.target.arch != .x86_64 and u.target.arch != .x86) return;
+    const rest = std.mem.trim(u8, text, " \t");
+    if (std.mem.startsWith(u8, rest, "pop")) {
+        var k = p.nregions;
+        while (k > 0) {
+            k -= 1;
+            if (p.regions[k].end != none) continue;
+            p.regions[k].end = p.pos;
+            return;
+        }
+        return p.fail("this #pragma clang attribute pop has no push");
+    }
+    // The strings behind `target(` or `__target__(`.
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    const has = std.mem.indexOf(u8, rest, "target(") orelse std.mem.indexOf(u8, rest, "target__(");
+    if (!std.mem.startsWith(u8, rest, "push")) {
+        if (has != null) return p.unsupported("this form of #pragma clang attribute is not supported yet");
+        return;
+    }
+    var target = regionOf(p);
+    const applies = std.mem.indexOf(u8, rest, "apply_to") orelse rest.len;
+    if (has) |at_| if (std.mem.indexOf(u8, rest[applies..], "function") != null) {
+        if (target != none) {
+            const outer = u.text(target);
+            if (outer.len >= buf.len) return error.NoSpace;
+            @memcpy(buf[0..outer.len], outer);
+            len = outer.len;
+        }
+        var i = std.mem.indexOfScalarPos(u8, rest, at_, '(').? + 1;
+        var inside = false;
+        while (i < rest.len) : (i += 1) {
+            const c = rest[i];
+            if (c == '"') {
+                if (!inside and len != 0) {
+                    if (len == buf.len) return error.NoSpace;
+                    buf[len] = ',';
+                    len += 1;
+                }
+                inside = !inside;
+            } else if (inside) {
+                if (len == buf.len) return error.NoSpace;
+                buf[len] = c;
+                len += 1;
+            } else if (c == ')') break;
+        }
+        var wrong: []const u8 = "";
+        if ((Set{}).target(buf[0..len], &wrong) == null) return p.failAt(p.loc(), "not supported: target(\"{s}\")", try u.symbols.intern(wrong));
+        target = try u.symbols.intern(buf[0..len]);
+    };
+    if (p.nregions == p.regions.len) return p.unsupported("there are too many #pragma clang attribute");
+    p.regions[p.nregions] = .{ .start = p.pos, .target = target };
+    p.nregions += 1;
+}
+/// What the pragmas around the token at hand say, or none.
+pub fn regionOf(p: *const Parser) base.Sym {
+    var k = p.nregions;
+    while (k > 0) {
+        k -= 1;
+        const r = &p.regions[k];
+        if (r.start <= p.pos and p.pos < r.end) return r.target;
+    }
+    return none;
+}
+
 /// What the function `d` may use, if it says so itself.
 pub fn setOf(m: *const module.Module, d: u32) Error!?Set {
     if (m.arch != .x86_64 and m.arch != .x86) return null;

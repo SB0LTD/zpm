@@ -1498,6 +1498,7 @@ pub fn pragma(p: *Parser) Error!void {
         // Visibility and the like say nothing about what the program does.
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
         if (!known) return p.unsupported("this pragma is not supported yet");
+        if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
         return p.next();
     }
     var it = std.mem.tokenizeAny(u8, text[4..], "(), \t");
@@ -2005,8 +2006,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
         const o = u.funcOf(old);
-        if (s.attributes.target != none) {
-            o.target = s.attributes.target;
+        const own_target = if (s.attributes.target != none) s.attributes.target else if (o.target == none) x86_vectors.regionOf(p) else none;
+        if (own_target != none) {
+            o.target = own_target;
             x.flags.no_inline = x.flags.no_inline or !x.flags.always_inline;
         }
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
@@ -2027,7 +2029,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
     if (n.global and detached == none) scope = unit.Unit.global;
 
+    const wants = if (s.attributes.target != none) s.attributes.target else x86_vectors.regionOf(p);
     var flags = flagsOf(p, s);
+    if (wants != none and !flags.always_inline) flags.no_inline = true;
     flags.access = access;
     flags.@"extern" = false;
     if (class == none and flags.static) flags.internal = true;
@@ -2063,7 +2067,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .virtual = s.virtual,
         .explicit = s.explicit,
         .excluded = s.attributes.excluded,
-        .target = s.attributes.target,
+        .target = wants,
         .explicit_this = part.explicit_this,
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,
