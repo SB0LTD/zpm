@@ -11,7 +11,7 @@ information, exceptions, thread_local variables, arguments behind `...` and atom
 
 The C++ that Sig ships (`lib/libcxx`, `lib/libcxxabi`, `lib/libunwind`, `lib/libtsan`: 1690 files,
 391,000 lines) and ordinary C++17/20 programs, with exceptions and RTTI, first for the Itanium ABI
-(Linux, macOS, MinGW). libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
+(Linux, macOS, MinGW), then with the library of Visual C++. libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
 
 How often these libraries use a feature (matching lines; include, src of libc++, then the others):
 
@@ -151,6 +151,15 @@ the entry below. The backend puts labels around those calls and has `landing.wri
 personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
 Windows. Functions that must not throw leave calls out of the table, which ends the program.
 
+**Visual C++** (`Target.libc = .msvc`: x86-64, ARM64 and 32-bit x86) has an ABI of its own, in the files `ms_*.sig`: names
+(`ms_mangle`), places in classes and pointers to members (`ms_layout`, `ms_member`), tables (`ms_vtable`, `ms_tables`), calls
+and code (`ms_gen`), exceptions (`ms_eh`), `__declspec` and other words (`ms_attr`, `ms_syntax`), macros (`ms_target`), the
+functions of `<intrin.h>` that are no functions (`ms_intrinsics`). Exceptions are thrown with `_CxxThrowException` and its
+descriptions of types, so they pass to and from code of `cl`; the functions made here catch them with landing pads and a
+personality function of their own, `__sig_eh_personality`, which the header `__msvc_exceptions.h` of the caller has. On 32-bit
+x86 exceptions are refused, as are `__try`, by-value arguments of classes that cannot be copied as bytes there, and `__vectorcall`
+with more floats than fit.
+
 **thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
 says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
 them, those of templates and inline ones each alone, those of functions at their declaration. `constinit` and `__thread`
@@ -259,7 +268,7 @@ Lines are estimates.
 | The refusals above | 1000 |
 | Coroutines: no memory where the caller could give it, their variables in debug information | 600 |
 | The tests of libc++ | 3000 changed |
-| Later: Microsoft ABI | 5000 |
+| Visual C++: exceptions on 32-bit x86, `__try` | 1000 |
 
 All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
 containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.

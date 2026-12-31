@@ -120,6 +120,9 @@ pub const Linkage = struct {
     dllexport: bool = false,
     /// Never gets a stack protector.
     unprotected: bool = false,
+    dllimport: bool = false,
+    /// `__declspec(uuid("..."))`, without quotes and braces.
+    uuid: Sym = none,
     /// WebAssembly: names outside of the module.
     import_module: Sym = none,
     import_name: Sym = none,
@@ -213,6 +216,8 @@ pub const Func = struct {
     returns_inside: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
+    /// `auto` or `decltype_auto` when that was written for the result: a part of the names of Visual C++.
+    auto_result: types.Kind = .void,
     /// Parameters: declarations, `nparams` from `params` in `extra`.
     params: u32 = 0,
     nparams: u32 = 0,
@@ -227,6 +232,9 @@ pub const Func = struct {
     inits: u32 = none,
     /// Index in the vtable of the class, or none.
     slot: u32 = none,
+    /// Visual C++: the vtable of this virtual base, or none, and of the part at this offset.
+    slot_through: u32 = none,
+    slot_offset: u32 = 0,
     /// Of an explicit specialization: declarations up to here are seen by its body, not only those in
     /// front of the class template. Otherwise none.
     sees: u32 = none,
@@ -290,6 +298,9 @@ pub const Class = struct {
     is_packed: bool = false,
     lambda: bool = false,
     local: bool = false,
+    /// `__declspec(novtable)`, `__declspec(empty_bases)`.
+    novtable: bool = false,
+    empty_bases: bool = false,
     // Counted while the members are read.
     polymorphic: bool = false,
     abstract: bool = false,
@@ -330,6 +341,18 @@ pub const Class = struct {
     /// Where its virtual bases are: triples (class, offset low, high) in `extra`, in the order of layout.
     vbases: u32 = 0,
     nvbases: u32 = 0,
+    // Of Visual C++, ms_layout.sig: the alignment that was asked for, and the other one; where the
+    // pointer to the table of virtual bases is, or none, and whether a base has it already; whether an
+    // empty object is at the end or the start; which virtual bases have a vtordisp, by a bit.
+    required_align: u32 = 0,
+    ms_align: u32 = 1,
+    vbptr: u32 = none,
+    own_vbptr: bool = false,
+    ends_empty: bool = false,
+    leads_empty: bool = false,
+    vtordisps: u64 = 0,
+    /// A pointer to a member was needed before the class was known.
+    unspecified: bool = false,
     /// Of a lambda: the number in its scope, its call operator, captures.
     number: u32 = 0,
     call: u32 = none,
@@ -679,6 +702,8 @@ pub const Unit = struct {
     pack_uses: u32 = 0,
     unasked: u32 = 0,
     unsure: u32 = 0,
+    /// Of all tokens, once it was needed: ms_mangle.sig.
+    file_hash: u32 = 0,
     /// What `va_list` is; variadic.sig.
     va_list: Type = types.no_type,
 
@@ -707,6 +732,12 @@ pub const Unit = struct {
         final: Sym,
         main: Sym,
         promise_type: Sym,
+        // Words of Visual C++; ms_syntax.sig.
+        __uuidof: Sym,
+        __if_exists: Sym,
+        __if_not_exists: Sym,
+        __try: Sym,
+        __leave: Sym,
     };
 
     pub fn init(

@@ -21,6 +21,9 @@ const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_gen = @import("ms_gen.sig");
+const ms_member = @import("ms_member.sig");
+const ms_intrinsics = @import("ms_intrinsics.sig");
 const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -135,6 +138,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
 
 pub fn integer(l: *Lower, ty: Type, v: u128) Error!Value {
     const low: i64 = @bitCast(@as(u64, @truncate(v)));
+    if (l.u.target.msvc() and l.u.types.kind(ty) == .member_ptr) return ms_member.make(l, ty, none);
     return switch (l.repOf(ty)) {
         .int => |n| .{ .v = try l.con(n.ty, low) },
         .wide => .{ .pair = .{ try l.con(.i64, low), try l.con(.i64, @bitCast(@as(u64, @truncate(v >> 64)))) } },
@@ -316,7 +320,9 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
             },
             .dot_star, .arrow_star => {
                 const o: Ref = if (x.sub == @backingInt(Kind.arrow_star)) .{ .p = (try l.expr(x.a)).v } else (try l.place(x.a)).ref;
-                const m = (try l.expr(x.b)).v;
+                const y = try l.expr(x.b);
+                if (u.target.msvc()) return .{ .ref = try ms_member.place(l, try l.addr(o), u.tree(x.b).ty, y), .ty = x.ty };
+                const m = y.v;
                 return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(o), m) }, .ty = x.ty };
             },
             else => {},
@@ -592,6 +598,7 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const rep = l.repOf(ta);
     switch (k) {
         .equal_equal, .bang_equal => {
+            if (u.target.msvc() and t.kind(ta) == .member_ptr) return .{ .v = try ms_member.compare(l, ta, a, b, k == .equal_equal) };
             if (rep == .mem) return .{ .v = try sameFunction(l, a.at, b.at, k == .equal_equal) };
             if (rep == .int and l.traces(.compare)) try opt.coverage.compared(l, rep.int, a.v, b.v);
             return .{ .v = try l.compare(k, rep, a, b) };
@@ -686,6 +693,7 @@ fn nullFunction(l: *Lower) Error!Ref {
     return r;
 }
 fn memberPointer(l: *Lower, ty: Type, d: u32) Error!Value {
+    if (l.u.target.msvc()) return ms_member.make(l, ty, d);
     const w = try l.m.memberPointer(ty, d, l.loc);
     if (l.repOf(ty) != .mem) return .{ .v = try l.con(l.ptr, w.offset) };
     const r = try l.temp(16, 8);
@@ -789,6 +797,7 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     const b = t.kind(to);
     if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
     if (vectors.isWide(t, from) or vectors.isWide(t, to)) return vectors.convert(l, x, from, to, kind);
+    if (b == .member_ptr and u.target.msvc()) return if (a != .member_ptr) ms_member.make(l, to, none) else ms_member.convert(l, x, from, to, kind == .reinterpret);
     if (b == .member_ptr) {
         if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(l.ptr, -1) };
         if (kind == .reinterpret) return x;
@@ -803,6 +812,7 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
         return .{ .at = r };
     }
     if (b == .bool and a != .bool) {
+        if (a == .member_ptr and u.target.msvc()) return .{ .v = try ms_member.isSome(l, from, x) };
         if (a == .member_ptr) {
             if (l.repOf(from) != .mem) return .{ .v = try l.cmpc(.ne, l.ptr, x.v, -1) };
             const zero = try nullFunction(l);
@@ -854,8 +864,8 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
         const z = try l.measure(ty);
         const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
         try l.make(e, try l.slotRef(slot), ty.bare());
-        // The caller destroys it.
-        try l.later(slot, ty, false);
+        // The caller destroys it; of Visual C++ the function called does.
+        if (l.u.target.msvc()) try gen_unwind.keepPlace(l, try l.slotRef(slot), ty, .complete, 0) else try l.later(slot, ty, false);
         return passed(l, ty, try l.slotRef(slot));
     }
     return .{ .x = try l.expr(e), .ty = ty, .t = try l.abiType(ty, false) };
@@ -942,6 +952,8 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var fty = c.ty;
     // Of an overloaded `=`: they are computed before the object.
     var before: ?[]Arg = null;
+    // How much there was to clean up before them.
+    var depth = l.m.cleanups.len;
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
         if (try immediate(l, i, f, into)) |v| return v;
@@ -963,9 +975,9 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         }
     } else if (c.op == .binary and u.types.kind(c.ty) == .bound_member) {
         const o = if (c.sub == @backingInt(Kind.arrow_star)) (try l.expr(c.a)).v else try l.address(c.a);
-        const m = (try l.expr(c.b)).at;
+        const m = try l.expr(c.b);
         try ubsan.object(l, c.a, c.sub == @backingInt(Kind.arrow_star), .member_call, o);
-        const r = try boundFunction(l, o, m);
+        const r = if (u.target.msvc()) try ms_member.function(l, o, u.tree(c.b).ty, m) else try boundFunction(l, o, m.at);
         self = r[0];
         target = .{ .ptr = r[1] };
         fty = u.types.node(u.tree(c.b).ty).a;
@@ -976,13 +988,24 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var noreturn_ = false;
     if (f != none) {
         fty = u.decl(f).ty;
+        if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return v;
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
         if (u.memberOf(f) == null and returnsTwice(u, f)) {
+            if (u.target.msvc()) return l.no(i, "setjmp is not supported yet");
             if (l.m.arch == .wasm32) return l.no(i, "functions that return twice, like setjmp, are not supported on WebAssembly");
             if (l.g.what == .coroutine) return l.no(i, "functions that return twice, like setjmp, are not supported in coroutines");
             l.twice = true;
         }
-        if (self != null and !c.flags.qualified and gen_virtual.isOpen(u, f)) {
+        if (self != null and u.target.msvc() and u.funcOf(f).virtual) {
+            if (!c.flags.qualified and gen_virtual.isOpen(u, f)) {
+                const y = try ms_gen.functionAt(l, f, self.?);
+                self = y[0];
+                target = .{ .ptr = y[1] };
+            } else {
+                self = try ms_gen.selfFor(l, f, self.?);
+                target = .{ .sym = try l.m.calleeOf(try l.m.functionOf(f, .plain)) };
+            }
+        } else if (self != null and !c.flags.qualified and gen_virtual.isOpen(u, f)) {
             target = .{ .ptr = try gen_virtual.functionAt(l, self.?, try vtable.slotOf(l.p, f)) };
         } else {
             const g = try l.m.functionOf(f, .plain);
@@ -990,14 +1013,18 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
             target = .{ .sym = try l.m.calleeOf(g) };
         }
     }
+    if (before == null) depth = l.m.cleanups.len;
     const args = before orelse try argumentsIn(l, fty, x.b, if (self != null) 1 else 0, x.flags.alt);
+    // From here on objects given by value are the function's.
+    if (u.target.msvc()) gen_unwind.finish(l, depth);
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (x.loc != 0) l.loc = x.loc;
     try ubsan.arguments(l, f, args, self != null);
     if (target == .ptr and l.traces(.indirect)) try opt.coverage.called(l, target.ptr);
-    const r = try l.resultOf(u.types.node(fty).a);
+    const r = try l.resultFor(u.types.node(fty).a, self != null);
     l.nothrow = try gen_unwind.isQuiet(l, f, fty);
-    return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
+    try l.convention(fty, self != null);
+    return ms_member.call(l, target, u.types.node(fty).flags.variadic, &r, args, noreturn_, into);
 }
 
 /// Found by name, as compilers do, or by attribute.
@@ -1136,7 +1163,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
         .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),
         .__builtin_operator_new => return library(l, x, gen_object.newName(l, false), args),
-        .__builtin_operator_delete => return library(l, x, "_ZdlPv", args),
+        .__builtin_operator_delete => return library(l, x, if (u.target.msvc()) ms_gen.memoryName(l, .delete, false, false) else "_ZdlPv", args),
         .__builtin_bswap16, .__builtin_bswap32, .__builtin_bswap64 => {
             const v = (try l.expr(args[0])).v;
             const ty = l.f.typeOf(v);

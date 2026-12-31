@@ -20,6 +20,8 @@ const check = @import("check.sig");
 const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
+const ms_attr = @import("ms_attr.sig");
+const ms_syntax = @import("ms_syntax.sig");
 const bindings = @import("bindings.sig");
 const ubsan = @import("opt").ubsan;
 
@@ -53,6 +55,14 @@ pub const Attributes = struct {
     /// Of `mode`: the name of the machine's type.
     mode: Sym = none,
     takes_vector: bool = false,
+    /// `__stdcall` and the like.
+    convention: types.Convention = .usual,
+    /// Of `__declspec`: a variable of each thread, a definition that several files may have, a class
+    /// nobody makes objects of, one whose empty bases all take no room.
+    thread: bool = false,
+    selectany: bool = false,
+    novtable: bool = false,
+    empty_bases: bool = false,
     visibility: unit.Visibility = .none,
     linkage: unit.Linkage = .{},
     /// Something in `linkage` was given.
@@ -60,13 +70,14 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed", "excluded" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
         if (b.visibility != .none) a.visibility = b.visibility;
+        if (b.convention != .usual) a.convention = b.convention;
         if (!b.links) return;
         a.links = true;
         const x = &a.linkage;
@@ -83,6 +94,8 @@ pub const Attributes = struct {
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
         inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         x.unprotected = x.unprotected or y.unprotected;
+        x.dllimport = x.dllimport or y.dllimport;
+        if (y.uuid != none) x.uuid = y.uuid;
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
@@ -174,6 +187,7 @@ pub fn attributes(p: *Parser, a: *Attributes) Error!void {
             while (!p.at(.r_paren)) {
                 if (p.at(.eof)) return p.fail("')' is expected here");
                 if (p.eat(.comma)) continue;
+                if (try ms_attr.declspec(p, a)) continue;
                 try attribute(p, a, try p.u.symbols.intern("gnu"));
             }
             p.next();
@@ -195,7 +209,7 @@ pub fn attributes(p: *Parser, a: *Attributes) Error!void {
     };
 }
 
-fn alignment(p: *Parser, a: *Attributes) Error!void {
+pub fn alignment(p: *Parser, a: *Attributes) Error!void {
     const where = p.loc();
     const e = try exprs.constantExpression(p);
     if (p.isDependentTree(e)) return;
@@ -220,6 +234,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
     if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
     const eql = std.mem.eql;
     const open = p.at(.l_paren);
+    if (try ms_attr.word(p, a, u.text(scope), n)) return;
     // Those that read their arguments.
     if (open and eql(u8, n, "aligned")) {
         p.next();
@@ -295,7 +310,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "ifunc", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if", "selectany" }) |x| {
+    for ([_][]const u8{ "ifunc", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     // The others only advise.
@@ -303,7 +318,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name };
+    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name, dllimport };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
@@ -356,6 +371,7 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
         },
         .dllexport => x.dllexport = true,
         .no_stack_protector => x.unprotected = true,
+        .dllimport => x.dllimport = true,
     }
     a.links = true;
     return true;
@@ -785,6 +801,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     if (s.ty != types.no_type) {
         if (is_atomic) s.ty = try u.types.atomic(s.ty);
         s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
+        ms_attr.storage(&s);
         s.ty = try u.types.withCv(s.ty, is_const, is_volatile);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
     return s;
@@ -815,13 +832,17 @@ pub fn decltypeSpecifier(p: *Parser) Error!Type {
 pub fn conversionType(p: *Parser) Error!Type {
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a type is expected after 'operator'");
-    return pointers(p, s.ty);
+    var how: types.Convention = s.attributes.convention;
+    const t = try pointers(p, s.ty, &how);
+    if (how != .usual and p.u.target.hasConventions()) return p.unsupported("a conversion that is called in another way is not supported yet");
+    return t;
 }
 
 pub fn typeId(p: *Parser) Error!Type {
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a type is expected here");
-    const d = try declarator(p, s.ty, .abstract);
+    var d = try declarator(p, s.ty, .abstract);
+    try conventions(p, &s.attributes, &d, true);
     return d.ty;
 }
 
@@ -851,40 +872,61 @@ pub fn tryTypeId(p: *Parser, closer: Closer) Error!?Type {
 
 // ---- declarators ----
 
-/// `*`, `&`, `&&`, `C::*` with their qualifiers.
-fn pointers(p: *Parser, from: Type) Error!Type {
+/// `ty` with the word for its calls that stood in front of `*`, of `C::*` (`member`) or the name.
+fn called(p: *Parser, ty: Type, how: *types.Convention, member: bool) Error!Type {
+    if (how.* == .usual or p.u.types.kind(ty) != .func) return ty;
+    defer how.* = .usual;
+    return p.u.types.withConvention(ty, how.*, member);
+}
+
+/// The word for its calls that stood in front of a declarator, or in it, goes to the function that
+/// the declarator is a pointer to. A function itself keeps it for `declareFunction`, unless it is
+/// only a type (`alone`).
+pub fn conventions(p: *Parser, a: *const Attributes, d: *Declarator, alone: bool) Error!void {
+    const how = if (d.attributes.convention != .usual) d.attributes.convention else a.convention;
+    if (how == .usual or (p.u.types.kind(d.ty) == .func and !alone)) return;
+    d.ty = try p.u.types.withConvention(d.ty, how, false);
+}
+
+/// `*`, `&`, `&&`, `C::*` with their qualifiers. `how`: a word for calls that nothing here took.
+fn pointers(p: *Parser, from: Type, how: *types.Convention) Error!Type {
     const u = p.u;
     var t = from;
+    var word: types.Convention = .usual;
+    defer {
+        if (word != .usual) how.* = word;
+    }
     while (true) {
         switch (p.kind()) {
             .star => {
                 p.next();
-                t = try qualified(p, try u.types.pointer(t));
+                t = try qualified(p, try u.types.pointer(try called(p, t, &word, false)), &word);
             },
             .amp => {
                 p.next();
-                t = try u.types.lref(t);
+                t = try u.types.lref(try called(p, t, &word, false));
                 while (p.eat(.kw___restrict)) {}
             },
             .amp_amp => {
                 p.next();
-                t = try u.types.rref(t);
+                t = try u.types.rref(try called(p, t, &word, false));
                 while (p.eat(.kw___restrict)) {}
             },
             .kw___attribute__ => {
                 var a: Attributes = .{};
                 try attributes(p, &a);
+                if (a.convention != .usual) word = a.convention;
             },
             .ident, .colon_colon => {
-                const c = try memberPointerClass(p) orelse return t;
-                t = try qualified(p, try u.types.memberPointer(c, t));
+                const c = try memberPointerClass(p) orelse return called(p, t, &word, false);
+                t = try qualified(p, try u.types.memberPointer(c, try called(p, t, &word, true)), &word);
             },
-            else => return t,
+            else => return called(p, t, &word, false),
         }
     }
 }
 
-fn qualified(p: *Parser, from: Type) Error!Type {
+fn qualified(p: *Parser, from: Type, word: *types.Convention) Error!Type {
     var t = from;
     while (true) switch (p.kind()) {
         .kw_const => {
@@ -902,6 +944,7 @@ fn qualified(p: *Parser, from: Type) Error!Type {
         .kw___attribute__ => {
             var a: Attributes = .{};
             try attributes(p, &a);
+            if (a.convention != .usual) word.* = a.convention;
         },
         else => return t,
     };
@@ -940,7 +983,9 @@ pub fn memberPointerClass(p: *Parser) Error!?Type {
 
 pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
     const u = p.u;
-    var d: Declarator = .{ .ty = try pointers(p, from), .loc = p.loc() };
+    var how: types.Convention = .usual;
+    var d: Declarator = .{ .ty = try pointers(p, from, &how), .loc = p.loc() };
+    d.attributes.convention = how;
     if (p.at(.l_paren) and nestedDeclarator(p, mode)) {
         // What follows the parentheses binds first: read it, then the inside.
         const open = p.pos;
@@ -954,6 +999,7 @@ pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
         p.pos = end;
         // `(f)(int)` is a function like `f(int)`.
         if (inner.func == null and inner.ty == outer.ty) inner.func = outer.func;
+        if (inner.attributes.convention == .usual) inner.attributes.convention = how;
         return inner;
     }
     if (mode != .abstract and (p.at(.ident) or p.at(.colon_colon) or p.at(.kw_operator) or p.at(.tilde) or p.at(.kw_decltype))) {
@@ -1086,9 +1132,10 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
     if (u.types.classToFind(s.ty)) |t| return p.failAt(s.loc, "the type of a parameter needs the arguments of the template '{s}'", u.decl(t).name);
     const from = if (u.types.kind(s.ty) != .auto) s.ty else try u.types.withCv(try template.autoParameter(p, start), s.ty.is_const, s.ty.is_volatile);
-    const d = try declarator(p, from, .either);
+    var d = try declarator(p, from, .either);
     var a = s.attributes;
     try attributes(p, &a);
+    try conventions(p, &a, &d, true);
     var t = try vectorType(p, &a, d.ty, d.loc);
     switch (u.types.kind(t)) {
         .array => t = try u.types.pointer(u.types.node(t).a),
@@ -1420,9 +1467,14 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
         if (!p.eat(.comma)) break;
     }
     try p.expect(.r_brace);
-    if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
+    // For Visual C++ it is always int, and larger values lose their upper bits.
+    const is_int = fixed == null and u.target.msvc();
+    if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
     var e = u.scope(x.inner).first;
-    while (e != none) : (e = u.decl(e).sibling) u.decl(e).ty = x.ty;
+    while (e != none) : (e = u.decl(e).sibling) {
+        u.decl(e).ty = x.ty;
+        if (is_int) u.decl(e).b = if (u.decl(e).a >> 31 != 0) ~@as(u32, 0) else 0;
+    }
 }
 
 fn fits(p: *const Parser, v: i128, t: Type) bool {
@@ -1505,6 +1557,14 @@ fn recover(p: *Parser, start: u32) Error!void {
 /// A declaration of a namespace or block.
 pub fn declaration(p: *Parser) Error!void {
     const u = p.u;
+    if (try ms_syntax.condition(p)) |reads| {
+        if (!reads) return;
+        while (!p.at(.r_brace)) {
+            if (p.at(.eof)) return p.fail("'}' is missing");
+            try declaration(p);
+        }
+        return p.next();
+    }
     switch (p.kind()) {
         .semi => return p.next(),
         .pragma => return pragma(p),
@@ -1570,7 +1630,9 @@ pub fn pragma(p: *Parser) Error!void {
     }
     if (!std.mem.startsWith(u8, text, "pack")) {
         // Visibility and the like say nothing about what the program does.
-        const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
+        const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute") or
+            // Visual C++ wants a section announced; what is put into one says what it is made for.
+            (p.u.target.msvc() and std.mem.startsWith(u8, text, "section"));
         if (!known) return p.unsupported("this pragma is not supported yet");
         return p.next();
     }
@@ -1846,6 +1908,7 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
     var d = from;
     try asmName(p, &spec.attributes);
     try attributes(p, &spec.attributes);
+    try conventions(p, &spec.attributes, &d, s.typedef);
     d.ty = try vectorType(p, &spec.attributes, d.ty, d.loc);
     if (s.typedef) {
         if (d.name.sym == none or d.name.qualified) return p.failAt(d.loc, "a name is expected here", none);
@@ -2022,6 +2085,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         i.noexcept = true;
         ty = try u.types.func(.basic(.void), &.{}, i);
     }
+    if (s.attributes.convention != .usual) ty = try u.types.withConvention(ty, s.attributes.convention, class != none and !s.flags.static and !part.explicit_this);
     if (class == none and (u.types.node(ty).cv != 0 or u.types.node(ty).flags.ref != .none)) return p.failAt(d.loc, "only member functions have qualifiers", none);
 
     if (part.explicit_this) {

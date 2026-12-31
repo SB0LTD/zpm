@@ -41,7 +41,7 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
         .x86_64, .aarch64 => {},
         .x86 => {
             try ones(w, &.{ "__i386", "__i386__", "i386", "__MMX__", "__SSE__", "__SSE2__", "__FXSR__", "__SSE_MATH__", "__SSE2_MATH__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
-            try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
+            if (!t.msvc()) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
             if (t.os != .windows) try w.writeAll("#define __code_model_small__ 1\n");
         },
         .arm, .thumb => {
