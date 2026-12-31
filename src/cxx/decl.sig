@@ -1682,7 +1682,8 @@ fn enumerators(p: *Parser, d: u32, scoped: bool, short: bool, after: *Attributes
     var e = u.scope(x.inner).first;
     // In C they are numbers: an int if all of them fit.
     const small = fits(p, low, .basic(.int)) and fits(p, high, .basic(.int));
-    const own: Type = if (!u.options.c) x.ty else fixed orelse if (small) .basic(.int) else .of(x.a);
+    const usual: Type = if (small) .basic(.int) else .of(x.a);
+    const own: Type = if (!u.options.c) x.ty else (fixed orelse usual);
     while (e != none) : (e = u.decl(e).sibling) {
         u.decl(e).ty = own;
         if (is_int) u.decl(e).b = if (u.decl(e).a >> 31 != 0) ~@as(u32, 0) else 0;
