@@ -1428,14 +1428,15 @@ pub const Mangler = struct {
     fn functionParam(m: *Mangler, i: u32) Error!void {
         const u = m.u;
         const d = u.decl(i);
-        // The lists around that it is declared in.
+        // The lists around that it is declared in, up to that of the function itself, whose scope says so.
         var depth: u32 = 0;
-        var s = if (d.scope == none) none else u.scope(d.scope).parent;
-        while (s != none) : (s = u.scope(s).parent) switch (u.scope(s).kind) {
-            .params, .function => depth += 1,
-            .template, .block => {},
-            else => break,
-        };
+        var s = d.scope;
+        while (s != none and u.scope(s).decl == none) {
+            s = u.scope(s).parent;
+            while (s != none and (u.scope(s).kind == .template or u.scope(s).kind == .block)) s = u.scope(s).parent;
+            if (s == none or (u.scope(s).kind != .params and u.scope(s).kind != .function)) break;
+            depth += 1;
+        }
         const levels = m.nest -| depth -| @intFromBool(m.behind);
         if (levels == 0) try m.put("fp") else try m.print("fL{d}p", .{levels - 1});
         if (d.ty.is_restrict) try m.put("r");

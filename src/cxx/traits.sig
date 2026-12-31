@@ -17,7 +17,7 @@ const constant = @import("constant.sig");
 const convert = @import("convert.sig");
 const check = @import("check.sig");
 const constraints = @import("constraints.sig");
-const written = @import("written.sig");
+const written_ = @import("written.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -741,7 +741,7 @@ fn isConstrained(p: *const Parser, t: u32) bool {
 
 /// `requires (T a) { a + 1; typename T::x; { a } noexcept -> C<int>; requires B<T>; }`
 pub fn requiresExpression(p: *Parser) Error!u32 {
-    if (p.spelled) return written.requiresTree(p);
+    if (p.spelled) return written_.requiresTree(p);
     const u = p.u;
     const where = p.loc();
     p.next();

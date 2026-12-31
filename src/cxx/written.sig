@@ -298,7 +298,8 @@ fn typeBefore(u: *const Unit, i: u32) Range {
 /// was known have a type nobody knows. They are declared in `r`.
 fn withParameters(p: *Parser, f: u32, scope: u32, a: *const Around, r: Range) Error!u32 {
     const u = p.u;
-    const s = try u.newScope(.params, scope, none);
+    // Its own scope again: names count the lists of parameters from here.
+    const s = try u.newScope(.params, scope, f);
     for (0..u.paramsOf(f).len) |i| {
         const x = u.decl(u.paramsOf(f)[i]).*;
         if (x.name == none) continue;

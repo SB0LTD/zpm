@@ -178,7 +178,8 @@ compilers, so handles can be shared with their objects. Destroying goes on with 
 all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
 (`await_suspend` that returns a handle) is a jump; only on WebAssembly it is a call, and a long
 chain needs stack. Numbers and pointers whose address nobody takes and that are not read after a stop stay out of the
-frame; all other variables are there, and the memory is always taken: that could be better. Refused: more alignment than `new` gives, `alloca`, and a function
+frame; all other variables are there. The memory is always taken, never the caller's stack: the frame's address goes to the
+awaiters, which may keep it, and nothing here follows where it goes, so it is not known that the caller outlives it. Refused: more alignment than `new` gives, `alloca`, and a function
 in which only a branch that `if constexpr` leaves out has one of the three words.
 
 ## What is an error, and what is not right yet
@@ -264,7 +265,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: no memory where the caller could give it, their variables in debug information | 600 |
+| Coroutines: no memory where the caller could give it (needs their calls inlined, or Clang's `coro_await_elidable`), their variables in debug information | 600 |
 | The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 

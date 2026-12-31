@@ -30,7 +30,7 @@ const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const trace = @import("trace.sig");
 const access_ = @import("access.sig");
-const written = @import("written.sig");
+const written_ = @import("written.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -804,7 +804,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         const depths: [2]u32 = if (h.count != 0 and u.template_params.at(h.params).depth != o.depth) .{ o.depth, u.template_params.at(h.params).depth } else .{ 0, 0 };
         if (!sameTemplateSignature(p, o.pattern, f, depths) or !try sameConstraints(p, o.params, h.params, h.count, depths)) continue;
         if (!try sameRequires(p, o.requires, o.params, h.requires, h.params, depths)) continue;
-        if (!try written.same(p, .{ .range = u.funcOf(o.pattern).requires_tokens, .scope = u.decl(o.pattern).inner, .outer = depths[0] }, .{ .range = own.requires_tokens, .scope = u.decl(f).inner, .outer = depths[1] })) continue;
+        if (!try written_.same(p, .{ .range = u.funcOf(o.pattern).requires_tokens, .scope = u.decl(o.pattern).inner, .outer = depths[0] }, .{ .range = own.requires_tokens, .scope = u.decl(f).inner, .outer = depths[1] })) continue;
         // One that says something about the class around is another function in every instance.
         if (s.flags.friend and u.decl(x).b != p.class and isAround(p, h, own.requires_tokens)) continue;
         // Default arguments given before.
@@ -880,7 +880,7 @@ fn sameConstraints(p: *Parser, a: u32, b: u32, n: u32, depths: [2]u32) Error!boo
         const x = u.template_params.at(a + k);
         const y = u.template_params.at(b + k);
         if (x.kind != y.kind or x.pack != y.pack) return false;
-        if (!try written.sameConcept(p, .{ .range = x.constraint, .scope = u.decl(x.decl).scope, .outer = depths[0] }, .{ .range = y.constraint, .scope = u.decl(y.decl).scope, .outer = depths[1] })) return false;
+        if (!try written_.sameConcept(p, .{ .range = x.constraint, .scope = u.decl(x.decl).scope, .outer = depths[0] }, .{ .range = y.constraint, .scope = u.decl(y.decl).scope, .outer = depths[1] })) return false;
         // Types with expressions in them are never equal: then the spelling decides.
         if (x.kind == .value and !mangle.sameSpellingIn(u, u.decl(x.decl).ty, depths[0], u.decl(y.decl).ty, depths[1]) and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
@@ -891,14 +891,14 @@ fn sameConstraints(p: *Parser, a: u32, b: u32, n: u32, depths: [2]u32) Error!boo
 fn sameRequires(p: *Parser, a: Range, x: u32, b: Range, y: u32, depths: [2]u32) Error!bool {
     if (a.empty() or b.empty()) return a.empty() and b.empty();
     const u = p.u;
-    return written.same(p, .{ .range = a, .scope = u.decl(u.template_params.at(x).decl).scope, .outer = depths[0] }, .{ .range = b, .scope = u.decl(u.template_params.at(y).decl).scope, .outer = depths[1] });
+    return written_.same(p, .{ .range = a, .scope = u.decl(u.template_params.at(x).decl).scope, .outer = depths[0] }, .{ .range = b, .scope = u.decl(u.template_params.at(y).decl).scope, .outer = depths[1] });
 }
 
 /// Whether a constraint of a template declared here names parameters of a class template around it.
 fn isAround(p: *const Parser, h: Header, requires: Range) bool {
     const u = p.u;
-    if (written.isAround(u, h.requires, p.scope) or written.isAround(u, requires, p.scope)) return true;
-    for (0..h.count) |i| if (written.isAround(u, u.template_params.at(h.params + @as(u32, @intCast(i))).constraint, p.scope)) return true;
+    if (written_.isAround(u, h.requires, p.scope) or written_.isAround(u, requires, p.scope)) return true;
+    for (0..h.count) |i| if (written_.isAround(u, u.template_params.at(h.params + @as(u32, @intCast(i))).constraint, p.scope)) return true;
     return false;
 }
 
@@ -1901,7 +1901,7 @@ pub fn finish(p: *Parser) Error!void {
             };
         }
     }
-    try written.prepare(p);
+    try written_.prepare(p);
 }
 
 // ---- explicit ones ----
