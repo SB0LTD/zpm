@@ -338,7 +338,9 @@ fn push(l: *Lower, c: Cleanup) Error!void {
 /// The object at `r` is there, but what it belongs to is not complete.
 pub fn keepPlace(l: *Lower, r: Ref, ty: Type, v: mangle.Variant, part: u32) Error!void {
     if (!on(l) or l.unwinding or l.u.types.isRef(ty) or !lower.needsDestroying(l.u, ty)) return;
-    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = ty.bare(), .variant = v, .n = part });
+    var of = ty.bare();
+    of.own = ty.own;
+    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = of, .variant = v, .n = part });
 }
 /// Elements of type `of` are there from `first` up to the address in `slot`.
 pub fn keepRange(l: *Lower, first: V, slot: u32, of: Type) Error!void {

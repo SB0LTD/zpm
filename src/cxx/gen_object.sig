@@ -656,7 +656,7 @@ pub fn destroyRange(l: *Lower, first: V, last: V, of: Type) Error!void {
 }
 pub fn destroyAs(l: *Lower, r: Ref, ty: Type, v: mangle.Variant) Error!void {
     if (!lower.needsDestroying(l.u, ty)) return;
-    if (objc.isManaged(l.u, ty)) return gen_arc.end(l, r, ty);
+    if (objc.isManaged(l.u, ty)) return gen_arc.ended(l, r, ty);
     if (l.u.classOf(l.u.classType(ty).?).block) return gen_block.drop(l, r, l.u.classType(ty).?);
     const f = try l.m.special(l.u.classType(ty).?, .destructor, l.loc);
     return l.callMember(f, v, try l.addr(r), &.{});

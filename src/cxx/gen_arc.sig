@@ -248,7 +248,7 @@ pub fn hold(l: *Lower, r: Ref, ty: Type, v: V) Error!void {
     }
 }
 /// The variable of type `ty` at `r` ends.
-pub fn end(l: *Lower, r: Ref, ty: Type) Error!void {
+pub fn ended(l: *Lower, r: Ref, ty: Type) Error!void {
     if (!objc.isWeak(l.u, ty)) return release(l, try l.load(l.ptr, r, false));
     _ = try l.callNamed("objc_destroyWeak", .none, &.{.{ .v = try l.addr(r) }}, &.{l.ptrRep()});
 }

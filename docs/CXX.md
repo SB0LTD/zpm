@@ -226,6 +226,24 @@ Differences without an error at the place:
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
 
+## C, blocks and Objective-C
+
+`Options.c` makes it a front end of C (`language.sig` has the words, `rules.sig` the conversions, initializers and
+`_Generic`); variable length arrays and K&R definitions are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
+with the layout of Apple's runtime. A block of the function's own is on the stack until somebody copies it.
+
+Objective-C is read by `objc_decl.sig`, `objc_expr.sig` and `objc_stmt.sig`, which make trees of C++: a class is a class
+whose fields the runtime places, a message is a call of `objc_msgSend`. `records.sig` and `objc_data.sig` write what the
+runtime reads, only for macOS (ABI 2) so far. `encode.sig` has the type strings.
+
+**ARC** (`gen_arc.sig`) is a matter of the types of variables: `Type.own` says who keeps the object. The value of an
+expression is lent and lives until the expression ends; `owned` gives it retained and takes over what a call has just
+made. Nothing is removed afterwards, so there are more calls of `objc_retain` than with Clang, never fewer.
+
+Not there: other runtimes, `objc_direct`, class stubs, instance variables with constructors or destructors of C++,
+structures with counted objects in C, `ns_consumed` parameters and coroutines with ARC, structures in `@( )`. A cast
+between an object and another pointer without `__bridge` is taken for one with it.
+
 ## What is left
 
 Lines are estimates.
