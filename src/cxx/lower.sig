@@ -34,6 +34,7 @@ const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
@@ -215,7 +216,7 @@ pub fn at(r: Ref, off: i64) Ref {
 }
 
 pub fn partType(size: u32, sse: bool) Ty {
-    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else .v2i64;
+    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else if (size <= 16) .v2i64 else .v4i64;
     return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
 }
 
@@ -331,6 +332,18 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         m.local_list.len -= 1;
         m.locals.remove(m.local_list.items[m.local_list.len].decl);
     }
+    const features = m.features;
+    defer {
+        m.features = features;
+        m.x86 = m.x86_all;
+    }
+    switch (g.what) {
+        .function, .coroutine, .coroutine_end => if (try x86_vectors.setOf(m, g.decl)) |x| {
+            m.x86 = x;
+            m.features = x.generator();
+        },
+        else => {},
+    }
     var s: ir.Scratch = .{ .mem = m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var l: Lower = .{
@@ -393,6 +406,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     };
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
     if (full) {
+        if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
             .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41,
@@ -910,7 +924,7 @@ pub const Lower = struct {
     }
     pub fn write(l: *Lower, ty: Type, r: Ref, x: Value) Error!void {
         const rep = l.repOf(ty);
-        if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at)) return;
+        if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at, try l.sizeOf(ty))) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));
         return l.writeRep(rep, r, x, ty.is_volatile, if (rep.isMem()) try l.sizeOf(ty) else 0);
     }
@@ -1071,7 +1085,7 @@ pub const Lower = struct {
         if (l.u.types.kind(ty) == .vector) {
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
-            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors, leaf[0..1]);
+            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
             // Those of a few bytes travel as an integer.
             leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
             t.leaves = leaf;
@@ -1281,7 +1295,11 @@ pub const Lower = struct {
     }
     /// How arguments go to a function, or come from its caller.
     pub fn newState(l: *const Lower, variadic: bool) cabi.State {
-        if (l.m.arch != .loongarch64) return .init(l.abi, variadic);
+        if (l.m.arch != .loongarch64) {
+            var x: cabi.State = .init(l.abi, variadic);
+            x.avx = l.m.features.avx;
+            return x;
+        }
         var s: cabi.State = .loongarch(l.abi);
         s.variadic = variadic;
         return s;
@@ -1445,6 +1463,7 @@ pub const Lower = struct {
                 };
             },
         }
+        try x86_vectors.leave(l);
         const e = try l.f.newExtra(1 + 2 * np);
         l.f.extra[e] = np;
         for (parts[0..np], 0..) |p, i| l.f.extra[e + 1 + 2 * i ..][0..2].* = p;

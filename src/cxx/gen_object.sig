@@ -530,8 +530,9 @@ fn markNull(l: *Lower, to: Ref, ty: Type) Error!void {
 
 /// Copies the bytes of a class. `part`: the object may be a base, with others in its padding.
 pub fn copyObject(l: *Lower, to: Ref, from: Ref, ty: Type, part: bool) Error!void {
-    if (try recipes.copy(l, ty, to, from)) return;
-    return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from), try extent(l, ty, part));
+    const size = try extent(l, ty, part);
+    if (try recipes.copy(l, ty, to, from, size)) return;
+    return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from), size);
 }
 
 /// The rest of a function that copies or moves an object, or gives a lambda as a pointer.

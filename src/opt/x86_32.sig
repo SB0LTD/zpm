@@ -17,6 +17,7 @@ const split64 = @import("split64.sig");
 pub const as = @import("x86_32_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
+const x86_vector = @import("x86_vector.sig");
 const Error = ir.Error;
 const Ty = ir.Ty;
 const V = ir.V;
@@ -46,6 +47,8 @@ pub const Config = struct {
     saved_gp: u32 = (1 << as.ebx) | (1 << as.esi) | (1 << as.edi),
     saved_sse: u32 = 0,
     sse41: bool = false,
+    /// `.x86` is written with VEX, and vectors may have 32 bytes.
+    avx: bool = false,
     popcnt: bool = false,
     lzcnt: bool = false,
     bmi: bool = false,
@@ -133,9 +136,10 @@ pub const Target = struct {
         return false;
     }
     /// Operands read after the result's register, or one of the fixed ones, has been written.
-    pub fn isLate(f: *const Func, v: V, k: u32, _: Conf) bool {
+    pub fn isLate(f: *const Func, v: V, k: u32, conf: Conf) bool {
         const i = &f.insts[v];
         return switch (i.op) {
+            .x86 => x86_vector.isLate(i.aux, k, conf.avx),
             .sub, .sbb, .fsub, .fdiv, .fmin, .fmax => k >= 1,
             .add, .adc, .mul, .@"and", .@"or", .xor, .fadd, .fmul => i.flags.mem and k >= 1,
             .udiv, .sdiv, .urem, .srem, .mulhu, .mulhs => k == 1,
@@ -161,7 +165,7 @@ pub const Target = struct {
     }
 
     /// Registers that instructions insist on, and copies worth saving.
-    pub fn constraints(r: *ra.Ra, _: Conf) Error!void {
+    pub fn constraints(r: *ra.Ra, conf: Conf) Error!void {
         const f = r.f;
         for (f.rpo[0..f.nr]) |b| {
             const w = ra.freq(f, b);
@@ -198,6 +202,7 @@ pub const Target = struct {
                         both(r, v, i.a, w);
                         if ((i.op.commutes() or i.op == .adc) and i.b != none and !i.flags.mem) both(r, v, i.b, w * 0.9);
                     },
+                    .x86 => if (x86_vector.isTied(i.aux, conf.avx)) both(r, v, i.a, w),
                     else => {},
                 }
             }
@@ -1280,8 +1285,20 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .ret, .imm = e.conf.pop });
                 },
                 .trap => try e.out(.{ .op = .ud2 }),
+                .x86 => {
+                    var o: x86_vector.Bytes = .{};
+                    var r: x86_vector.Regs = .{ .d = numbered(d), .a = numbered(try e.reg(i.a)) };
+                    if (i.b != none) r.b = numbered(try e.reg(i.b));
+                    if (i.c != none) r.c = numbered(try e.reg(i.c));
+                    try x86_vector.write(&o, .of(i.aux), i.imm, r, .{ .vex = e.conf.avx, .long = false, .s1 = numbered(x6), .s2 = numbered(x7) });
+                    if (o.n != 0) try e.out(.{ .op = .bytes, .ty = i.ty, .d = d, .aux = i.aux, .bytes = &o });
+                },
                 else => return error.Unsupported,
             }
+        }
+        /// A register as x86_vector.sig numbers it.
+        fn numbered(g: u8) u8 {
+            return if (g >= vec) g - vec + 16 else g;
         }
         /// Atomics on 8 bytes; the slots b (what was there) and c (the operand).
         fn eight(e: *Self, i: *const ir.Inst) !void {

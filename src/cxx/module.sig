@@ -299,6 +299,9 @@ pub const Caps = struct {
 pub const Config = struct {
     o: Options = .{},
     features: opt.select.Features = .{},
+    /// x86: all the features of the processor, for its built-in functions and vectors in registers;
+    /// `features` has to say the same. Without them vectors stay in memory.
+    x86: opt.x86_lower.Set = .{},
     lse: bool = false,
     /// What the optimizer's user knows about the other processors than x86-64 and ARM64.
     cpu: ?*const cpu_.Cpu = null,
@@ -327,6 +330,9 @@ pub const Module = struct {
     format: Format,
     abi: opt.cabi.Abi,
     features: opt.select.Features,
+    /// x86: the features of the function at hand, and those of the command line.
+    x86: opt.x86_lower.Set = .{},
+    x86_all: opt.x86_lower.Set = .{},
     lse: bool,
     cpu: ?*const cpu_.Cpu = null,
     protect: ?opt.protect.Source = null,
@@ -405,6 +411,8 @@ pub const Module = struct {
                 .windows => .win_arm64,
             },
             .features = c.features,
+            .x86 = c.x86,
+            .x86_all = c.x86,
             .lse = c.lse,
             .cpu = c.cpu,
             .protect = c.protect,

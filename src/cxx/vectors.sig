@@ -1,8 +1,9 @@
 //! @zpm/cxx: vectors, the extension of GCC (`vector_size`) and Clang (`ext_vector_type`), and
 //! `_Complex` numbers: what their operators and conversions mean, and the code for them.
 //!
-//! Both are values that stay in memory (`Rep.mem`). Vectors are worked on element by element; the
-//! optimizer joins what it can. An ext vector of bool is a mask: one bit for each element.
+//! Both are values that stay in memory (`Rep.mem`). Vectors are worked on element by element, and the
+//! optimizer joins what it can; on an x86 x86_vectors.sig comes first, with whole registers. An ext
+//! vector of bool is a mask: one bit for each element.
 //!
 //! Not done, with an error at its place: `a ?: b` with a vector. In constants wide.sig computes them.
 //! Elements with names (`.xyzw`) are in elements.sig.
@@ -21,6 +22,7 @@ const lower = @import("lower.sig");
 const elements = @import("elements.sig");
 const gen_expr = @import("gen_expr.sig");
 const recipes = @import("recipes.sig");
+const x86_vectors = @import("x86_vectors.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -398,14 +400,14 @@ pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u3
 
 // ---- code: elements ----
 
-const Vector = struct {
+pub const Vector = struct {
     ty: Type,
     of: Type,
     n: u32,
     size: i64,
     bits: bool,
 };
-fn vectorOf(l: *Lower, ty: Type) lower.Error!Vector {
+pub fn vectorOf(l: *Lower, ty: Type) lower.Error!Vector {
     const t = &l.u.types;
     const x = t.node(ty).*;
     return .{ .ty = ty.bare(), .of = x.a, .n = x.b, .size = @intCast(try l.sizeOf(x.a)), .bits = t.kind(x.a) == .bool };
@@ -567,6 +569,7 @@ pub fn unaryCode(l: *Lower, k: Kind, ty: Type, x: Value, result: Type) lower.Err
     }
     const v = try vectorOf(l, ty);
     const m = try vectorOf(l, result);
+    if (try x86_vectors.unary(l, k, x.at, &v)) |y| return y;
     const rep = l.repOf(v.of);
     const r = try fresh(l, &m);
     const zero = try zeroOf(l, v.of);
@@ -614,6 +617,7 @@ pub fn binaryCode(l: *Lower, k: Kind, ta: Type, a: Value, tb: Type, b: Value, re
     }
     const v = try vectorOf(l, ta);
     const m = try vectorOf(l, result);
+    if (try x86_vectors.binary(l, k, a.at, b.at, &v)) |y| return y;
     const rep = l.repOf(v.of);
     if (!v.bits) if (try recipes.binary(l, k, rep, v.n, try l.sizeOf(v.ty), a.at, b.at)) |y| return y;
     const r = try fresh(l, &m);
@@ -681,7 +685,8 @@ pub fn stepCode(l: *Lower, p: LVal, up: bool) lower.Error!Value {
     const of = t.node(ty).a;
     const old = try l.tempFor(ty);
     const now = (try l.get(p)).at;
-    if (!try recipes.copy(l, ty, old, now)) try l.copy(old, now, try l.sizeOf(ty));
+    const size = try l.sizeOf(ty);
+    if (!try recipes.copy(l, ty, old, now, size)) try l.copy(old, now, size);
     const one = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, l.repOf(of));
     const k: Kind = if (up) .plus else .minus;
     if (t.kind(ty) == .complex) {
@@ -693,9 +698,13 @@ pub fn stepCode(l: *Lower, p: LVal, up: bool) lower.Error!Value {
 /// The value of `{a, b}`.
 pub fn listCode(l: *Lower, x: *const Tree) lower.Error!Value {
     const t = &l.u.types;
+    const xs = l.u.list(x.b);
+    if (t.kind(x.ty) == .vector) {
+        const w = try vectorOf(l, x.ty);
+        if (try x86_vectors.construct(l, &w, xs)) |y| return y;
+    }
     const r = try l.tempFor(x.ty);
     try l.clear(r, try l.sizeOf(x.ty));
-    const xs = l.u.list(x.b);
     if (t.kind(x.ty) == .complex) {
         const of = t.node(x.ty).a;
         const size: i64 = @intCast(try l.sizeOf(of));
@@ -757,6 +766,7 @@ pub fn convert(l: *Lower, x: Value, from: Type, to: Type, kind: unit.CastKind) l
     if (kind == .lanes) {
         const v = try vectorOf(l, from);
         const w = try vectorOf(l, to);
+        if (try x86_vectors.convert(l, x.at, &v, &w)) |y| return y;
         const r = try fresh(l, &w);
         for (0..v.n) |j| {
             const i: u32 = @intCast(j);
@@ -766,8 +776,9 @@ pub fn convert(l: *Lower, x: Value, from: Type, to: Type, kind: unit.CastKind) l
     }
     if (b == .vector and a != .vector and (kind == .implicit or t.isExt(to))) {
         const w = try vectorOf(l, to);
-        const r = try fresh(l, &w);
         const e = try scalar(l, x, from, w.of);
+        if (try x86_vectors.splat(l, e, &w)) |y| return y;
+        const r = try fresh(l, &w);
         for (0..w.n) |i| try setLane(l, &w, r, @intCast(i), e);
         return .{ .at = r };
     }
@@ -783,6 +794,11 @@ pub fn builtinCode(l: *Lower, x: *const Tree, b: features.Builtin) lower.Error!V
     if (b == .__builtin_shufflevector) {
         const second = (try l.expr(args[1])).at;
         const w = try vectorOf(l, x.ty);
+        if (w.n <= 64) {
+            var idx: [64]i32 = undefined;
+            for (args[2..], idx[0..w.n]) |e, *o| o.* = @intCast(@max(-1, try number(l, e) orelse return error.Unsupported));
+            if (try x86_vectors.shuffle(l, first, second, &v, &w, idx[0..w.n])) |y| return y;
+        }
         const r = try fresh(l, &w);
         for (args[2..], 0..) |e, k| {
             const n = try number(l, e) orelse return error.Unsupported;
@@ -792,6 +808,7 @@ pub fn builtinCode(l: *Lower, x: *const Tree, b: features.Builtin) lower.Error!V
         }
         return .{ .at = r };
     }
+    if (try x86_vectors.reduce(l, @tagName(b)["__builtin_reduce_".len..], first, &v)) |y| return y;
     const rep = l.repOf(v.of);
     var r = try lane(l, &v, first, 0);
     for (1..v.n) |i| {

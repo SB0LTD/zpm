@@ -65,6 +65,7 @@ test {
     _ = target;
     _ = @import("target_more.sig");
     _ = @import("asm_more.sig");
+    _ = @import("x86_vectors.sig");
     _ = @import("more_calls.sig");
     _ = @import("wasm_calls.sig");
     _ = @import("recipes.sig");
@@ -123,4 +124,5 @@ test {
     _ = @import("run_test.sig");
     _ = @import("run2_test.sig");
     _ = @import("gaps_test.sig");
+    _ = @import("x86_vectors_test.sig");
 }

@@ -813,11 +813,11 @@ pub const Preprocessor = struct {
                 const w = p.symbols.text(word.sym);
                 const o = &p.options.features;
                 return try p.numberToken(name, switch (s) {
-                    .has_builtin => @intFromBool(features.hasBuiltin(w)),
+                    .has_builtin => @intFromBool(features.hasBuiltin(w) or features.hasVectorBuiltin(o, w)),
                     .has_feature => @intFromBool(features.hasFeature(o, w)),
                     .has_extension => @intFromBool(features.hasExtension(o, w)),
-                    .has_attribute => features.hasAttribute("gnu", w),
-                    .has_cpp_attribute => features.hasAttribute(scope, w),
+                    .has_attribute => if (features.hasTarget(o, w)) 1 else features.hasAttribute("gnu", w),
+                    .has_cpp_attribute => if (scope.len != 0 and features.hasTarget(o, w)) 1 else features.hasAttribute(scope, w),
                     .has_declspec_attribute => 0,
                     else => unreachable,
                 });

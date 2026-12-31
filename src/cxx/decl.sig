@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const x86_vectors = @import("x86_vectors.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -45,6 +46,8 @@ pub const Attributes = struct {
     alignment: u32 = 0,
     abi_tag: Sym = none,
     asm_name: Sym = none,
+    /// The text of `target("...")`, on an x86.
+    target: Sym = none,
     /// Of `vector_size` the bytes, of `ext_vector_type` and those of NEON the elements, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
     vector: enum { none, bytes, elements, dependent, dependent_bytes, neon, polynomial } = .none,
@@ -65,6 +68,7 @@ pub const Attributes = struct {
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
+        if (b.target != none) a.target = b.target;
         if (b.visibility != .none) a.visibility = b.visibility;
         if (!b.links) return;
         a.links = true;
@@ -251,6 +255,10 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.mode = p.token().sym;
         p.next();
         return p.expect(.r_paren);
+    }
+    if (open and eql(u8, n, "target")) {
+        a.target = try x86_vectors.readTarget(p);
+        return;
     }
     if (open and eql(u8, n, "abi_tag")) {
         p.next();
@@ -1516,6 +1524,7 @@ pub fn pragma(p: *Parser) Error!void {
         // Visibility and the like say nothing about what the program does.
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
         if (!known) return p.unsupported("this pragma is not supported yet");
+        if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
         return p.next();
     }
     var it = std.mem.tokenizeAny(u8, text[4..], "(), \t");
@@ -1746,7 +1755,8 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.used = a.used;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
-    f.no_inline = a.no_inline;
+    // Nobody puts it where its instructions are not allowed.
+    f.no_inline = a.no_inline or (a.target != none and !a.always_inline);
     f.c_linkage = p.c_linkage;
     f.internal = p.u.decl(p.u.scope(p.u.namespaceAround(p.scope)).decl).flags.internal;
     return f;
@@ -2023,6 +2033,11 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
         const o = u.funcOf(old);
+        const own_target = if (s.attributes.target != none) s.attributes.target else if (o.target == none) x86_vectors.regionOf(p) else none;
+        if (own_target != none) {
+            o.target = own_target;
+            x.flags.no_inline = x.flags.no_inline or !x.flags.always_inline;
+        }
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
             // The body names the parameters it was written with: a friend declaration in a class that is
             // completed in the middle of it, for one.
@@ -2041,7 +2056,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
     if (n.global and detached == none) scope = unit.Unit.global;
 
+    const wants = if (s.attributes.target != none) s.attributes.target else x86_vectors.regionOf(p);
     var flags = flagsOf(p, s);
+    if (wants != none and !flags.always_inline) flags.no_inline = true;
     flags.access = access;
     flags.@"extern" = false;
     if (class == none and flags.static) flags.internal = true;
@@ -2077,6 +2094,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .virtual = s.virtual,
         .explicit = s.explicit,
         .excluded = s.attributes.excluded,
+        .target = wants,
         .explicit_this = part.explicit_this,
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,

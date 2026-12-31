@@ -30,6 +30,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
@@ -1263,6 +1264,8 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
         if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
+        // On an x86 with whole registers; what is not for it, elements.sig does.
+        if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }

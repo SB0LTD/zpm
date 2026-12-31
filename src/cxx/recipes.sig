@@ -7,6 +7,7 @@ const opt = @import("opt");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const lower = @import("lower.sig");
 const lex = @import("lex.sig");
 
@@ -61,10 +62,12 @@ pub fn wordOf(l: *Lower, ty: Type) Error!?opt.ir.Ty {
 }
 
 /// Copies an object of type `ty` that consists of whole vectors; false: it does not.
-pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref) Error!bool {
+pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref, size: u64) Error!bool {
+    if (try x86_vectors.copy(l, ty, to, from, size, ty.is_volatile)) return true;
     if (l.m.o.strict_align) return false;
     const w = try wordOf(l, ty) orelse return false;
-    const n: usize = @intCast(try l.sizeOf(ty) / w.size());
+    if (size % w.size() != 0) return false;
+    const n: usize = @intCast(size / w.size());
     // All reads first: the two may be the same object.
     var v: [8]V = undefined;
     for (v[0..n], 0..) |*x, k| x.* = try l.load(w, at(from, @intCast(k * w.size())), ty.is_volatile);

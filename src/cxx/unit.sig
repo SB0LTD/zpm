@@ -188,6 +188,8 @@ pub const Func = struct {
     trivial: bool = false,
     /// exclude_from_explicit_instantiation.
     excluded: bool = false,
+    /// The text of `target("...")`: what of the processor it may use.
+    target: Sym = none,
     /// The function has no body in the program but is written by the compiler.
     synthesized: bool = false,
     /// `this` as an explicit first parameter.
