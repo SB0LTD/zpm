@@ -751,7 +751,7 @@ test "refused" {
         ".section .bss\n.long 1", ".cfi_startproc",  "vgatherdps %xmm0, (%rax), %xmm1",
     }) |x| try refused(x, elf64);
     for ([_][]const u8{
-        "add x0, w1, w2", "mov x0, #0x12345678", "ldr x0, [x1, #3000001]", "add x0, x1, #5000", "ld1d {z0.d}, p0/z, [x0]", "stp x0, x1, [sp, #12]",
+        "add x0, w1, w2", "mov x0, #0x12345678", "ldr x0, [x1, #3000001]", "add x0, x1, #5000", "ld1d {z0.d}, p8/z, [x0]", "stp x0, x1, [sp, #12]",
         "and x0, x1, #5", "b.xx f",             "mov x0",                 "adrp x0, #5",       "ldr x0, [w1]",
     }) |x| try refused(x, arm_elf);
 }
@@ -823,7 +823,7 @@ test "s390x" {
         .{ ".long x-.", 5, 0 },
     }, z64);
     _ = try whole("f: .cfi_startproc; stmg %r11,%r15,88(%r15); .cfi_offset %r14,-48; aghi %r15,-160; .cfi_def_cfa_offset 320; jne f; brasl %r14,g@PLT; br %r14; .cfi_endproc; .align 8; x: .quad f", z64);
-    for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v0,0(%r1)" }) |x| try refused(x, z64);
+    for ([_][]const u8{ "lgr %r1", "lgr %r16,%r1", "la %r1,4096(%r2)", "aghi %r1,40000", "j .+1", "mvc 0(257,%r1),0(%r2)", "vl %v32,0(%r1)" }) |x| try refused(x, z64);
 }
 
 const mips32: Target = .{ .arch = .mips, .format = .elf };

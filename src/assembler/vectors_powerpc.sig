@@ -1025,7 +1025,7 @@ pub const known =
     \\7c0020ac dcbf 0, 4
     \\7c7102a6 mfdscr 3
     \\7ca442a6 mfsprg4 5
-    \\7ca443a6 mtsprg4 5
+    \\7cb443a6 mtsprg4 5
     \\18650020 lxvp 34, 32(5)
     \\ec8431d0 xvf64gerpp 1, 4, 6
     \\7c8082a6 mfspefscr 4

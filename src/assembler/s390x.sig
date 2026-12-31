@@ -706,7 +706,7 @@ fn insn(i: *Inst, f: []const u8, op: u64) Error!void {
         const y = try i.address(false, false);
         return i.emit(op | (y.b << 12) | try i.distance(y.e, false), 4);
     }
-    if (beyond.format(f)) |form| return beyond.run(i, form, op << @as(u6, if (op >> 32 != 0) 0 else 16));
+    if (beyond.format(f)) |form| return beyond.run(i, form, beyond.code(f, op << @as(u6, if (op >> 32 != 0) 0 else 16)));
     return i.a.unsupported("the format '{s}' of .insn is not supported", .{f});
 }
 

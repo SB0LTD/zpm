@@ -557,8 +557,10 @@ pub const Inst = struct {
 pub fn vector(w: []const u8) ?u32 {
     return numbered(w, "v", 32);
 }
+/// One of the 64 registers of VSX. The other assemblers take only the number of a name: %v4 is %vs4
+/// here, not the register %vs36 that it is to AltiVec, and `%x0` in inline assembly writes 36.
 pub fn scalar(w: []const u8) ?u32 {
-    if (numbered(w, "v", 32)) |n| return 32 + n;
+    if (numbered(w, "v", 32)) |n| return n;
     return numbered(w, "vs", 64) orelse float(w);
 }
 pub fn conditions(w: []const u8) ?u32 {
