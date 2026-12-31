@@ -129,7 +129,10 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     _ = try simplify.dce(f, s);
     try watch.after("dce");
     // Last, so that only what is really in memory counts, and nothing moves the looks.
-    if (f.canary) |c| if (try protect.run(f, s, c)) try watch.after("protect");
+    // What is left says whether it has one.
+    if (f.canary) |c| if (try protect.run(f, s, c)) try watch.after("protect") else {
+        f.canary = null;
+    };
 }
 
 /// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
