@@ -2377,15 +2377,15 @@ test "the arguments of a variadic function lie in a row on ARM64" {
         }
     }
 }
-test "a large frame touches its pages on ARM64, and its top slot is the highest" {
-    for ([_]bool{ false, true }) |adjacent| for ([_]u32{ 2000, 5000, 9000, 12288, 14000 }) |size| {
+test "a large frame touches its pages on ARM64, its top slot is the highest, and an alignment does not make it smaller" {
+    for ([_]bool{ false, true }) |adjacent| for ([_]bool{ false, true }) |probe| for ([_]u8{ 4, 6 }) |alignment| for ([_]u32{ 2000, 5000, 8224, 9000, 12288, 14000 }) |size| {
         var s: ir.Scratch = .{ .mem = &test_mem };
         var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
         const b = try f.newBlock();
         const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
         const high = try f.newSlot(8, 3);
         f.slots[high].top = true;
-        const low = try f.newSlot(size, 4);
+        const low = try f.newSlot(size, alignment);
         for ([_]u32{ high, low }) |slot| {
             const a = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = slot });
             _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = a, .c = x, .flags = .{ .@"volatile" = true } });
@@ -2407,9 +2407,14 @@ test "a large frame touches its pages on ARM64, and its top slot is the highest"
                 .sym_words = 2,
             },
         };
-        const conf: opt.arm64.Config = .{ .probe = true, .adjacent = adjacent };
+        const conf: opt.arm64.Config = .{ .probe = probe, .adjacent = adjacent };
         try opt.arm64.generate(&f, &s, conf, &p);
         try std.testing.expect(f.slots[high].off >= f.slots[low].off + size);
+        // The stack pointer is aligned when all of the frame has been taken off.
+        for (p.code[0..p.n], 0..) |m, k| if (m.op == .and_imm and k + 1 < p.n) {
+            const then = p.code[k + 1];
+            try std.testing.expect(then.op != .sub_imm or then.d != m.a);
+        };
         var in: Inputs = @splat(0);
         in[2] = 0x1234_5678_9abc_def0;
         try std.testing.expectEqual(0x1234_5678_9abc_def0, (try simulate64(&p, &s, conf, in, 1000)).ret);

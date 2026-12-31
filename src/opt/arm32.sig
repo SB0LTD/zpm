@@ -292,6 +292,7 @@ fn got(f: *Func, v: V) Error!void {
         c.ret[1] = Loc.sse(r >> 1);
     };
     if (!ty.isSse()) return;
+    if (single(c.ret[0]) != null and c.more[0] != none) return gotMany(f, v);
     const nx = f.insts[v].next;
     const second: V = if (nx != none and f.insts[nx].op == .callres) nx else none;
     if (single(c.ret[0])) |r| {
@@ -322,6 +323,27 @@ fn got(f: *Func, v: V) Error!void {
     const x = try f.make(.{ .op = .pack, .ty = .f64, .from = .i32, .a = v, .b = hi, .loc = loc });
     f.linkAfter(hi, x);
     rename(f, v, x, hi);
+}
+/// Three or four f32, from s0 on: two of them are the halves of each f64 that is a result then.
+fn gotMany(f: *Func, v: V) Error!void {
+    const c = f.call(v);
+    const loc = f.insts[v].loc;
+    var n: u32 = 0;
+    while (n < ir.Call.max_results and c.place(n) != none) : (n += 1) if (single(c.place(n)) != n) return error.Unsupported;
+    if (n > 4 or f.insts[v].ty != .f32) return error.Unsupported;
+    const hi = try f.make(.{ .op = .callres, .ty = .f64, .a = v, .loc = loc });
+    const first = try f.make(.{ .op = .unpack, .ty = .f32, .from = .f64, .a = v, .imm = 0, .loc = loc });
+    rename(f, v, first, none);
+    var x = f.insts[v].next;
+    while (x != none and f.insts[x].op == .callres) : (x = f.insts[x].next) {
+        const k = f.insts[x].imm + 1;
+        turn(f, x, .{ .op = .unpack, .ty = .f32, .from = .f64, .a = if (k < 2) v else hi, .imm = k & 1 });
+    }
+    f.insts[v].ty = .f64;
+    f.linkAfter(v, hi);
+    f.linkAfter(hi, first);
+    c.ret = .{ Loc.sse(0), Loc.sse(1) };
+    c.more = @splat(none);
 }
 /// Everybody else reads `to` for `from`.
 fn rename(f: *Func, from: V, to: V, but: V) void {

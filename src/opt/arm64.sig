@@ -746,6 +746,7 @@ fn E(comptime Sink: type) type {
             for (0..n) |k| try e.sink.point(e.first_held + @as(u32, @intCast(k)), false);
         }
         fn put(e: *Self, m0: M) !void {
+            try e.rest();
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
