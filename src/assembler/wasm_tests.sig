@@ -211,6 +211,8 @@ test "WebAssembly: tables, exports, constructors, groups, debug sections" {
         \\    .section .debug_str,"MS",@progbits,1
         \\.debug_str:
         \\    .asciz "one two"
+        \\    .section .sig_lto,"",@
+        \\    .ascii "SLTO"
         \\    .section .custom_section.target_features,"",@
         \\    .int8 1
         \\    .int8 43
@@ -230,6 +232,8 @@ test "WebAssembly: tables, exports, constructors, groups, debug sections" {
     const data = Reader.find(got, 11, "").?;
     try testing.expectEqual(@as(u8, 3), data[0]);
     try testing.expect(std.mem.endsWith(u8, data, "\x0b\x06\x00\x00\x00\x00\x00\x00"));
+    // Not a part of the program.
+    try eq(u8, "SLTO", Reader.find(got, 0, ".sig_lto").?);
     const link = Reader.find(got, 0, "linking").?;
     // The group: its function is the second of this file, behind two imported ones.
     try testing.expect(std.mem.endsWith(u8, link, "\x01\x04once\x00\x01\x01\x03"));
