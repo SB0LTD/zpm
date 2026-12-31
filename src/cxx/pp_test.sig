@@ -127,6 +127,16 @@ test "what Visual C++ adds" {
     try expectMacro("__pragma(x)", "__pragma(x)");
 }
 
+test "what ## makes and is no token" {
+    // wtypes.h: wrong only where it is used, and then a comment with Microsoft's extensions.
+    const o: pp.Options = .{ .features = .{ .ms_extensions = true } };
+    const c = "#define C /##/\n#define D C\n";
+    try expectMacro(c ++ "int", "int");
+    try expectError(c ++ "C int", "which is no token");
+    try expectText(&.{.{ "main.cc", c ++ "a C it's (\nb D c\nd" }}, o, "a b d");
+    try expectText(&.{.{ "main.cc", "#define F(x) /##x\na F(/) b\nc" }}, o, "a c");
+}
+
 test "errors" {
     try expectError("#error bad\n", "#error");
     try expectError("#if 1\n", "no #endif");

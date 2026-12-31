@@ -13,6 +13,7 @@ const parser = @import("parser.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
 const traits = @import("traits.sig");
+const access = @import("access.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -726,6 +727,8 @@ pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, wh
     const u = p.u;
     const x = u.templateOf(t).*;
     if (x.kind != .function or x.pattern == none) return null;
+    const before = access.atOnce(p);
+    defer p.access = before;
     const ty = u.decl(x.pattern).ty;
     var d: Deduced = .{ .p = p, .depth = x.depth, .of_class = if (x.guides != none) u.templateOf(x.guides).nparams else 0 };
     if (!try explicit(&d, t, written)) return null;
