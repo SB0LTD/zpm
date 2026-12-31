@@ -244,7 +244,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .load_ms = self.info.load_ms,
                 .checkpoints = @intCast(self.mark_room),
                 .checkpoint_mb = if (@hasDecl(Backend, "markBytes")) @intCast(self.backend.markBytes() >> 20) else 0,
-                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms(), .direct = self.info.thinking },
+                .features = .{ .cancel = true, .sampling = true, .thinking = self.info.thinking, .tools = self.info.tools, .vision = self.sees(), .hearing = self.hears(), .thinking_budget = ends_thinking and self.info.thinking, .presence_penalty = true, .forms = @hasDecl(Backend, "holdsForms") and self.backend.holdsForms(), .direct = self.info.thinking, .frequency_penalty = true },
             };
             if (@hasDecl(Backend, "describe")) self.backend.describe(&ready);
             try self.emit(.{ .ready = ready });
@@ -268,8 +268,14 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                 .quit => self.ended = true,
                 // It ended before the cancel arrived.
                 .cancel, .look => {},
+                .count => |asked| try self.countNot(asked.id),
                 .generate => |asked| try self.answerOne(asked),
             }
+        }
+
+        /// Its features do not name it.
+        fn countNot(self: *Self, id: u64) !void {
+            try self.fail(id, protocol.code.bad_request, "this engine does not count the tokens of a prompt");
         }
 
         fn decode(self: *Self, item: anytype) !?protocol.Request {
@@ -297,6 +303,7 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
                         .look => |look| if (look.id == self.active) {
                             self.looking = if (look.on) .{ .layer = look.layer } else null;
                         },
+                        .count => |asked| try self.countNot(asked.id),
                         .generate => |other| try self.fail(other.id, protocol.code.busy, "another answer is being written"),
                     }
                     // Lines after the cancel wait for their turn.
@@ -888,6 +895,8 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
         seen: std.StaticBitSet(max_vocabulary),
         /// Those of them that the answer has.
         written: std.StaticBitSet(max_vocabulary),
+        /// How often, for the penalty that counts it.
+        times: [max_vocabulary]u16,
         ids: [max_vocabulary]u32,
         values: [max_vocabulary]f32,
 
@@ -898,12 +907,14 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             // The prompt only matters to the repeat penalty.
             if (settings.repeat_penalty != 1) for (history) |token| self.saw(token);
             self.written = .empty;
+            if (settings.frequency_penalty != 0) @memset(&self.times, 0);
         }
 
         pub fn saw(self: *Self, token: u32) void {
             if (token >= max_vocabulary) return;
             self.seen.set(token);
             self.written.set(token);
+            if (self.settings.frequency_penalty != 0) self.times[token] +|= 1;
         }
 
         const Word = @TypeOf(@as(std.StaticBitSet(max_vocabulary), undefined).masks[0]);
@@ -915,7 +926,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             const settings = self.settings;
             const n = @min(logits.len, max_vocabulary);
             if (n == 0) return error.InvalidLogits;
-            const penalize = settings.repeat_penalty != 1 or settings.presence_penalty != 0;
+            const penalize = settings.repeat_penalty != 1 or settings.presence_penalty != 0 or settings.frequency_penalty != 0;
             const wanted: usize = if (settings.temperature == 0) 1 else settings.top_k;
             var count: usize = 0;
             // `isSet` takes the set by value: asking it for every token of a
@@ -930,7 +941,10 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                     // then the one that subtracts.
                     var value = logits[id];
                     if (settings.repeat_penalty != 1) value = if (value > 0) value / settings.repeat_penalty else value * settings.repeat_penalty;
-                    if ((self.written.masks[w] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) value -= settings.presence_penalty;
+                    if ((self.written.masks[w] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) {
+                        value -= settings.presence_penalty;
+                        if (settings.frequency_penalty != 0) value -= settings.frequency_penalty * @as(f32, @floatFromInt(self.times[id]));
+                    }
                     self.values[count] = value;
                     count += 1;
                 }
@@ -994,7 +1008,7 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             const n = few.ids.len;
             // Penalties that raise a score could raise that of a word which is
             // not here.
-            if (n == 0 or n > most_few or settings.repeat_penalty < 1 or settings.presence_penalty < 0) return .all;
+            if (n == 0 or n > most_few or settings.repeat_penalty < 1 or settings.presence_penalty < 0 or settings.frequency_penalty < 0) return .all;
             var ids: [most_few]u32 = undefined;
             var values: [most_few]f32 = undefined;
             var highest: f32 = -std.math.inf(f32);
@@ -1107,7 +1121,10 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             if (id >= max_vocabulary or !self.has(id)) return given;
             var value = given;
             if (settings.repeat_penalty != 1) value = if (value > 0) value / settings.repeat_penalty else value * settings.repeat_penalty;
-            if ((self.written.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) value -= settings.presence_penalty;
+            if ((self.written.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) {
+                value -= settings.presence_penalty;
+                if (settings.frequency_penalty != 0) value -= settings.frequency_penalty * @as(f32, @floatFromInt(self.times[id]));
+            }
             return value;
         }
 

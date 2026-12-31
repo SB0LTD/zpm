@@ -904,6 +904,29 @@ test "tool calls held to the tool's own form" {
     try expect(std.mem.find(u8, S.f.problem(), "tool \"a\"") != null);
 }
 
+test "a call that must come" {
+    try prepare();
+    const tools = "[{\"name\":\"get\"},{\"name\":\"now\"}]";
+    const h = &S.held;
+    S.f.reset();
+    try S.f.openToolsBut(tools, false, "now");
+    try expect(S.f.tool_count == 1);
+    S.table.ways[0] = .one;
+    h.begin(true);
+    h.demand();
+    try expect(h.narrow() and !h.mayEnd() and h.fits(2 + '\n') and !h.fits(2 + 'I'));
+    for (&S.scores) |*x| x.* = 1;
+    h.apply(&S.scores, end);
+    for (S.scores, 0..) |x, id| try expect((x == 1) == (id == mark));
+    try expect(h.take(2 + '\n') and h.take(2 + '\n') and !h.fits(2 + '\n') and h.take(mark));
+    try expect(h.prefix("{\"name\": \"g").len == 10);
+    h.begin(true);
+    h.demand();
+    const call = "{\"name\": \"now\", \"arguments\": {}}</tool_call>";
+    try expect(h.take(mark) and h.prefix(call).len == call.len and h.mode == .watch and h.mayEnd());
+    S.f.reset();
+    try expect(S.f.openToolsBut(tools, false, "put") == error.Refused);
+}
 test "how long a mask takes" {
     const count = 150_000;
     var random = std.Random.DefaultPrng.init(5);

@@ -48,6 +48,21 @@ pub const State = struct {
         s.texts = memory[part..][0..part];
         s.room = .{ .bytes = memory[2 * part ..][0..part], .marks = memory[3 * part ..][0..part], .out = memory[4 * part ..][0..part], .out_marks = memory[5 * part ..][0..part] };
     }
+    /// The memory for requests of so many megabytes. What a template makes on
+    /// its way needs the most.
+    pub fn roomFor(mb: usize) usize {
+        return (4 * (mb + 3) + 2 * (4 * mb)) << 20;
+    }
+    /// `open` with a memory of `roomFor(mb)`; for 1 it is the same.
+    pub fn openFor(s: *State, source: []const u8, memory: []u8, mb: usize) void {
+        s.source = source;
+        const part = (mb + 3) << 20;
+        const large = (4 * mb) << 20;
+        s.whole = memory[0..part];
+        s.texts = memory[part..][0..part];
+        const rest = memory[2 * part ..];
+        s.room = .{ .bytes = rest[0..large], .marks = rest[large..][0..large], .out = rest[2 * large ..][0..part], .out_marks = rest[2 * large + part ..][0..part] };
+    }
     /// What is wrong with the template, or null: it is taken apart, and a
     /// question is put through it.
     pub fn wrong(s: *State, out: []u8) ?[]const u8 {
@@ -85,13 +100,23 @@ pub const State = struct {
     fn says(s: *const State, word: []const u8) bool {
         return std.mem.indexOf(u8, s.source, word) != null;
     }
+    /// Its answers are a row of messages, each with the one it is for in
+    /// front; see messages.sig.
+    pub fn addresses(s: *const State) bool {
+        return s.says("to=self") and s.says("<atem:function_calls>");
+    }
     pub fn thinks(s: *const State) bool {
+        if (s.addresses()) return true;
         // Those that also put marks around the answer are not known here.
         return !s.borrowed and s.says("<think>") and !s.says("<response>");
     }
     pub fn usesTools(s: *const State) bool {
         // GLM writes its calls in a way that is not known here.
         return s.says("tools") and !s.observes();
+    }
+    /// The template has a word for how much to think.
+    pub fn knowsEffort(s: *const State) bool {
+        return s.says("reasoning_effort");
     }
     /// What a tool gives comes from a speaker of another name.
     fn observes(s: *const State) bool {
@@ -219,6 +244,9 @@ pub const State = struct {
         s.slot_count = 0;
         s.text_len = 0;
         if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking or s.borrowed});
+        // The least that the template knows, when there is to be none.
+        const effort = if (!chat.thinking and s.addresses()) "low" else chat.effort;
+        if (effort.len > 0) try s.print("{{%- set reasoning_effort = '{s}' -%}}", .{effort});
         // Phi reads its tools, as a text, from the system message.
         const inside = chat.tools.len > 0 and (s.says("message['tools']") or s.says("message.tools"));
         const plain = !fold and !inside and for (chat.messages) |m| {
@@ -355,12 +383,32 @@ test "a template of a model that can think, for one that can not" {
     try std.testing.expectError(error.CannotThink, render(chat, &seen));
 }
 
+test "a template that addresses its messages" {
+    const source = "{# to=self <atem:function_calls> #}{{ '<|start|>user<|message|>' + messages[0].content + '<|eot|>' }}{% if tools %}+{% endif %}{{ reasoning_effort | default('xhigh', true) }}{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+    Seen.state.open(source, &Seen.memory);
+    var scratch: [16]u8 = undefined;
+    const Case = struct { bool, []const u8, []const u8 };
+    for ([_]Case{
+        .{ true, "", "xhigh<|start|>assistant" },
+        .{ false, "", "low<|start|>assistant to=user<|message|>" },
+        .{ false, "[{\"name\":\"f\"}]", "+low<|start|>assistant" },
+    }) |case| {
+        var seen: Seen = .{};
+        try render(.{ .dialect = &Seen.state, .messages = &.{.{ .role = .user, .content = "Hi" }}, .tools = case[1], .thinking = case[0], .scratch = &scratch }, &seen);
+        const front = "<|start|>user<|message|>[Hi]<|eot|>";
+        try std.testing.expect(std.mem.startsWith(u8, seen.text[0..seen.len], front));
+        try std.testing.expectEqualStrings(case[2], seen.text[front.len..seen.len]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, thinkingEnd(&Seen.state), thought_end));
+}
+
 /// Why a request was refused, in plain words.
 pub fn reason(s: Dialect, err: anyerror) []const u8 {
     if (s.why_len > 0) return s.why[0..s.why_len];
     return switch (err) {
         error.TextTooLong => "the conversation or its tools are too large for the chat template",
         error.CannotThink => "this model was not taught to think before it answers",
+        error.NoEffort => "this model's chat template has no word for how much to think",
         error.NoTools => "this model's chat template has no place for tools, or one that is not known here",
         error.BadTools => "the tools are not a valid JSON list",
         error.BadCall => "an earlier tool call is not valid JSON",
@@ -373,6 +421,8 @@ pub const Chat = struct {
     messages: []const protocol.Message,
     tools: []const u8 = "",
     thinking: bool = true,
+    /// One of `protocol.efforts`, or empty.
+    effort: []const u8 = "",
     scratch: []u8,
 };
 
@@ -381,6 +431,7 @@ pub fn render(chat: Chat, sink: anytype) !void {
     s.why_len = 0;
     if (chat.thinking and !s.thinks()) return error.CannotThink;
     if (chat.tools.len > 0 and !s.usesTools()) return error.NoTools;
+    if (chat.effort.len > 0 and !s.knowsEffort()) return error.NoEffort;
     const got = s.run(chat, false) catch |err| again: {
         // Many models know no system message; its text then goes in front of
         // the first question.
@@ -400,13 +451,29 @@ pub fn render(chat: Chat, sink: anytype) !void {
         if (mark == 0) try sink.literal(got.text[at..end]) else try sink.data(got.text[at..end]);
         at = end;
     }
+    if (s.addresses()) {
+        // It says itself whom it writes to first, unless that can only be the
+        // user.
+        if (forUser(chat.thinking, chat.tools)) try sink.literal(" to=user<|message|>");
+        return;
+    }
     const open = std.mem.endsWith(u8, std.mem.trimEnd(u8, got.text, " \r\n"), "<think>");
     if (chat.thinking and !open) try sink.literal("<think>\n");
     if (!chat.thinking and open) try sink.literal("\n</think>\n\n");
 }
 
+/// Whether the prompt of a model that addresses its messages ends in one that
+/// is for the user.
+pub fn forUser(thinking: bool, tools: []const u8) bool {
+    return !thinking and tools.len == 0;
+}
+/// What ends a thought of such a model and leaves to it whom it writes to
+/// next, which may be a tool.
+pub const thought_end = "<|eom|><|start|>assistant";
+
 /// What ends the thinking of a request that used its budget.
 pub fn thinkingEnd(dialect: Dialect) []const u8 {
+    if (dialect.addresses()) return thought_end ++ " to=user<|message|>";
     return if (dialect.thinks()) "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n" else "";
 }
 /// Earlier answers go through the template again, so none is kept as tokens.
@@ -479,4 +546,31 @@ pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
             self.count += try self.codec.encode(rest, self.out[self.count..]);
         }
     };
+}
+
+test "how much to think is the template's own word" {
+    const source = "{{ messages[0].content }}{% if reasoning_effort is defined %} {{ reasoning_effort }}{% endif %}";
+    Seen.state.open(source, &Seen.memory);
+    var scratch: [16]u8 = undefined;
+    var chat: Chat = .{ .dialect = &Seen.state, .messages = &.{.{ .role = .user, .content = "Hi" }}, .thinking = false, .scratch = &scratch };
+    for ([_][2][]const u8{ .{ "", "[Hi]" }, .{ "high", "[Hi] high" } }) |pair| {
+        chat.effort = pair[0];
+        var seen: Seen = .{};
+        try render(chat, &seen);
+        try std.testing.expectEqualStrings(pair[1], seen.text[0..seen.len]);
+    }
+    Seen.state.open("{{ messages[0].content }}", &Seen.memory);
+    var seen: Seen = .{};
+    try std.testing.expectError(error.NoEffort, render(chat, &seen));
+}
+test "the memory for requests is all given out" {
+    try std.testing.expectEqual(6 * (4 << 20), State.roomFor(1));
+    // Only the sizes are looked at.
+    const none: [*]u8 = @ptrFromInt(1 << 30);
+    for ([_]usize{ 1, 8, 32 }) |mb| {
+        const state = &Seen.state;
+        state.openFor("", none[0..State.roomFor(mb)], mb);
+        try std.testing.expectEqual(@intFromPtr(none) + State.roomFor(mb), @intFromPtr(state.room.out_marks.ptr) + state.room.out_marks.len);
+        try std.testing.expect(state.texts.len > mb << 20 and state.room.bytes.len >= 4 * (mb << 20));
+    }
 }

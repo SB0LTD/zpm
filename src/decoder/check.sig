@@ -16,8 +16,8 @@
 //!                                   round go to FILE as f32, if it is not -
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
-//! (on the card), `--cards 0,0` and `--card-shares 70,30` as the engine has them,
-//! `--each-layer` and `--meet-in-memory` too, `--step N` (tokens read at once),
+//! (on the card), `--batch N`, `--keep-back N`, `--cards 0,0` and
+//! `--card-shares 70,30` as the engine has them, `--each-layer` and `--meet-in-memory` too, `--step N` (tokens read at once),
 //! `--block N`, `--block-rounds N` and `--block-sure X` (of a diffusion model),
 //! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
 //! front of the rest.
@@ -121,6 +121,10 @@ pub fn main(init: std.process.Init) !u8 {
             way.sure = try std.fmt.parseFloat(f32, args.next().?);
         } else if (std.mem.eql(u8, a, "--step")) {
             step = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            options.batch = try std.fmt.parseInt(usize, args.next().?, 10);
+        } else if (std.mem.eql(u8, a, "--keep-back")) {
+            options.spare = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--card")) {
             options.card = try std.fmt.parseInt(u64, args.next().?, 10) << 20;
         } else if (std.mem.eql(u8, a, "--cards")) {

@@ -39,27 +39,6 @@ pub const Late = struct {
     from: usize = 0,
 };
 
-/// Whose the memory of a slot is; see `Generate.account`.
-pub const Account = struct {
-    bytes: [protocol.max_account]u8 = undefined,
-    len: usize = 0,
-
-    pub fn of(text: []const u8) Account {
-        var a: Account = .{ .len = text.len };
-        @memcpy(a.bytes[0..text.len], text);
-        return a;
-    }
-    pub fn name(a: *const Account) []const u8 {
-        return a.bytes[0..a.len];
-    }
-    pub fn same(a: *const Account, b: *const Account) bool {
-        return std.mem.eql(u8, a.name(), b.name());
-    }
-    fn key(a: *const Account) u64 {
-        return std.hash.Wyhash.hash(0, a.name());
-    }
-};
-
 /// The tokens of an answer in a pass: the next one and guesses after it.
 const Single = struct { slot: usize, turn: u64, row: usize, guesses: usize };
 
@@ -178,7 +157,7 @@ pub const Rounds = struct {
                 try start(s, slot);
                 continue;
             }
-            wants[n] = .{ .account = slot.asked.key(), .turn = slot.turn, .left = left };
+            wants[n] = .{ .account = @truncate(slot.asked), .turn = slot.turn, .left = left };
             whose[n] = slot;
             n += 1;
         }
@@ -220,10 +199,11 @@ pub const Rounds = struct {
             // One that is not prepared waits itself; its memory is that of
             // the conversation before, which goes away.
             if (x == slot or (x.state != .free and !x.prepared)) continue;
-            if (!x.account.same(&slot.asked) or !std.mem.eql(f32, &x.strengths, strengths)) continue;
+            if (x.account != slot.asked or !std.mem.eql(f32, &x.strengths, strengths)) continue;
             const end = @min(if (x.state == .reading) s.toRead(x) else x.read, next.len - 1);
             const same = std.mem.findDiff(u32, x.tokens[0..end], next[0..end]) orelse end;
-            if (same > most) {
+            // (a window that has moved on is of no use)
+            if (same > most and s.e.decoder.reusable(s.numberOf(x), same) == same) {
                 most = same;
                 best = x;
             }
@@ -417,14 +397,3 @@ pub const Rounds = struct {
         return e.scores(0);
     }
 };
-
-test "an account is told from others by all of its name" {
-    const t = std.testing;
-    const a: Account = .of("team a");
-    const b: Account = .of("team");
-    const again: Account = .of("team a");
-    const none: Account = .{};
-    const empty: Account = .of("");
-    try t.expect(a.same(&again) and !a.same(&b) and !b.same(&none) and none.same(&empty));
-    try t.expect(a.key() == again.key() and a.key() != b.key());
-}

@@ -42,7 +42,32 @@ pub const Plan = struct {
     /// that are fastest for many at once: what one gives may then differ in
     /// its last bits with the others. See `Decoder.launch`.
     serve: bool = false,
+    /// Places that the layers which see only a window keep beyond it, in the
+    /// families where they are a ring: so far back a conversation can go
+    /// without being read again.
+    spare: usize = 4096,
 };
+/// The places of the text that a layer keeps of each conversation: all, or a
+/// ring that holds its window for each of the rows that are read at once.
+pub fn placesOf(m: *const Model, plan: Plan, layer: usize) usize {
+    if (!m.family.ring or !m.near(layer)) return plan.context;
+    const together = @max(@min(plan.batch, card.batch), Decoder.linesOf(plan));
+    // (no fewer than the threads of a kernel, which go along it side by side)
+    return @min(plan.context, std.mem.alignForward(usize, m.window - 1 + together + plan.spare, 128));
+}
+/// The places of the layers that leave the beginning of a text out; null when
+/// all layers keep all of it.
+pub fn ringOf(m: *const Model, plan: Plan) ?usize {
+    return for (0..m.layers.len) |i| {
+        const places = placesOf(m, plan, i);
+        if (places < plan.context) break places;
+    } else null;
+}
+/// Whether a conversation that was read up to `reached` can go on after its
+/// first `common` places: a ring of `places` still has what they are asked for.
+pub fn stillThere(window: usize, places: usize, reached: usize, common: usize) bool {
+    return reached <= places or common - @min(common, window - 1) >= reached - places;
+}
 /// Whether a layer that may be on the card has its experts here.
 pub fn expertsHere(m: *const Model, plan: Plan, layer: usize) bool {
     return layer < plan.experts_here and m.layers[layer].router.out > 0;
@@ -99,9 +124,12 @@ pub const Decoder = struct {
     batch: usize,
     own: usize,
     plan: Plan,
-    shape: kept.Shape,
-    /// Keys and values: layer, slot, keys then values, group.
+    /// Keys and values: layer, slot, keys then values, group; and where those
+    /// of each layer begin.
     memory: []align(2) u8,
+    starts: []usize,
+    /// For each slot the end of what was written there since its first place.
+    reached: []usize,
     /// For each slot.
     strengths: []Strengths,
     /// A head that guesses gets what some layers are given.
@@ -141,11 +169,35 @@ pub const Decoder = struct {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
-        const numbers = batch * (2 * m.width + 2 * wide + 2 * narrow + m.inner + rank + out + @max(m.inner, m.experts) + if (m.experts > 0) 2 * m.width + m.experts else 0) + batchOf(p, plan) * (m.width + 2 * m.head) + threads * scoreRoom(plan.context) + linesOf(plan) * m.vocabulary + plan.slots * adapter.most;
-        return ownOf(m, p) * plan.slots * shapeOf(m, plan).slotBytes() + numbers * 4 + (1 + rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)))) * @sizeOf(rows.Engine.Room) + 4096;
+        const numbers = batch * (2 * m.width + 2 * wide + 2 * narrow + m.innerRoom() + rank + out + @max(m.inner, m.experts) + if (m.experts > 0) 2 * m.width + m.experts else 0) + batchOf(p, plan) * (m.width + 2 * m.head) + threads * scoreRoom(plan.context) + linesOf(plan) * m.vocabulary + plan.slots * adapter.most;
+        return memoryOf(m, p, plan) + (ownOf(m, p) + plan.slots) * @sizeOf(usize) + numbers * 4 + (1 + rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)))) * @sizeOf(rows.Engine.Room) + 4096;
     }
-    fn shapeOf(m: *const Model, plan: Plan) kept.Shape {
-        return .of(plan.kind, m.head, m.groups, plan.context);
+    fn shapeOf(m: *const Model, plan: Plan, layer: usize) kept.Shape {
+        return .of(plan.kind, m.head, m.groups, placesOf(m, plan, layer));
+    }
+    fn memoryOf(m: *const Model, p: *const Cards, plan: Plan) usize {
+        var all: usize = 0;
+        for (0..ownOf(m, p)) |i| all += plan.slots * shapeOf(m, plan, i).slotBytes();
+        return all;
+    }
+    /// How the memory of a layer lies, wherever it is.
+    pub fn shape(d: *const Decoder, layer: usize) kept.Shape {
+        return shapeOf(d.m, d.plan, layer);
+    }
+    /// How much of the first `common` places of a slot it can go on from: all
+    /// of them, or none when a ring has lost what they are asked for.
+    pub fn reusable(d: *const Decoder, slot: usize, common: usize) usize {
+        return if (d.goesBack(d.reached[slot], common)) common else 0;
+    }
+    /// The same of a conversation that was read up to `reached` elsewhere.
+    pub fn goesBack(d: *const Decoder, reached: usize, common: usize) bool {
+        return stillThere(d.m.window, ringOf(d.m, d.plan) orelse return true, reached, common);
+    }
+    /// Bytes of the memory of the layers from `first` on, for all slots.
+    pub fn cacheBytes(d: *const Decoder, first: usize) usize {
+        var all: usize = 0;
+        for (first..d.m.layers.len) |i| all += d.plan.slots * d.shape(i).slotBytes();
+        return all;
     }
     /// The largest rank and result among the adapters.
     fn adapted(m: *const Model) struct { usize, usize } {
@@ -177,7 +229,6 @@ pub const Decoder = struct {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
-        const shape = shapeOf(m, plan);
         const room = rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)));
         d.* = .{
             .m = m,
@@ -186,8 +237,9 @@ pub const Decoder = struct {
             .batch = @min(plan.batch, batchOf(p, plan)),
             .own = ownOf(m, p),
             .plan = plan,
-            .shape = shape,
-            .memory = @alignCast(std.mem.sliceAsBytes(try space.take(f16, ownOf(m, p) * plan.slots * shape.slotBytes() / 2))),
+            .memory = @alignCast(std.mem.sliceAsBytes(try space.take(f16, memoryOf(m, p, plan) / 2))),
+            .starts = try space.take(usize, ownOf(m, p)),
+            .reached = try space.take(usize, plan.slots),
             .strengths = try space.take(Strengths, plan.slots),
             .small = try space.take(f32, batch * rank),
             .large = try space.take(f32, batch * out),
@@ -197,7 +249,7 @@ pub const Decoder = struct {
             .k = try space.take(f32, batch * narrow),
             .v = try space.take(f32, batch * narrow),
             .mixed = try space.take(f32, batch * @max(wide, m.width)),
-            .gate = try space.take(f32, batch * m.inner),
+            .gate = try space.take(f32, batch * m.innerRoom()),
             .up = try space.take(f32, batch * @max(m.inner, m.experts)),
             .turns = try space.take([2]f32, batchOf(p, plan) * m.head),
             .scores = try space.take(f32, (pool.helpers + 1) * scoreRoom(plan.context)),
@@ -207,6 +259,12 @@ pub const Decoder = struct {
             .logits = try space.take(f32, linesOf(plan) * m.vocabulary),
         };
         @memset(d.strengths, @splat(0));
+        @memset(d.reached, 0);
+        var at: usize = 0;
+        for (d.starts, 0..) |*to, i| {
+            to.* = at;
+            at += plan.slots * shapeOf(m, plan, i).slotBytes();
+        }
     }
 
     /// The rows of numbers that stand for words.
@@ -216,6 +274,11 @@ pub const Decoder = struct {
         for (tokens, 0..) |t, i| exported.quantize.decodeRow(m.words.type, m.words.row(t), out[i * m.width ..][0..m.width]) catch unreachable;
         if (m.word_gain != 1) for (out[0 .. tokens.len * m.width]) |*x| {
             x.* *= m.word_gain;
+        };
+        if (m.family.normed_words) for (0..tokens.len) |i| {
+            const row = out[i * m.width ..][0..m.width];
+            const r: f32 = @floatCast(1 / @sqrt(matrix.sumProduct(row, row) / @as(f64, @floatFromInt(row.len)) + m.eps));
+            for (row) |*x| x.* *= r;
         };
     }
     /// `stop` is asked before each layer.
@@ -227,6 +290,7 @@ pub const Decoder = struct {
         std.debug.assert(n > 0 and n == ask.rows.len and n <= if (ask.prompt) d.batch else linesOf(d.plan));
         // Whole blocks: what they see is all there.
         std.debug.assert(n % d.plan.block == 0 and ask.rows[0].place % d.plan.block == 0);
+        d.reach(ask.rows);
         if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
         d.turnRows(0, ask.rows);
         const scored = ask.to orelse d.logits;
@@ -269,6 +333,13 @@ pub const Decoder = struct {
         };
     }
     /// How far the tokens from row `from` on turn, by their places.
+    /// How far these rows go in their conversations.
+    fn reach(d: *Decoder, all: []const Row) void {
+        for (all) |row| {
+            const reached = &d.reached[row.slot];
+            reached.* = if (row.place == 0) 1 else @max(reached.*, row.place + 1);
+        }
+    }
     fn turnRows(d: *Decoder, from: usize, places: []const Row) void {
         const m = d.m;
         const half = m.turns[0].len;
@@ -305,6 +376,7 @@ pub const Decoder = struct {
     pub fn launch(d: *Decoder, ask: Ask) card.Error!void {
         const n = ask.rows.len;
         std.debug.assert(d.serves() and n > 0 and n <= d.mostRows() and ask.pieces.len > 0 and ask.few != null);
+        d.reach(ask.rows);
         d.card.read(d.x[0 .. n * d.m.width], d.turns, d.mostRows(), ask, d.strengths, Host{ .d = d, .ask = ask }, null, Always{}, &.{}) catch |err| switch (err) {
             error.Cancelled => unreachable,
             else => |e| return e,
@@ -336,6 +408,7 @@ pub const Decoder = struct {
     pub fn copy(d: *Decoder, from: usize, to: usize, first: usize, end: usize) card.Error!void {
         std.debug.assert(d.own == 0 and from != to);
         try d.card.copy(from, to, first, end);
+        d.reached[to] = @max(d.reached[to], d.reached[from]);
     }
     /// The scores of all words for a few rows that went through a norm
     /// already: the last matrix and what the header says of it.
@@ -369,8 +442,9 @@ pub const Decoder = struct {
     };
 
     fn remembered(d: *const Decoder, layer: usize, slot: usize, group: usize) kept.Group {
-        const size = d.shape.groupBytes();
-        return .{ .shape = d.shape, .bytes = @alignCast(d.memory[((layer * d.plan.slots + slot) * 2 * d.m.groups + group) * size ..][0..size]) };
+        const form = d.shape(layer);
+        const size = form.groupBytes();
+        return .{ .shape = form, .bytes = @alignCast(d.memory[d.starts[layer] + (slot * 2 * d.m.groups + group) * size ..][0..size]) };
     }
     /// Bytes of a group's memory of any layer, keys counted before values.
     pub fn take(d: *Decoder, layer: usize, slot: usize, group: usize, at: usize, to: []u8) card.Error!void {
@@ -493,6 +567,10 @@ pub const Decoder = struct {
             d.engine.pool.each(m.heads + m.groups, &keep);
             const attend: Attend = .{ .s = s, .index = index };
             d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
+            if (l.attention_gate.out > 0) {
+                s.product(&l.attention_gate, normed, &.{}, d.gate);
+                for (d.mixed[0 .. n * l.o.in], d.gate[0 .. n * l.o.in]) |*x, g| x.* *= 1 / (1 + @exp(-g));
+            }
             if (d.measured) |to| to.add(index, .heads, 0, n, d.mixed[0 .. n * l.o.in]);
             s.product(&l.o, d.mixed, l.o_bias, d.normed);
             s.addNormed(l.after_attention);
@@ -545,7 +623,7 @@ pub const Decoder = struct {
             const m = s.d.m;
             for (0..s.rows.len) |i| {
                 const row = s.d.normed[i * m.width ..][0..m.width];
-                if (gain.len > 0) matrix.norm(row, gain, m.eps, row);
+                if (gain.len > 0) matrix.norm(row, gain, m.after_eps, row);
                 matrix.add(s.x[i * m.width ..][0..m.width], row, m.part_gain);
             }
         }

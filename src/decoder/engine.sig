@@ -46,11 +46,16 @@ pub const Options = struct {
     slots: usize = 1,
     /// Numbers of the memory of what was read.
     kind: kept.Kind = .f16,
+    /// Of models whose layers keep only a window of the text: how far a
+    /// conversation can go back without being read again.
+    spare: usize = (decoder.Plan{ .context = 0 }).spare,
     /// Tokens of a prompt read at once.
     batch: usize = card.batch,
     /// And between two tokens of answers that are written meanwhile; 0
     /// leaves it to the server.
     shared_batch: usize = 0,
+    /// Megabytes of the longest request.
+    line_mb: usize = 1,
     /// Takes the place of the template in the model's file.
     template: ?[]const u8 = null,
     adapters: []const Given = &.{},
@@ -198,7 +203,7 @@ pub const Engine = struct {
     fn load(e: *Engine, io: std.Io, path: []const u8, options: Options, big: ?*Engine, progress: anytype) anyerror!void {
         const m = &e.model;
         m.why = "";
-        e.head = try page_region.reserve(192 << 20);
+        e.head = try page_region.reserve((192 << 20) + chat.State.roomFor(options.line_mb) - chat.State.roomFor(1) + (options.line_mb - 1) * (4 << 20));
         e.space = .init(e.head.bytes);
         const is_folder = folder.isOne(path);
         if (is_folder) {
@@ -216,7 +221,7 @@ pub const Engine = struct {
             try m.add(e.maps[i].memory);
         }
         try m.read(options.context);
-        try e.text.open(m);
+        try e.text.openIn(m, options.line_mb * (4 << 20));
         if (std.mem.startsWith(u8, m.family.name, "qwen")) if (e.text.unwritten()) |blank| {
             var way = options.blocks orelse return m.no("it is a diffusion model, which fills in blocks of words in place of writing one after the other, and it can not be used for this", .{});
             if (!blocks.known(e.text.texts[blank])) return m.no("it is a diffusion model of a kind that this engine does not run; SDAR is one that it runs", .{});
@@ -239,7 +244,7 @@ pub const Engine = struct {
             if (!same) return m.no("its tokens are not those of the large model", .{});
         } else {
             const template = options.template orelse m.text("tokenizer.chat_template") orelse return m.no("the file has no chat template, so it is not known how to talk with this model", .{});
-            e.chat.open(template, try e.space.take(u8, 6 * (4 << 20)));
+            e.chat.openFor(template, try e.space.take(u8, chat.State.roomFor(options.line_mb)), options.line_mb);
             e.chat.begins = e.text.begins;
             e.chat.borrowed = e.blocks != null;
             if (e.text.bos) |id| e.chat.bos = e.text.texts[id];
@@ -263,6 +268,7 @@ pub const Engine = struct {
             .block = block,
             .slots = slots,
             .kind = options.kind,
+            .spare = options.spare,
             // Beside a token of every answer there is room for prompts.
             .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, 2 * most_slots) else 0) / block) * block,
             .experts_here = options.experts_here,
@@ -309,7 +315,7 @@ pub const Engine = struct {
             one.count = @min(1, one.count);
             one.share_count = 0;
             one.each_layer = false;
-            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
+            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .spare = options.spare, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
                 d.engine.explain(err, plan);
                 const why = d.engine.problem();
                 return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
@@ -384,10 +390,15 @@ pub const Engine = struct {
         var h = std.hash.Wyhash.hash(@backingInt(e.decoder.plan.kind), m.family.name);
         for ([_]usize{ m.width, m.layers.len, m.heads, m.groups, m.head, m.vocabulary, @intFromBool(exact) }) |x| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&x));
         for (m.turns) |all| h = std.hash.Wyhash.hash(h, std.mem.sliceAsBytes(all));
+        if (decoder.ringOf(m, e.decoder.plan)) |places| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&places));
         if (e.blocks) |way| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&way.length));
         // A little of each matrix tells one training from another.
         for (m.layers) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) h = std.hash.Wyhash.hash(h, @field(l, name).bytes[0..@min(4096, @field(l, name).bytes.len)]);
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                const w = &@field(l, name);
+                // (what was kept before there were gates stays good)
+                if ((comptime !std.mem.eql(u8, name, "attention_gate")) or w.out > 0) h = std.hash.Wyhash.hash(h, w.bytes[0..@min(4096, w.bytes.len)]);
+            }
         };
         return h;
     }

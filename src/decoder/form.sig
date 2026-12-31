@@ -15,8 +15,8 @@ const Value = @import("train").json.Value;
 const patterns = @import("pattern.sig");
 
 const none = std.math.maxInt(u32);
-const no_node = std.math.maxInt(u16);
-const no_table = std.math.maxInt(u16);
+pub const no_node = std.math.maxInt(u16);
+pub const no_table = std.math.maxInt(u16);
 /// Objects and lists inside each other.
 pub const most_depth = 32;
 const most_threads = 8;
@@ -24,7 +24,7 @@ const most_props = 64;
 /// Bytes of a name in an object.
 const most_name = 200;
 /// Tokens longer than this are never offered.
-const most_bytes = 120;
+pub const most_bytes = 120;
 /// Longest numbers, in digits: those with limits must be exact.
 const digits_bounded = 15;
 const digits_free = 18;
@@ -486,6 +486,10 @@ pub const Form = struct {
     /// Calls of the tools in the request's list. `held`: also what a tool is
     /// given must fit its parameters; else it is any object.
     pub fn openTools(f: *Form, raw: []const u8, held: bool) Error!void {
+        return f.openToolsBut(raw, held, "");
+    }
+    /// `only`: the one tool that may be called; empty: all.
+    pub fn openToolsBut(f: *Form, raw: []const u8, held: bool, only: []const u8) Error!void {
         var names: [128]Value = undefined;
         var it = Value.parse(raw).items();
         while (it.next()) |t| {
@@ -493,6 +497,7 @@ pub const Form = struct {
             const v = if (inner.there()) inner else t;
             f.tool = v.get("name").word();
             if (f.tool.len == 0 or f.tool.len > Watch.most) return f.no("a tool needs a name of at most {d} letters", .{Watch.most});
+            if (only.len > 0 and !std.mem.eql(u8, f.tool, only)) continue;
             if (f.tool_count == f.tools.len) return f.no("there are more than {d} tools", .{f.tools.len});
             f.top = v.get("parameters");
             const i = if (held and f.top.there()) try f.make(f.top) else try f.openObject();
@@ -510,7 +515,7 @@ pub const Form = struct {
             if (f.levels[i] > most_depth - 2) return f.no("they are nested too deep", .{});
         }
         f.tool = "";
-        if (f.tool_count == 0) return f.no("the list of tools is empty", .{});
+        if (f.tool_count == 0) return if (only.len > 0) f.no("there is no tool of the name that must be called", .{}) else f.no("the list of tools is empty", .{});
         const name = try f.literals(names[0..f.tool_count]);
         const any = try f.openObject();
         const one = try f.callOf("arguments", any, name);
@@ -545,7 +550,7 @@ pub const Form = struct {
         return null;
     }
 
-    fn textOf(f: *const Form, s: Span) []const u8 {
+    pub fn textOf(f: *const Form, s: Span) []const u8 {
         return f.bytes[s.at..][0..s.len];
     }
     fn add(f: *Form, n: Node) Error!u16 {
@@ -2049,7 +2054,7 @@ pub const Form = struct {
         return true;
     }
     /// A name that is not known may come now.
-    fn mayAdd(f: *const Form, o: *const ObjectNode, frame: *const Frame, depth: u8) bool {
+    pub fn mayAdd(f: *const Form, o: *const ObjectNode, frame: *const Frame, depth: u8) bool {
         if (o.table == no_table) {
             if (!f.fits(depth, o.extra)) return false;
         } else for (f.linked(o.tags)) |node| if (node != no_node and !f.fits(depth, node)) return false;
@@ -2927,11 +2932,18 @@ pub const Table = struct {
         }
         return k;
     }
-    fn setAll(t: *const Table, bits: []u64, first: u32) void {
+    /// Nothing is set in it. Good until the next mask is asked for.
+    pub fn empty(t: *Table) []u64 {
+        const m = &t.masks[t.turn];
+        m.key = 0;
+        @memset(m.bits, 0);
+        return m.bits;
+    }
+    pub fn setAll(t: *const Table, bits: []u64, first: u32) void {
         var id = first;
         while (id != none) : (id = t.twins[id]) set(bits, id);
     }
-    fn set(bits: []u64, id: usize) void {
+    pub fn set(bits: []u64, id: usize) void {
         bits[id / 64] |= @as(u64, 1) << @intCast(id % 64);
     }
 };
@@ -3019,11 +3031,15 @@ pub const Held = struct {
         call,
         /// The arguments of a call without one.
         arguments,
+        /// Nothing but the mark of a call, which must come.
+        mark,
     } = .none,
     /// Nothing is written yet.
     fresh: bool = true,
     /// Instead of an answer in its form a tool may be called.
     may_call: bool = false,
+    /// Blanks before a call that must come.
+    blanks: u8 = 0,
     /// Of the call that is written.
     way: Way = .one,
     state: State = .{},
@@ -3036,16 +3052,21 @@ pub const Held = struct {
         h.watch = .{};
         if (h.mode == .form) h.state.begin(h.form.root, false);
     }
+    /// After `begin`: the answer is a call. Only for models that mark theirs.
+    pub fn demand(h: *Held) void {
+        h.mode = .mark;
+        h.blanks = 0;
+    }
     /// Only some tokens may come next, by `apply`. Else they are free but
     /// for a few, which `fits` finds.
     pub fn narrow(h: *const Held) bool {
-        return h.mode == .form or h.mode == .call or h.mode == .arguments;
+        return h.mode == .form or h.mode == .call or h.mode == .arguments or h.mode == .mark;
     }
     pub fn mayEnd(h: *const Held) bool {
         return switch (h.mode) {
             // (a call that has a mark at its end is not whole without it)
             .form, .call => h.state.whole(h.form),
-            .arguments => false,
+            .arguments, .mark => false,
             .none, .watch => true,
         };
     }
@@ -3067,7 +3088,7 @@ pub const Held = struct {
             switch (h.mode) {
                 .call, .arguments => return false,
                 .form => if (!h.fresh or !h.may_call) return false,
-                .none, .watch => {},
+                .none, .watch, .mark => {},
             }
             h.mode = .call;
             h.way = way;
@@ -3102,6 +3123,10 @@ pub const Held = struct {
         h.fresh = false;
         switch (h.mode) {
             .none => return true,
+            .mark => {
+                h.blanks += 1;
+                return isBlank(c) and h.blanks <= 2;
+            },
             .watch => {
                 if (h.watch.push(c)) if (h.form.toolNamed(h.watch.name[0..h.watch.name_len])) |i| {
                     h.mode = .arguments;
@@ -3136,6 +3161,14 @@ pub const Held = struct {
     }
     /// Takes the tokens out of `scores` that do not fit. `end` ends an answer.
     pub fn apply(h: *Held, scores: []f32, end: u32) void {
+        if (h.mode == .mark) {
+            var kept: [4]f32 = undefined;
+            const marks = h.table.marks[0..h.table.mark_count];
+            for (marks, kept[0..marks.len]) |id, *to| to.* = scores[id];
+            @memset(scores, never);
+            for (marks, kept[0..marks.len]) |id, x| scores[id] = x;
+            return;
+        }
         const bits = h.table.mask(h.form, &h.state);
         const calls = h.mode == .form and h.fresh and h.may_call;
         const closes = h.closer();

@@ -5,6 +5,9 @@
 //! For each layer: slot, keys then values, group. A group holds the rows of
 //! all its places and then, when they are rounded, a scale (f16) for each 32
 //! numbers. Rows are a multiple of 32 numbers long.
+//!
+//! A layer that sees only a window may have fewer places than the text: then
+//! they are a ring, and place p of the text stands at p % places.
 const std = @import("std");
 const V = @import("rows.sig").V;
 const rows = @import("rows.sig");
@@ -40,9 +43,23 @@ pub const Shape = struct {
     pub fn slotBytes(s: Shape) usize {
         return 2 * s.groups * s.groupBytes();
     }
-    /// The two parts of a group that hold its first `len` places.
-    pub fn parts(s: Shape, len: usize) [2]struct { at: usize, len: usize } {
-        return .{ .{ .at = 0, .len = len * s.rowBytes() }, .{ .at = s.places * s.rowBytes(), .len = len * s.scaleBytes() } };
+    pub const Run = struct { at: usize, len: usize };
+    /// The bytes of a group that hold the places from `from` to `end`, which
+    /// are no more than it has: the rows and then the scales, each in two
+    /// runs when the ring begins anew between them.
+    pub fn runs(s: Shape, from: usize, end: usize) [4]Run {
+        std.debug.assert(from <= end and end - from <= s.places);
+        const start = s.spot(from);
+        const first = @min(end - from, s.places - start);
+        const rest = end - from - first;
+        const line = s.rowBytes();
+        const scale = s.scaleBytes();
+        const scales = s.places * line;
+        return .{ .{ .at = start * line, .len = first * line }, .{ .at = 0, .len = rest * line }, .{ .at = scales + start * scale, .len = first * scale }, .{ .at = scales, .len = rest * scale } };
+    }
+    /// Where a place of the text stands.
+    pub inline fn spot(s: Shape, place: usize) usize {
+        return if (place < s.places) place else place % s.places;
     }
 };
 
@@ -52,10 +69,10 @@ pub const Group = struct {
     bytes: []align(2) u8,
 
     fn row(g: Group, place: usize) [*]align(2) u8 {
-        return @alignCast(g.bytes[place * g.shape.rowBytes() ..].ptr);
+        return @alignCast(g.bytes[g.shape.spot(place) * g.shape.rowBytes() ..].ptr);
     }
     fn scales(g: Group, place: usize) [*]f16 {
-        return @ptrCast(@alignCast(g.bytes[g.shape.places * g.shape.rowBytes() + place * g.shape.scaleBytes() ..].ptr));
+        return @ptrCast(@alignCast(g.bytes[g.shape.places * g.shape.rowBytes() + g.shape.spot(place) * g.shape.scaleBytes() ..].ptr));
     }
 
     pub fn put(g: Group, place: usize, x: []const f32) void {

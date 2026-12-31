@@ -49,6 +49,10 @@ pub const Text = struct {
 
     /// Points into the model's file; `t` stays where it is.
     pub fn open(t: *Text, m: *Model) (@import("model.sig").Error)!void {
+        return t.openIn(m, 4 << 20);
+    }
+    /// `room`: bytes to write a text in anew, up to three for each of its own.
+    pub fn openIn(t: *Text, m: *Model, room: usize) (@import("model.sig").Error)!void {
         t.* = .{};
         const kind = m.text("tokenizer.ggml.model") orelse return m.no("the file has no tokenizer", .{});
         const list = (m.key("tokenizer.ggml.tokens") orelse return m.no("the file has no vocabulary", .{})).items() orelse return error.Damaged;
@@ -72,7 +76,7 @@ pub const Text = struct {
             t.starts[s[0]] = true;
             n += 1;
         };
-        t.space = try take(m, u8, 4 << 20);
+        t.space = try take(m, u8, room);
 
         if (std.mem.eql(u8, kind, "gpt2")) {
             try t.openPairs(m, list);
@@ -108,7 +112,7 @@ pub const Text = struct {
 
     fn openPairs(t: *Text, m: *Model, list: exported.gguf.Items) !void {
         const pre = m.text("tokenizer.ggml.pre") orelse "default";
-        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", refact, dbrx, @"smaug-bpe", glm4, @"chatglm-bpe", tekken, @"gpt-4o", other };
+        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", refact, dbrx, @"smaug-bpe", glm4, @"chatglm-bpe", tekken, @"gpt-4o", llama4, inkling2, other };
         const w = &t.words;
         switch (std.meta.stringToEnum(Pre, pre) orelse .other) {
             .@"llama-bpe", .llama3, .@"llama-v3" => {
@@ -137,7 +141,8 @@ pub const Text = struct {
             },
             .smollm => w.cut = .gpt2_digits,
             .@"gpt-2", .refact => w.cut = .gpt2,
-            .tekken, .@"gpt-4o" => |cut| {
+            // (those of Llama 4 and Muse are cut as GPT-4o's)
+            .tekken, .@"gpt-4o", .llama4, .inkling2 => |cut| {
                 t.way = if (cut == .tekken) .tekken else .o200k;
                 w.whole = true;
             },
