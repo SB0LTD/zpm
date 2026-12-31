@@ -19,6 +19,8 @@ const form = decoder.form;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
 const ears = decoder.ears;
+const Look = decoder.look.Look;
+const looking = decoder.look;
 const Sink = chat.TokenSink(engine.Codec, Own);
 /// Puts a recording's tokens where its mark stood.
 const Own = struct {
@@ -96,6 +98,11 @@ const Slot = struct {
     /// What the answer is held to, and the time that took.
     held: form.Held,
     form_ns: u64 = 0,
+    /// Somebody looks at what happens in the model meanwhile, and at one
+    /// layer more closely. Counts the passes of this answer.
+    look: bool = false,
+    look_layer: ?u32 = null,
+    passes: u32 = 0,
     start: u64 = 0,
     write_start: ?u64 = null,
     reported: u64 = 0,
@@ -142,6 +149,9 @@ pub const Server = struct {
     form: form.Form,
     lines: protocol.Lines(protocol.max_line + 2),
     store: protocol.RequestStore,
+    /// The parts of a report, and what the last ones took to write.
+    parts: [160 << 10]u8,
+    look_ns: u64,
     line: [256 << 10]u8,
     text: [protocol.max_line + (64 << 10)]u8,
     scratch: [256 << 10]u8,
@@ -160,6 +170,7 @@ pub const Server = struct {
         s.host = host;
         s.turn = 0;
         s.ended = false;
+        s.look_ns = 0;
         s.lines.reset();
         const context = e.decoder.plan.context;
         s.slots = try space.take(Slot, e.decoder.plan.slots);
@@ -290,6 +301,11 @@ pub const Server = struct {
                     .quit => s.ended = true,
                     .cancel => |id| for (s.slots) |*slot| {
                         if (slot.state != .free and slot.id == id) slot.cancelled = true;
+                    },
+                    .look => |x| for (s.slots) |*slot| {
+                        if (slot.state == .free or slot.id != x.id) continue;
+                        slot.look = x.on and s.shows();
+                        slot.look_layer = x.layer;
                     },
                     .generate => |asked| try s.accept(asked),
                 }
@@ -478,6 +494,9 @@ pub const Server = struct {
         slot.form_ns = 0;
         slot.finder = .{};
         try slot.finder.init(request.stop);
+        slot.look = request.look and s.shows();
+        slot.look_layer = request.look_layer;
+        slot.passes = 0;
         slot.start = start;
         slot.write_start = null;
         slot.reported = 0;
@@ -613,7 +632,10 @@ pub const Server = struct {
                     break;
                 }
             };
+            const watched = slot.look and s.watch(&.{});
+            defer s.e.looked = null;
             s.e.read(s.numberOf(slot), slot.tokens[slot.read..][0..n], rows, slot.read, stop) catch |err| return if (err == error.Cancelled) {} else err;
+            if (watched) try s.tellBlock(slot, n);
             slot.read += n;
         }
         if (slot.read < s.toRead(slot)) return;
@@ -659,6 +681,10 @@ pub const Server = struct {
             for (slot.guesses[0..slot.guess_count], slot.read + 1..) |token, spot| pass.add(i, spot, token);
         };
         if (pass.n == 0) return;
+        var some: [engine.most_slots]bool = undefined;
+        for (pass.rows[0..pass.n], some[0..pass.n]) |row, *to| to.* = s.slots[row.slot].look;
+        const watched = std.mem.findScalar(bool, some[0..pass.n], true) != null and s.watch(some[0..pass.n]);
+        defer s.e.looked = null;
         const start = s.host.nowNs();
         try s.e.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
         var answers: usize = 0;
@@ -673,7 +699,13 @@ pub const Server = struct {
             // The scores after a guess count as long as the answer went the
             // way of the guesses.
             var right: usize = 0;
+            // Told before the words that come of it: with the last of them the
+            // answer is over.
+            const told = watched and some[at];
+            const start_read = slot.read;
+            defer slot.passes += @intFromBool(told);
             while (true) {
+                if (told) try s.tell(slot, at, right, start_read, pass.n, true);
                 slot.read += 1;
                 // The words that close its thinking are read before it goes on.
                 if (slot.read == slot.len) try s.go(slot, at + right);
@@ -686,6 +718,7 @@ pub const Server = struct {
                 right += 1;
                 slot.right += 1;
             }
+            if (told and slot.state == .writing) for (right + 1..made + 1) |r| try s.tell(slot, at, r, start_read, pass.n, false);
             slot.drafted = @min(slot.drafted, slot.read);
             slot.found = 0;
             if (slot.asked) {
@@ -694,6 +727,198 @@ pub const Server = struct {
                 s.known = slot.trust;
             }
         };
+    }
+
+    // ── What happens in the model ───────────────────────────────────────
+
+    pub fn shows(s: *const Server) bool {
+        return s.e.blocks == null and s.e.model.layers.len <= looking.most_layers;
+    }
+    var clock: *stdio.Host = undefined;
+    fn nanos() u64 {
+        return clock.nowNs();
+    }
+    /// The next pass is looked at. False: there is no room for it.
+    fn watch(s: *Server, which: []const bool) bool {
+        clock = s.host;
+        if (!s.e.look.open(&s.e.decoder, &nanos)) return false;
+        s.e.look.begin(which);
+        s.e.looked = &s.e.look;
+        return true;
+    }
+    fn micros(ns: u64) u32 {
+        return std.math.lossyCast(u32, (ns + 500) / 1000);
+    }
+    /// What every report has.
+    fn timesOf(s: *Server, slot: *const Slot, used: *usize) protocol.Seen {
+        const l = &s.e.look;
+        const ops = opsOf(&s.e.model);
+        var times: [(looking.most_layers + 1) * looking.op_count]u32 = undefined;
+        const columns = s.e.model.layers.len + 1;
+        for (l.ns[0..columns], 0..) |*from, c| {
+            for (ops, 0..) |op, o| times[c * ops.len + o] = micros(from[@backingInt(op)]);
+        }
+        defer s.look_ns = 0;
+        return .{
+            .id = slot.id,
+            .pass = slot.passes,
+            .at = @intCast(slot.read),
+            .us = micros(l.card_ns),
+            .other_us = micros(l.other_ns),
+            .processor_us = micros(l.processor_ns),
+            .cost_us = micros(l.watching_ns + s.look_ns),
+            .times = protocol.writeNumbers(&s.parts, used, times[0 .. columns * ops.len]),
+        };
+    }
+    /// A part of a prompt that was read at once.
+    fn tellBlock(s: *Server, slot: *Slot, n: usize) !void {
+        const start = s.host.nowNs();
+        var used: usize = 0;
+        var seen = s.timesOf(slot, &used);
+        seen.read = @intCast(n);
+        if (n == 1) seen.text = s.word(slot.tokens[slot.read], &used);
+        slot.passes += 1;
+        try s.emit(.{ .look = seen });
+        s.look_ns += s.host.nowNs() -| start;
+    }
+    /// A word of an answer, or one that was guessed: the row `r` after `at`,
+    /// where the first stands at `from` in the conversation.
+    fn tell(s: *Server, slot: *Slot, at: usize, r: usize, from: usize, rows: usize, right: bool) !void {
+        const start = s.host.nowNs();
+        const l = &s.e.look;
+        const m = &s.e.model;
+        const row = at + r;
+        var used: usize = 0;
+        var seen = s.timesOf(slot, &used);
+        seen.at = @intCast(from + r);
+        seen.row = @intCast(r);
+        seen.rows = @intCast(rows);
+        seen.kept = right;
+        seen.text = s.word(if (r == 0) slot.tokens[from] else slot.guesses[r - 1], &used);
+        {
+            var tokens: [5]u32 = undefined;
+            var shares: [5]f32 = undefined;
+            var texts: [5][]const u8 = undefined;
+            guess.likely(s.e.scores(row), &tokens, &shares);
+            for (tokens, &texts) |one, *text| text.* = s.word(one, &used);
+            seen.next = protocol.writeWords(s.parts[used..], &texts, &shares);
+            used += seen.next.len;
+        }
+        if (s.allKnown("squares")) {
+            var strength: [looking.most_layers]f32 = undefined;
+            for (strength[0..m.layers.len], 0..) |*x, layer| x.* = l.strength(layer, row);
+            seen.strength = protocol.writeNumbers(&s.parts, &used, strength[0..m.layers.len]);
+        }
+        if (m.experts > 0) s.tellExperts(&seen, row, &used);
+        if (s.allKnown("backs")) s.tellBack(slot, &seen, row, from, &used);
+        if (slot.look_layer) |layer| if (layer < m.layers.len) {
+            const its = l.known[layer];
+            seen.layer = layer;
+            if (its.experts) seen.scores = protocol.writeNumbers(&s.parts, &used, l.votesOf(layer, row));
+            var values: [looking.form.cells]f32 = undefined;
+            if (its.squares) seen.values = protocol.writeNumbers(&s.parts, &used, l.values(layer, row, &values));
+        };
+        try s.emit(.{ .look = seen });
+        s.look_ns += s.host.nowNs() -| start;
+    }
+    fn allKnown(s: *const Server, comptime what: []const u8) bool {
+        return for (s.e.look.known[0..s.e.model.layers.len]) |*x| {
+            if (!@field(x, what)) break false;
+        } else true;
+    }
+    fn tellExperts(s: *Server, seen: *protocol.Seen, row: usize, used: *usize) void {
+        const l = &s.e.look;
+        const m = &s.e.model;
+        const extra = @intFromBool(m.family.shared);
+        const most = most_choices;
+        const each = m.experts_used;
+        if (m.layers.len * each > most) return;
+        var experts: [most]u32 = undefined;
+        var shares: [most + looking.most_layers]u32 = undefined;
+        for (0..m.layers.len) |layer| {
+            // A plain layer among them has none: that is a share of nothing.
+            const its = l.known[layer].experts;
+            for (experts[layer * each ..][0..each], shares[layer * (each + 1) ..][0..each], 0..) |*e, *part, k| {
+                e.* = if (its) l.chosenOf(layer, row)[k] else 0;
+                part.* = if (its) thousandths(l.sharesOf(layer, row)[k]) else 0;
+            }
+            shares[layer * (each + 1) + each] = if (its and extra == 1) thousandths(l.aloneOf(layer, row)) else 0;
+        }
+        seen.experts = protocol.writeNumbers(&s.parts, used, experts[0 .. m.layers.len * each]);
+        seen.shares = protocol.writeNumbers(&s.parts, used, shares[0 .. m.layers.len * (each + 1)]);
+    }
+    const most_choices = 1280;
+    fn thousandths(x: f32) u32 {
+        return @intFromFloat(@round(1000 * std.math.clamp(x, 0, 1)));
+    }
+    /// Where in the text its layers look, and at which words.
+    fn tellBack(s: *Server, slot: *const Slot, seen: *protocol.Seen, row: usize, from: usize, used: *usize) void {
+        const l = &s.e.look;
+        const layers = s.e.model.layers.len;
+        const looks = looksOf(layers);
+        var spread: [looking.most_layers * looking.form.parts]u32 = undefined;
+        var places: [most_named]u32 = undefined;
+        var shares: [most_named]f32 = undefined;
+        var texts: [most_named][]const u8 = undefined;
+        var same: [most_named]?u32 = @splat(null);
+        const n = layers * looks;
+        // The words themselves stand behind what goes into the report.
+        var letters: [most_named * most_letters]u8 = undefined;
+        var filled: usize = 0;
+        for (0..layers) |layer| {
+            var parts: [looking.form.parts]f32 = undefined;
+            var best: [looking.form.tops]Look.Back = undefined;
+            l.lookedAt(layer, row, seen.at, &parts, &best);
+            for (parts, spread[layer * parts.len ..][0..parts.len]) |x, *to| to.* = thousandths(x);
+            for (best[0..looks], layer * looks..) |one, i| {
+                places[i] = one.at;
+                shares[i] = one.share;
+                texts[i] = "";
+                same[i] = for (places[0..i], 0..) |before, k| {
+                    if (before == one.at) break if (same[k]) |x| x else @intCast(k);
+                } else null;
+                if (same[i] != null) continue;
+                // The guesses that it was read with, right or not.
+                const token = if (one.at > from) slot.guesses[one.at - from - 1] else slot.tokens[one.at];
+                var end = used.*;
+                texts[i] = shortened(s.word(token, &end), letters[filled..][0..most_letters]);
+                filled += texts[i].len;
+            }
+        }
+        seen.spread = protocol.writeNumbers(&s.parts, used, spread[0 .. layers * looking.form.parts]);
+        const words = protocol.writeWordsAgain(s.parts[used.*..], texts[0..n], same[0..n], shares[0..n]);
+        if (words.len == 0) return;
+        used.* += words.len;
+        seen.earlier = words;
+        seen.back = protocol.writeNumbers(&s.parts, used, places[0..n]);
+    }
+    const most_named = 640;
+    const most_letters = 24;
+    /// How many words of each layer are named.
+    pub fn looksOf(layers: usize) usize {
+        return @min(looking.form.tops, most_named / @max(1, layers));
+    }
+    fn shortened(text: []const u8, to: []u8) []const u8 {
+        var n = @min(text.len, to.len);
+        while (n > 0 and n < text.len and text[n] & 0xc0 == 0x80) n -= 1;
+        @memcpy(to[0..n], text[0..n]);
+        return to[0..n];
+    }
+    /// A token as it can be shown; part of a character is shown as unknown,
+    /// and a token that is no text as nothing.
+    fn word(s: *Server, token: u32, used: *usize) []const u8 {
+        if (token >= s.e.text.texts.len) return "";
+        var raw: [chat.max_token_bytes]u8 = undefined;
+        const got = s.codec.decode(token, false, &raw) catch return "";
+        const kept = serve.shown(got, s.parts[used.*..]);
+        used.* += kept.len;
+        return kept;
+    }
+    /// The steps of a layer that this model has.
+    pub fn opsOf(m: *const decoder.model.Model) []const looking.Op {
+        if (m.experts == 0) return &.{ .look_back, .work, .word };
+        for (m.layers) |*l| if (l.router.out == 0) return &.{ .look_back, .work, .pick, .experts, .word };
+        return &.{ .look_back, .pick, .experts, .word };
     }
 
     // ── Blocks ──────────────────────────────────────────────────────────

@@ -10,6 +10,7 @@
     decoder_test.py forms ENGINE --model MODEL.gguf [more arguments]
     decoder_test.py tokens CHECK MODEL.gguf TOKENIZER.json
     decoder_test.py noise CHECK
+    decoder_test.py inside ENGINE [more of the engine's arguments]
     decoder_test.py refused CHECK
     decoder_test.py blocks CHECK [ENGINE] [more of both programs' arguments]
     decoder_test.py hear CHECK [MODEL.gguf MMPROJ.gguf]
@@ -17,7 +18,9 @@
     decoder_test.py hears ENGINE --model MODEL.gguf --hearing MMPROJ.gguf [more arguments] WAVE WORD
 
 `noise` does what `scores` does with small models of random numbers made here,
-one for each family, so that also those are proved whose files are large. `refused` makes files of diffusion models of
+one for each family, so that also those are proved whose files are large. `inside` compares what
+the engine tells of the work inside such models: where each layer looks back at,
+how strong what it hands on is, its experts and the next words. `refused` makes files of diffusion models of
 kinds that are not run, which must not be opened as ordinary ones. `blocks`
 makes some of the kind that is (SDAR), for blocks of several lengths, compares
 the scores, and follows every round of a few blocks: which tokens stay, and
@@ -155,7 +158,7 @@ def safetensors(folder):
 
 # -- The model -----------------------------------------------------------------
 
-def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=False, choices=None, seen=None, answers=None, block=1, without=None):
+def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=False, choices=None, seen=None, answers=None, block=1, without=None, inside=None):
     """`block`: each token sees its whole block of this many. `adapter`: what is added to matrices by name. `kept`: how keys and
     values are rounded. `coarse`: both sides of the layers' products rounded to bf16, as the
     card has them when it reads many tokens at once. `halves`: queries, keys
@@ -166,7 +169,10 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
     and how far the worst of them is behind the best that was left out, of
     the spread of the router's scores. `answers` is told, for each layer and
     expert, the shares of the tokens that went there and what it gave them.
-    `without`: experts, by layer, that no token may go to."""
+    `without`: experts, by layer, that no token may go to. `inside` is told,
+    for each layer, of the last token: the mean over the heads of what it gives
+    each place, what the layer hands on, and with experts the router's scores,
+    the share of each and that of the shared one."""
     arch = g.keys["general.architecture"]
     heads, groups = g.get("attention.head_count"), g.get("attention.head_count_kv")
     width = g.get("embedding_length")
@@ -264,10 +270,12 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
         s = np.where((places.T <= (places | block - 1)) & (whole | (dist < window)), s, -np.inf)
         s = np.exp(s - s.max(-1, keepdims=True))
         s /= s.sum(-1, keepdims=True)
+        found = [s[:, -1].mean(0), None, None, None, None]
         x = x + joined * after(times((s @ v).transpose(1, 0, 2).reshape(n, -1), b + "attn_output.weight"), b + "post_attention_norm.weight")
         y = after(x, b + "ffn_norm.weight")
         if has(b + "ffn_gate_inp.weight"):
             share = times(y, b + "ffn_gate_inp.weight")
+            found[2] = share[-1].copy()
             if without and i in without:
                 share[:, without[i]] = -np.inf
             mine = np.argsort(-share, 1, kind="stable")[:, :g.get("expert_used_count")] if choices is None else choices[i]
@@ -278,6 +286,7 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
                 seen[i] = mine, max(0, behind.max()) / share.std()
             share = np.exp(share - share.max(1, keepdims=True))
             share = np.where(on, share, 0) / np.where(on | (arch == "qwen2moe"), share, 0).sum(1, keepdims=True)
+            found[3] = share[-1]
             out = np.zeros_like(x)
             for e, (gate, up, down) in enumerate(zip(*(weight(b + "ffn_%s_exps.weight" % w) for w in ("gate", "up", "down")))):
                 to = share[:, e] > 0
@@ -288,12 +297,16 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
             if arch == "qwen2moe":
                 gate, up = (times(y, b + "ffn_%s_shexp.weight" % w) for w in ("gate", "up"))
                 much = times(y, weight(b + "ffn_gate_inp_shexp.weight").reshape(1, -1))
+                found[4] = 1 / (1 + np.exp(-much[-1, 0]))
                 out += times(silu(gate) * up, b + "ffn_down_shexp.weight") / (1 + np.exp(-much))
         else:
             up = times(y, b + "ffn_up.weight")
             gate, up = np.split(up, 2, 1) if arch in ("phi3", "glm4") else (times(y, b + "ffn_gate.weight"), up)
             out = times(bend(gate) * up, b + "ffn_down.weight")
         x = x + joined * after(out, b + "post_ffw_norm.weight")
+        if inside:
+            found[1] = x[-1]
+            inside(i, *found)
     x = norm(x, weight("output_norm.weight"))
     return cap(x @ (weight("output.weight") if has("output.weight") else words).T / scale("logit_scale", 1.0), g.get("final_logit_softcapping") or 30.0)
 
@@ -750,6 +763,76 @@ def expect(name, good, said=""):
 
 failed = []
 question = [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}]
+
+
+def inside(engine, *more):
+    """Of words that the model wrote one by one, held to letters so that its
+    tokens are known: a prompt is read in bf16 on the card, which moves the
+    numbers of noise more than what is looked for here."""
+    kept = more[more.index("--cache-type") + 1] if "--cache-type" in more else "f16"
+    halves = True if "--card" not in more else kept == "f16" and "memory"
+    form = {"type": "string", "pattern": "^[i-z]{300}$"}
+    for arch in "llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3", "olmo2", "glm4", "granite", "smollm3", "qwen2moe", "qwen3moe", "granitemoe", "mixtral":
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = os.path.join(d, "noise.gguf")
+            make_noise(path, arch)
+            g = Gguf(path)
+            e = Engine(engine, "--model", path, "--context", "2048", "--parallel", "2", *more)
+            shape = e.ready["look"]
+            K, P, A = shape.get("looks", 0), shape.get("parts", 0), shape.get("active", 0)
+            worst = dict.fromkeys(("back", "strength", "values", "experts", "next"), 0.0)
+            wrong = []
+            e.id += 1
+            layer = 3 if kept == "f16" else 0
+            e.send(op="generate", id=e.id, messages=[{"role": "user", "content": "A"}], max_tokens=299, sampling={"temperature": 0}, form=form, look=True, look_layer=layer)
+            said, all_said = "A", []
+            while True:
+                x = e.next()
+                if x["ev"] == "look":
+                    all_said.append(x)
+                elif x["ev"] == "delta":
+                    said += x["text"]
+                elif x["ev"] in ("done", "error"):
+                    break
+            if len(all_said) != 299:
+                wrong.append("%d reports; %s" % (len(all_said), x))
+            for got in [all_said[i] for i in (0, 1, 4, 20, 298) if i < len(all_said)]:
+                ids = list(said[:got["at"] + 1].encode())
+
+                def told(i, looks, out, router, share, much):
+                    # How rounded keys differ in their last bit grows from layer to layer.
+                    if kept != "f16" and i:
+                        return
+                    far = lambda name, a, b: worst.__setitem__(name, max(worst[name], float(np.abs(np.asarray(a) - b).max())))
+                    far("strength", got["strength"][i] / np.sqrt((out ** 2).mean()), 1)
+                    if K:
+                        count = min(P, len(ids))
+                        parts = np.zeros(P)
+                        for p in range(count):
+                            parts[p] = looks[-(-p * len(ids) // count):-(-(p + 1) * len(ids) // count)].sum()
+                        far("back", np.array(got["spread"][i * P:][:P]) / 1000, parts)
+                        places, shares = got["back"][i * K:][:K], [y for _, y in got["earlier"][i * K:][:K]]
+                        best = min(K, int((looks > 0).sum()))
+                        far("back", shares[:best], np.sort(looks)[::-1][:best])
+                        far("back", shares[:best], looks[places[:best]])
+                    if i == layer:
+                        each = (len(out) + 1023) // 1024 * 4
+                        far("values", np.array(got["values"]) / np.sqrt((out.reshape(-1, each) ** 2).mean(1)), 1)
+                        if router is not None:
+                            far("experts", got["scores"], router)
+                    if A and share is not None:
+                        mine = got["experts"][i * A:][:A]
+                        parts = got["shares"][i * (A + 1):][:A + 1]
+                        far("experts", np.array(parts[:A]) / 1000, share[mine])
+                        far("experts", np.sort(share)[::-1][:A], share[mine])
+                        far("experts", parts[A] / 1000, much or 0)
+                want = scores(g, ids, halves=halves, kept=kept, inside=told)[-1]
+                want = np.exp(want - want.max())
+                want /= want.sum()
+                if kept == "f16":
+                    worst["next"] = max(worst["next"], float(np.abs(np.array([y for _, y in got["next"]]) - np.sort(want)[::-1][:5]).max()))
+            close(e)
+            expect("inside " + arch, not wrong and max(worst.values()) < (0.005 if kept == "f16" else 0.02), ", ".join("%s %.4f" % x for x in worst.items()) + "".join("; " + x for x in wrong))
 
 
 def talk(args):
@@ -1545,6 +1628,9 @@ def main():
                 good = try_(options=("--lora", file, "0.7"), adapter={k: 0.7 * v for k, v in added.items()}) and good
                 good = try_(options=("--lora", peft, "0.5", "--lora", file, "0.2", "--slots", "2"), adapter={k: 0.7 * v for k, v in added.items()}) and good
         sys.exit(0 if good else 1)
+    if what == "inside":
+        inside(*sys.argv[2:])
+        sys.exit(len(failed))
     if what == "hear":
         hear(*sys.argv[2:5])
     if what == "decide":

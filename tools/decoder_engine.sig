@@ -322,6 +322,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .look_up = it.look_up,
         .guesses = @intCast(plan.ahead),
     };
+    if (server.shows()) out.look = layoutOf();
     if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers()), .card_mb = megabytes(d.card.used()), .cache_type = @tagName(d.decoder.plan.kind) };
     if (it.ahead) |h| out.draft = .{ .name = h.name(), .layers = @intCast(h.plan.shape.layers), .card_layers = 0, .card_mb = 0, .cache_type = "f32" };
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
@@ -353,6 +354,34 @@ fn ready(options: *const engine.Options) protocol.Ready {
     if (!in_blocks and (way.length > 0 or way.rounds > 0)) _ = out.notes.add(.{ .code = "blocks_not_used", .value = .{ .number = way.length }, .reason = "only diffusion models fill in blocks of tokens" });
     if (it.not_locked > 0) _ = out.notes.add(.{ .code = "not_locked", .value = .{ .number = it.not_locked >> 20 }, .reason = "the system did not let these megabytes be held in memory" });
     return out;
+}
+/// What it can tell of the work inside the model.
+fn layoutOf() protocol.Layout {
+    const S = struct {
+        const Look = decoder.look;
+        var columns: [Look.most_layers + 1]u8 = undefined;
+        var names: [120]u8 = undefined;
+    };
+    const m = &it.model;
+    const layers = m.layers.len;
+    @memset(S.columns[0..layers], 'a');
+    S.columns[layers] = 'h';
+    var n: usize = 0;
+    for (Server.opsOf(m), 0..) |op, i| n += (std.fmt.bufPrint(S.names[n..], "{s}{s}", .{ if (i == 0) "" else ",", @tagName(op) }) catch unreachable).len;
+    // With a piece of every layer on each card none has all heads.
+    const heads = !it.card.each_layer;
+    return .{
+        .columns = S.columns[0 .. layers + 1],
+        .ops = S.names[0..n],
+        .experts = @intCast(m.experts),
+        .active = @intCast(m.experts_used),
+        .streams = 1,
+        .looks = if (heads) @intCast(Server.looksOf(layers)) else 0,
+        .parts = if (heads) decoder.look.form.parts else 0,
+        .without = if (heads) "" else "attention",
+        .shared = m.family.shared,
+        .processor = @intCast(layers - it.card.layers()),
+    };
 }
 fn megabytes(bytes: u64) u32 {
     return @intCast(bytes >> 20);

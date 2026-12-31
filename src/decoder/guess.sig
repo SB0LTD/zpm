@@ -44,6 +44,37 @@ pub fn likeliest(scores: []const f32) struct { token: u32, share: f32 } {
     return .{ .token = @intCast(best), .share = 1 / sum };
 }
 
+/// The likeliest tokens, the likeliest first, with their shares.
+pub fn likely(scores: []const f32, tokens: []u32, shares: []f32) void {
+    var n: usize = 0;
+    var least = -std.math.inf(f32);
+    for (scores, 0..) |x, i| if (x > least or n < tokens.len) {
+        var k = @min(n, tokens.len - 1);
+        while (k > 0 and x > shares[k - 1]) : (k -= 1) {
+            shares[k] = shares[k - 1];
+            tokens[k] = tokens[k - 1];
+        }
+        shares[k] = x;
+        tokens[k] = @intCast(i);
+        n = @min(n + 1, tokens.len);
+        if (n == tokens.len) least = shares[n - 1];
+    };
+    const most_score = shares[0];
+    var sum: f32 = 0;
+    for (scores) |x| if (x > most_score - 12) {
+        sum += @exp(x - most_score);
+    };
+    for (shares[0..n]) |*x| x.* = @exp(x.* - most_score) / sum;
+}
+test "the likeliest tokens in their order" {
+    var tokens: [3]u32 = undefined;
+    var shares: [3]f32 = undefined;
+    likely(&.{ 0, @log(4.0), -20, @log(2.0), 0, @log(8.0) }, &tokens, &shares);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 1, 3 }, &tokens);
+    try std.testing.expectApproxEqAbs(0.5, shares[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.125, shares[2], 1e-5);
+}
+
 /// Kinds of guesses that come true about equally often: five of the look-up,
 /// by how many tokens before the place were the same, and four of the small
 /// model, by the share it gives its token.

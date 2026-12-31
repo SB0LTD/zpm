@@ -720,7 +720,8 @@ pub const Layout = struct {
     /// reports nothing.
     columns: []const u8 = "",
     /// The operations of a column in their order, divided by commas: of
-    /// lookup, mix_in, remember, mix_again, pick, fetch, experts, word.
+    /// lookup, mix_in, remember, mix_again, look_back, work, pick, fetch,
+    /// experts, word.
     ops: []const u8 = "",
     experts: u32 = 0,
     active: u32 = 0,
@@ -731,6 +732,10 @@ pub const Layout = struct {
     parts: u32 = 0,
     /// What this engine does not report, divided by commas.
     without: []const u8 = "",
+    /// Whether one more expert works on every word beside the chosen ones.
+    shared: bool = true,
+    /// So many of the first columns are the processor's work.
+    processor: u32 = 0,
 };
 pub const max_columns = 128;
 pub const max_ops = 12;
@@ -754,9 +759,10 @@ pub const Seen = struct {
     /// The word that was read; empty for a block.
     text: []const u8 = "",
     /// The graphics card's time for the pass, and what of it belongs to no
-    /// operation below.
+    /// operation below; and the processor's, where it has layers of its own.
     us: u32 = 0,
     other_us: u32 = 0,
+    processor_us: u32 = 0,
     /// What it took to collect the reports of this pass, and to write down
     /// those of the pass before.
     cost_us: u32 = 0,
@@ -774,8 +780,9 @@ pub const Seen = struct {
     strength: []const u8 = "",
     /// Of each layer that looks back, in their order: where the words stand
     /// that it looks at most, in tokens from the start, the strongest first;
-    /// and those words with their shares, as `next`. A share is the mean of
-    /// the heads. This word itself is one of them.
+    /// and those words with their shares, as `next`; a number in the place of
+    /// a word says at which one before it, counted from 0, the word stands. A
+    /// share is the mean of the heads. This word itself is one of them.
     back: []const u8 = "",
     earlier: []const u8 = "",
     /// For each of these layers the shares, in thousandths, of as many equal
@@ -831,11 +838,17 @@ pub fn numbers(comptime T: type, raw: []const u8, out: []T) ?[]T {
 
 /// Writes `Seen.next`. Empty when it does not fit.
 pub fn writeWords(out: []u8, texts: []const []const u8, shares: []const f32) []const u8 {
+    return writeWordsAgain(out, texts, &.{}, shares);
+}
+/// The same for `Seen.earlier`: `same[i]` is where the word stood before, or
+/// null for a new one.
+pub fn writeWordsAgain(out: []u8, texts: []const []const u8, same: []const ?u32, shares: []const f32) []const u8 {
     var w = json.Writer.init(out);
     w.beginArray();
-    for (texts, shares) |text, share| {
+    for (texts, shares, 0..) |text, share, i| {
         w.beginArray();
-        w.string(text);
+        const before: ?u32 = if (i < same.len) same[i] else null;
+        if (before) |n| w.int(n) else w.string(text);
         var number_text: [32]u8 = undefined;
         w.raw(std.fmt.bufPrint(&number_text, "{d:.3}", .{share}) catch return "");
         w.endArray();
@@ -844,22 +857,37 @@ pub fn writeWords(out: []u8, texts: []const []const u8, shares: []const f32) []c
     return if (w.overflow) "" else w.bytes();
 }
 
-/// The words of `Seen.next`.
+/// The words of `Seen.next` and `Seen.earlier`.
 pub const Words = struct {
     reader: json.Reader,
+    pub const One = struct {
+        text: []const u8,
+        share: f32,
+        /// The word is that of the one with this number: see `textOf`.
+        same: ?u32 = null,
+    };
     pub fn init(raw: []const u8) ?Words {
         var reader = json.Reader.init(raw);
         if (raw.len == 0 or reader.next().kind != .begin_array) return null;
         return .{ .reader = reader };
     }
-    pub fn next(self: *Words, store: []u8) ?struct { text: []const u8, share: f32 } {
+    pub fn next(self: *Words, store: []u8) ?One {
         if (self.reader.next().kind != .begin_array) return null;
         const word_token = self.reader.next();
-        if (word_token.kind != .string) return null;
-        const text = json.unescape(self.reader.src[word_token.start..word_token.end], store) orelse return null;
+        const same: ?u32 = if (word_token.kind == .number) integer(u32, &self.reader, word_token) catch return null else null;
+        if (same == null and word_token.kind != .string) return null;
+        const text = if (same != null) "" else json.unescape(self.reader.src[word_token.start..word_token.end], store) orelse return null;
         const share = real(&self.reader, self.reader.next()) catch return null;
         if (self.reader.next().kind != .end_array) return null;
-        return .{ .text = text, .share = share };
+        return .{ .text = text, .share = share, .same = same };
+    }
+    /// The word itself, also when only its number was said.
+    pub fn textOf(self: *const Words, one: One, store: []u8) []const u8 {
+        const wanted = one.same orelse return one.text;
+        var all = init(self.reader.src) orelse return "";
+        for (0..wanted) |_| _ = all.next(store) orelse return "";
+        const found = all.next(store) orelse return "";
+        return found.text;
     }
 };
 /// What a model that fills in blocks of words has of the block that it is at,
@@ -962,6 +990,11 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
                 if (ready.look.looks != 0) number(&w, "looks", ready.look.looks);
                 if (ready.look.parts != 0) number(&w, "parts", ready.look.parts);
                 if (ready.look.without.len != 0) try putText(&w, "without", ready.look.without);
+                if (!ready.look.shared) {
+                    w.key("shared");
+                    w.boolean(false);
+                }
+                if (ready.look.processor != 0) number(&w, "processor", ready.look.processor);
                 w.endObject();
             }
         },
@@ -1002,6 +1035,7 @@ pub fn writeEvent(out: []u8, event: Event) error{ Full, BadText }![]const u8 {
             if (seen.text.len != 0) try putText(&w, "text", seen.text);
             number(&w, "us", seen.us);
             number(&w, "other_us", seen.other_us);
+            if (seen.processor_us != 0) number(&w, "processor_us", seen.processor_us);
             number(&w, "cost_us", seen.cost_us);
             if (seen.layer) |layer| number(&w, "layer", layer);
             inline for (seen_lists) |name| if (@field(seen, name).len != 0) {
@@ -1232,7 +1266,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
             },
             .look = look: {
                 var part = try fields.object("look") orelse break :look .{};
-                const look: Layout = .{ .columns = try part.string("columns"), .ops = try part.string("ops"), .experts = try part.countOr(u32, "experts", 0), .active = try part.countOr(u32, "active", 0), .streams = try part.countOr(u32, "streams", 0), .looks = try part.countOr(u32, "looks", 0), .parts = try part.countOr(u32, "parts", 0), .without = try part.stringOr("without") };
+                const look: Layout = .{ .columns = try part.string("columns"), .ops = try part.string("ops"), .experts = try part.countOr(u32, "experts", 0), .active = try part.countOr(u32, "active", 0), .streams = try part.countOr(u32, "streams", 0), .looks = try part.countOr(u32, "looks", 0), .parts = try part.countOr(u32, "parts", 0), .without = try part.stringOr("without"), .shared = if (part.find("shared")) |token| yes(token) catch return error.BadField else true, .processor = try part.countOr(u32, "processor", 0) };
                 if (look.columns.len > max_columns or std.mem.countScalar(u8, look.ops, ',') >= max_ops) return error.BadField;
                 fields.used += part.used;
                 break :look look;
@@ -1293,6 +1327,7 @@ pub fn decodeEvent(line: []const u8, store: []u8) EventError!Event {
                 .text = try fields.stringOr("text"),
                 .us = try fields.countOr(u32, "us", 0),
                 .other_us = try fields.countOr(u32, "other_us", 0),
+                .processor_us = try fields.countOr(u32, "processor_us", 0),
                 .cost_us = try fields.countOr(u32, "cost_us", 0),
                 .layer = if (fields.find("layer") == null) null else try fields.count(u32, "layer"),
             };

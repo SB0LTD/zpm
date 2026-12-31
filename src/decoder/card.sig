@@ -10,6 +10,10 @@ const kernels = @import("card_kernels.sig");
 const kept = @import("kept.sig");
 const adapter = @import("adapter.sig");
 const decoder = @import("decoder.sig");
+const watching = @import("card_look.sig");
+const form = @import("look_form.sig");
+const Look = @import("look.sig").Look;
+const Op = @import("look.sig").Op;
 const Storage = exported.Storage;
 const Args = kernels.Args;
 
@@ -147,15 +151,15 @@ pub const Card = struct {
         try c.wait();
     }
     fn each(c: *Card, kernel: kernels.Kernel, items: usize, args: Args) Error!void {
-        try c.start(@tagName(kernel), @backingInt(kernel), (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
+        try c.start(@tagName(kernel), c.functions[@backingInt(kernel)], (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
     }
     fn team(c: *Card, which: kernels.Team, args: Args) Error!void {
         const blocks = switch (which) {
             inline else => |w| @field(kernels.teams, @tagName(w)).blocks(args),
         };
-        try c.start(@tagName(which), kernel_count + @as(usize, @backingInt(which)), blocks, kernels.threads, 0, args);
+        try c.start(@tagName(which), c.functions[kernel_count + @as(usize, @backingInt(which))], blocks, kernels.threads, 0, args);
     }
-    fn start(c: *Card, name: []const u8, function: usize, blocks: usize, threads: u32, items: usize, args: Args) Error!void {
+    fn start(c: *Card, name: []const u8, function: ?*anyopaque, blocks: usize, threads: u32, items: usize, args: Args) Error!void {
         var a = args;
         var n: u32 = @intCast(items);
         var list: [a.p.len + a.n.len + a.f.len + 1]?*const anyopaque = undefined;
@@ -163,7 +167,7 @@ pub const Card = struct {
         for (&a.n, list[a.p.len..][0..a.n.len]) |*x, *to| to.* = x;
         for (&a.f, list[a.p.len + a.n.len ..][0..a.f.len]) |*x, *to| to.* = x;
         list[list.len - 1] = &n;
-        try c.check(name, c.driver.cuLaunchKernel(c.functions[function], @intCast(blocks), 1, 1, threads, 1, 1, 0, null, &list, null));
+        try c.check(name, c.driver.cuLaunchKernel(function, @intCast(blocks), 1, 1, threads, 1, 1, 0, null, &list, null));
     }
 };
 
@@ -341,8 +345,66 @@ const Layer = struct {
     memory: u64,
 };
 
+/// What a card has to be watched with (see look.sig): kernels, rooms and
+/// events that the driver writes the time to. Nothing before somebody looks.
+const Watch = struct {
+    look: ?*Look = null,
+    tried: bool = false,
+    module: ?*anyopaque = null,
+    each: [std.enums.values(watching.Kernel).len]?*anyopaque = undefined,
+    team: [std.enums.values(watching.Team).len]?*anyopaque = undefined,
+    /// What was found out about each layer, the shares of each head, and
+    /// their mean.
+    memory: u64 = 0,
+    shares: u64 = 0,
+    means: u64 = 0,
+    events: [most_events]?*anyopaque = @splat(null),
+    /// What begins at each.
+    marks: [most_events]struct { layer: u8, op: Op } = undefined,
+    count: usize = 0,
+
+    const most_events = 5 * @import("look.sig").most_layers + 8;
+
+    /// Takes what it needs; what can not be had is not reported.
+    fn open(w: *Watch, p: *Part, look: *const Look) void {
+        if (w.tried) return;
+        w.tried = true;
+        const c = &p.card;
+        const d = &c.driver;
+        const code = c.code;
+        const call = c.call;
+        defer {
+            c.code = code;
+            c.call = call;
+        }
+        if (d.cuModuleLoadDataEx(&w.module, @embedFile("card_look.ptx"), 0, &.{}, &.{}) != 0) {
+            w.module = null;
+            return std.log.warn("the kernels that watch the model can not be loaded", .{});
+        }
+        inline for (comptime std.enums.values(watching.Kernel), &w.each) |k, *to| if (d.cuModuleGetFunction(to, w.module, "decoder_" ++ @tagName(k)) != 0) return;
+        inline for (comptime std.enums.values(watching.Team), &w.team) |k, *to| if (d.cuModuleGetFunction(to, w.module, "decoder_" ++ @tagName(k)) != 0) return;
+        const all = Part.aligned(4 * p.layers.len * look.form.layer(p.lines));
+        const shares = Part.aligned(4 * p.cut.heads * p.plan.context);
+        if (d.cuMemAlloc_v2(&w.memory, all + shares + 4 * p.plan.context) != 0) {
+            w.memory = 0;
+            return std.log.warn("the graphics card has no room to watch the model", .{});
+        }
+        w.shares = w.memory + all;
+        w.means = w.shares + shares;
+    }
+    fn close(w: *Watch, d: *const Driver) void {
+        for (w.events) |x| if (x) |event| {
+            _ = d.cuEventDestroy_v2(event);
+        };
+        if (w.memory != 0) _ = d.cuMemFree_v2(w.memory);
+        if (w.module) |m| _ = d.cuModuleUnload(m);
+        w.* = .{};
+    }
+};
+
 pub const Part = struct {
     card: Card = .{},
+    watch: Watch = .{},
     /// Null until it has its layers.
     m: ?*const model.Model = null,
     /// The first of its layers.
@@ -709,31 +771,42 @@ pub const Part = struct {
         const c = &p.card;
         var s = try p.start(x, turns, table_line, ask, strengths);
         s.taps = taps;
+        p.beginLook(ask.look);
+        defer p.watch.look = null;
         for (p.layers, p.first..) |*l, layer| {
             // The card is not far behind, so that a stop comes soon.
             if (ask.prompt and (layer - p.first) % 4 == 0) try c.wait();
             if (stop.now()) return error.Cancelled;
+            p.mark(layer, .look_back);
             try p.attend(&s, l, layer);
             try p.after(&s, l.after_attention);
+            p.mark(layer, if (m.layers[layer].router.out > 0) .pick else .work);
             if (decoder.expertsHere(m, p.plan, layer)) {
                 try p.join(p.x, p.fresh, l.forward_norm, p.fresh, s.n, 0);
+                p.mark(layer, .away);
                 try p.fetch(x, p.fresh);
                 host.experts(layer, x);
                 try p.bring(p.fresh, x);
+                p.mark(layer, .other);
             } else try p.forward(&s, l, layer);
             try p.after(&s, l.after_forward);
             s.given = p.fresh;
+            try p.seen(&s, l, layer, true);
         }
         if (!p.last) {
+            p.mark(0, .other);
             try p.join(p.x, s.given, 0, p.fresh, s.n, 0);
-            return p.fetch(x, p.x);
+            try p.fetch(x, p.x);
+            return p.endLook();
         }
         const from = firstScore(&s);
         var i = from;
+        p.mark(m.layers.len, .word);
         while (i < s.n) : (i += p.lines) {
             const now = try p.score(&s, i);
             try c.get(std.mem.sliceAsBytes(to[(i - from) * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
         }
+        try p.endLook();
         if (stop.now()) return error.Cancelled;
     }
     /// The same when each of `parts` has a piece of every layer: what they
@@ -746,16 +819,22 @@ pub const Part = struct {
         for (parts, passes[0..parts.len]) |*p, *s| s.* = try p.start(x, turns, table_line, ask, strengths);
         // All have the same rows: the first one gives them.
         passes[0].taps = taps;
+        const one = &parts[0];
+        try one.card.here();
+        one.beginLook(ask.look);
+        defer one.watch.look = null;
         for (0..parts[0].layers.len) |i| {
             if (stop.now()) return error.Cancelled;
             for (parts, passes[0..parts.len]) |*p, *s| {
                 try p.card.here();
+                p.mark(p.first + i, .look_back);
                 try p.attend(s, &p.layers[i], p.first + i);
             }
             try addUp(parts, direct, x, room);
             for (parts, passes[0..parts.len]) |*p, *s| {
                 try p.card.here();
                 try p.after(s, p.layers[i].after_attention);
+                p.mark(p.first + i, .work);
                 try p.forward(s, &p.layers[i], p.first + i);
             }
             try addUp(parts, direct, x, room);
@@ -763,6 +842,7 @@ pub const Part = struct {
                 try p.card.here();
                 try p.after(s, p.layers[i].after_forward);
                 s.given = p.fresh;
+                try p.seen(s, &p.layers[i], p.first + i, false);
             }
         }
         const from = firstScore(&passes[0]);
@@ -771,6 +851,7 @@ pub const Part = struct {
             var now: usize = 0;
             for (parts, passes[0..parts.len]) |*p, *s| {
                 try p.card.here();
+                p.mark(m.layers.len, .word);
                 now = try p.score(s, i);
             }
             for (parts) |*p| {
@@ -778,7 +859,109 @@ pub const Part = struct {
                 for (0..now) |k| try p.card.get(std.mem.sliceAsBytes(to[(i - from + k) * m.vocabulary + p.cut.first_word ..][0..p.cut.words]), p.scores + 4 * k * p.cut.words);
             }
         }
+        try one.card.here();
+        try one.endLook();
         if (stop.now()) return error.Cancelled;
+    }
+
+    /// From here on the time belongs to this step of a layer.
+    fn mark(p: *Part, layer: usize, op: Op) void {
+        const w = &p.watch;
+        if (w.look == null or w.count == Watch.most_events) return;
+        const d = &p.card.driver;
+        const event = &w.events[w.count];
+        if (event.* == null and d.cuEventCreate(event, 0) != 0) {
+            event.* = null;
+            return;
+        }
+        if (d.cuEventRecord(event.*, null) != 0) return;
+        w.marks[w.count] = .{ .layer = @intCast(layer), .op = op };
+        w.count += 1;
+    }
+    fn beginLook(p: *Part, look: ?*Look) void {
+        const w = &p.watch;
+        w.look = look;
+        w.count = 0;
+        w.open(p, look orelse return);
+        p.mark(0, .other);
+    }
+    /// Kernels of card_look.sig.
+    fn lookEach(p: *Part, kernel: watching.Kernel, items: usize, args: Args) Error!void {
+        try p.card.start(@tagName(kernel), p.watch.each[@backingInt(kernel)], (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
+    }
+    fn lookTeam(p: *Part, comptime which: watching.Team, args: Args) Error!void {
+        try p.card.start(@tagName(which), p.watch.team[@backingInt(which)], @field(watching.teams, @tagName(which)).blocks(args), kernels.threads, 0, args);
+    }
+    fn lookAt(p: *const Part, look: *const Look, layer: usize, comptime what: anytype) u64 {
+        return p.watch.memory + 4 * ((layer - p.first) * look.form.layer(look.n) + look.form.at(what, look.n));
+    }
+    /// After a layer: what it did with each row, as far as it still stands in
+    /// the rooms. `backs`: this card has all heads.
+    fn seen(p: *Part, s: *const Pass, l: *const Layer, layer: usize, backs: bool) Error!void {
+        const w = &p.watch;
+        const look = w.look orelse return;
+        if (!look.whole or w.memory == 0) return;
+        const m = p.m.?;
+        const f = &look.form;
+        p.mark(layer, .watching);
+        var a = argsOf(.{ p.x, p.fresh, p.lookAt(look, layer, .squares) }, .{ kernels.lineOf(m.width), f.cells, f.each, m.width }, 0);
+        a.f[1] = m.part_gain;
+        try p.lookEach(.squares, s.n * f.cells, a);
+        look.known[layer].squares = true;
+        if (l.router.out > 0) {
+            const pairs = s.n * m.experts_used;
+            try p.lookEach(.copy, pairs, argsOf(.{ p.chosen, p.lookAt(look, layer, .chosen) }, .{}, 0));
+            try p.lookEach(.copy, pairs, argsOf(.{ p.parts, p.lookAt(look, layer, .shares) }, .{}, 0));
+            if (l.shared_router.out > 0) try p.lookEach(.copy, s.n, argsOf(.{ p.votes, p.lookAt(look, layer, .alone) }, .{}, 0));
+            look.known[layer].experts = true;
+        }
+        if (!backs) return;
+        const groups = p.cut.groups;
+        const sees = if (m.near(layer)) m.window else 1 << 30;
+        for (s.ask.rows, look.wanted[0..s.n], 0..) |row, wanted, i| if (wanted) {
+            a = argsOf(.{ p.heads, l.memory, w.shares, 0, p.rows }, .{ s.n, i, p.shape.size, p.cut.heads, m.heads / m.groups, 0, m.head, p.plan.context, 0, sees, 2 * groups }, m.score_scale);
+            a.f[1] = m.attention_cap;
+            switch (p.plan.kind) {
+                inline else => |kind| try p.lookTeam(@field(watching.Team, "share_" ++ @tagName(kind)), a),
+            }
+            try p.lookTeam(.gather, argsOf(.{ w.shares, p.rows, p.lookAt(look, layer, .backs) + 4 * i * f.size(.backs), w.means }, .{ p.cut.heads, i, p.plan.context, form.partsOf(row.place + 1), sees }, 0));
+        };
+        look.known[layer].backs = true;
+    }
+    /// The router's scores, before others stand in their place.
+    fn seenVotes(p: *Part, layer: usize, n: usize) Error!void {
+        const look = p.watch.look orelse return;
+        if (!look.whole or p.watch.memory == 0) return;
+        p.mark(layer, .watching);
+        try p.lookEach(.copy, n * p.m.?.experts, argsOf(.{ p.votes, p.lookAt(look, layer, .votes) }, .{}, 0));
+    }
+    /// Brings over what was found, once the card is done.
+    fn endLook(p: *Part) Error!void {
+        const w = &p.watch;
+        const look = w.look orelse return;
+        const c = &p.card;
+        p.mark(0, .away);
+        try c.wait();
+        const start_ns = look.clock();
+        if (w.count > 1) for (w.marks[0 .. w.count - 1], w.events[0 .. w.count - 1], w.events[1..w.count]) |of, from, to| {
+            var ms: f32 = 0;
+            if (c.driver.cuEventElapsedTime(&ms, from, to) == 0 and ms > 0) look.add(of.layer, of.op, @intFromFloat(ms * 1e6), true);
+        };
+        if (look.whole and w.memory != 0) {
+            const each = 4 * look.form.layer(look.n);
+            const m = p.m.?;
+            // What the processor found out about its experts stays.
+            const apart = m.experts > 0 and p.plan.experts_here > p.first;
+            if (apart) {
+                for (p.first..p.first + p.layers.len) |layer| {
+                    try c.get(look.of(layer)[0 .. if (decoder.expertsHere(m, p.plan, layer)) 4 * look.form.at(.chosen, look.n) else each], p.lookAt(look, layer, .squares));
+                }
+            } else try c.get(look.data[p.first * each ..][0 .. p.layers.len * each], w.memory);
+            for (m.layers[p.first..][0..p.layers.len], p.first..) |*l, layer| if (l.shared_router.out > 0 and !decoder.expertsHere(m, p.plan, layer)) for (0..look.n) |row| {
+                look.alone(layer, row, 1 / (1 + @exp(-look.aloneOf(layer, row))));
+            };
+        }
+        look.watching_ns += look.clock() -| start_ns;
     }
     /// The sum of what stands at `fresh` on each card goes there on all of
     /// them: the same bits, in the order of the cards, whichever way it
@@ -990,6 +1173,8 @@ pub const Part = struct {
         const bend: u32 = @backingInt(m.family.bend);
         const how = @intFromBool(w.prompt);
         try p.times(w, p.normed[how], width, &.{.{ .h = &l.router, .to = p.votes, .line = m.experts }});
+        try p.seenVotes(index, w.n);
+        p.mark(index, .pick);
         const told = if (ask.choices) |x| x.given else false;
         if (told) {
             for (ask.rows, 0..) |row, i| @memcpy(p.lists[i * used ..][0..used], ask.choices.?.of(index, row.place));
@@ -1000,6 +1185,7 @@ pub const Part = struct {
             try c.get(std.mem.sliceAsBytes(p.lists[0..pairs]), p.chosen);
             for (ask.rows, 0..) |row, i| @memcpy(x.of(index, row.place), p.lists[i * used ..][0..used]);
         };
+        p.mark(index, .experts);
         var where: u64 = 0;
         if (w.prompt) {
             // The rows of one expert go together: the processor sorts the
@@ -1114,6 +1300,7 @@ pub const Part = struct {
         };
     }
     pub fn close(p: *Part) void {
+        if (p.card.context != null and p.card.driver.cuCtxSetCurrent(p.card.context) == 0) p.watch.close(&p.card.driver);
         p.card.close();
         p.m = null;
     }
@@ -1172,6 +1359,11 @@ pub const Driver = struct {
     cuModuleLoadDataEx: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int,
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
+    cuEventCreate: *const fn (*?*anyopaque, u32) callconv(.c) c_int,
+    cuEventRecord: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+    /// In milliseconds, to about half a microsecond.
+    cuEventElapsedTime: *const fn (*f32, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+    cuEventDestroy_v2: *const fn (?*anyopaque) callconv(.c) c_int,
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
 
     pub fn load() ?Driver {

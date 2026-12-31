@@ -42,9 +42,9 @@ inline fn eight(address: u64) Eight {
     return at(Eight, address)[0];
 }
 /// 0, 1 .. as short numbers, to count known things with.
-fn UpTo(comptime n: u32) type {
+pub fn UpTo(comptime n: u32) type {
     return struct {
-        const all: [n]u32 = blk: {
+        pub const all: [n]u32 = blk: {
             var x: [n]u32 = undefined;
             for (&x, 0..) |*to, i| to.* = i;
             break :blk x;
@@ -54,7 +54,7 @@ fn UpTo(comptime n: u32) type {
 inline fn real(x: u32) f32 {
     return @floatFromInt(x);
 }
-inline fn half(x: u32) f32 {
+pub inline fn half(x: u32) f32 {
     return @as(f16, @bitCast(@as(u16, @truncate(x))));
 }
 inline fn brain(x: u32) f32 {
@@ -75,7 +75,7 @@ inline fn toHalf(x: f32) u32 {
 inline fn store(kind: u32, address: u64, i: u64, x: f32) void {
     if (kind == @backingInt(Store.f32)) at(f32, address)[i] = x else at(u16, address)[i] = @truncate(if (kind == @backingInt(Store.bf16)) toBrain(x) else toHalf(x));
 }
-inline fn exp(x: f32) f32 {
+pub inline fn exp(x: f32) f32 {
     if (!card) return @exp(x);
     // 2^x is the card's own instruction, right to about 2 in the last place.
     const y = x * 1.4426950408889634;
@@ -86,7 +86,7 @@ inline fn exp(x: f32) f32 {
 }
 
 /// Goes towards `most` and never past it; 0: as it is.
-inline fn capped(x: f32, most: f32) f32 {
+pub inline fn capped(x: f32, most: f32) f32 {
     return if (most == 0) x else most * (2 / (1 + exp(-2 * x / most)) - 1);
 }
 
@@ -271,7 +271,7 @@ inline fn fourBytes(comptime kind: []const u8, a: u32, b: u32, c: u32) u32 {
 
 /// Which group in all, counted over the slots, a head of a row belongs to.
 /// `table`: slot and place of each row.
-inline fn placeGroup(table: u64, row: u32, groups: u32, head: u32) u32 {
+pub inline fn placeGroup(table: u64, row: u32, groups: u32, head: u32) u32 {
     return at(u32, table + 8 * @as(u64, row))[0] * groups + head;
 }
 /// The same for the row's place, counted in rows.
@@ -439,18 +439,18 @@ pub const Kernel = std.meta.DeclEnum(list);
 
 // ── Teams ───────────────────────────────────────────────────────────────────
 
-const Shared = if (card) [*]addrspace(.shared) f32 else [*]f32;
+pub const Shared = if (card) [*]addrspace(.shared) f32 else [*]f32;
 
-inline fn putEight(s: Shared, i: u32, x: anytype) void {
+pub inline fn putEight(s: Shared, i: u32, x: anytype) void {
     const P = if (card) *addrspace(.shared) @TypeOf(x) else *@TypeOf(x);
     @as(P, @ptrCast(@alignCast(s + i))).* = x;
 }
-inline fn getEight(comptime T: type, s: Shared, i: u32) T {
+pub inline fn getEight(comptime T: type, s: Shared, i: u32) T {
     const P = if (card) *addrspace(.shared) T else *T;
     return @as(P, @ptrCast(@alignCast(s + i))).*;
 }
 /// Waits for all threads of the block.
-inline fn wait() void {
+pub inline fn wait() void {
     asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 }
 /// The value of the thread of 32 whose number differs in the bits of `by`.
@@ -461,12 +461,12 @@ inline fn other(x: f32, comptime by: u32) f32 {
           [by] "n" (by),
     ));
 }
-inline fn sumOf32(x: f32) f32 {
+pub inline fn sumOf32(x: f32) f32 {
     var y = x;
     inline for (UpTo(5).all) |i| y += other(y, 1 << i);
     return y;
 }
-inline fn mostOf32(x: f32) f32 {
+pub inline fn mostOf32(x: f32) f32 {
     var y = x;
     inline for (UpTo(5).all) |i| y = @max(y, other(y, 1 << i));
     return y;
@@ -788,7 +788,7 @@ pub const teams = struct {
     pub const product_q6_k = Product(.q6_k);
 
     /// 32 numbers of a kept row, as they lie.
-    fn Cell(comptime kind: Kept) type {
+    pub fn Cell(comptime kind: Kept) type {
         return struct {
             const pieces = switch (kind) {
                 .f16 => 4,
@@ -806,11 +806,11 @@ pub const teams = struct {
                     .q4 => size / 2,
                 };
             }
-            inline fn whole(size: u32, places: u32) u64 {
+            pub inline fn whole(size: u32, places: u32) u64 {
                 return @as(u64, places) * (line(size) + if (kind == .f16) 0 else size / 16);
             }
             /// `lane`: a multiple of 32.
-            inline fn fetch(group: u64, size: u32, places: u32, place: u32, lane: u32) @This() {
+            pub inline fn fetch(group: u64, size: u32, places: u32, place: u32, lane: u32) @This() {
                 var c: @This() = undefined;
                 const from = group + @as(u64, place) * line(size) + line(lane);
                 inline for (UpTo(pieces).all) |i| c.data[i] = eight(from + 16 * i);
@@ -821,7 +821,7 @@ pub const teams = struct {
                 return half(at(u16, group + @as(u64, places) * line(size) + @as(u64, place) * (size / 16))[lane / 32]);
             }
             /// Still without the scale.
-            inline fn number(c: *const @This(), comptime i: u32) f32 {
+            pub inline fn number(c: *const @This(), comptime i: u32) f32 {
                 return switch (kind) {
                     .f16 => half(c.data[i / 8][(i % 8) / 2] >> ((i % 2) * 16)),
                     .q8 => byte(c.data[i / 16][(i % 16) / 4] >> ((i % 4) * 8)),
@@ -1128,7 +1128,8 @@ fn Entry(comptime name: []const u8, comptime team: bool) type {
     };
 }
 comptime {
-    if (card) {
+    // card_look.sig, which takes parts from here, is a program of its own.
+    if (card and @import("root") == @This()) {
         for (std.enums.values(Kernel)) |k| @export(&Entry(@tagName(k), false).start, .{ .name = "decoder_" ++ @tagName(k) });
         for (std.enums.values(Team)) |k| @export(&Entry(@tagName(k), true).start, .{ .name = "decoder_" ++ @tagName(k) });
     }

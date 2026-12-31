@@ -105,6 +105,27 @@ pub const Looked = struct {
     pub const Guess = struct { token: u32, share: f32 };
 };
 
+/// A token's bytes as text to show, cut when it is long: what is no whole
+/// character is shown as unknown.
+pub fn shown(raw: []const u8, room: []u8) []const u8 {
+    const out = room[0..@min(room.len, 96)];
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len and n + 4 <= out.len) {
+        const size = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
+        if (size != 0 and i + size <= raw.len and std.unicode.utf8ValidateSlice(raw[i..][0..size])) {
+            @memcpy(out[n..][0..size], raw[i..][0..size]);
+            n += size;
+            i += size;
+        } else {
+            out[n..][0..3].* = "\u{fffd}".*;
+            n += 3;
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
 pub const Info = InfoFor(usual_chat);
 pub fn InfoFor(comptime chat: type) type {
     return struct {
@@ -649,24 +670,8 @@ pub fn Server(comptime Backend: type, comptime Codec: type, comptime Host: type,
         fn word(self: *Self, token: u32, used: *usize) []const u8 {
             var bytes: [max_token]u8 = undefined;
             const raw = self.codec.decode(token, &bytes) catch return "";
-            var out: [96]u8 = undefined;
-            var n: usize = 0;
-            var i: usize = 0;
-            while (i < raw.len and n + 4 <= out.len) {
-                const size = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
-                if (size != 0 and i + size <= raw.len and std.unicode.utf8ValidateSlice(raw[i..][0..size])) {
-                    @memcpy(out[n..][0..size], raw[i..][0..size]);
-                    n += size;
-                    i += size;
-                } else {
-                    out[n..][0..3].* = "\u{fffd}".*;
-                    n += 3;
-                    i += 1;
-                }
-            }
-            const kept = self.words[used.*..][0..n];
-            @memcpy(kept, out[0..n]);
-            used.* += n;
+            const kept = shown(raw, self.words[used.*..]);
+            used.* += kept.len;
             return kept;
         }
 

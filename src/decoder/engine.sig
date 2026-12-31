@@ -20,6 +20,7 @@ const blocks = @import("blocks.sig");
 const folder = @import("folder.sig");
 const ears = @import("ears.sig");
 const Head = @import("head.sig").Head;
+const Look = @import("look.sig").Look;
 pub const chat = @import("chat.sig");
 
 pub const most_context = 1 << 18;
@@ -122,6 +123,9 @@ pub const Engine = struct {
     /// Tells the model, its memory's form and its places from others.
     print: u64 = 0,
     rows: [card.batch]decoder.Row = undefined,
+    /// What happens in the model, for those who look; the next passes tell it.
+    look: Look = .{},
+    looked: ?*Look = null,
 
     /// `progress.at(fraction)` is called as it goes. On an error the second
     /// value says why.
@@ -474,6 +478,7 @@ pub const Engine = struct {
     pub fn close(e: *Engine, io: std.Io) void {
         if (e.draft) |d| d.close(io);
         if (e.ahead) |h| h.close();
+        e.look.close();
         if (e.ears) |x| x.close();
         e.pool.stop();
         e.card.close();
@@ -517,14 +522,14 @@ pub const Engine = struct {
     /// them at place `at`. `heard`: the rows, when they are of a recording.
     pub fn read(e: *Engine, slot: usize, tokens: []const u32, heard: ?[]const f32, at: usize, stop: anytype) !void {
         for (e.rows[0..tokens.len], 0..) |*row, i| row.* = .{ .slot = @intCast(slot), .place = @intCast(at + i) };
-        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .heard = heard, .prompt = true, .scores = .none }, stop);
+        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .heard = heard, .prompt = true, .scores = .none, .look = e.looked }, stop);
     }
     /// One more token in each of some conversations; `scores` then has a line
     /// for each. The last token of a prompt is read so too: a prompt read anew
     /// and one that was kept then give the same scores, and with them the
     /// same answer for a seed.
     pub fn write(e: *Engine, tokens: []const u32, rows: []const decoder.Row) !void {
-        try e.decoder.read(.{ .tokens = tokens, .rows = rows }, Never{});
+        try e.decoder.read(.{ .tokens = tokens, .rows = rows, .look = e.looked }, Never{});
     }
     /// A round of the block at place `at`, whose earlier blocks were read:
     /// a token for each blank, the likeliest or what `sampler` picks, of which
@@ -539,8 +544,8 @@ pub const Engine = struct {
         }
         try e.write(tokens[0..n], e.rows[0..n]);
         var found: [blocks.most]blocks.Found = @splat(.{});
-        const look: Look = .{ .e = e, .b = b, .found = &found };
-        e.workers.each(n, &look);
+        const search: Search = .{ .e = e, .b = b, .found = &found };
+        e.workers.each(n, &search);
         for (found[0..n], 0..) |*x, i| if (!b.has(i)) {
             if (!(x.share > 0 and x.share <= 1)) return error.InvalidLogits;
             if (@TypeOf(sampler) != @TypeOf(null)) if (sampler) |s| {
@@ -551,15 +556,15 @@ pub const Engine = struct {
         };
         b.keep(found[0..n], e.blocks.?);
     }
-    const Look = struct {
+    const Search = struct {
         e: *Engine,
         b: *const blocks.Block,
         found: []blocks.Found,
-        pub fn run(look: *const Look, i: usize) void {
-            if (look.b.has(i)) return;
-            const all = look.e.scores(i);
-            all[look.e.blank] = -1e30;
-            look.found[i] = blocks.likeliest(all);
+        pub fn run(s: *const Search, i: usize) void {
+            if (s.b.has(i)) return;
+            const all = s.e.scores(i);
+            all[s.e.blank] = -1e30;
+            s.found[i] = blocks.likeliest(all);
         }
     };
     /// The scores of all tokens that end an answer go to the first of them.
