@@ -826,6 +826,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
         .kw___int128 => if (p.u.target.hasInt128()) .int128 else return p.fail("__int128 is not supported on this processor"),
         .kw___float128 => .float128,
         .kw__Float16 => .float16,
+        .kw___fp16 => .fp16,
         .kw_auto => .auto,
         else => return null,
     };

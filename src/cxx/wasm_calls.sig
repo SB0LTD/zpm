@@ -46,6 +46,7 @@ fn nameOf(m: *Module, link: []const u8) Error![]const u8 {
 
 fn partVal(part: cabi.Part) Val {
     const float = @as(Loc, @bitCast(part.loc)).kind == .sse;
+    if (float and part.size == 16) return .v128;
     return if (part.size <= 4) (if (float) .f32 else .i32) else if (float) .f64 else .i64;
 }
 
@@ -68,6 +69,7 @@ pub fn define(l: *Lower) Error!void {
             .i64 => .i64,
             .f32 => .f32,
             .f64 => .f64,
+            .v2i64 => .v128,
             else => .i32,
         };
     };
@@ -218,7 +220,7 @@ pub fn call(l: *Lower, target: lower.Target, vararg: bool, rep: Rep, rt: cabi.Ty
             .i64 => .i64,
             .f32 => .f32,
             .f64 => .f64,
-            .v128 => return error.Unsupported,
+            .v128 => .v2i64,
         };
         o.ret[0] = .{ .loc = Loc.gp(0), .ty = if (r.kind != .parts) plain else switch (rep) {
             .int => |x| x.ty,

@@ -11,7 +11,7 @@
 //!   array         element         length         hi: upper half of the length; flags unknown, by_expr (b: node)
 //!   func          result          parameters     flags; hi: node of a dependent noexcept, or none
 //!   record enum_  -               declaration
-//!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node)
+//!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node); hi: `Neon`
 //!   complex       element
 //!   atomic        value
 //!   bitint        -               bits           flag unsigned; by_expr (b: node)
@@ -49,6 +49,10 @@ pub const Kind = enum(u8) {
     ullong,
     int128,
     uint128,
+    /// `__bf16`: only moved around, no number.
+    bf16,
+    /// `__fp16`: a number in memory, a float in arithmetic.
+    fp16,
     float16,
     float,
     double,
@@ -320,6 +324,15 @@ pub const Types = struct {
         const n = s.node(of);
         return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext }, .a = of.bare(), .b = count, .dependent = n.dependent, .open_pack = n.open_pack });
     }
+    /// What `hi` of a vector says: made by `neon_vector_type` or `neon_polyvector_type`, which are
+    /// other types than those of GCC with the same elements, and have other names.
+    pub const Neon = enum(u32) { none, vector, polynomial };
+    pub fn neonVector(s: *Types, of: Type, count: u32, kind_: Neon) Error!Type {
+        return s.intern(.{ .kind = .vector, .a = of.bare(), .b = count, .hi = @backingInt(kind_) });
+    }
+    pub fn neonOf(s: *const Types, t: Type) Neon {
+        return @fromBackingInt(s.node(t).hi);
+    }
     /// An ext vector whose count depends on a template parameter.
     pub fn vectorByExpr(s: *Types, of: Type, expr: u32, open_pack: bool, ext: bool) Error!Type {
         return s.intern(.{ .kind = .vector, .flags = .{ .unsigned = ext, .by_expr = true }, .a = of.bare(), .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
@@ -563,14 +576,14 @@ pub const Types = struct {
     }
     pub fn isFloat(s: *const Types, t: Type) bool {
         const k = s.kind(t);
-        return @backingInt(k) >= @backingInt(Kind.float16) and @backingInt(k) <= @backingInt(Kind.float128);
+        return @backingInt(k) >= @backingInt(Kind.fp16) and @backingInt(k) <= @backingInt(Kind.float128);
     }
     pub fn isArithmetic(s: *const Types, t: Type) bool {
         return s.isInteger(t) or s.isFloat(t);
     }
     pub fn isScalar(s: *const Types, t: Type) bool {
         return s.isArithmetic(t) or switch (s.kind(t)) {
-            .pointer, .member_ptr, .enum_, .nullptr => true,
+            .pointer, .member_ptr, .enum_, .nullptr, .bf16 => true,
             else => false,
         };
     }
@@ -588,7 +601,7 @@ pub const Types = struct {
         return switch (s.kind(t)) {
             .char => s.target.charSigned(),
             .wchar => s.target.wcharSigned(),
-            .schar, .short, .int, .long, .llong, .int128, .float16, .float, .double, .ldouble, .float128 => true,
+            .schar, .short, .int, .long, .llong, .int128, .fp16, .float16, .float, .double, .ldouble, .float128 => true,
             .bitint => !s.node(t).flags.unsigned,
             else => false,
         };
@@ -600,7 +613,7 @@ pub const Types = struct {
     pub fn scalarSize(s: *const Types, t: Type) ?Size {
         const n: u32 = switch (s.kind(t)) {
             .bool, .char, .schar, .uchar, .char8 => 1,
-            .char16, .short, .ushort, .float16 => 2,
+            .char16, .short, .ushort, .bf16, .fp16, .float16 => 2,
             .wchar => s.target.wcharSize(),
             .char32, .int, .uint, .float => 4,
             .long, .ulong => s.target.longSize(),

@@ -9,6 +9,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -233,6 +234,7 @@ pub const X86 = struct {
             .cas => k <= 1,
             .hadd => true,
             .fneg, .fabs => true,
+            .x86 => x86_vector.isLate(i.aux, k, cfg_.avx),
             else => false,
         };
     }
@@ -306,6 +308,10 @@ pub const X86 = struct {
                             r.addTie(v, i.b, 0, w * 0.9);
                             r.addTie(i.b, v, 0, w * 0.9);
                         }
+                    },
+                    .x86 => if (x86_vector.isTied(i.aux, conf.avx)) {
+                        r.addTie(v, i.a, 0, w);
+                        r.addTie(i.a, v, 0, w);
                     },
                     else => {},
                 }

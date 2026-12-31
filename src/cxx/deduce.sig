@@ -194,7 +194,7 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
             return d.put(q.index, q.pack, .{ .kind = .value, .ty = u.types.sizeType(), .lo = t.arrayLen(given) });
         },
         .vector => {
-            if (n.flags.unsigned != g.flags.unsigned or !try unify(d, n.a, g.a, false)) return false;
+            if (n.flags.unsigned != g.flags.unsigned or n.hi != g.hi or !try unify(d, n.a, g.a, false)) return false;
             if (!n.flags.by_expr) return !g.flags.by_expr and n.b == g.b;
             const q = valueParam(d, n.b) orelse return true;
             if (g.flags.by_expr) return d.put(q.index, q.pack, .{ .kind = .expr, .x = g.b, .ty = .basic(.dependent) });

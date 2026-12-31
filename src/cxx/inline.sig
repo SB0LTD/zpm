@@ -36,6 +36,8 @@ pub const Fn = struct {
     throwing: []const u32,
     never: bool = false,
     leaves_out: u3 = 0,
+    /// What of an x86 it may use.
+    x86: opt.x86_lower.Set = .{},
     state: enum { unknown, busy, quiet, throws } = .unknown,
 };
 
@@ -210,6 +212,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
         },
         .blobs = list,
         .leaves_out = leavesOut(m, g),
+        .x86 = m.x86,
         .throwing = try copy(x, u32, x.throwing.slice()),
     };
     // Those it calls may come along with it.
@@ -252,6 +255,8 @@ const Host = struct {
         const x = m.inl.fns.at(g.kept);
         const k = &x.kept;
         if (k.wish != .always and (!m.o.inlining or x.leaves_out != h.leaves_out)) return null;
+        // One that needs more of the processor than its caller has is called.
+        if (m.x86.lacks(x.x86) != null) return null;
         return if (k.body.insts.len == 0) null else k;
     }
     pub fn isEnd(h: *Host, sym: u32) bool {
@@ -261,6 +266,7 @@ const Host = struct {
     fn outside(h: *Host, sym: u32, g: ?*const Global) ?*const whole.Kept {
         const m = h.l.m;
         const k = lto_.find(m, sym, g) orelse return null;
+        if (m.x86.lacks(m.x86_all) != null) return null;
         return if (k.wish != .always and (!m.o.inlining or h.leaves_out != 0)) null else k;
     }
     pub fn isQuiet(h: *Host, sym: u32) bool {

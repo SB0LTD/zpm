@@ -50,10 +50,16 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `protect.sig` | the stack protector, for a function with `Func.canary`: a value above its variables, looked at before every return (tail calls too) and, where asked, before calls that only an exception leaves. It chooses the functions as `-fstack-protector`, `-strong` or `-all` do, by what is still in memory, and puts arrays (`Slot.holds`) next to the value |
 | (`landing`, `twice`, `sign` of a processor's `Config`) | `endbr` on x86 and `bti` on ARM64 wherever an indirect branch may go; return addresses signed on ARM64 |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
+| `x86_vector.sig` | the operation `x86`: one instruction with vectors, as a row of `x86_rows.sig` says: its operands, whether it is pure, its encoding for SSE, VEX and EVEX |
+| `x86_lower.sig` | for front ends: what `__builtin_ia32_` functions (`x86_builtins.sig`), the operators of vectors, shuffles and conversions are in such instructions, by the features (`x86_features.sig`) of the function |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
+| `arm64_vector.sig` | ARM64: the table of vector instructions for `Op.machine`, their operands and words (`arm64_vector_sim.sig`: what they do, for the tests) |
+| `arm32_vector.sig` | the same for NEON on 32-bit ARM, by the names of ARM64 (`arm32_vector_sim.sig`: the few that ARM64 does not have) |
+| `wasm_vector.sig` | the same for WebAssembly, whose table is `wasm_asm.sig` (`wasm_vector_sim.sig`: what they do, for the tests) |
+| `machine.sig` | recipes: a function of a header (`arm_neon.h`, `wasm_simd128.h`) as a few of these instructions, written in its assembly label |
 | `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `loongarch64_asm.sig` | LoongArch: encoding and decoding |
 | `ppc64.sig` | PowerPC, 64 bits (ELFv2) and 32, either order of bytes: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
@@ -161,9 +167,11 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 `bpf_testing.sig` does the same for all eight versions of BPF, on the bytes, after the checks of a loader.
 `wasm_testing.sig` does the same for WebAssembly, on the bytes, after the specification's check of the operand
 stack, and with random control-flow graphs of any shape.
+`x86_vector_test.sig` checks encodings and what front ends get for the x86's vector instructions.
 
 ## Not there yet
 
+- x86: vectors of 64 bytes, AMX, AVX10.2, AVX512-FP16, XOP.
 - LoongArch: vectors (LSX, LASX), 32 bits.
 - PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
 - z/Architecture: vectors, operands in memory, 128-bit floats in registers.

@@ -583,18 +583,24 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (eql(u8, name, "st") or eql(u8, name, "st(0)")) popped[0] = true;
         if (eql(u8, name, "st(1)")) popped[1] = true;
     }
-    for (list[3 + 3 * count ..][0..list[2]]) |c| switch (named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) {
-        .nothing => {},
-        .loc => |loc| {
-            const n = @as(Loc, @bitCast(loc)).n;
-            const is_gp = State.index(loc) == 0;
-            if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
-            // The stack pointer is as it was afterwards.
-            if (is_gp and n == special.stack) continue;
-            if ((l.m.arch == .sparc64 or l.m.arch == .sparc) and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
-            s.clobber[State.index(loc)] |= State.bit(loc);
-        },
-    };
+    for (list[3 + 3 * count ..][0..list[2]]) |c| {
+        if (more.quad(l.m.arch, textOf(u, c))) |set| {
+            s.clobber[1] |= set;
+            continue;
+        }
+        switch (named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) {
+            .nothing => {},
+            .loc => |loc| {
+                const n = @as(Loc, @bitCast(loc)).n;
+                const is_gp = State.index(loc) == 0;
+                if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
+                // The stack pointer is as it was afterwards.
+                if (is_gp and n == special.stack) continue;
+                if ((l.m.arch == .sparc64 or l.m.arch == .sparc) and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
+                s.clobber[State.index(loc)] |= State.bit(loc);
+            },
+        }
+    }
     for (items, 0..) |*it, k| {
         const o = list[3 + 3 * k ..][0..3];
         it.* = .{

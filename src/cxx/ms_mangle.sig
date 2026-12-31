@@ -705,7 +705,7 @@ pub const Mangler = struct {
                 try m.put("$$C");
                 try m.constness(ty);
             },
-            .result => if ((!points and has) or k == .record or k == .enum_ or k == .vector or k == .complex or k == .atomic or k == .bitint or k == .float16) {
+            .result => if ((!points and has) or k == .record or k == .enum_ or k == .vector or k == .complex or k == .atomic or k == .bitint or k == .float16 or k == .fp16 or k == .bf16) {
                 try m.put("?");
                 try m.constness(ty);
             },
@@ -775,9 +775,9 @@ pub const Mangler = struct {
                 try m.number(n.b);
                 try m.endSpecial(start);
             },
-            .float16 => {
+            .float16, .fp16, .bf16 => {
                 try m.put("U");
-                try m.source("_Float16");
+                try m.source(if (k == .fp16) "_Half" else if (k == .bf16) "__bf16" else "_Float16");
                 try m.source("__clang");
                 try m.put("@");
             },

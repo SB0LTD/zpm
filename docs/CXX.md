@@ -97,6 +97,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
 | `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
 | `result.sig` | variables made in the place of the result; results when a destructor throws |
+| `x86_vectors.sig` | x86: vectors in registers, the `__builtin_ia32_` functions under `<immintrin.h>`, `target("...")`, and `__builtin_elementwise_`, `__builtin_cpu_supports` and others |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -172,7 +173,10 @@ the bytes behind its value are zero. `++x` and `x += 1` of an `_Atomic` object a
 the variable: reading it again could give what somebody else wrote.
 
 **Vectors and `_Complex`** stay in memory between operations, and a vector is worked on element by element; joining them
-is left to the optimizer. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
+is left to the optimizer. On an x86 with `module.Config.x86` set, vectors of 16 bytes, and of 32 with AVX, are loaded,
+worked on and stored whole, so that `mem2reg` keeps them in registers. A function with `__attribute__((target("avx2")))`
+is compiled for such a processor, is not put in place in others, and clears the upper halves of the registers at its end;
+using a built-in function without its feature is an error. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
 element. The product of complex numbers is computed in place and by `__muldc3` only when both halves are no numbers;
 quotients come from `__divdc3`. Static variables of these types with a value get it when the program starts.
 
@@ -194,7 +198,7 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 
 Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
 template arguments found through an alias template that fixes some of the arguments of its class, objects with an unnamed union or with addresses of parts as template
-arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on
+arguments, those of the `__builtin_ia32_` functions with vectors of 64 bytes or for AMX, AVX10.2, AVX512-FP16 and XOP, `asm goto` elsewhere than on
 x86-64, AArch64 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64 and the constraint `f`, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
 function template, thunks of variadic functions, lists for classes with virtual bases. In constants: `_Atomic` classes.
 

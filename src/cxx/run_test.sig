@@ -645,6 +645,7 @@ const Machine = struct {
                     .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                     .mask => r = kit.maskOf(i.cc, i.ty, a, y),
                     .blend => r = kit.blend(a, y, c),
+                    .machine => r[0..2].* = try kit.vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* }),
                     // mem2reg.sig reads an element of a vector like this.
                     .extract => r[0] = kit.lane(a, i.from.elem(), @intCast(i.imm)),
                     .splat => for (0..i.ty.lanes()) |k| kit.put(&r, i.ty.elem(), @intCast(k), a[0]),
@@ -967,7 +968,7 @@ const Asm = struct {
     }
 };
 
-const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null };
+const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null, x86: opt.x86_lower.Set = .{} };
 const settings = [_]Setting{
     .{ .t = .{}, .optimize = false },
     .{ .t = .{}, .optimize = true },
@@ -988,6 +989,7 @@ const Outcome = struct {
         x.arena = .{ .mem = &testkit.memory };
         var options: pp.Options = .{};
         options.features.standard = standard;
+        options.features.x86 = s.t.arch == .x86_64;
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
@@ -998,7 +1000,7 @@ const Outcome = struct {
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
         const inlining = try x.arena.take(u128, (2 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .inlining = std.mem.sliceAsBytes(inlining) });
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
@@ -1039,7 +1041,7 @@ pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
 /// `arch`: only there.
-fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
+pub fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
     for (settings) |s| {
         if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
@@ -1102,6 +1104,52 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         x.print();
         return error.TestUnexpectedResult;
     }
+}
+
+/// The features `names`, as in `target("...")`, over those that every x86-64 has.
+fn features(names: []const u8) !opt.x86_lower.Set {
+    var s: opt.x86_lower.Set = .{};
+    s.add(.sse2);
+    var wrong: []const u8 = "";
+    return s.target(names, &wrong) orelse error.TestUnexpectedResult;
+}
+/// The code is made for an x86-64 with these features, and nobody runs it: the machine has no
+/// vectors. `whole`: a function that keeps its vectors in registers.
+pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void {
+    for ([_]bool{ false, true }) |optimize| {
+        errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+        const x = &outcome;
+        if (!try x.compile(src, .{ .t = .{}, .optimize = optimize, .x86 = try features(names) })) {
+            x.print();
+            return error.TestUnexpectedResult;
+        }
+        if (whole.len == 0 or !optimize) continue;
+        const f = for (x.machine.functions.slice()) |*y| {
+            if (std.mem.eql(u8, y.link, whole)) break &y.f;
+        } else return error.NoFunction;
+        var found = false;
+        for (0..f.nb) |b| {
+            var v = f.blocks[b].first;
+            while (v != ir.none) : (v = f.insts[v].next) {
+                if (f.insts[v].op == .x86) found = true;
+                try std.testing.expect(f.insts[v].op != .slot);
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+/// The program has this error with these features.
+pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
+    errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+    const x = &outcome;
+    if (!try x.compile(src, .{ .t = .{}, .optimize = false, .x86 = try features(names) })) for (x.bench.log.list.slice()) |e| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try base.Log.write(e, &x.bench.symbols, &w);
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) return;
+    };
+    x.print();
+    return error.TestUnexpectedResult;
 }
 
 /// The program is right, but this part of it has no code yet.

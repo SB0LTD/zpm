@@ -1201,7 +1201,7 @@ pub const Runner = struct {
 
     pub fn round(r: *const Runner, ty: Type, x: f128) f128 {
         return switch (r.p.u.types.kind(ty)) {
-            .float16 => @floatCast(@as(f16, @floatCast(x))),
+            .fp16, .float16 => @floatCast(@as(f16, @floatCast(x))),
             .float => @floatCast(@as(f32, @floatCast(x))),
             .double => @floatCast(@as(f64, @floatCast(x))),
             .ldouble => switch (r.p.u.target.longDoubleBits()) {
@@ -1669,6 +1669,7 @@ pub const Runner = struct {
         const args = u.list(t.b);
         if (builtins.has(b)) return builtins.value(r, i, t, b);
         if (try wide.reduce(r, i, t, b)) |v| return v;
+        if (b == .general_function) return wide.elementwise(r, i, t, null);
         if (b == .__builtin_add_overflow or b == .__builtin_sub_overflow or b == .__builtin_mul_overflow) return overflow.value(r, i, t, b);
         switch (b) {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },

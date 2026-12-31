@@ -281,9 +281,21 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
     return w;
 }
 
+/// 32-bit ARM: the double registers among the first 16 that the clobber `name` is, one of q0 to q15;
+/// null: it is another one. Nothing in the others lives on behind inline assembly.
+pub fn quad(a: Arch, name: []const u8) ?u32 {
+    if (!a.isArm() or name.len < 2 or name[0] != 'q') return null;
+    const n = std.fmt.parseInt(u32, name[1..], 10) catch return null;
+    return if (n < 8) @as(u32, 3) << @intCast(2 * n) else if (n < 16) 0 else null;
+}
+
 const testing = std.testing;
 
 test "registers of the other processors" {
+    try testing.expectEqual(@as(?u32, 0xc0), quad(.thumb, "q3"));
+    try testing.expectEqual(@as(?u32, 0), quad(.arm, "q12"));
+    try testing.expectEqual(@as(?u32, null), quad(.arm, "q16"));
+    try testing.expectEqual(@as(?u32, null), quad(.aarch64, "q3"));
     var buf: [8]u8 = undefined;
     try testing.expectEqualStrings("eax", try regName(.x86, Loc.gp(0), &buf));
     try testing.expectEqualStrings("d8", try regName(.arm, Loc.sse(8), &buf));

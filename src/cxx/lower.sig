@@ -35,6 +35,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
@@ -42,6 +43,7 @@ const inline_ = @import("inline.sig");
 const ms_member = @import("ms_member.sig");
 const ms_gen = @import("ms_gen.sig");
 const ms_eh = @import("ms_eh.sig");
+const recipes = @import("recipes.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -67,7 +69,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16, in 16 bits of a general register: see half.sig.
+    /// _Float16 and __fp16, in 16 bits of a general register: see half.sig. __bf16: only moved around.
     half,
     mem,
 
@@ -223,7 +225,7 @@ pub fn at(r: Ref, off: i64) Ref {
 }
 
 pub fn partType(size: u32, sse: bool) Ty {
-    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else .v2i64;
+    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else if (size <= 16) .v2i64 else .v4i64;
     return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
 }
 
@@ -360,6 +362,18 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         m.local_list.len -= 1;
         m.locals.remove(m.local_list.items[m.local_list.len].decl);
     }
+    const features = m.features;
+    defer {
+        m.features = features;
+        m.x86 = m.x86_all;
+    }
+    switch (g.what) {
+        .function, .coroutine, .coroutine_end => if (try x86_vectors.setOf(m, g.decl)) |x| {
+            m.x86 = x;
+            m.features = x.generator();
+        },
+        else => {},
+    }
     var s: ir.Scratch = .{ .mem = m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var l: Lower = .{
@@ -448,6 +462,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         if (!l.volatile_locals) try inline_.run(&l, &s);
     }
     if (full) {
+        if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
             .bytes = if (m.o.small or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41,
@@ -964,7 +979,7 @@ pub const Lower = struct {
             .nullptr, .pointer, .lref, .rref, .func => l.ptrRep(),
             .member_ptr => if (l.u.target.msvc()) ms_member.repOf(l, ty) else if (t.kind(t.node(ty).a) == .func) .mem else .{ .int = l.ptrDiff() },
             .enum_ => l.repOf(l.m.valueType(ty)),
-            .float16 => .half,
+            .bf16, .fp16, .float16 => .half,
             .float => .{ .flt = .f32 },
             .double => .{ .flt = .f64 },
             .ldouble => switch (l.u.target.longDoubleBits()) {
@@ -1015,6 +1030,7 @@ pub const Lower = struct {
     }
     pub fn write(l: *Lower, ty: Type, r: Ref, x: Value) Error!void {
         const rep = l.repOf(ty);
+        if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at, try l.sizeOf(ty))) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));
         return l.writeRep(rep, r, x, ty.is_volatile, if (rep.isMem()) try l.sizeOf(ty) else 0);
     }
@@ -1176,7 +1192,7 @@ pub const Lower = struct {
         if (l.u.types.kind(ty) == .vector) {
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
-            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors, leaf[0..1]);
+            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
             // Those of a few bytes travel as an integer.
             leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
             t.leaves = leaf;
@@ -1408,7 +1424,11 @@ pub const Lower = struct {
     /// How arguments go to a function, or come from its caller.
     pub fn newState(l: *const Lower, variadic: bool) cabi.State {
         if (l.how != .usual) return .init(ms_member.abiFor(l.abi, l.how), variadic);
-        if (l.m.arch != .loongarch64) return .init(l.abi, variadic);
+        if (l.m.arch != .loongarch64) {
+            var x: cabi.State = .init(l.abi, variadic);
+            x.avx = l.m.features.avx;
+            return x;
+        }
         var s: cabi.State = .loongarch(l.abi);
         s.variadic = variadic;
         return s;
@@ -1577,6 +1597,7 @@ pub const Lower = struct {
                 };
             },
         }
+        try x86_vectors.leave(l);
         const e = try l.f.newExtra(1 + 2 * np);
         l.f.extra[e] = np;
         for (parts[0..np], 0..) |p, i| l.f.extra[e + 1 + 2 * i ..][0..2].* = p;
@@ -1886,7 +1907,7 @@ pub const Lower = struct {
         if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
-        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 1);
+        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
         const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
             const p = if (sym != none) try l.add(.{ .op = .sym, .ty = .i64, .aux = sym }) else tgt;
@@ -1901,7 +1922,18 @@ pub const Lower = struct {
                 o.ret[1] = .{ .ty = .v2i64, .loc = Loc.sse(1) };
                 break :blk "\tins v0.d[1], v1.d[0]\n\tins v2.d[1], v3.d[0]\n\tmov v1.16b, v2.16b\n";
             },
-            else => return l.fail("not supported yet: a call that returns more than two 128-bit floats"),
+            // Another function gives x19 back; nothing else may be in it.
+            16 => {
+                const all = try l.temp(64, 16);
+                o.ret[0] = .{};
+                o.gp |= 1 << 19;
+                _ = try list.add(.{ try l.addr(all), Loc.gp(19) });
+                const stores = if (r.n == 3) "\tstp q0, q1, [x19]\n\tstr q2, [x19, #32]\n" else "\tstp q0, q1, [x19]\n\tstp q2, q3, [x19, #32]\n";
+                _ = try l.blob(try l.format("{s}{s}", .{ jump, stores }), list.slice(), o);
+                for (0..r.n) |i| try l.store(.v16i8, at(dst, @intCast(16 * i)), try l.load(.v16i8, at(all, @intCast(16 * i)), false), false);
+                return .{ .at = dst };
+            },
+            else => return error.Unsupported,
         };
         const v = try l.blob(try l.format("{s}{s}", .{ jump, join }), list.slice(), o);
         const t = try l.temp(32, 16);
@@ -1911,7 +1943,7 @@ pub const Lower = struct {
         return .{ .at = dst };
     }
 
-    /// ARM of 32 bits: up to four of them, stored right behind the call.
+    /// ARM of 32 bits: up to four of them, or eight halves of vectors, stored right behind the call.
     fn callManyArm(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
@@ -1921,7 +1953,7 @@ pub const Lower = struct {
             break :blk "\tblx r5\n";
         };
         var o = o0;
-        const t = try l.temp(32, 16);
+        const t = try l.temp(@max(32, rt.size), 16);
         // Another function gives r4 back; nothing else may be in it.
         o.gp |= 1 << 4;
         _ = try list.add(.{ try l.addr(t), Loc.gp(4) });
