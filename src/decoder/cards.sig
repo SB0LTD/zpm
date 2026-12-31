@@ -9,6 +9,7 @@
 //! in system memory. The sums are not made in the order of a single card, so
 //! that the scores differ from its in the last bits.
 const std = @import("std");
+const builtin = @import("builtin");
 const exported = @import("model_export");
 const Pool = @import("task_pool").Pool;
 const model = @import("model.sig");
@@ -36,22 +37,42 @@ pub const Wish = struct {
     /// can copy from each other.
     in_memory: bool = false,
 
-    /// Its place in the driver's list, or Windows' number for it.
-    pub const Name = union(enum) { index: usize, luid: u64 };
+    /// Its place in the driver's list, or the number that Windows or, on
+    /// other systems, the driver has for it.
+    pub const Name = union(enum) { index: usize, luid: u64, uuid: [16]u8 };
 
-    /// As "1,0" or "luid:000000000000F2A1,0".
+    /// As "1,0" or "luid:000000000000F2A1,0"; not on Windows also as
+    /// "GPU-" and the rest of what nvidia-smi -L calls the card.
     pub fn readNames(w: *Wish, text: []const u8) error{Wrong}!void {
         w.count = 0;
         var it = std.mem.splitScalar(u8, text, ',');
         while (it.next()) |x| {
             if (w.count == most) return error.Wrong;
             const luid = "luid:";
-            w.list[w.count] = if (std.mem.startsWith(u8, x, luid))
+            w.list[w.count] = if (builtin.os.tag != .windows and std.mem.startsWith(u8, x, "GPU-"))
+                .{ .uuid = uuidOf(x["GPU-".len..]) orelse return error.Wrong }
+            else if (std.mem.startsWith(u8, x, luid))
                 .{ .luid = std.fmt.parseInt(u64, x[luid.len..], 16) catch return error.Wrong }
             else
                 .{ .index = std.fmt.parseInt(usize, x, 10) catch return error.Wrong };
             w.count += 1;
         }
+    }
+    /// Of "8a56a4bc-e184-a047-2620-be19fdf913d5".
+    fn uuidOf(text: []const u8) ?[16]u8 {
+        if (text.len != 36) return null;
+        var hex: [32]u8 = undefined;
+        var n: usize = 0;
+        for (text, 0..) |c, i| switch (i) {
+            8, 13, 18, 23 => if (c != '-') return null,
+            else => {
+                hex[n] = c;
+                n += 1;
+            },
+        };
+        var out: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, &hex) catch return null;
+        return out;
     }
     /// As "70,30".
     pub fn readShares(w: *Wish, text: []const u8) error{Wrong}!void {
@@ -466,6 +487,15 @@ test "layers follow the shares and what each card holds" {
     var w: Wish = .{};
     try w.readNames("1,luid:00000000000F2A10");
     try t.expect(w.count == 2 and w.list[0].index == 1 and w.list[1].luid == 0xF2A10 and w.fits());
+    const known = "8a56a4bc-e184-a047-2620-be19fdf913d5";
+    try t.expectEqualSlices(u8, "\x8a\x56\xa4\xbc\xe1\x84\xa0\x47\x26\x20\xbe\x19\xfd\xf9\x13\xd5", &Wish.uuidOf(known).?);
+    for ([_][]const u8{ "", known[1..], known ++ "0", "8a56a4bc0e184-a047-2620-be19fdf913d5", "8a56a4bx-e184-a047-2620-be19fdf913d5" }) |bad| try t.expect(Wish.uuidOf(bad) == null);
+    if (builtin.os.tag != .windows) {
+        try w.readNames("GPU-" ++ known ++ ",0");
+        try t.expect(w.count == 2 and w.list[0].uuid[0] == 0x8a and w.list[1].index == 0);
+        try t.expectError(error.Wrong, w.readNames("GPU-8a56"));
+    } else try t.expectError(error.Wrong, w.readNames("GPU-" ++ known));
+    try w.readNames("1,0");
     try w.readShares("70,30");
     try t.expect(w.fits() and w.shares[0] == 70);
     try w.readShares("1");

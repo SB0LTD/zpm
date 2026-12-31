@@ -89,6 +89,11 @@ fn masked(bytes: []const u8) u32 {
 extern "kernel32" fn GetSystemTimeAsFileTime(*[2]u32) callconv(.winapi) void;
 /// Seconds since 1970.
 fn clock() f64 {
+    if (builtin.os.tag == .linux) {
+        var now: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &now);
+        return @as(f64, @floatFromInt(now.sec)) + @as(f64, @floatFromInt(now.nsec)) / 1e9;
+    }
     if (builtin.os.tag != .windows) return 0;
     var t: [2]u32 = undefined;
     GetSystemTimeAsFileTime(&t);

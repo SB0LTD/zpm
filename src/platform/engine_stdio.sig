@@ -29,6 +29,22 @@ const Win = struct {
     const handle_eof = 38;
 };
 
+/// What `Host.endAtSignal` sets up on Linux.
+const Ending = struct {
+    /// Rings when the signal comes, for `poll`; -1: nobody asked for it.
+    var bell: i32 = -1;
+    var came: std.atomic.Value(bool) = .init(false);
+    /// Somebody looks at the input, and so hears of it.
+    var reading: std.atomic.Value(bool) = .init(false);
+
+    fn atSignal(_: std.posix.SIG) callconv(.c) void {
+        const again = came.swap(true, .seq_cst);
+        if (again or !reading.load(.seq_cst)) linux.exit_group(128 + 15);
+        const one: u64 = 1;
+        _ = linux.write(bell, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+};
+
 pub const Host = struct {
     in: if (windows) *anyopaque else i32,
     out: if (windows) *anyopaque else i32,
@@ -42,6 +58,23 @@ pub const Host = struct {
         const out = Win.GetStdHandle(Win.output) orelse return error.NoStandardStreams;
         if (@intFromPtr(in) == std.math.maxInt(usize) or @intFromPtr(out) == std.math.maxInt(usize)) return error.NoStandardStreams;
         return .{ .in = in, .out = out };
+    }
+
+    /// Linux: SIGTERM reads as the end of the input from here on, so that an
+    /// engine ends as it does then. Before the first look at the input, as
+    /// during a long load, and when the signal comes again it ends at once.
+    /// To write for a reader that is gone is an error and no signal. Windows
+    /// has neither.
+    pub fn endAtSignal(_: *Host) void {
+        if (windows) return;
+        const quiet: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.PIPE, &quiet, null);
+        if (Ending.bell >= 0) return;
+        const made = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(made) != .SUCCESS) return;
+        Ending.bell = @intCast(made);
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = &Ending.atSignal }, .mask = std.posix.sigemptyset(), .flags = linux.SA.RESTART };
+        std.posix.sigaction(.TERM, &act, null);
     }
 
     pub fn write(self: *Host, bytes: []const u8) error{HostWrite}!void {
@@ -79,6 +112,19 @@ pub const Host = struct {
             }
         }
         while (true) {
+            if (Ending.bell >= 0) {
+                Ending.reading.store(true, .seq_cst);
+                var both: [2]linux.pollfd = .{
+                    .{ .fd = self.in, .events = linux.POLL.IN, .revents = 0 },
+                    .{ .fd = Ending.bell, .events = linux.POLL.IN, .revents = 0 },
+                };
+                switch (linux.errno(linux.poll(&both, both.len, -1))) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => return error.HostRead,
+                }
+                if (both[1].revents != 0) return 0;
+            }
             const result = linux.read(self.in, out.ptr, out.len);
             switch (linux.errno(result)) {
                 .SUCCESS => return result,
@@ -100,6 +146,10 @@ pub const Host = struct {
                 if (ready == 0) return null;
             } else if (kind != 1) return null;
             return try self.waitRead(out);
+        }
+        if (Ending.bell >= 0) {
+            Ending.reading.store(true, .seq_cst);
+            if (Ending.came.load(.seq_cst)) return 0;
         }
         var poll: [1]linux.pollfd = .{.{ .fd = self.in, .events = linux.POLL.IN, .revents = 0 }};
         const result = linux.poll(&poll, 1, 0);
@@ -137,3 +187,22 @@ pub const Host = struct {
         while (linux.errno(linux.nanosleep(&ts, &ts)) == .INTR) {}
     }
 };
+
+test "SIGTERM is the end of the input" {
+    if (windows) return error.SkipZigTest;
+    var ends: [2]i32 = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer for (ends) |fd| {
+        _ = linux.close(fd);
+    };
+    var host: Host = .{ .in = ends[0], .out = ends[1] };
+    host.endAtSignal();
+    var room: [8]u8 = undefined;
+    try std.testing.expectEqual(null, try host.tryRead(&room));
+    try host.write("ab");
+    try std.testing.expectEqual(2, try host.waitRead(&room));
+    // Nobody writes any more, and the pipe stays open.
+    _ = linux.kill(linux.getpid(), .TERM);
+    try std.testing.expectEqual(0, try host.waitRead(&room));
+    try std.testing.expectEqual(0, try host.tryRead(&room));
+}

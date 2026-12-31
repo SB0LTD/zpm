@@ -145,7 +145,7 @@ pub const Temp = struct {
 
     pub fn init(self: *Temp) !void {
         const base = try sys.tempDir(&self.buf);
-        const tail = try std.fmt.bufPrint(self.buf[base.len..], "\\studio-svc-{x}", .{sys.randomU64()});
+        const tail = try std.fmt.bufPrint(self.buf[base.len..], sys.separator ++ "studio-svc-{x}", .{sys.randomU64()});
         self.len = base.len + tail.len;
         try sys.makeDirs(self.path());
     }
@@ -163,7 +163,7 @@ pub const Temp = struct {
     }
     /// Remove everything below; only ever called on our own folder.
     pub fn deinit(self: *Temp) void {
-        if (std.mem.find(u8, self.path(), "\\studio-svc-") == null) return;
+        if (std.mem.find(u8, self.path(), sys.separator ++ "studio-svc-") == null) return;
         wipe(self.path(), 0);
     }
 };

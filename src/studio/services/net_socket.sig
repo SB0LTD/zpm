@@ -4,7 +4,9 @@
 //! the clocks, so another thread stops a transfer by setting a flag. No thread
 //! ever closes a socket another one is using.
 const std = @import("std");
-const w32 = @import("win32");
+const on_windows = @import("builtin").os.tag == .windows;
+/// Linux has the same calls under the same names.
+const w32 = if (on_windows) @import("win32") else @import("net_linux.sig");
 const tlsc = @import("tls_client");
 const sys = @import("sys.sig");
 const tls_serve = @import("tls_serve.sig");
@@ -29,6 +31,7 @@ pub const Cancel = struct {
 const slice_ms: u64 = 50;
 
 pub fn startup() bool {
+    if (!on_windows) return true;
     // Winsock counts these; the process keeps it loaded until it exits.
     const once = struct {
         var done = std.atomic.Value(bool).init(false);
@@ -45,10 +48,11 @@ extern "kernel32" fn SetHandleInformation(usize, u32, u32) callconv(.winapi) c_i
 /// Non-blocking, no Nagle delay, never inherited by engine processes.
 pub fn configure(fd: w32.SOCKET) bool {
     var on: c_ulong = 1;
-    if (w32.ioctlsocket(fd, w32.FIONBIO, &on) != 0) return false;
+    // (on Linux all but the delay is said when a socket is made)
+    if (on_windows) if (w32.ioctlsocket(fd, w32.FIONBIO, &on) != 0) return false;
     const one: c_int = 1;
     _ = w32.setsockopt(fd, w32.IPPROTO_TCP, w32.TCP_NODELAY, @ptrCast(&one), @sizeOf(c_int));
-    _ = SetHandleInformation(fd, 1, 0);
+    if (on_windows) _ = SetHandleInformation(fd, 1, 0);
     return true;
 }
 
@@ -117,16 +121,22 @@ pub const Stream = struct {
                 const now = sys.monotonicMs();
                 if (now >= until) return false;
                 const ms: u64 = @min(slice_ms, until - now);
-                // select, not WSAPoll: older Windows never reports a refused
-                // connection through WSAPoll.
-                var ready: w32.fd_set = .{ .fd_count = 1 };
-                var bad: w32.fd_set = .{ .fd_count = 1 };
-                ready.fd_array[0] = fd;
-                bad.fd_array[0] = fd;
-                var tv: w32.timeval = .{ .tv_usec = @intCast(ms * 1000) };
-                const n = w32.select(0, null, &ready, &bad, &tv);
-                if (n < 0 or bad.fd_count != 0) return false;
-                if (ready.fd_count != 0) break;
+                if (on_windows) {
+                    // select, not WSAPoll: older Windows never reports a refused
+                    // connection through WSAPoll.
+                    var ready: w32.fd_set = .{ .fd_count = 1 };
+                    var bad: w32.fd_set = .{ .fd_count = 1 };
+                    ready.fd_array[0] = fd;
+                    bad.fd_array[0] = fd;
+                    var tv: w32.timeval = .{ .tv_usec = @intCast(ms * 1000) };
+                    const n = w32.select(0, null, &ready, &bad, &tv);
+                    if (n < 0 or bad.fd_count != 0) return false;
+                    if (ready.fd_count != 0) break;
+                } else switch (w32.connecting(fd, ms)) {
+                    .going => {},
+                    .there => break,
+                    .failed => return false,
+                }
             }
         }
         self.fd = fd;
@@ -301,11 +311,12 @@ pub const Stream = struct {
 
 /// For a thread that waits for bytes and for a word from other threads at
 /// once, without looking again and again.
-pub const Bell = struct {
+pub const Bell = if (on_windows) EventBell else CountBell;
+const EventBell = struct {
     word: ?*anyopaque = null,
     bytes: ?*anyopaque = null,
 
-    pub const Ready = struct { read: bool, write: bool };
+    pub const Ready = BellReady;
 
     /// False: Windows has nothing left for it.
     pub fn open(self: *Bell) bool {
@@ -339,6 +350,42 @@ pub const Bell = struct {
         return s.look(write);
     }
 };
+const BellReady = struct { read: bool, write: bool };
+/// The same on Linux, over an eventfd.
+const CountBell = struct {
+    fd: i32 = -1,
+
+    const linux = std.os.linux;
+    pub const Ready = BellReady;
+
+    pub fn open(self: *CountBell) bool {
+        if (self.fd >= 0) return true;
+        const made = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(made) != .SUCCESS) return false;
+        self.fd = @intCast(made);
+        return true;
+    }
+    pub fn close(self: *CountBell) void {
+        if (self.fd >= 0) _ = linux.close(self.fd);
+        self.fd = -1;
+    }
+    pub fn ring(self: *const CountBell) void {
+        const one: u64 = 1;
+        if (self.fd >= 0) _ = linux.write(self.fd, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+    pub fn wait(self: *CountBell, s: *Stream, write: bool, ms: u32) Ready {
+        const now = s.look(write);
+        if (now.read or now.write) return now;
+        var both: [2]w32.WSAPOLLFD = .{
+            .{ .fd = self.fd, .events = w32.SOCKET_POLL.IN, .revents = 0 },
+            .{ .fd = s.fd, .events = w32.SOCKET_POLL.IN | (if (write) w32.SOCKET_POLL.OUT else 0), .revents = 0 },
+        };
+        _ = w32.WSAPoll(&both, both.len, @intCast(@min(ms, std.math.maxInt(i32))));
+        var count: u64 = 0;
+        if (both[0].revents != 0) _ = linux.read(self.fd, std.mem.asBytes(&count), @sizeOf(u64));
+        return s.look(write);
+    }
+};
 extern "kernel32" fn CreateEventW(?*anyopaque, c_int, c_int, ?*anyopaque) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn SetEvent(*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn ResetEvent(*anyopaque) callconv(.winapi) c_int;
@@ -364,9 +411,10 @@ pub const Listener = struct {
         if (w32.bind(fd, &addr, @sizeOf(w32.sockaddr_in)) != 0) {
             const code = w32.WSAGetLastError();
             // WSAEACCES (reserved or exclusively held), WSAEADDRINUSE.
+            if (!on_windows) return if (code == 98) error.PortBusy else error.BindFailed; // EADDRINUSE
             return if (code == 10013 or code == 10048) error.PortBusy else error.BindFailed;
         }
-        if (w32.listen(fd, 64) != 0) return error.BindFailed;
+        if (w32.listen(fd, if (on_windows) 64 else 512) != 0) return error.BindFailed;
         var len: c_int = @sizeOf(w32.sockaddr_in);
         if (w32.getsockname(fd, &addr, &len) != 0) return error.BindFailed;
         self.* = .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.sin_port) };

@@ -113,7 +113,7 @@ pub const Device = struct {
         if (!self.grows) return;
         const from = std.mem.alignForward(u64, self.used, 4096);
         if (from >= self.backed) return;
-        _ = Main.VirtualFree(@ptrFromInt(self.base + from), @intCast(self.backed - from), Main.decommit);
+        Main.giveBack(self.base + from, self.backed - from);
         self.backed = from;
     }
     /// The card, over `bytes` of its memory.
@@ -123,7 +123,7 @@ pub const Device = struct {
     }
     pub fn close(self: *Device) void {
         if (self.card) |c| if (self.base != 0) c.give(self.base);
-        if (self.grows and self.base != 0) _ = Main.VirtualFree(@ptrFromInt(self.base), 0, Main.release);
+        if (self.grows and self.base != 0) Main.close(self.base, self.size);
         self.grows = false;
         self.backed = 0;
         self.base = 0;
@@ -425,9 +425,17 @@ pub const Device = struct {
 const kernel_count = std.enums.values(Kernel).len;
 const tile_count = std.enums.values(kernels.Tile).len;
 
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const on_linux = builtin.os.tag == .linux;
 extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) i32;
 extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) i32;
 pub fn now() u64 {
+    if (on_linux) {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
     var count: i64 = 0;
     var frequency: i64 = 1;
     _ = QueryPerformanceCounter(&count);
@@ -444,11 +452,28 @@ pub const Pages = struct {
 
     /// Reads them from the disk in large pieces, many at a time.
     pub fn soon(bytes: []const u8) void {
+        if (on_linux) {
+            // It reads no more ahead for one call than the disk takes at once.
+            const step = 512 << 10;
+            const end = @intFromPtr(bytes.ptr) + bytes.len;
+            var at = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), std.heap.pageSize());
+            while (bytes.len != 0 and at < end) : (at += step) _ = linux.madvise(@ptrFromInt(at), @min(step, end - at), linux.MADV.WILLNEED);
+            return;
+        }
         if (bytes.len != 0) _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &.{.{ .start = bytes.ptr, .bytes = bytes.len }}, 0);
     }
     /// They no longer count as this program's memory; Windows keeps them as
     /// long as nobody needs the room.
     pub fn done(bytes: []const u8) void {
+        // Linux: aged first. To drop them would empty those that are of no
+        // file, and who calls this does not say.
+        if (on_linux) {
+            const page = std.heap.pageSize();
+            const at = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
+            const end = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+            if (at < end) _ = linux.madvise(@ptrFromInt(at), end - at, linux.MADV.COLD);
+            return;
+        }
         if (bytes.len != 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
     }
 };
@@ -460,12 +485,36 @@ const Main = struct {
     const decommit = 0x4000;
     const release = 0x8000;
     const writable = 4;
-    extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+    const Win = struct {
+        extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+    };
+    /// Linux gives pages when they are first written: to reserve is all, and
+    /// what is given back stays reserved and reads as zeros.
+    fn VirtualAlloc(at: ?*anyopaque, bytes: usize, how: u32, rights: u32) ?*anyopaque {
+        if (!on_linux) return Win.VirtualAlloc(at, bytes, how, rights);
+        if (how == commit) return at;
+        const rc = linux.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+        return if (linux.errno(rc) == .SUCCESS) @ptrFromInt(rc) else null;
+    }
+    fn giveBack(at: u64, bytes: u64) void {
+        if (on_linux) {
+            _ = linux.madvise(@ptrFromInt(at), @intCast(bytes), linux.MADV.DONTNEED);
+        } else _ = Win.VirtualFree(@ptrFromInt(at), @intCast(bytes), decommit);
+    }
+    fn close(at: u64, bytes: u64) void {
+        if (on_linux) {
+            _ = linux.munmap(@ptrFromInt(at), @intCast(bytes));
+        } else _ = Win.VirtualFree(@ptrFromInt(at), 0, release);
+    }
     /// sysinfoapi.h, MEMORYSTATUSEX.
     const Status = extern struct { length: u32 = @sizeOf(Status), load: u32 = 0, total: u64 = 0, free: u64 = 0, rest: [5]u64 = @splat(0) };
     extern "kernel32" fn GlobalMemoryStatusEx(*Status) callconv(.winapi) i32;
     fn total() u64 {
+        if (on_linux) {
+            var info: linux.Sysinfo = undefined;
+            return if (linux.errno(linux.sysinfo(&info)) == .SUCCESS) @as(u64, info.totalram) * info.mem_unit else 8 << 30;
+        }
         var s: Status = .{};
         return if (GlobalMemoryStatusEx(&s) != 0) s.total else 8 << 30;
     }
@@ -543,6 +592,24 @@ extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.w
 extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 extern "kernel32" fn GetEnvironmentVariableA([*:0]const u8, [*]u8, u32) callconv(.winapi) u32;
 
+/// The driver's libraries, by their names on both systems. Linux has a loader
+/// only in libc; where it looks, and where WSL has them.
+fn openLibrary(comptime name: [:0]const u8, comptime linux_name: [:0]const u8) ?*Library {
+    if (on_linux) {
+        if (!builtin.link_libc) return null;
+        for ([_][*:0]const u8{ linux_name, "/usr/lib/wsl/lib/" ++ linux_name }) |path| {
+            if (std.c.dlopen(path, .{ .NOW = true })) |library| return @ptrCast(library);
+        }
+        return null;
+    }
+    const system_folder_only = 0x800;
+    return LoadLibraryExA(name, null, system_folder_only);
+}
+fn functionOf(library: *Library, name: [*:0]const u8) ?*const anyopaque {
+    if (!on_linux) return GetProcAddress(library, name);
+    return if (builtin.link_libc) std.c.dlsym(library, name) else null;
+}
+
 /// NVIDIA's management library, which comes with the driver: how fast and how
 /// hot the card is, for measurements.
 pub const Gauge = struct {
@@ -557,7 +624,7 @@ pub const Gauge = struct {
 
     pub fn open() ?Gauge {
         var g: Gauge = .{ .table = undefined };
-        if (!resolve(LoadLibraryExA("nvml.dll", null, 0x800) orelse return null, &g.table)) return null;
+        if (!resolve(openLibrary("nvml.dll", "libnvidia-ml.so.1") orelse return null, &g.table)) return null;
         if (g.table.nvmlInit_v2() != 0 or g.table.nvmlDeviceGetHandleByIndex_v2(0, &g.device) != 0) return null;
         return g;
     }
@@ -575,7 +642,7 @@ pub const Gauge = struct {
 fn resolve(library: *Library, table: anytype) bool {
     const Table = @TypeOf(table.*);
     inline for (@typeInfo(Table).@"struct".field_names) |name| {
-        @field(table, name) = @ptrCast(GetProcAddress(library, name) orelse return false);
+        @field(table, name) = @ptrCast(functionOf(library, name) orelse return false);
     }
     return true;
 }
@@ -633,8 +700,7 @@ pub const Card = struct {
     /// not so many.
     pub fn openOne(self: *Card, which: u8) OpenError!void {
         self.* = .{};
-        const system_folder_only = 0x800;
-        const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return error.NoDriver;
+        const library = openLibrary("nvcuda.dll", "libcuda.so.1") orelse return error.NoDriver;
         if (!resolve(library, &self.driver)) return error.NoDriver;
         const d = &self.driver;
         if (d.cuInit(0) != 0) return error.NoCard;
@@ -747,6 +813,7 @@ pub const Blas = struct {
     const any_algorithm = -1;
 
     pub fn open(card: *Card) ?Blas {
+        if (on_linux) return fromLibrary(card, openLibrary("", "libcublas.so.13") orelse openLibrary("", "libcublas.so.12") orelse return null);
         // Its own folder is searched for the library's other half.
         const with_its_folder = 0x100 | 0x1000;
         const names = [_][]const u8{ "cublas64_13.dll", "cublas64_12.dll" };
@@ -801,7 +868,7 @@ pub const Blas = struct {
 };
 
 test "both ends of a block that grows can be written" {
-    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    if (builtin.os.tag != .windows and !on_linux) return error.SkipZigTest;
     var pool: Pool = .{};
     var d = try Device.reserving(&pool);
     defer d.close();

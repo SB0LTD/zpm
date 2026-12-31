@@ -55,18 +55,28 @@ pub const sdxl = struct {
     pub const pipeline = @import("sdxl/pipeline.sig");
 };
 
+const linux = std.os.linux;
+const on_linux = @import("builtin").os.tag == .linux;
+
 /// Memory straight from the system: too much for a program's image.
 pub const System = struct {
     extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]align(4096) u8;
     extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
 
     pub fn take(bytes: usize) error{OutOfMemory}![]align(4096) u8 {
+        if (on_linux) {
+            const rc = linux.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+            return @as([*]align(4096) u8, @ptrFromInt(rc))[0..bytes];
+        }
         // Reserved and committed, for reading and writing.
         const p = VirtualAlloc(null, bytes, 0x3000, 4) orelse return error.OutOfMemory;
         return p[0..bytes];
     }
     pub fn give(memory: []align(4096) u8) void {
-        _ = VirtualFree(memory.ptr, 0, 0x8000);
+        if (on_linux) {
+            _ = linux.munmap(memory.ptr, memory.len);
+        } else _ = VirtualFree(memory.ptr, 0, 0x8000);
     }
 };
 
@@ -76,8 +86,8 @@ pub fn mapFile(io: std.Io, path: []const u8) !std.Io.File.MemoryMap {
     const size = try file.length(io);
     if (size == 0) return error.Empty;
     // Without `populate` Windows refuses, and all of the file would be read
-    // into the heap instead.
-    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = true });
+    // into the heap instead. Linux would not return before all was read.
+    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true, .write = false }, .populate = !on_linux });
 }
 
 test {
