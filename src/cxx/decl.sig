@@ -20,6 +20,8 @@ const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
+const old_c = @import("old_c.sig");
+const gnu = @import("gnu.sig");
 const guides = @import("guides.sig");
 const ms_attr = @import("ms_attr.sig");
 const ms_syntax = @import("ms_syntax.sig");
@@ -52,6 +54,9 @@ pub const Attributes = struct {
     /// Of a using-declaration: there may be nothing of that name.
     if_exists: bool = false,
     is_packed: bool = false,
+    transparent: bool = false,
+    /// `static T f() __attribute__((weakref("g")))`: another name of `g`, which may be missing.
+    weakref: bool = false,
     excluded: bool = false,
     marks: Marks = .{},
     objc: objc.Marks = .{},
@@ -83,7 +88,7 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "transparent", "weakref", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         a.marks.join(b.marks);
@@ -109,6 +114,8 @@ pub const Attributes = struct {
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
         inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        if (y.cleanup != none) x.cleanup = y.cleanup;
+        x.ifunc = x.ifunc or y.ifunc;
         x.unprotected = x.unprotected or y.unprotected;
         x.dllimport = x.dllimport or y.dllimport;
         if (y.uuid != none) x.uuid = y.uuid;
@@ -145,8 +152,23 @@ pub const Spec = struct {
     concept: Range = .{},
     /// `register`: with `asm` behind it a variable of a function is in that register.
     register: bool = false,
+    /// The typedef that was named has an alignment of its own, or 0.
+    aligned_type: u32 = 0,
     attributes: Attributes = .{ .takes_vector = true },
+
+    /// The alignment that a variable or member of type `ty` has from the typedef: not one that is a
+    /// pointer to it.
+    pub fn alignmentOf(s: *const Spec, p: *const Parser, ty: Type) u32 {
+        return if (s.aligned_type != 0 and p.u.types.cvOf(ty).sameBare(p.u.types.cvOf(s.ty))) s.aligned_type else 0;
+    }
 };
+
+/// The alignment of the typedef `d`, or 0.
+fn alignedAlias(p: *const Parser, d: u32) u32 {
+    if (d == none) return 0;
+    const x = p.u.decl(p.u.target_of(d));
+    return if (x.kind == .alias) x.alignment else 0;
+}
 
 pub const FuncPart = struct {
     /// Declarations of the parameters: a list in `extra`.
@@ -155,6 +177,8 @@ pub const FuncPart = struct {
     noexcept_tokens: Range = .{},
     requires_tokens: Range = .{},
     explicit_this: bool = false,
+    /// `f(a, b)` of old C: the types of the parameters follow.
+    names_only: bool = false,
 };
 
 pub const Declarator = struct {
@@ -362,6 +386,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "no_unique_address", "no_unique_address" },
         .{ "packed", "is_packed" },
         .{ "using_if_exists", "if_exists" },
+        .{ "transparent_union", "transparent" },
     }) |f| if (eql(u8, n, f[0])) {
         @field(a, f[1]) = true;
         return;
@@ -371,19 +396,41 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "ifunc", "cleanup", "address_space", "naked", "weakref", "overloadable", "enable_if" }) |x| {
+    for ([_][]const u8{ "address_space", "naked", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
+    const arch = u.target.arch;
+    const refused = if (eql(u8, n, "regparm")) arch == .x86 else if (eql(u8, n, "force_align_arg_pointer")) arch == .x86 or arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
+    if (refused) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     // The others only advise.
 }
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name, dllimport };
+    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name, dllimport, cleanup, weakref, ifunc };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
-        .alias, .section, .tls_model, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
+        .cleanup => {
+            try p.expect(.l_paren);
+            const f = try p.name(.{});
+            if (f.decl == none or p.u.decl(p.u.target_of(f.decl)).kind != .function) return p.failAt(where, "cleanup needs the name of one function", none);
+            try p.expect(.r_paren);
+            x.cleanup = p.u.target_of(f.decl);
+        },
+        .weakref => {
+            if (p.u.target.os == .macos or p.u.target.os == .windows) return p.failAt(where, "'weakref' is not supported for this system", none);
+            try p.expect(.l_paren);
+            const s = p.u.text(p.token().sym);
+            if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
+            a.asm_name = try p.u.symbols.intern(s[1 .. s.len - 1]);
+            a.weak = true;
+            a.weakref = true;
+            p.next();
+            try p.expect(.r_paren);
+            return true;
+        },
+        .alias, .ifunc, .section, .tls_model, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
             try p.expect(.l_paren);
             const s = p.u.text(p.token().sym);
             if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
@@ -396,6 +443,11 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
                     if (links) @field(x, @tagName(k)) = try p.u.symbols.intern(text);
                 },
                 .alias => x.alias = try p.u.symbols.intern(text),
+                .ifunc => {
+                    if (p.u.target.os != .linux or p.u.target.arch == .wasm32) return p.failAt(where, "'ifunc' is not possible on this system", none);
+                    x.alias = try p.u.symbols.intern(text);
+                    x.ifunc = true;
+                },
                 .tls_model => {
                     const eql = std.mem.eql;
                     x.tls_model = if (eql(u8, text, "local-exec")) .local_exec else if (eql(u8, text, "initial-exec")) .initial_exec else if (eql(u8, text, "local-dynamic") or eql(u8, text, "global-dynamic")) .dynamic else return p.fail("this is no model for variables of a thread");
@@ -873,6 +925,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     }
                 };
                 s.ty = if (u.options.objc and p.at(.less)) try objc_decl.angled(p, t) else t;
+                s.aligned_type = alignedAlias(p, n.decl);
                 continue;
             },
             else => break,
@@ -890,6 +943,9 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
         s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
         ms_attr.storage(&s);
         s.ty = objc_decl.withOwner(p, try u.types.withCv(s.ty, is_const, is_volatile), &s.attributes);
+    } else if (u.options.old == .c90 and !s.no_type and (is_const or is_volatile or s.flags.static or s.flags.@"extern" or s.flags.@"inline" or s.register or s.typedef)) {
+        // `static x;`
+        s.ty = try u.types.withCv(.basic(.int), is_const, is_volatile);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
     return s;
 }
@@ -1008,7 +1064,7 @@ fn pointers(p: *Parser, from: Type, how: *types.Convention) Error!Type {
             },
             .caret => {
                 if (!u.options.blocks) return p.fail("blocks are switched off: -fblocks");
-                t = try objc_decl.blockPointerTo(p, try called(p, t, &word, false));
+                t = try objc_decl.blockPointerTo(p, try old_c.said(u, try called(p, t, &word, false)));
                 p.next();
                 t = try qualified(p, t, &word);
             },
@@ -1177,7 +1233,7 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
         .l_paren => {
             // `T x(1)` is a variable; `T x(int)`, `T x()` a function.
             // There are no variables of type void: what is wrong with its parameters is said then.
-            if (near and mode != .abstract and d.name.sym != none and d.name.special == .plain and u.types.kind(d.ty) != .void and !try atParameters(p, d.name.scope)) return;
+            if (near and !u.options.c and mode != .abstract and d.name.sym != none and d.name.special == .plain and u.types.kind(d.ty) != .void and !try atParameters(p, d.name.scope)) return;
             try functionSuffix(p, d);
         },
         else => {},
@@ -1311,6 +1367,9 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     if (!missing) try p.expect(.l_paren);
     var c: ParamContext = .{};
     var f: types.Types.Func = .{};
+    f.unsaid = !missing and p.at(.r_paren) and d.closure == null and old_c.isVague(&u.options);
+    const names_only = !missing and d.closure == null and try old_c.atNames(p);
+    if (names_only) try old_c.names(p);
     while (!missing and !p.at(.r_paren)) {
         if (p.eat(.ellipsis)) {
             f.variadic = true;
@@ -1337,7 +1396,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     const all = u.stack.from(mark);
     if (all.len == 1 and u.types.kind(u.decl(all[0]).ty) == .void and u.decl(all[0]).name == none) u.stack.len = mark;
 
-    var part: FuncPart = .{ .params = none, .scope = scope, .explicit_this = c.explicit_this };
+    var part: FuncPart = .{ .params = none, .scope = scope, .explicit_this = c.explicit_this, .names_only = names_only };
     const this = p.this_type;
     defer p.this_type = this;
     if (d.closure) |*k| {
@@ -1754,6 +1813,30 @@ pub fn declaration(p: *Parser) Error!void {
     return simpleDeclaration(p, false);
 }
 
+/// Whether the pragma `text`, which nothing here carries out, would change what the program does.
+/// The others are for other compilers, or advice.
+pub fn changesCode(text: []const u8) bool {
+    const eql = std.mem.eql;
+    var it = std.mem.tokenizeAny(u8, text, " \t(,");
+    const first = it.next() orelse return false;
+    const second = it.next() orelse "";
+    const Word = struct { []const u8, []const u8 };
+    for ([_]Word{
+        .{ "STDC", "FENV_ACCESS" }, .{ "STDC", "FENV_ROUND" }, .{ "GCC", "target" },          .{ "GCC", "push_target" }, .{ "clang", "section" },
+        .{ "clang", "fp" },         .{ "redefine_extname", "" }, .{ "scalar_storage_order", "" }, .{ "ms_struct", "" },     .{ "float_control", "" },
+        .{ "fenv_access", "" },     .{ "init_seg", "" },         .{ "code_seg", "" },             .{ "data_seg", "" },      .{ "bss_seg", "" },
+        .{ "const_seg", "" },       .{ "alloc_text", "" },       .{ "options", "align" },         .{ "weak", "" },          .{ "extern_prefix", "" },
+    }) |w| if (eql(u8, first, w[0]) and (w[1].len == 0 or eql(u8, second, w[1]))) {
+        // What is so already.
+        if (eql(u8, second, "FENV_ACCESS") or eql(u8, first, "ms_struct")) {
+            const state = if (eql(u8, first, "ms_struct")) second else it.next() orelse "";
+            if (std.ascii.startsWithIgnoreCase(state, "off") or eql(u8, state, "reset") or eql(u8, state, "DEFAULT")) return false;
+        }
+        return true;
+    };
+    return false;
+}
+
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
     if (std.mem.startsWith(u8, text, "weak ")) {
@@ -1773,7 +1856,7 @@ pub fn pragma(p: *Parser) Error!void {
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute") or
             // Visual C++ wants a section announced; what is put into one says what it is made for.
             (p.u.target.msvc() and std.mem.startsWith(u8, text, "section"));
-        if (!known) return p.unsupported("this pragma is not supported yet");
+        if (!known and changesCode(text)) return p.unsupported("this pragma is not supported yet");
         if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
         return p.next();
     }
@@ -1781,13 +1864,23 @@ pub fn pragma(p: *Parser) Error!void {
     var n: ?u32 = null;
     var pushes = false;
     var pops = false;
+    var name: Sym = none;
     while (it.next()) |w| {
-        if (std.mem.eql(u8, w, "push")) pushes = true else if (std.mem.eql(u8, w, "pop")) pops = true else n = std.fmt.parseInt(u32, w, 0) catch return p.unsupported("names in #pragma pack are not supported");
+        if (std.mem.eql(u8, w, "push")) pushes = true else if (std.mem.eql(u8, w, "pop")) pops = true else if (pushes or pops and !std.ascii.isDigit(w[0])) {
+            if (std.ascii.isDigit(w[0])) n = std.fmt.parseInt(u32, w, 0) catch return p.unsupported("this #pragma pack is not supported") else name = try p.u.symbols.intern(w);
+        } else n = std.fmt.parseInt(u32, w, 0) catch return p.unsupported("this #pragma pack is not supported");
     }
     if (pushes) {
         if (p.packing_depth == p.packing_stack.len) return error.NoSpace;
         p.packing_stack[p.packing_depth] = p.packing;
+        p.packing_names[p.packing_depth] = name;
         p.packing_depth += 1;
+    }
+    if (pops and name != none) {
+        // Up to the one with that name; nothing when there is none.
+        const at = std.mem.lastIndexOfScalar(Sym, p.packing_names[0..p.packing_depth], name);
+        p.packing_depth = if (at) |i| @intCast(i + 1) else 0;
+        if (at == null) return p.unsupported("#pragma pack(pop) with a name that was not pushed is not supported");
     }
     if (pops and p.packing_depth > 0) {
         p.packing_depth -= 1;
@@ -1889,7 +1982,7 @@ pub fn using(p: *Parser, access: unit.Access) Error!void {
         var a = try aliasAttributes(p);
         try p.expect(.equal);
         const t = try vectorType(p, &a, try typeId(p), where);
-        try declareAlias(p, name, t, where, access);
+        try declareAlias(p, name, t, where, access, a.alignment);
         return p.expect(.semi);
     }
     var c: UsingContext = .{ .access = access };
@@ -1964,7 +2057,7 @@ fn namedBefore(u: *const unit.Unit, at: u32, name: Sym) bool {
     return false;
 }
 
-fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access) Error!void {
+fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access, own_alignment: u32) Error!void {
     const u = p.u;
     // The same again is allowed, outside of classes.
     var d = u.named(p.scope, name);
@@ -1977,7 +2070,12 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access)
         // typedef struct S S;
         if ((x.kind == .class or x.kind == .enumeration) and x.ty == t) return;
     }
-    _ = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .flags = .{ .access = access } });
+    _ = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
+    // Memory behind a pointer is read as its type says.
+    if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
+        .x86, .x86_64, .aarch64, .wasm32, .s390x, .powerpc64, .powerpc64le => {},
+        else => return p.failAt(where, "a type with a smaller alignment is not supported for this processor", none),
+    };
     // typedef struct { } S; gives the class its name for linkage.
     if (u.types.declOf(t)) |c| {
         const y = u.decl(c);
@@ -2012,8 +2110,11 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.noreturn = a.noreturn;
     f.weak = a.weak;
     f.used = a.used;
+    if (a.weakref) f.static = false;
     // `extern inline` of C is a definition for everybody; `inline` alone may stand elsewhere too.
-    if (p.u.options.c and f.@"inline" and f.@"extern" and !a.gnu_inline) f.@"inline" = false;
+    // GNU C had it the other way round.
+    const of_old = a.gnu_inline or p.u.options.gnu_inline or p.u.options.old == .c90;
+    if (p.u.options.c and f.@"inline" and !f.static and f.@"extern" != of_old) f.@"inline" = false;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
     // Nobody puts it where its instructions are not allowed.
@@ -2045,6 +2146,8 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
     if (s.ty == types.no_type and !s.no_type and !p.at(.tilde) and !p.at(.kw_operator)) {
         // `A::~A()`, `A::operator int()`: a name follows.
         if (!p.at(.ident) and !p.at(.colon_colon)) return p.fail("a declaration is expected here");
+        // `main() { }`
+        if (u.options.old == .c90 and !inBlock(p)) s.ty = .basic(.int);
     }
     if ((p.at(.l_square) and u.types.kind(s.ty) == .auto) or (u.types.kind(s.ty) == .auto and (p.at(.amp) or p.at(.amp_amp)) and p.peek(1) == .l_square)) {
         try access_.settle(p, &held, none);
@@ -2069,10 +2172,16 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_
     try attributes(p, &spec.attributes);
     try conventions(p, &spec.attributes, &d, s.typedef);
     d.ty = try vectorType(p, &spec.attributes, d.ty, d.loc);
+    if (d.func) |f| if (f.names_only) try old_c.declarations(p, &d);
     if (s.typedef) {
         if (d.name.sym == none or d.name.qualified) return p.failAt(d.loc, "a name is expected here", none);
         try access_.settle(p, held, none);
-        try declareAlias(p, d.name.sym, d.ty, d.loc, .public);
+        if (spec.attributes.transparent) {
+            const c = u.classType(d.ty) orelse return p.failAt(d.loc, "'transparent_union' is for unions", none);
+            u.classOf(c).transparent = true;
+            try gnu.checkTransparent(p, c, d.loc);
+        }
+        try declareAlias(p, d.name.sym, d.ty, d.loc, .public, if (spec.attributes.alignment != 0) spec.attributes.alignment else s.alignmentOf(p, d.ty));
         return false;
     }
     if (u.types.kind(d.ty) == .func) {
@@ -2083,6 +2192,7 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_
         return has_body;
     }
     if (s.ty == types.no_type) return p.failAt(d.loc, "'{s}' is declared without a type", d.name.sym);
+    spec.attributes.alignment = @max(spec.attributes.alignment, s.alignmentOf(p, d.ty));
     const v = try declareVariable(p, &spec, d);
     try access_.settle(p, held, v);
     // The initializer of a static member sees the names of its class.
@@ -2298,20 +2408,21 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (old == none and n.qualified and !several) old = similar;
     if (old != none) {
         const x = u.decl(old);
-        if (u.options.c and !sameSignature(p, x.ty, ty)) {
-            // `int f();` says nothing about the parameters.
-            const vague = u.funcOf(old).nparams == 0 and !u.types.node(x.ty).flags.variadic and u.funcOf(old).body_tokens.empty();
-            if (vague and u.types.node(x.ty).a == u.types.node(ty).a) {
-                x.ty = ty;
-                u.funcOf(old).nparams = 0;
-                try adoptParameters(p, old, part, false);
-            } else if (u.list(part.params).len != 0) {
-                return p.failAt(d.loc, "'{s}' was declared with other parameters", name);
-            } else return old;
+        // `int f();` says nothing about the parameters.
+        var vague = false;
+        var fresh = false;
+        if (u.options.c and x.ty != ty) {
+            const results = old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a);
+            if (results and !old_c.compatible(p, x.ty, ty)) return p.failAt(d.loc, "'{s}' was declared with other parameters", name);
+            const o = u.funcOf(old);
+            vague = u.list(part.params).len != o.nparams and old_c.isUnsaid(u, ty);
+            fresh = u.list(part.params).len != o.nparams;
+            // One with a body keeps the type it was written with.
+            if (results and !o.reading and o.body == none and o.body_tokens.empty()) x.ty = old_c.fuller(p, x.ty, ty);
         }
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
         if (u.types.node(x.ty).a != u.types.node(ty).a and role != .constructor and role != .destructor) {
-            const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result;
+            const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result or (u.options.c and old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a));
             if (!waiting) return p.failAt(d.loc, "'{s}' was declared with another result type", name);
         }
         const @"inline" = s.flags.@"inline" or s.flags.constexpr;
@@ -2345,7 +2456,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
                 y.init = z.init;
                 y.b = if (z.b != none) z.b else part.scope;
             }
-        } else try adoptParameters(p, old, part, true);
+        } else if (!vague) try adoptParameters(p, old, part, !fresh);
         return old;
     }
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
@@ -2569,8 +2680,9 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         const x = u.decl(old);
         const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.node(x.ty).a == u.types.node(d.ty).a;
         const again = if (s.flags.constexpr and u.types.kind(d.ty) != .auto) try u.types.withCv(d.ty, true, false) else d.ty;
-        if (x.ty != again and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
-        if (grows) x.ty = d.ty;
+        const fits = u.options.c and old_c.compatible(p, x.ty, again);
+        if (x.ty != again and !fits and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
+        if (grows) x.ty = d.ty else if (fits) x.ty = old_c.fuller(p, x.ty, again);
         x.loc = d.loc;
         // The definition of a static member, or of what `extern` announced.
         if (!s.flags.@"extern") x.flags.@"extern" = false;

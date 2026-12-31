@@ -229,7 +229,7 @@ const Machine = struct {
         if (std.mem.eql(u8, name, "__dso_handle")) return mem_base;
         if (std.meta.stringToEnum(Library, name)) |x| return library_base + 16 * @as(u64, @backingInt(x));
         // Of these only the address matters.
-        const objects = for ([_][]const u8{ "OBJC_EHTYPE_id", "objc_ehtype_vtable", "_objc_empty_cache" }) |x| {
+        const objects = for ([_][]const u8{ "OBJC_EHTYPE_id", "objc_ehtype_vtable", "_objc_empty_cache", "_NSConcreteStackBlock", "_NSConcreteGlobalBlock" }) |x| {
             if (std.mem.eql(u8, name, x)) break true;
         } else false;
         if (objects or std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {

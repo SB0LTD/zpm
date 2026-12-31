@@ -1053,10 +1053,12 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     } else target = .{ .ptr = try l.address(e) };
     var noreturn_ = false;
     if (f != none) {
-        fty = u.decl(f).ty;
-        if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return v;
+        // A function of C whose parameters nobody said is called as the arguments are (old_c.sig).
+        const as_said = !(c.op == .name and c.flags.alt);
+        fty = if (as_said) u.decl(f).ty else c.ty;
+        if (self == null and as_said) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return v;
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
-        if (try x86_vectors.library(l, i, x, f)) |v| return v;
+        if (as_said) if (try x86_vectors.library(l, i, x, f)) |v| return v;
         try x86_vectors.checkCall(l, x.loc, f);
         if (u.memberOf(f) == null and returnsTwice(u, f)) {
             if (u.target.msvc()) return l.no(i, "setjmp is not supported yet");

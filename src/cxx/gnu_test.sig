@@ -1,0 +1,161 @@
+//! Tests of gnu.sig.
+
+const t = @import("run_test.sig");
+const c_test = @import("c_test.sig");
+
+test "GNU C: types that are the same, and only one of two expressions" {
+    try t.runsIn(c_test.c17,
+        \\typedef int number; struct S { int a; };
+        \\#define kind(x) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(x), struct S), (x).a, x)
+        \\_Static_assert(__builtin_types_compatible_p(const int, number) && !__builtin_types_compatible_p(int, long), "");
+        \\_Static_assert(__builtin_types_compatible_p(int[], int[5]) && !__builtin_types_compatible_p(char *, const char *), "");
+        \\int main(void) {
+        \\  struct S s = { 4 }; int n = 3;
+        \\  __builtin_choose_expr(1, n, s) = 5;
+        \\  return kind(s) != 4 || kind(n) != 5 || !__has_builtin(__builtin_choose_expr);
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "int main(void) { int n = 1; return __builtin_choose_expr(n, 1, 2); }", "");
+}
+
+test "GNU C: sizes of objects" {
+    try t.runsIn(c_test.c17,
+        \\typedef __SIZE_TYPE__ size;
+        \\struct S { char a[4]; struct { int x; char b[8]; } in; char last[4]; } s;
+        \\char text[10];
+        \\size of(char *p) { return __builtin_object_size(p, 0); }
+        \\char *copy(char *d, const char *p, size n, size room) { return __builtin___strncpy_chk(d, p, n, room); }
+        \\char *__strncpy_chk(char *d, const char *p, size n, size room) { d[0] = 'c'; return d; }
+        \\char *strncpy(char *d, const char *p, size n) { d[0] = 'p'; return d; }
+        \\int main(void) {
+        \\  const size all = sizeof(struct S);
+        \\  if (__builtin_object_size(text, 0) != 10 || __builtin_object_size(text + 3, 1) != 7 || __builtin_object_size(&text[4], 0) != 6) return 1;
+        \\  if (__builtin_object_size(s.in.b, 1) != 8 || __builtin_object_size(s.in.b, 0) != all - 8 || __builtin_object_size(s.last, 1) != all - 16) return 2;
+        \\  if (of(text) != (size)-1 || __builtin_object_size((char *)0 + of(text), 2) != 0 || __builtin_object_size("abc", 0) != 4) return 3;
+        \\  if (__builtin___memcpy_chk(text, "wxyz", 4, __builtin_object_size(text, 0)) != text || text[3] != 'z') return 4;
+        \\  __builtin___strncpy_chk(text, "a", 3, __builtin_object_size(text, 0));
+        \\  if (text[0] != 'p') return 5;
+        \\  copy(text, "a", 3, 2);
+        \\  if (text[0] != 'c') return 6;
+        \\  __builtin___memset_chk(text, 7, 5, -1);
+        \\  return text[4] != 7 || text[5] == 7;
+        \\}
+    , &.{});
+}
+
+test "GNU C: functions of the library with any arguments" {
+    try t.runsIn(c_test.c17,
+        \\int printf(const char *f, ...) { __builtin_va_list l; __builtin_va_start(l, f); int n = __builtin_va_arg(l, int); __builtin_va_end(l); return n; }
+        \\int isdigit(int c) { return c >= '0' && c <= '9'; }
+        \\double __powidf2(double x, int n) { double r = 1; while (n--) r *= x; return r; }
+        \\int main(void) { return __builtin_printf("%d", 7) != 7 || !__builtin_isdigit('5') || __builtin_isdigit('a') || __builtin_powi(3, 4) != 81; }
+    , &.{});
+    try t.refusedIn(c_test.c17, "int main(void) { return __builtin_puts(1, 2); }", "");
+}
+
+test "GNU C: cleanup, labels of a block, weakref" {
+    try t.runsIn(c_test.c17,
+        \\int order;
+        \\static void out(int *p) { order = order * 10 + *p; }
+        \\static void given(void *p) { *(int *)p = 0; }
+        \\#define tagged(x) __attribute__((cleanup(out))) int x
+        \\static int early(int n) {
+        \\  tagged(a) = 1, b = 2;
+        \\  if (n) return a + b;
+        \\  { tagged(c) = 3; }
+        \\  for (int i = 0; i < 2; i++) { tagged(d) = 4 + i; if (i == 0) continue; }
+        \\  return a;
+        \\}
+        \\static int kept(void) { __attribute__((__cleanup__(given))) int x = 5; return x; }
+        \\#define first(n) ({ __label__ done; int r = 0; for (int i = 0; i < 9; i++) if (i * i > (n)) { r = i; goto done; } done: r; })
+        \\static int missing(void) __attribute__((weakref("nowhere_to_be_found")));
+        \\int main(void) {
+        \\  __extension__ int three = first(5) + 0;
+        \\  if (early(1) != 3 || order != 21) return 1;
+        \\  order = 0;
+        \\  if (early(0) != 1 || order != 34521) return 2;
+        \\  return kept() != 5 || three != 3 || first(10) != 4;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "void f(int *p); int main(void) { goto on; { __attribute__((cleanup(f))) int a = 1; on: a = 2; } return 0; }", "");
+}
+
+test "GNU C: transparent unions, alignments of typedefs" {
+    try t.runsIn(c_test.c17,
+        \\struct A { int a; }; struct B { long b; };
+        \\typedef union { struct A *a; struct B *b; } either __attribute__((__transparent_union__));
+        \\static int one(either e, int n) { return e.a->a + n; }
+        \\typedef int wide __attribute__((aligned(16)));
+        \\typedef long long narrow __attribute__((aligned(4)));
+        \\struct S { char c; wide w; }; struct T { char c; narrow n; }; struct P { char c; wide w; } __attribute__((packed));
+        \\_Static_assert(sizeof(struct S) == 32 && _Alignof(wide) == 16 && sizeof(wide) == 4 && _Alignof(int) == 4, "");
+        \\_Static_assert(sizeof(struct T) == 12 && _Alignof(struct T) == 4 && sizeof(struct P) == 5, "");
+        \\int main(void) {
+        \\  struct A a = { 3 }; struct B b = { 4 }; either e = { &a }; wide x; wide *p = &x; _Alignas(16) char c; struct S s;
+        \\  _Static_assert(__alignof__(x) == 16 && __alignof__(p) == 8 && __alignof__(c) == 16 && __alignof__(s.w) == 16, "");
+        \\  return one(&a, 1) != 4 || one(e, 2) != 5 || one(&b, 0) != 4 || (unsigned long)p % 16;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "typedef union { int *a; } U __attribute__((transparent_union)); int f(U u); int main(void) { struct { int x; } s; return f(s); }", "");
+    try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "not supported");
+}
+
+test "pragmas of others" {
+    try t.runsIn(c_test.c17,
+        \\#pragma once_upon a time
+        \\#pragma STDC FP_CONTRACT OFF
+        \\#pragma pack(push, outer, 1)
+        \\#pragma pack(push, 2)
+        \\struct A { char c; int n; };
+        \\#pragma pack(pop, outer)
+        \\struct B { char c; int n; };
+        \\int main(void) {
+        \\#pragma omp parallel for
+        \\  for (int i = 0; i < 2; i++) ;
+        \\  return sizeof(struct A) != 6 || sizeof(struct B) != 8;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "\n#pragma STDC FENV_ACCESS ON\nint main(void) { return 0; }", "pragma");
+}
+
+const small =
+    \\_Static_assert(__builtin_clrsb(0) == 31 && __builtin_clrsb(-1) == 31 && __builtin_clrsbll(-256) == 55, "");
+    \\_Static_assert(__builtin_bitreverse8(1) == 128 && __builtin_bitreverse32(6) == 0x60000000, "");
+    \\_Static_assert(__builtin_rotateleft32(0x80000001, 1) == 3 && __builtin_rotateright16(1, 1) == 0x8000 && __builtin_rotateleft8(5, 8) == 5, "");
+    \\_Static_assert(__builtin_align_up(5, 4) == 8 && __builtin_align_down(7, 4) == 4 && __builtin_is_aligned(16, 8), "");
+    \\_Static_assert(__builtin_isinf_sign(-__builtin_inf()) == -1 && __builtin_iszero(0.0) && !__builtin_issubnormal(1.0), "");
+    \\_Static_assert(__builtin_classify_type(1) == 1 && __builtin_classify_type(1.0) == 8 && __builtin_classify_type("") == 5, "");
+    \\int bits(int a, unsigned b, unsigned long long c, unsigned char d) {
+    \\  return __builtin_clrsb(a) == 31 && __builtin_clrsbll(-256LL + a) == 55 && __builtin_bitreverse8(d) == 128 && __builtin_bitreverse32(b) == 0x60000000
+    \\    && __builtin_bitreverse64(c) == 1ull << 63 && __builtin_rotateleft32(b, 31) == 3 && __builtin_rotateright8(d, 1) == 128 && __builtin_rotateleft64(c, 64) == c;
+    \\}
+    \\int carries(unsigned a, unsigned long long b) {
+    \\  unsigned c, d; unsigned long long e;
+    \\  if (__builtin_addc(a, 1u, 0u, &c) != 0 || c != 1 || __builtin_addc(1u, 1u, c, &d) != 3 || d != 0) return 0;
+    \\  if (__builtin_subcll(b, 1ull, 1ull, &e) != ~0ull || e != 1) return 0;
+    \\  int r; long long s;
+    \\  return __builtin_sadd_overflow(0x7fffffff, (int)b, &r) && r == -0x7fffffff - 1 && !__builtin_smulll_overflow(1ll << 40, (long long)b, &s) && s == 1ll << 40;
+    \\}
+    \\int places(char *p, unsigned long n) {
+    \\  return __builtin_align_up(p + 1, 8) == p + 8 && __builtin_align_down(p + 9, 8) == p + 8 && !__builtin_is_aligned(p + 1, 2) && __builtin_align_up(n, 16) == 32;
+    \\}
+    \\int kinds(double x, double y) {
+    \\  return __builtin_isinf_sign(x) == 1 && __builtin_isinf_sign(-x) == -1 && __builtin_isinf_sign(y) == 0 && __builtin_iszero(y - y) && !__builtin_iszero(y)
+    \\    && __builtin_issubnormal(4.9e-324 * y) && !__builtin_issubnormal(y) && __builtin_finite(y) && !__builtin_finite(x);
+    \\}
+    \\_Alignas(8) char room[32];
+    \\void __clear_cache(void *a, void *b) {}
+    \\int main(void) {
+    \\  __builtin___clear_cache(room, room + 4);
+    \\  char zeros[3] = { 1, 1, 1 };
+    \\  __builtin_bzero(zeros, 2);
+    \\  if (zeros[0] || zeros[1] || !zeros[2] || __builtin_expect_with_probability(5, 1, 0.5) != 5 || __builtin_bswap64(1) != 1ull << 56) return 1;
+    \\  if (!bits(0, 6, 1, 1)) return 2;
+    \\  if (!carries(~0u, 1)) return 3;
+    \\  return !places(room, 20) ? 4 : !kinds(__builtin_inf(), 1.0) ? 5 : 0;
+    \\}
+;
+
+test "GNU C: bits, carries, alignments, kinds of numbers" {
+    try t.runsIn(c_test.c17, small, &.{});
+}

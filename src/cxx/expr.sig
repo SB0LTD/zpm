@@ -20,6 +20,7 @@ const check = @import("check.sig");
 const constant = @import("constant.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
+const gnu = @import("gnu.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const elements = @import("elements.sig");
@@ -313,7 +314,17 @@ fn readUnary(p: *Parser) Error!u32 {
         },
         .kw_alignof => {
             p.next();
-            const t = try typeInParens(p) orelse return p.unsupported("alignof takes a type");
+            const word = if (p.at(.l_paren) and p.peek(1) == .ident and p.peek(2) == .r_paren) p.u.tokens[p.pos + 1].sym else none;
+            const t = try typeInParens(p) orelse {
+                // GNU C: of a variable or member that may have its own.
+                p.unevaluated += 1;
+                const read = readUnary(p);
+                p.unevaluated -= 1;
+                const e = try read;
+                if (p.isDependentTree(e)) return p.unsupported("alignof takes a type");
+                return integer(p, where, try gnu.alignmentOf(p, e), p.u.types.sizeType());
+            };
+            if (word != none) if (try gnu.aliasAlignment(p, word)) |n| return integer(p, where, n, p.u.types.sizeType());
             return p.over(.alignof_type, where, &.{}, .{ .op = .alignof_type, .a = t.raw(), .flags = dependence(p, t) });
         },
         .kw_noexcept => {
@@ -790,6 +801,7 @@ fn readPrimary(p: *Parser) Error!u32 {
         },
         .ident => {
             if (try ms_syntax.primary(p)) |e| return e;
+            if (u.options.c) if (try gnu.primary(p)) |e| return e;
             if (std.meta.stringToEnum(features.Trait, u.text(p.token().sym))) |t| {
                 if (p.peek(1) == .l_paren and !t.givesType()) return traits.traitValue(p, t);
             }

@@ -109,6 +109,8 @@ pub fn isResult(l: *Lower, d: u32) Error!bool {
     if (l.g.what != .function or l.ret.kind != .pointer or l.ret_slot == none or l.epilogue != none) return false;
     if (u.types.kind(x.ty) != .record or x.ty.is_volatile or !x.ty.sameBare(l.ret_ty)) return false;
     if (x.alignment > (try l.measure(x.ty)).alignment) return false;
+    // It is copied before `cleanup` gets it.
+    if (u.linkageOf(d)) |k| if (k.at_end != none) return false;
     const f = u.funcOf(l.g.decl);
     if (f.body == none or f.returns_inside) return false;
     var good = false;

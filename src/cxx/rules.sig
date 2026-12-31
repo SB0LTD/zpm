@@ -16,6 +16,7 @@ const check = @import("check.sig");
 const convert = @import("convert.sig");
 const constant = @import("constant.sig");
 const objc = @import("objc.sig");
+const old_c = @import("old_c.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -38,6 +39,8 @@ pub fn loosely(p: *const Parser, from: Type, to: Type) ?Loose {
     const f = t.kind(from);
     const k = t.kind(to);
     if (k == .enum_) return if (t.isArithmetic(from) or f == .enum_) .{ .same_value = false } else null;
+    if (f == .pointer and t.isInteger(to) and k != .bool and !isKept(p, from)) return .{ .same_value = false, .warning = "this pointer becomes a number" };
+    if (k == .pointer and (t.isInteger(from) or f == .enum_) and !isKept(p, to)) return .{ .same_value = false, .warning = "this number becomes a pointer" };
     if (f != .pointer or k != .pointer) return null;
     const a = t.pointee(from);
     const b = t.pointee(to);
@@ -45,7 +48,16 @@ pub fn loosely(p: *const Parser, from: Type, to: Type) ?Loose {
     const drops = !t.cvOf(b).covers(t.cvOf(a));
     if (t.kind(a) == .void or t.kind(b) == .void) return .{ .warning = if (drops) "this conversion forgets 'const'" else "" };
     if (t.cvOf(a).sameBare(t.cvOf(b))) return .{ .warning = "this conversion forgets 'const'" };
+    // `int (*)()` and `int (*)(int)`.
+    if (!drops and old_c.compatible(p, a.bare(), b.bare())) return .{};
     return .{ .warning = "this pointer becomes one to another type" };
+}
+
+/// A pointer to a block or an object of Objective-C, which no number becomes.
+fn isKept(p: *const Parser, ty: Type) bool {
+    const u = p.u;
+    const c = u.classType(u.types.cvOf(u.types.pointee(ty))) orelse return false;
+    return u.classOf(c).block or u.classOf(c).objc != none;
 }
 
 /// The type of `a ? b : c` and of a comparison when one side is a `void *`; null when none is.

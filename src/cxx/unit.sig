@@ -142,6 +142,12 @@ pub const Linkage = struct {
     nonnull: u32 = 0,
     returns_nonnull: bool = false,
     nonnull_loc: u32 = 0,
+    /// `cleanup(f)` of a variable in a function: the function, and the statement that calls it with
+    /// the variable's address when its block ends.
+    cleanup: u32 = none,
+    at_end: u32 = none,
+    /// `alias` is a function that says at the start of the program which function this one is.
+    ifunc: bool = false,
 };
 
 pub const Decl = struct {
@@ -289,6 +295,8 @@ pub const Base = struct {
 pub const Friend = struct { decl: u32, next: u32 };
 
 pub const Field = struct {
+    /// The alignment of the typedef that is its type: it counts and not that of the type behind. Or 0.
+    type_align: u32 = 0,
     /// Bytes from the start of the class; for a bit-field, of the unit that `bit` counts from.
     offset: u64 = 0,
     is_bits: bool = false,
@@ -312,6 +320,8 @@ pub const Class = struct {
     laid_out: bool = false,
     final: bool = false,
     is_packed: bool = false,
+    /// A union that a parameter of C may be, given one of its members.
+    transparent: bool = false,
     lambda: bool = false,
     local: bool = false,
     /// `__declspec(novtable)`, `__declspec(empty_bases)`.

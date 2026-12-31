@@ -20,6 +20,7 @@ const deduce = @import("deduce.sig");
 const comparisons = @import("compare.sig");
 const access_ = @import("access.sig");
 const ms_syntax = @import("ms_syntax.sig");
+const gnu = @import("gnu.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -207,6 +208,7 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     }
     c.being_defined = true;
     c.is_packed = a.is_packed;
+    c.transparent = a.transparent;
     c.alignment = a.alignment;
     c.novtable = a.novtable;
     c.empty_bases = a.empty_bases;
@@ -269,6 +271,8 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     var after: decls.Attributes = .{};
     try decls.attributes(p, &after);
     c.is_packed = c.is_packed or after.is_packed;
+    c.transparent = c.transparent or after.transparent;
+    if (c.transparent) try gnu.checkTransparent(p, d, where);
     c.alignment = @max(c.alignment, after.alignment);
 
     const fields = u.stack.from(m.fields);
@@ -502,7 +506,7 @@ fn field(p: *Parser, m: *Members, s: *const decls.Spec, d: decls.Declarator) Err
     const c = u.classOf(p.class);
     if (s.flags.@"extern" or s.flags.thread_local or s.flags.constexpr) return p.failAt(d.loc, "a data member cannot be declared like this", none);
     if (d.name.sym != none and (d.name.special != .plain or d.name.qualified)) return p.failAt(d.loc, "the name of a data member is expected here", none);
-    var x: unit.Field = .{ .index = u.stack.len - m.fields, .no_unique_address = s.attributes.no_unique_address };
+    var x: unit.Field = .{ .index = u.stack.len - m.fields, .no_unique_address = s.attributes.no_unique_address, .type_align = s.alignmentOf(p, d.ty) };
     if (p.eat(.colon)) {
         const e = try exprs.constantBeforeInitializer(p);
         x.is_bits = true;

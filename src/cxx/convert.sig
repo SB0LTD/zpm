@@ -24,6 +24,7 @@ const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
 const rules = @import("rules.sig");
+const gnu = @import("gnu.sig");
 const objc = @import("objc.sig");
 
 const none = base.none;
@@ -264,6 +265,7 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         return c;
     }
     if (t.kind(to) == .record) {
+        if (u.options.c and try gnu.memberFor(p, e, to) != none) return .{ .rank = .conversion, .to = to };
         if (try baseSteps(p, x.ty, to, x.loc)) |n| return .{ .rank = if (n == 0) .exact else .conversion, .up = n, .to = to };
         return if (how.user) userDefined(p, e, to, how) else .{};
     }
@@ -649,7 +651,8 @@ fn takes(p: *const Parser, f: u32, n: usize) bool {
     const u = p.u;
     const params = u.paramsOf(f);
     const first: usize = @intFromBool(u.funcOf(f).explicit_this);
-    if (n + first > params.len and !u.types.node(u.decl(f).ty).flags.variadic) return false;
+    const flags = u.types.node(u.decl(f).ty).flags;
+    if (n + first > params.len and !flags.variadic and !flags.unknown) return false;
     if (n + first < params.len) for (params[n + first ..]) |x| {
         if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
     };
@@ -819,7 +822,7 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
     const mark = u.stack.len;
     const n = u.types.params_of(ty).len;
     for (args, 0..) |a, i| {
-        const e = if (i < n) try into(p, a, u.types.params_of(ty)[i], .{}) else try variadic(p, a);
+        const e = if (i < n) try into(p, a, u.types.params_of(ty)[i], .{}) else try promotedArgument(p, a);
         _ = try u.stack.add(e);
     }
     if (args.len < n) {
@@ -834,7 +837,7 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
 }
 
 /// [expr.call]: what passes through `...`.
-fn variadic(p: *Parser, e: u32) Error!u32 {
+pub fn promotedArgument(p: *Parser, e: u32) Error!u32 {
     const t = &p.u.types;
     const x = p.u.tree(e);
     if (x.op == .braced or t.kind(x.ty) == .overloaded) return p.failAt(x.loc, "this cannot be passed through '...'", none);
@@ -1107,7 +1110,9 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     const b = t.node(x.ty).a.bare();
     const bytes = t.kind(a) == .schar or t.kind(a) == .uchar or t.kind(a) == .char;
     if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
-    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + 1) return p.failAt(where, "the string does not fit the array", none);
+    // In C the zero at the end may be left out.
+    const zero = @intFromBool(!u.options.c);
+    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + zero) return p.failAt(where, "the string does not fit the array", none);
     return e;
 }
 
@@ -1215,6 +1220,10 @@ pub fn into(p: *Parser, e: u32, target: Type, how: How) Error!u32 {
     const x = u.tree(e).*;
     // A class made from a list or by its constructors says better what is wrong.
     if (x.op == .braced) return listTo(p, e, target);
+    if (u.options.c) {
+        const f = try gnu.memberFor(p, e, target);
+        if (f != none) return gnu.asUnion(p, e, target, f);
+    }
     const c = try sequence(p, e, target, how);
     if (!c.good()) {
         const name = if (u.types.declOf(u.types.deref(target))) |d| u.decl(d).name else none;

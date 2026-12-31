@@ -166,7 +166,7 @@ const State = struct {
             const e = try layout.sizeOf(u, d.ty, d.loc);
             z = .{ .size = e.size, .alignment = e.alignment };
         }
-        var required = d.alignment;
+        var required = @max(d.alignment, x.type_align);
         const inner = u.classType(u.types.cvOf(d.ty));
         if (x.is_bits) {
             z.alignment = @max(z.alignment, required);
