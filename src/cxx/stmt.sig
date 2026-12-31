@@ -20,6 +20,7 @@ const warnings = @import("warnings.sig");
 const ms_syntax = @import("ms_syntax.sig");
 const objc_decl = @import("objc_decl.sig");
 const objc_stmt = @import("objc_stmt.sig");
+const old_c = @import("old_c.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -112,6 +113,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         u.funcOf(f).body = b;
         return;
     }
+    const before = u.decls.len;
     p.pos = range.start;
     const guards = p.at(.kw_try) and (x.role == .constructor or x.role == .destructor);
     var body = if (made) try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = u.decl(f).loc }) else if (p.at(.kw_try)) try p.make(.{ .op = .compound, .b = try u.makeList(&.{try tryStatement(p)}), .loc = u.decl(f).loc }) else try compound(p, false);
@@ -122,6 +124,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind == .label and !u.decl(d).flags.defined) return p.failAt(u.decl(d).loc, "there is no label with this name in the function", none);
     }
+    if (u.options.c) body = try old_c.withVariables(p, f, before, body);
     if (u.funcOf(f).method != none) body = try objc_stmt.wholeBody(p, f, body);
     const y = u.funcOf(f);
     if (y.co != none) {

@@ -37,7 +37,7 @@ test "C: names, pointers and numbers" {
         \\}
     , &.{});
     try refused("int f(int); int f(char *p) { return 0; } int main(void) { return 0; }", "with other parameters");
-    try refused("int main(void) { int x = (char *)0 + 1; return x; }", "cannot be converted");
+    try refused("struct S { int a; } s; int main(void) { int x = s; return x; }", "cannot be converted");
 }
 
 test "C: names of members are apart" {
@@ -53,6 +53,79 @@ test "C: only conversions that nobody wrote are warned about" {
     try std.testing.expectEqual(0, t.warned());
     try runs("int main(void) { const char *s = \"a\"; char *q = s; return !q; }", &.{});
     try std.testing.expectEqual(1, t.warned());
+}
+
+test "C: pointers and numbers without a cast, sides without a value, strings without an end" {
+    try runs(
+        \\int sink;
+        \\static void set(int x) { sink = x; }
+        \\int main(void) {
+        \\  char three[3] = "abc", *p = three;
+        \\  struct { char name[4]; int n; } s = { "wxyz", 5 };
+        \\  long n = p;
+        \\  char *q = n;
+        \\  if (q != p || n == 0 || p == 1) return 1;
+        \\  sink ? (void)0 : set(4);
+        \\  sink ? set(9) : 3;
+        \\  return !(sink == 9 && sizeof three == 3 && three[2] == 'c' && s.name[3] == 'z' && s.n == 5);
+        \\}
+    , &.{});
+    // The two conversions and the comparison.
+    try std.testing.expectEqual(3, t.warned());
+    try refused("char a[2] = \"abc\"; int main(void) { return 0; }", "does not fit");
+}
+
+test "C: functions whose parameters nobody said" {
+    try runs(
+        \\int add();
+        \\double half();
+        \\int (*later)();
+        \\typedef int compare(const void *, const void *);
+        \\int by(int (*f)(), int a, int b) { return f(a, b); }
+        \\int sum(a, b, c, f)
+        \\  char a; int b[]; float c;
+        \\  int (*f)();
+        \\{ float *at = &c; return a + b[1] + (int)(*at * 2) + f(1, 2) + (int)sizeof c; }
+        \\static unsigned few(unsigned char x);
+        \\static unsigned few(x) unsigned char x; { return x; }
+        \\static int none() { return 7; }
+        \\int main() {
+        \\  int two[2] = { 3, 4 };
+        \\  compare *c = 0;
+        \\  int (*vague)() = c;
+        \\  later = add;
+        \\  if (add(2, 3) != 5 || (*later)(4, 5) != 9 || later((short)1, 'a') != 98 || by(add, 6, 7) != 13) return 1;
+        \\  if (half(3.0) != 1.5 || half(1.0f) != 0.5) return 2;
+        \\  if (sum(1, two, 1.5, add) != 1 + 4 + 3 + 3 + 4) return 3;
+        \\  return few(258) != 2 || none() != 7 || vague != 0;
+        \\}
+        \\int add(int a, int b) { return a + b; }
+        \\double half(double x) { return x / 2; }
+    , &.{});
+    try std.testing.expectEqual(0, t.warned());
+    try refused("int f(void); int f(int a) { return a; } int main(void) { return 0; }", "with other parameters");
+    try refused("int f(a) int b; { return 0; } int main(void) { return 0; }", "no parameter");
+    try refused("int f(a, b); int main(void) { return 0; }", "only a definition");
+    try refused("int main(void) { return later(1); }", "not declared");
+    try t.refusedIn(.{ .c = true, .standard = 23, .exceptions = false, .rtti = false }, "int f(); int main(void) { return f(1); }", "");
+}
+
+test "C: before C99" {
+    const c90: features.Options = .{ .c = true, .standard = 11, .old = .c90, .exceptions = false, .rtti = false };
+    try t.runsIn(c90,
+        \\#ifdef __STDC_VERSION__
+        \\#error
+        \\#endif
+        \\static count = 1;
+        \\nothing(x) { if (x) return; count++; }
+        \\main() {
+        \\  const c = 3;
+        \\  register i;
+        \\  for (i = 0; i < c; i++) nothing(i);
+        \\  return count != 2 || later(4, 'a') != 101;
+        \\}
+        \\later(a, b) { return a + b; }
+    , &.{});
 }
 
 test "C: definitions without a value" {

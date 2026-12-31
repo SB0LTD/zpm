@@ -34,6 +34,9 @@ pub const Options = struct {
     x86: bool = false,
     /// C instead of C++; `standard` is then 11, 17 or 23.
     c: bool = false,
+    /// With `standard` 11: `__STDC_VERSION__` is that of C99, or there is none, and functions that
+    /// nobody declared and names without a type are int, as before C99.
+    old: enum { no, c99, c90 } = .no,
     /// Objective-C, alone or with C++.
     objc: bool = false,
     /// `^{ }`

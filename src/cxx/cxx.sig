@@ -25,6 +25,7 @@ pub const expr = @import("expr.sig");
 pub const check = @import("check.sig");
 pub const convert = @import("convert.sig");
 pub const rules = @import("rules.sig");
+pub const old_c = @import("old_c.sig");
 pub const blocks = @import("blocks.sig");
 pub const objc = @import("objc.sig");
 pub const encode = @import("encode.sig");
@@ -106,6 +107,7 @@ test {
     _ = check;
     _ = convert;
     _ = rules;
+    _ = old_c;
     _ = blocks;
     _ = objc;
     _ = encode;

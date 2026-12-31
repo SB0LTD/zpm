@@ -26,6 +26,7 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
+const old_c = @import("old_c.sig");
 const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
@@ -923,7 +924,12 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
         if (up == .unrelated and down == .unrelated) return objc.idType(u);
         return if (up == .dynamic) tb else ta;
     }
-    if (u.options.c) if (try rules.withVoid(p, ta, tb)) |r| return r;
+    if (u.options.c) {
+        if (try rules.withVoid(p, ta, tb)) |r| return r;
+        // With a number, which becomes a pointer: `convert` warns, unless it is 0.
+        if (t.kind(ta) == .pointer and t.kind(tb) != .pointer) return ta;
+        if (t.kind(tb) == .pointer and t.kind(ta) != .pointer) return tb;
+    }
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
     if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
@@ -1048,6 +1054,15 @@ fn conditional(p: *Parser, x: *const Tree) Error!Tree {
         y.category = xb.category;
         return y;
     }
+    if (u.options.c and (t.kind(xb.ty) == .void or t.kind(xc.ty) == .void)) {
+        // Then it has none.
+        for ([_]*u32{ &y.b, &y.c }) |side| if (t.kind(u.tree(side.*).ty) != .void) {
+            side.* = try p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = side.*, .ty = .basic(.void), .loc = x.loc, .flags = .{ .checked = true } });
+        };
+        y.ty = .basic(.void);
+        y.category = .prvalue;
+        return y;
+    }
     if (t.kind(xb.ty) == .void or t.kind(xc.ty) == .void) return p.failAt(x.loc, "only one side of '?:' has a value", none);
     const classes_in = t.kind(xb.ty) == .record or t.kind(xc.ty) == .record;
     if (classes_in or (xb.category != .prvalue and xc.category != .prvalue and xb.ty.sameBare(xc.ty))) {
@@ -1154,6 +1169,10 @@ pub fn asResult(p: *const Parser, y: *Tree, r: Type) void {
 pub fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tree {
     const u = p.u;
     try needResult(p, f, where);
+    if (old_c.isUnsaid(u, u.decl(f).ty)) {
+        want(p, f);
+        return old_c.call(p, try nameOf(p, f, where), u.decl(f).ty, args, where);
+    }
     const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
     want(p, f);
     var y: Tree = .{ .op = .call, .a = try p.make(.{ .op = .name, .a = f, .ty = u.decl(f).ty, .category = .lvalue, .loc = where, .flags = .{ .checked = true } }), .b = l, .loc = where };
@@ -1261,6 +1280,7 @@ fn callPointer(p: *Parser, x: *const Tree, c: u32, args: []const u32) Error!Tree
         ty = u.tree(v).ty;
         ty = blocks.functionOf(u, ty) orelse if (t.isFuncPointer(ty)) t.pointee(ty) else return p.failAt(x.loc, "only a function can be called", none);
     }
+    if (old_c.isUnsaid(u, ty)) return old_c.call(p, v, ty, args, x.loc);
     const l = try convert_.arguments(p, none, ty, args, x.loc);
     var y: Tree = .{ .op = .call, .a = v, .b = l, .loc = x.loc };
     asResult(p, &y, t.node(ty).a);
@@ -1290,6 +1310,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         // On an x86 with whole registers; what is not for it, elements.sig does.
         if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
+        if (u.options.old == .c90) return callFunction(p, try old_c.undeclared(p, f.c, f.loc), args, x.loc);
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
     const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
@@ -2221,7 +2242,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (n.op == .string) {
             const size = (try layout.sizeOf(u, t.node(ty).a, where)).size;
             const len = n.b / size + 1;
-            if (t.node(ty).flags.unknown) u.decl(v).ty = try t.array(t.node(ty).a, len) else if (t.arrayLen(ty) < len) return p.failAt(where, "the string does not fit '{s}'", u.decl(v).name);
+            if (t.node(ty).flags.unknown) u.decl(v).ty = try t.array(t.node(ty).a, len) else if (t.arrayLen(ty) < len - @intFromBool(u.options.c)) return p.failAt(where, "the string does not fit '{s}'", u.decl(v).name);
         } else if (t.node(ty).flags.unknown) u.decl(v).ty = try t.withCv(n.ty, t.cvOf(ty).is_const, t.cvOf(ty).is_volatile);
     }
     u.decl(v).init = r;
@@ -2312,6 +2333,8 @@ pub fn returned(p: *Parser, e: u32, where: u32) Error!u32 {
         if (e != none and t.kind(u.tree(e).ty) != .void) return p.failAt(where, "a function that returns void has no value", none);
         return e;
     }
+    // Before C99 a caller that does not look at the result is served so.
+    if (e == none and u.options.old == .c90) return none;
     if (e == none) return p.failAt(where, "a value must be returned here", none);
     // A local variable is moved out, if that works.
     if (t.kind(r) == .record) {

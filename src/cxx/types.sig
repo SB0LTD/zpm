@@ -385,6 +385,8 @@ pub const Types = struct {
         ref: Flags.Ref = .none,
         noexcept_expr: u32 = none,
         convention: Convention = .usual,
+        /// `int f();` of C: nobody said what the parameters are (old_c.sig). `flags.unknown` in the node.
+        unsaid: bool = false,
     };
 
     /// The parameters' own const and volatile are no part of the type.
@@ -405,7 +407,7 @@ pub const Types = struct {
         if (known != at) s.params.len = at;
         return s.intern(.{
             .kind = .func,
-            .flags = .{ .variadic = f.variadic, .noexcept = f.noexcept, .ref = f.ref },
+            .flags = .{ .unknown = f.unsaid, .variadic = f.variadic, .noexcept = f.noexcept, .ref = f.ref },
             .cv = f.cv,
             .convention = f.convention,
             .a = result,
@@ -443,7 +445,7 @@ pub const Types = struct {
     /// A function type's qualities, to make another like it.
     pub fn funcInfo(s: *const Types, t: Type) Func {
         const n = s.node(t);
-        return .{ .variadic = n.flags.variadic, .noexcept = n.flags.noexcept, .cv = n.cv, .ref = n.flags.ref, .noexcept_expr = n.hi, .convention = n.convention };
+        return .{ .variadic = n.flags.variadic, .noexcept = n.flags.noexcept, .cv = n.cv, .ref = n.flags.ref, .noexcept_expr = n.hi, .convention = n.convention, .unsaid = n.flags.unknown };
     }
 
     /// The function type `t`, or what the pointer or reference `t` leads to, called in the way `c`.
