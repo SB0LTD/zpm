@@ -9,6 +9,7 @@ const std = @import("std");
 const access = @import("access.sig");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
+const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const parser = @import("parser.sig");
@@ -1103,9 +1104,11 @@ fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
         }
         if (e == none and !skipped and k.key != .@"union" and x.init_tokens.empty() and u.types.isRef(x.ty)) return p.failAt(where, "the reference '{s}' is not initialized", x.name);
         if (e == none and !skipped and k.key != .@"union" and x.init_tokens.empty() and u.classType(x.ty) != null) e = try construct(p, x.ty, &.{}, .{ .braces = true }, where);
+        // In a default argument it says for this call where that is, if the member asks.
+        if (e == none and !skipped and p.site.loc != none and !x.init_tokens.empty()) _ = try check.fieldDefault(p, f, p.site);
         _ = try u.stack.add(e);
     }
-    return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
+    return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .value = if (k.has_default_init) site_.written(p, where) else 0, .flags = .{ .braces = true, .checked = true } });
 }
 
 /// The initializer of one member: an item, or as many items as it has members when its braces were left out.

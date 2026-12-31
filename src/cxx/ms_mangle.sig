@@ -17,6 +17,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const mangle = @import("mangle.sig");
 const constant_ = @import("constant.sig");
+const site_ = @import("site.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1043,7 +1044,7 @@ pub const Mangler = struct {
                     },
                     .address => |a| {
                         if (a.isNull()) return m.put("0A@");
-                        if (a.base != .decl or a.offset != 0) return m.refuse("an object with this address in it cannot be a template argument");
+                        if (a.base != .decl or a.offset != 0 or site_.isNameless(m.u, a.x)) return m.refuse("an object with this address in it cannot be a template argument");
                         try m.put(if (t.isRef(ty)) "E" else "1");
                         return m.encoding(a.x, .plain);
                     },

@@ -1466,3 +1466,86 @@ test "arithmetic with 16-bit floats" {
         \\}
     , &.{});
 }
+
+/// As libc++ has it: in an inline namespace, and with the struct private.
+const own_location =
+    \\namespace std { inline namespace __1 { class source_location {
+    \\  struct __impl { const char *_M_file_name; const char *_M_function_name; unsigned _M_line; unsigned _M_column; };
+    \\  const __impl *p = nullptr; using given = decltype(__builtin_source_location());
+    \\public:
+    \\  static consteval source_location current(given x = __builtin_source_location()) noexcept { source_location l; l.p = static_cast<const __impl *>(x); return l; }
+    \\  constexpr source_location() noexcept = default;
+    \\  constexpr unsigned line() const noexcept { return p ? p->_M_line : 0; } constexpr unsigned column() const noexcept { return p ? p->_M_column : 0; }
+    \\  constexpr const char *file_name() const noexcept { return p ? p->_M_file_name : ""; } constexpr const char *function_name() const noexcept { return p ? p->_M_function_name : ""; }
+    \\  constexpr const void *object() const { return p; }
+    \\}; } }
+    \\using location = std::source_location;
+    \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+    \\
+;
+
+test "std::source_location" {
+    try runs(own_location ++
+        \\#if !__has_builtin(__builtin_source_location)
+        \\#error it is missing
+        \\#endif
+        \\#line 100 "own.cc"
+        \\static_assert(location().line() == 0);
+        \\constexpr location outside = location::current();
+        \\static_assert(outside.line() == 101 && same(outside.file_name(), "own.cc") && same(outside.function_name(), "") && outside.column() != 0);
+        \\constexpr location log(int, location l = location::current()) { return l; }
+        \\constexpr location through(int x, location l = log(1)) { return l; }
+        \\constexpr bool inside(int) { return log(1).line() == 105 && same(log(2).function_name(), "bool inside(int)") && same(through(1).function_name(), "bool inside(int)"); }
+        \\static_assert(inside(1) && through(1).line() == 106);
+        \\constexpr bool columns(unsigned c = __builtin_COLUMN(), location l = location::current()) { return c == l.column(); }
+        \\static_assert(columns() &&    columns());
+        \\template <class T> const char *made(T) { constexpr location l = location::current(); return l.line() == 109 ? l.function_name() : ""; }
+        \\struct S { virtual const char *f() const { return location::current().function_name(); } static const char *g() { return location::current().function_name(); } };
+        \\location again() { return location::current(); }
+        \\int main() {
+        \\  if (outside.line() != 101 || !same(outside.file_name(), "own.cc")) return 1;
+        \\  location a = log(1), b = log(2);
+        \\  if (a.line() != 114 || !same(a.function_name(), "int main()") || a.column() == b.column()) return 2;
+        \\  if (through(1).line() != 116 || !same(through(1).function_name(), "int main()")) return 3;
+        \\  const char *i = made(1), *d = made(1.5);
+        \\  if (!same(i, "const char *made(T) [T = int]") || !same(d, "const char *made(T) [T = double]")) return 4;
+        \\  if (!same(S().f(), "const char *S::f() const") || !same(S::g(), "static const char *S::g()")) return 5;
+        \\  auto l = [] { return location::current().line(); };
+        \\  if (l() != 120 || again().object() != again().object() || again().object() == a.object()) return 6;
+        \\  return columns() ? 0 : 7;
+        \\}
+    , &.{});
+}
+
+test "std::source_location in the initializers of members" {
+    try runs(own_location ++
+        \\#line 200
+        \\struct A { int n; location l = location::current(); unsigned line = __builtin_LINE(); };
+        \\struct B { location l = location::current();
+        \\  B() {}
+        \\  B(int) {}
+        \\};
+        \\constexpr unsigned f(A a = A{1}) { return a.l.line() == a.line ? a.line : 0; }
+        \\constexpr A c{1}; static_assert(c.l.line() == 206 && c.line == 206);
+        \\static_assert(f() == 207);
+        \\int main() {
+        \\  A a{1};
+        \\  A b{2}; A m[2] = {{1},
+        \\    {2}};
+        \\  if (a.l.line() != 209 || a.line != 209 || b.l.line() != 210 || !same(b.l.function_name(), "int main()")) return 1;
+        \\  if (m[0].line != 210 || m[1].line != 211 || m[1].l.line() != 211) return 2;
+        \\  if (B().l.line() != 202 || B(1).l.line() != 203 || !same(B(1).l.function_name(), "B::B(int)")) return 3;
+        \\  static A s{3};
+        \\  if (s.line != 215 || !same(s.l.function_name(), "int main()")) return 4;
+        \\  if (f() != 217) return 5;
+        \\  return f() == 218 ? 0 : 6;
+        \\}
+    , &.{});
+}
+
+test "std::source_location that is not there" {
+    try refused("int main() { return __builtin_source_location() != nullptr; }", "include <source_location>");
+    try refused("namespace std { class source_location; } auto p = __builtin_source_location(); int main() { return 0; }", "include <source_location>");
+    try refused("namespace std { struct source_location { struct __impl { int line; }; }; } auto p = __builtin_source_location(); int main() { return 0; }", "other members");
+    try refused(own_location ++ "template <auto> struct N {}; N<__builtin_source_location()> n; int main() { return 0; }", "template argument");
+}

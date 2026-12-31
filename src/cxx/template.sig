@@ -32,6 +32,7 @@ const dealloc = @import("dealloc.sig");
 const trace = @import("trace.sig");
 const access_ = @import("access.sig");
 const written_ = @import("written.sig");
+const site_ = @import("site.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1208,7 +1209,7 @@ fn convertedArg(p: *Parser, e: u32, to: Type, where: u32) Error!?Arg {
     if (t.kind(ty) == .record) return try argFromObject(p, c, ty, where);
     const v = try constant.value(p, c);
     if (t.isRef(ty)) {
-        if (v != .address or v.address.base != .decl or v.address.offset != 0) return null;
+        if (v != .address or v.address.base != .decl or v.address.offset != 0 or site_.isNameless(u, v.address.x)) return null;
         return .{ .kind = .address, .ty = ty, .x = v.address.x };
     }
     return try argFromValue(p, v, ty, where);
@@ -1256,7 +1257,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
         },
         .address => |a| {
             if (a.isNull() and a.offset == 0) return .{ .kind = .value, .ty = ty.bare() };
-            if (a.base != .decl) return p.failAt(where, "this address cannot be a template argument", none);
+            if (a.base != .decl or site_.isNameless(p.u, a.x)) return p.failAt(where, "this address cannot be a template argument", none);
             if (a.offset != 0) return p.failAt(where, "a template argument that points into an object is not supported", none);
             return .{ .kind = .address, .ty = ty.bare(), .x = a.x };
         },

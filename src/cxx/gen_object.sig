@@ -11,6 +11,7 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const site_ = @import("site.sig");
 const dealloc = @import("dealloc.sig");
 const classes = @import("class.sig");
 const traits = @import("traits.sig");
@@ -516,7 +517,7 @@ fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!voi
 
 /// `int a = 3;` in the class of the object at `to`.
 fn memberDefault(l: *Lower, e: u32, d: u32, to: Ref) Error!void {
-    const v = try check.fieldDefault(l.p, d, l.u.tree(e).loc);
+    const v = try check.fieldDefault(l.p, d, site_.ofList(l.u.tree(e)));
     // `this` is the object here.
     const saved = l.this_slot;
     defer l.this_slot = saved;

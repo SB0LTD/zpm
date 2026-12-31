@@ -20,6 +20,7 @@ const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const constant_ = @import("constant.sig");
+const site_ = @import("site.sig");
 const ms = @import("ms_mangle.sig");
 const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
@@ -1492,7 +1493,7 @@ pub const Mangler = struct {
             }, 0),
             .address => |a| {
                 if (a.isNull()) return m.constant(ty, 0, 0);
-                if (a.base != .decl or a.offset != 0) return m.refuse("an object with this address in it cannot be a template argument");
+                if (a.base != .decl or a.offset != 0 or site_.isNameless(u, a.x)) return m.refuse("an object with this address in it cannot be a template argument");
                 if (!u.types.isRef(ty)) try m.put("ad");
                 try m.put("L");
                 try m.linked(a.x);

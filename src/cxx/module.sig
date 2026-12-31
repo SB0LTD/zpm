@@ -1571,6 +1571,7 @@ pub const Module = struct {
         if (is_object and u.tree(x.init).op == .bytes) return .tree;
         if (size > 1 << 20) return .dynamic;
         const mark = .{ u.objects.len, u.constants.len };
+        const uses = u.site_uses;
         u.log.quiet += 1;
         defer u.log.quiet -= 1;
         const folding = m.p.folding;
@@ -1578,8 +1579,11 @@ pub const Module = struct {
         defer m.p.folding = folding;
         if (is_object) {
             const o = constant_.object(m.p, d) catch {
-                u.objects.len = mark[0];
-                u.constants.len = mark[1];
+                // The objects of site.sig stay.
+                if (u.site_uses == uses) {
+                    u.objects.len = mark[0];
+                    u.constants.len = mark[1];
+                }
                 return .dynamic;
             };
             const y = u.objects.at(o).*;

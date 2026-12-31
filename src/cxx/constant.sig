@@ -6,6 +6,7 @@
 const std = @import("std");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
+const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const layout = @import("layout.sig");
@@ -857,7 +858,7 @@ pub const Runner = struct {
 
     /// `int a = 3;` in the class of the object at `at`.
     fn memberDefault(r: *Runner, e: u32, d: u32, at: Address) Error!void {
-        const v = try check.fieldDefault(r.p, d, r.p.u.tree(e).loc);
+        const v = try check.fieldDefault(r.p, d, site_.ofList(r.p.u.tree(e)));
         const saved = r.*;
         r.self = at;
         r.making = none;
