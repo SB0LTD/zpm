@@ -64,6 +64,13 @@
 //!                                                come from lanes of another type of the same size
 //!                                                These six are for vectors only, and only `vector.run` makes
 //!                                                them, for processors with `Options.masks`
+//!   machine          x         y        z        one instruction of the processor that no other operation
+//!                                                means, mostly on vectors. imm: which one, an index of the
+//!                                                processor's table (ARM64: arm64_vector.sig); scale: the
+//!                                                number it carries (a lane, a shift). It reads its operands
+//!                                                and gives `ty`, nothing else: no memory, no flags. Vectors
+//!                                                of 8 bytes are f64, those of 16 v16i8, single elements f32
+//!                                                or f64. Front ends make it, mostly by machine.sig
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -296,6 +303,7 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    machine,
     // control
     invoke,
 

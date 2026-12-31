@@ -5,6 +5,7 @@ const std = @import("std");
 const opt = @import("opt.sig");
 const ir = opt.ir;
 const emit = opt.emit;
+const vector_sim = @import("arm64_vector_sim.sig");
 const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
@@ -304,6 +305,10 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
+                .machine => {
+                    const x = try vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* });
+                    r = .{ x[0], x[1], 0, 0 };
+                },
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                 .trunc, .bitcast, .copy => r = a,
@@ -1709,6 +1714,14 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                 }, ty, c.r[i.a], y, zero));
             },
             .frint => return error.Unsupported,
+            .machine => {
+                var x: [3][2]u64 = undefined;
+                for (&x, [_]u8{ i.a, i.b, i.c }) |*o, g| o.* = if (g < 32) .{ c.x(g, .i64)[0], 0 } else c.r[g][0..2].*;
+                const kind = as.vector.describe(i.imm);
+                if (kind.tied and i.a != i.d) return error.BadRegister;
+                const y = try vector_sim.run(i.imm, i.shift, x);
+                if (kind.result == .w or kind.result == .x) try c.set(i.d, ty, y[0]) else try c.setV(i.d, ty, .{ y[0], y[1], 0, 0 });
+            },
         }
     }
 }

@@ -16,6 +16,7 @@ pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const machine = @import("machine.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
@@ -155,6 +156,8 @@ test {
     _ = emit;
     _ = arm64;
     _ = arm64.as;
+    _ = arm64.vector;
+    _ = machine;
     _ = loongarch64;
     _ = loongarch64.as;
     _ = @import("loongarch64_testing.sig");

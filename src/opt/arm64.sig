@@ -10,6 +10,7 @@ const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 pub const as = @import("arm64_asm.sig");
+pub const vector = @import("arm64_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -81,6 +82,7 @@ pub const Target = struct {
             .swap, .fetchadd, .cas => true,
             .fma, .fmin, .fmax => i.ty.isVec() and k <= 1,
             .blend => k >= 1,
+            .machine => k >= 1 and vector.isTied(i.imm),
             else => false,
         };
     }
@@ -108,6 +110,7 @@ pub const Target = struct {
                     .copy, .trunc, .zext, .bitcast, .blend => i.a,
                     .cas => i.c,
                     .fma => if (i.ty.isVec()) i.c else continue,
+                    .machine => if (vector.isTied(i.imm)) i.a else continue,
                     .memcpy, .memmove, .memset => return error.Unsupported,
                     else => continue,
                 };
@@ -1207,6 +1210,17 @@ fn E(comptime Sink: type) type {
                     try e.copy(ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .bsl, .ty = ty, .d = d, .a = b, .b = c });
                 },
+                .machine => {
+                    if (!vector.known(i.imm)) return error.Unsupported;
+                    var x: [3]u8 = @splat(zr);
+                    for ([_]V{ i.a, i.b, i.c }, &x) |o, *g| g.* = try e.reg(o);
+                    if (vector.isTied(i.imm)) {
+                        if (x[1] == d or (i.c != none and x[2] == d)) return error.Unsupported;
+                        try e.copy(ty, d, x[0]);
+                        x[0] = d;
+                    }
+                    try e.out(.{ .op = .machine, .ty = ty, .d = d, .a = x[0], .b = x[1], .c = x[2], .imm = i.imm, .shift = i.scale });
+                },
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
@@ -1259,8 +1273,10 @@ fn E(comptime Sink: type) type {
                 .bitcast => {
                     const a = try e.reg(i.a);
                     if (ty.isSse() == i.from.isSse()) return e.copy(ty, d, a);
-                    if (ty.isVec() or i.from.isVec() or ty.size() < 4) return error.Unsupported;
-                    try e.out(.{ .op = if (ty.isSse()) .fmov_to else .fmov_from, .ty = Ty.int(ty.size()), .d = d, .a = a });
+                    // The lower bytes, where one of them is a whole vector.
+                    const n = @min(ty.size(), i.from.size());
+                    if (n != 4 and n != 8) return error.Unsupported;
+                    try e.out(.{ .op = if (ty.isSse()) .fmov_to else .fmov_from, .ty = Ty.int(n), .d = d, .a = a });
                 },
                 .sitofp => {
                     if (i.from != .i32 and i.from != .i64) return error.Unsupported;
