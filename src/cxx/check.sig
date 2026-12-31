@@ -477,8 +477,8 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
     }
     // The way to members of unnamed unions goes through their variable.
     const own = u.memberOf(x.b).?;
-    const known = if (u.options.c) try rules.throughUnnamed(p, y.a, &y, own) else null;
-    y.a = if (known) |o| o else if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
+    const inside = if (u.options.c) try rules.throughUnnamed(p, y.a, &y, own) else null;
+    y.a = if (inside) |o| o else if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
     return y;
 }
 
@@ -1354,7 +1354,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         // On an x86 with whole registers; what is not for it, elements.sig does.
         if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
-        if (try ms_known.declared(p, f.c, args.len, x.loc)) |known| return callFunction(p, known, args, x.loc);
+        if (try ms_known.declared(p, f.c, args.len, x.loc)) |own_fn| return callFunction(p, own_fn, args, x.loc);
         if (u.options.old == .c90) return callFunction(p, try old_c.undeclared(p, f.c, f.loc), args, x.loc);
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }

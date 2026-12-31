@@ -202,7 +202,7 @@ fn isNewer(p: *Parser) Error!bool {
             else => return p.fail("a version is expected here"),
         };
         p.next();
-        const version = (@min(parts[0], 0xffff) << 16) | (@min(parts[1], 0xff) << 8) | @min(parts[2], 0xff);
+        const version = (@as(u32, @min(parts[0], 0xffff)) << 16) | (@as(u32, @min(parts[1], 0xff)) << 8) | @min(parts[2], 0xff);
         if (here and version > u.target.oldest) newer = true;
     }
     p.next();
