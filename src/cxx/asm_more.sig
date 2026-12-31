@@ -37,14 +37,18 @@ pub fn archOf(a: Arch) ?assembler.Arch {
         .sparc64 => .sparc64,
         .m68k => .m68k,
         .wasm32 => .wasm32,
+        .wasm64 => .wasm64,
+        .avr => .avr,
+        .bpfel => .bpfel,
+        .bpfeb => .bpfeb,
     };
 }
 
 /// The processors that `letters`, `general` and the texts below know.
 pub fn isKnown(a: Arch) bool {
     return switch (a) {
-        .x86, .arm, .thumb, .riscv64, .riscv32, .loongarch64, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc, .sparc64, .m68k, .wasm32 => true,
-        else => false,
+        .x86_64, .aarch64 => false,
+        else => true,
     };
 }
 
@@ -66,6 +70,7 @@ pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
         // The even number of a double.
         .sparc, .sparc64 => if (!gp) print(buf, "f{d}", .{2 * x.n}) else if (x.n < 32) print(buf, "{c}{d}", .{ "goli"[x.n / 8], x.n % 8 }) else error.Unsupported,
         .m68k => if (!gp) print(buf, "fp{d}", .{x.n}) else if (x.n == 15) "sp" else print(buf, "{c}{d}", .{ @as(u8, if (x.n < 8) 'd' else 'a'), x.n % 8 }),
+        .avr, .bpfel, .bpfeb => if (gp) print(buf, "r{d}", .{x.n}) else error.Unsupported,
         else => error.Unsupported,
     };
 }
@@ -81,9 +86,16 @@ fn print(buf: *[8]u8, comptime fmt: []const u8, args: anytype) error{Unsupported
 
 /// `size` bytes of a register, or all of it if that is no float, to memory whose address is in
 /// another; or null where nobody knows how.
-pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[48]u8) error{Unsupported}![]const u8 {
+pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[160]u8) error{Unsupported}![]const u8 {
     const vec = @as(Loc, @bitCast(loc)).kind != .gp;
     const small = size == 4;
+    if (a == .avr) {
+        // As many registers as there are bytes, and the address is in Z.
+        const n = @as(Loc, @bitCast(loc)).n;
+        var w: std.Io.Writer = .fixed(buf);
+        for (0..size) |k| w.print("\tstd Z+{d}, r{d}\n", .{ k, n + k }) catch return error.Unsupported;
+        return w.buffered();
+    }
     var names: [2][8]u8 = undefined;
     const from = try sizedName(a, loc, size, &names[0]);
     const p = try regName(a, to, &names[1]);
@@ -97,6 +109,7 @@ pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[48]u8) error{Unsu
         .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, 0(%{s})\n", .{ if (vec) (if (small) "ste" else "std") else "stg", from, p }),
         .sparc, .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, [%{s}]\n", .{ if (vec) (if (small) "st" else "std") else if (a == .sparc) "st" else "stx", from, p }),
         .m68k => std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ if (!vec) "move.l" else if (small) "fmove.s" else "fmove.d", from, p }),
+        .bpfel, .bpfeb => std.fmt.bufPrint(buf, "\t*(u64 *)({s} + 0) = {s}\n", .{ p, from }),
         else => return error.Unsupported,
     } catch error.Unsupported;
 }
@@ -115,7 +128,10 @@ pub fn pointers(a: Arch) struct { frame: u32, stack: u32 } {
         .s390x => .{ .frame = 11, .stack = 15 },
         .sparc, .sparc64 => .{ .frame = 30, .stack = 14 },
         .m68k => .{ .frame = 14, .stack = 15 },
-        .wasm32 => .{ .frame = 0, .stack = 0 },
+        .wasm32, .wasm64 => .{ .frame = 0, .stack = 0 },
+        // The stack pointer is no register an operand could be in.
+        .avr => .{ .frame = 28, .stack = 32 },
+        .bpfel, .bpfeb => .{ .frame = 10, .stack = 32 },
     };
 }
 
@@ -163,8 +179,11 @@ pub fn general(a: Arch) u32 {
         .s390x => 0x33fc,
         .sparc, .sparc64 => 0x3f3f_3f1c,
         .m68k => 0x3dfd,
+        // Without r0 and r1, and Y.
+        .avr => 0xcfff_fffc,
+        .bpfel, .bpfeb => 0x03fe,
         // Any local of the function.
-        .wasm32 => 0xffff_ffff,
+        .wasm32, .wasm64 => 0xffff_ffff,
         else => 0,
     };
 }
@@ -212,6 +231,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
         if (constraints.byName(name, .sparc64)) |x| if (x.vector >> 16 != 0) return .nothing;
     }
     if (a == .m68k and (eql(u8, name, "ccr") or eql(u8, name, "fpiar"))) return .nothing;
+    if (a == .avr and eql(u8, name, "sreg")) return .nothing;
     if (a.isArm()) {
         if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
         // Two single ones in each of the first 16 double ones.
@@ -250,6 +270,8 @@ pub const Letters = struct {
     hi: i64 = std.math.maxInt(i64),
     both: bool,
     tied: ?u32,
+    /// BPF: the lower half of a register, which has a name of its own.
+    half: bool = false,
 };
 /// Or null for one that is not supported.
 pub fn letters(a: Arch, text: []const u8) ?Letters {
@@ -270,6 +292,7 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
         .form = x.immediate orelse .any,
         .both = c.inout,
         .tied = if (c.tied) |t| t else null,
+        .half = a.isBpf() and std.mem.findScalar(u8, text, 'w') != null,
     };
     switch (w.form) {
         .range => |y| {
@@ -312,7 +335,9 @@ test "registers of the other processors" {
     try testing.expectEqual(Named{ .loc = Loc.gp(8) }, named(.sparc64, "o0").?);
     try testing.expectEqual(Named{ .loc = Loc.sse(9) }, named(.s390x, "v9").?);
     try testing.expectEqual(Named{ .loc = Loc.gp(2) }, named(.s390x, "r2").?);
-    var text: [48]u8 = undefined;
+    var text: [160]u8 = undefined;
+    try testing.expectEqualStrings("\tstd Z+0, r24\n\tstd Z+1, r25\n", try storeText(.avr, Loc.gp(24), 2, Loc.gp(30), &text));
+    try testing.expectEqualStrings("\t*(u64 *)(r2 + 0) = r3\n", try storeText(.bpfel, Loc.gp(3), 8, Loc.gp(2), &text));
     try testing.expectEqualStrings("\tst %f7, [%g2]\n", try storeText(.sparc64, Loc.sse(3), 4, Loc.gp(2), &text));
     try testing.expectEqualStrings("\tst %o0, [%g2]\n", try storeText(.sparc, Loc.gp(8), 4, Loc.gp(2), &text));
     try testing.expectEqualStrings("\tstg %r3, 0(%r2)\n", try storeText(.s390x, Loc.gp(3), 8, Loc.gp(2), &text));
@@ -326,4 +351,5 @@ test "letters of the other processors" {
     try testing.expect(i.imm and i.gp == 0xffff_fc00);
     try testing.expect(letters(.loongarch64, "=m").?.mem);
     try testing.expect(letters(.thumb, "+r").?.both);
+    try testing.expect(letters(.bpfel, "=w").?.half and !letters(.bpfel, "=r").?.half);
 }

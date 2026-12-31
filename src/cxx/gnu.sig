@@ -127,7 +127,7 @@ pub fn checkTransparent(p: *Parser, class: u32, where: u32) Error!void {
     if (u.classOf(class).key != .@"union") return p.failAt(where, "'transparent_union' is for unions", none);
     // There a union travels in another way than its members.
     switch (u.target.arch) {
-        .powerpc, .sparc, .wasm32 => return p.failAt(where, "'transparent_union' is not supported for this processor", none),
+        .powerpc, .sparc, .wasm32, .wasm64 => return p.failAt(where, "'transparent_union' is not supported for this processor", none),
         else => {},
     }
 }
@@ -191,7 +191,12 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
     const word = std.mem.cutPrefix(u8, u.text(name), "__builtin_") orelse return null;
     const int = Type.basic(.int);
     if (std.mem.startsWith(u8, word, "__")) if (std.mem.cutSuffix(u8, word[2..], "_chk")) |plain| if (try checked(p, x, plain, args)) |y| return y;
-    if (names.library(word)) |f| return try checks.callFunction(p, try declared(p, name, f.name, f.signature), args, x.loc);
+    if (names.library(word)) |f| {
+        // Every call of `X_chk` is looked at on its own: the next one may not find the function by its name.
+        var buf: [40]u8 = undefined;
+        const key = if (std.mem.endsWith(u8, word, "_chk")) try u.symbols.intern(std.fmt.bufPrint(&buf, "{s} ", .{word}) catch return error.NoSpace) else name;
+        return try checks.callFunction(p, try declared(p, key, f.name, f.signature), args, x.loc);
+    }
     if (names.overflow(word)) |w| {
         try count(p, x, args, 3);
         // `s` or `u`, what is done, and the width.
@@ -703,14 +708,16 @@ pub fn code(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
                 .s390x => "\t.short 1\n",
                 .sparc64, .sparc => "\tta 1\n",
                 .m68k => "\ttrap #15\n",
-                .wasm32 => "\tunreachable\n",
+                .wasm32, .wasm64 => "\tunreachable\n",
+                .avr => "\tbreak\n",
+                .bpfel, .bpfeb => return l.no(i, "there is no instruction for debuggers on this processor"),
             }, &.{}, .{});
             return .none;
         },
         .__clear_cache => {
             switch (l.m.arch) {
                 // They look themselves.
-                .x86_64, .x86, .wasm32 => {
+                .x86_64, .x86, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => {
                     for (args) |a| try l.discard(a);
                     return .none;
                 },

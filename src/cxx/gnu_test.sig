@@ -68,7 +68,9 @@ test "GNU C: cleanup, labels of a block, weakref" {
         \\}
         \\static int kept(void) { __attribute__((__cleanup__(given))) int x = 5; return x; }
         \\#define first(n) ({ __label__ done; int r = 0; for (int i = 0; i < 9; i++) if (i * i > (n)) { r = i; goto done; } done: r; })
+        \\#ifdef __ELF__
         \\static int missing(void) __attribute__((weakref("nowhere_to_be_found")));
+        \\#endif
         \\int main(void) {
         \\  __extension__ int three = first(5) + 0;
         \\  if (early(1) != 3 || order != 21) return 1;

@@ -186,7 +186,7 @@ fn nameOf(m: *Module, ty: Type) Error!*Global {
     const info = (try infoOf(m, ty)).*;
     const local = info.binding == .local;
     const link = try linkFor(m, .typeinfo_name, ty, local);
-    const prefix = if (m.format == .macho) "__ZTS" else "_ZTS";
+    const prefix = if (m.isPrefixed()) "__ZTS" else "_ZTS";
     // A type without a name in the ABI has that of its symbol.
     const name = if (std.mem.startsWith(u8, link, prefix)) link[prefix.len..] else link;
     return m.add(key, .{ .link = link, .name = u.text(try u.symbols.intern(name)), .kind = .variable, .what = .type_name, .ty = ty, .binding = info.binding, .defined = true });

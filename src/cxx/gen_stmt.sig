@@ -70,7 +70,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             if (way != none) for (inline_asm.labelsOf(u.list(x.b)), 1..) |d, k| {
                 const there = try l.newBlock();
                 const next = try l.newBlock();
-                try l.branch(try l.cmpc(.eq, .i32, way, @intCast(k)), there, next, 1);
+                try l.branch(try l.cmpc(.eq, if (l.m.arch == .avr) .i8 else .i32, way, @intCast(k)), there, next, 1);
                 l.cur = there;
                 try gotoStatement(l, i, d);
                 l.cur = next;
@@ -462,6 +462,15 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
         try l.setLocal(d, .{ .pointer = l.ret_slot });
         if (x.init != none) try beginAt(l, d, try result.place(l));
         try l.atEnd(l.ret_slot, x.ty, d);
+        if (lower.needsDestroying(u, x.ty)) l.m.cleanups.at(l.m.cleanups.len - 1).behind = true;
+        return;
+    }
+    if (l.isLoose(@max(x.alignment, z.alignment))) {
+        const slot = try l.alignedSlot(z.size, @max(x.alignment, z.alignment), x.ty);
+        try l.setLocal(d, .{ .pointer = slot });
+        const to: Ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) };
+        if (x.init != none) try beginAt(l, d, to) else if (objc.ownership(u, x.ty) != null) try l.clear(to, z.size);
+        try l.atEnd(slot, x.ty, d);
         if (lower.needsDestroying(u, x.ty)) l.m.cleanups.at(l.m.cleanups.len - 1).behind = true;
         return;
     }

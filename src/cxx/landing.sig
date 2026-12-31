@@ -23,7 +23,7 @@ const Lower = lower.Lower;
 /// Whether the function in `l` needs any of this.
 pub fn isNeeded(l: *const Lower) bool {
     // Nobody but the code itself asks: `writeActions`.
-    if (l.m.arch == .wasm32) return false;
+    if (l.m.arch.isWasm()) return false;
     return l.guards != 0 or l.strict;
 }
 
@@ -188,7 +188,7 @@ fn enterSection(l: *Lower) Error!void {
             if (m.arch.isArm()) return m.alignTo(4);
             const g = m.now orelse return error.Unsupported;
             // All data is in one memory there, and so is this.
-            const of: []const u8 = if (m.arch == .wasm32) ".rodata.gcc_except_table" else ".gcc_except_table";
+            const of: []const u8 = if (m.arch.isWasm()) ".rodata.gcc_except_table" else ".gcc_except_table";
             const name = if (g.selectany or m.o.function_sections) try m.quoted(try l.format("{s}.{s}", .{ of, g.link })) else of;
             if (g.selectany) {
                 // It goes when the function goes.

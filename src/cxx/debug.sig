@@ -449,8 +449,8 @@ pub const Debug = struct {
             e.add(.name, .{ .text = x.link });
             e.add(.artificial, .flag);
         }
-        // On Mach-O without the underline in front, as debuggers know it.
-        const link = if (m.format == .macho and std.mem.startsWith(u8, x.link, "_")) x.link[1..] else x.link;
+        // Without the underline in front, as debuggers know it.
+        const link = if (m.isPrefixed() and std.mem.startsWith(u8, x.link, "_")) x.link[1..] else x.link;
         e.add(.linkage_name, .{ .text = link });
         e.add(.low_pc, .{ .address = x.start });
         e.add(.high_pc, .{ .length = .{ x.start, x.end } });

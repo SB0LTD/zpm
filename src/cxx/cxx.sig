@@ -76,6 +76,7 @@ test {
     _ = language;
     _ = target;
     _ = @import("target_more.sig");
+    _ = @import("systems.sig");
     _ = @import("ms_target.sig");
     _ = @import("ms_attr.sig");
     _ = @import("ms_mangle.sig");

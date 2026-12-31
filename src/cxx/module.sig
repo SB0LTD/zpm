@@ -444,6 +444,8 @@ pub const Module = struct {
     name_buf: []u8,
     number: u32 = 0,
     failed: bool = false,
+    /// What the backend cannot do, for the message of `lower.compile`.
+    why: ?[]const u8 = null,
     /// This is the C++ library, which has the type information of `int` and the like.
     fundamentals: bool = false,
     /// What is being made: its section may be one of its own.
@@ -562,7 +564,18 @@ pub const Module = struct {
     }
     /// The assembler's word for one.
     pub fn wordName(m: *const Module) []const u8 {
-        return if (m.wordSize() == 8) ".quad" else ".long";
+        return if (m.wordSize() == 8) ".quad" else if (m.arch == .avr) ".word" else ".long";
+    }
+    /// AVR: a pointer to a function counts words, and may go to a jump that the linker adds.
+    pub fn isCode(m: *Module, link: []const u8) Error!bool {
+        if (m.arch != .avr) return false;
+        const g = m.links.get(try m.u.symbols.intern(std.mem.trim(u8, link, "\""))) orelse return false;
+        return m.globals.at(g).kind == .function;
+    }
+    /// The assembler has an underscore in front of every name of C: Mach-O, and Windows on 32-bit x86.
+    /// Names of Visual C++ have it already where they need it.
+    pub fn isPrefixed(m: *const Module) bool {
+        return m.u.target.isPrefixed();
     }
     /// Whether a variable of the thread has other memory in each of them: WebAssembly may have one.
     pub fn hasThreads(m: *const Module) bool {
@@ -617,13 +630,13 @@ pub const Module = struct {
     pub fn outside(m: *Module, name: []const u8) Error!u32 {
         const link = m.u.text(try m.u.symbols.intern(try m.linkName(name)));
         if (m.links.get(try m.u.symbols.intern(link))) |g| return m.symOf(m.globals.at(g));
-        return m.symNamed(link, m.format != .coff and m.arch != .wasm32);
+        return m.symNamed(link, m.format != .coff and !m.arch.isWasm() and !m.arch.isBpf());
     }
 
     /// Whether the address must come from a table: the thing may be in another file of the program.
     fn isIndirect(m: *const Module, g: *const Global) bool {
-        // On WebAssembly the linker decides all addresses.
-        if (g.isLocal() or m.arch == .wasm32) return false;
+        // On WebAssembly the linker decides all addresses, and nothing like that is on BPF.
+        if (g.isLocal() or m.arch.isWasm() or m.arch.isBpf()) return false;
         switch (m.format) {
             .coff => return false,
             .macho => return !g.defined or g.binding == .once or g.binding == .weak,
@@ -712,8 +725,7 @@ pub const Module = struct {
     pub fn kept(m: *Module, name: []const u8) Error![]const u8 {
         // As it stands: `asm("name")`, and methods.
         if (name.len > 1 and name[0] == 1) return m.u.text(try m.u.symbols.intern(name[1..]));
-        // Mach-O has an underscore in front of every name of C.
-        if (m.format != .macho) return m.u.text(try m.u.symbols.intern(name));
+        if (!m.isPrefixed()) return m.u.text(try m.u.symbols.intern(name));
         const at = try m.fmtText("_{s}", .{name});
         return m.u.text(try m.u.symbols.intern(at));
     }
@@ -755,7 +767,7 @@ pub const Module = struct {
         if (!has and g.binding == .local) return m.fail(x.loc, "the function '{s}' is used and has no body", x.name);
         g.link = try m.functionName(d, v, g.binding == .local);
         // The name says to the library which `main` it is.
-        if (m.arch == .wasm32 and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(x.ty).len == 2) g.link = "__main_argc_argv";
+        if (m.arch.isWasm() and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(x.ty).len == 2) g.link = "__main_argc_argv";
         // A function of this file only, and one with the same name elsewhere in it.
         if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
         return m.add(key, g);
@@ -776,7 +788,7 @@ pub const Module = struct {
     }
     fn functionName(m: *Module, d: u32, v: mangle.Variant, local: bool) Error![]const u8 {
         var w: mangle.Mangler = .init(m.u, m.name_buf);
-        if (!local) return m.kept(try w.symbol(d, v));
+        if (!local) return m.withBytes(d, try w.symbol(d, v));
         // What only this file sees may have no name in the ABI: a lambda of a variable.
         m.u.log.quiet += 1;
         defer m.u.log.quiet -= 1;
@@ -785,6 +797,22 @@ pub const Module = struct {
             return m.own("function");
         };
         return m.kept(name);
+    }
+
+    /// The name `name` of function `d` for the linker. MinGW on 32-bit x86: as with Visual C++, how a
+    /// function is called is a part of it, unless the program says the whole name.
+    fn withBytes(m: *Module, d: u32, name: []const u8) Error![]const u8 {
+        const u = m.u;
+        const x = u.decl(d);
+        if (m.format != .coff or m.arch != .x86 or u.target.msvc() or x.asm_name != none) return m.kept(name);
+        const how = u.types.conventionOf(x.ty, lower.hasThis(u, d));
+        if (how != .stdcall and how != .fastcall) return m.kept(name);
+        var bytes: u64 = if (lower.hasThis(u, d)) 4 else 0;
+        for (0..u.types.params_of(x.ty).len) |i| {
+            const p = u.types.params_of(x.ty)[i];
+            bytes += if (u.types.isRef(p)) 4 else std.mem.alignForward(u64, (try layout.sizeOf(u, p, x.loc)).size, 4);
+        }
+        return m.kept(if (how == .stdcall) try m.fmtText("{s}@{d}", .{ name, bytes }) else try m.fmtText("\x01@{s}@{d}", .{ name, bytes }));
     }
 
     /// Whether the code of `d` is made here.
@@ -1230,7 +1258,7 @@ pub const Module = struct {
             if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
             if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
                 const f = m.globals.at(g);
-                if (m.arch == .wasm32) {
+                if (m.arch.isWasm()) {
                     const ty = m.u.decl(d).ty;
                     if (m.u.types.params_of(ty).len != 0 or m.u.types.kind(m.u.types.node(ty).a) != .void) return m.fail(m.u.decl(d).loc, "a constructor or destructor function with parameters or a result is not supported on WebAssembly", none);
                 }
@@ -1450,7 +1478,7 @@ pub const Module = struct {
         x.bytes = bytes;
         x.relocs = relocs.slice();
         const cv = u.types.cvOf(g.ty);
-        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
+        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and (!cv.is_volatile or (if (m.cpu) |c| c.kernel else false)) and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
         x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
         return backend.object(m, &x);
     }
@@ -1487,7 +1515,7 @@ pub const Module = struct {
         const bits: u32 = switch (m.u.types.kind(ty)) {
             .bf16, .fp16, .float16 => 16,
             .float => 32,
-            .double => 64,
+            .double => 8 * m.u.target.doubleSize(),
             .ldouble => m.u.target.longDoubleBits(),
             else => 128,
         };
@@ -1671,7 +1699,7 @@ pub const Module = struct {
 
     /// Whether a directive says it. WebAssembly has no name for `protected`, which hides nothing.
     fn isShown(m: *const Module, v: unit.Visibility) bool {
-        return v != .default and v != .none and !(v == .protected and m.arch == .wasm32);
+        return v != .default and v != .none and !(v == .protected and m.arch.isWasm());
     }
 
     /// Global or local, weak, hidden.
@@ -1691,7 +1719,9 @@ pub const Module = struct {
             },
             .coff => {
                 try m.print("\t.{s} {s}\n", .{ if (g.binding == .weak) "weak" else "globl", name });
-                if (g.dllexport) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ g.link, if (g.kind == .variable) ",data" else "" });
+                // GNU's linker puts the underscore there itself.
+                const seen = if (m.isPrefixed() and g.link[0] == '_') g.link[1..] else g.link;
+                if (g.dllexport) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ seen, if (g.kind == .variable) ",data" else "" });
             },
         }
     }
@@ -1770,7 +1800,8 @@ pub const Module = struct {
     pub fn writeObject(m: *Module, x: *const Object) Error!void {
         if (x.kind == .init or x.kind == .fini) {
             const first = x.kind == .init;
-            if (m.arch == .wasm32) return m.beforeMain(x);
+            if (m.arch.isWasm()) return m.beforeMain(x);
+            if (m.arch == .avr or m.arch.isBpf()) return m.fail(0, "constructor and destructor functions, and variables that need code before 'main', are not supported on this processor", none);
             const plain = x.priority == 65535;
             switch (m.format) {
                 .elf => {
@@ -1792,6 +1823,7 @@ pub const Module = struct {
         }
         const name = try m.quoted(x.link);
         const zero = x.bytes.len == 0;
+        if (x.thread_local and m.arch.isBpf()) return m.fail(if (x.g) |g| (if (g.decl != none) m.u.decl(g.decl).loc else 0) else 0, "thread-local variables are not supported on this processor", none);
         if (x.thread_local and m.format == .macho) {
             // The name is that of a descriptor.
             const from = try m.quoted(try m.fmtText("{s}$tlv$init", .{x.link}));
@@ -1855,14 +1887,17 @@ pub const Module = struct {
             const start_link = try m.fmtText("{s}.at_start", .{link});
             const at_start = try m.quoted(start_link);
             const ask = m.syms.at(try m.library("__cxa_atexit")).text;
-            try wasm_calls.library(m, ask, &.{ .i32, .i32, .i32 }, .i32);
+            const address = wasm_calls.addressVal(m);
+            const a = @tagName(address);
+            try wasm_calls.library(m, ask, &.{ address, address, address }, .i32);
             try m.section("", .text, m.o.function_sections, start_link);
-            try m.print("\t.type {s},@function\n{s}:\n\t.functype {s} (i32) -> ()\n\tcall {s}\n\tend_function\n", .{ at_end, at_end, at_end, name });
-            try m.print("\t.hidden __dso_handle\n\t.type {s},@function\n{s}:\n\t.functype {s} () -> ()\n\ti32.const {s}\n\ti32.const 0\n\ti32.const __dso_handle\n\tcall {s}\n\tdrop\n\tend_function\n", .{ at_start, at_start, at_start, at_end, ask });
+            try m.print("\t.type {s},@function\n{s}:\n\t.functype {s} ({s}) -> ()\n\tcall {s}\n\tend_function\n", .{ at_end, at_end, at_end, a, name });
+            try m.print("\t.hidden __dso_handle\n\t.type {s},@function\n{s}:\n\t.functype {s} () -> ()\n\t{s}.const {s}\n\t{s}.const 0\n\t{s}.const __dso_handle\n\tcall {s}\n\tdrop\n\tend_function\n", .{ at_start, at_start, at_start, a, at_end, a, a, ask });
             name = at_start;
         }
         if (x.priority == 65535) try m.print("\t.section .init_array,\"aw\",@init_array\n", .{}) else try m.print("\t.section .init_array.{d:0>5},\"aw\",@init_array\n", .{x.priority});
-        return m.print("\t.p2align 2\n\t.long {s}\n", .{name});
+        try m.alignTo(m.wordSize());
+        return m.print("\t{s} {s}\n", .{ m.wordName(), name });
     }
     fn writeData(m: *Module, x: *const Object) Error!void {
         if (x.bytes.len == 0) return m.print("\t.zero {d}\n", .{x.size});
@@ -1896,7 +1931,10 @@ pub const Module = struct {
                 continue;
             }
             const word = m.wordName();
-            if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
+            if (try m.isCode(r.link)) {
+                if (r.add != 0) return m.fail(0, "an address inside of a function is not supported in data on this processor", none);
+                try m.print("\t{s} gs({s})\n", .{ word, name });
+            } else if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
             at = to + m.wordSize();
         }
         try m.writeBytes(x.bytes[at..end]);
@@ -1939,10 +1977,10 @@ pub const Module = struct {
                 if (m.isShown(g.visibility) and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
                 if (g.kind == .function) try wasm_calls.declare(m, g, false);
             }
-            if (m.arch == .wasm32) try m.aboutOutside(g, name);
+            if (m.arch.isWasm()) try m.aboutOutside(g, name);
         }
         switch (m.format) {
-            .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
+            .elf => if (!m.arch.isWasm() and !m.arch.isBpf()) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
             .coff => {
                 if (m.u.lines) |x| for (x.for_linker.slice()) |s| {

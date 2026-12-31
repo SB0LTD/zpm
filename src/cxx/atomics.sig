@@ -30,7 +30,6 @@ const Lower = lower.Lower;
 const Rep = lower.Rep;
 const Ref = lower.Ref;
 const Value = lower.Value;
-const i32_rep = lower.i32_rep;
 
 // ---- the names ----
 
@@ -485,7 +484,7 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const to: ?V = if (f.by_address) (try l.expr(args[2])).v else null;
             if (args.len > 2) _ = try order(l, args[@as(usize, if (f.by_address) 3 else 2)..]);
             const old = try room(l, ty);
-            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
             if (to == null) return handOver(l, v, old, into);
             try l.copy(.{ .p = to.? }, old, try l.sizeOf(v));
             return .none;
@@ -500,10 +499,10 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const new = try inMemory(l, f, args[2], ty);
             if (!sync) _ = try order(l, args[3..]);
             const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-            const r = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
+            const r = (try l.callNamed("__atomic_compare_exchange", l.intRep(), &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep(), l.intRep() })).v;
             // Without success `want` is what was there; with it, nothing has changed.
             if (f.gives_value) return handOver(l, v, want, into);
-            const same = try l.cmpc(.ne, .i32, r, 0);
+            const same = try l.cmpc(.ne, l.intRep().int.ty, r, 0);
             if (sync) return .{ .v = same };
             const differs = try l.newBlock();
             const end = try l.newBlock();
@@ -531,7 +530,7 @@ fn bytes(l: *Lower, ty: Type) lower.Error!Value {
     return .{ .v = try l.con(l.ptr, @intCast(try l.sizeOf(ty))) };
 }
 fn strictest(l: *Lower) lower.Error!Value {
-    return .{ .v = try l.con(.i32, 5) };
+    return .{ .v = try l.con(l.intRep().int.ty, 5) };
 }
 /// Zeros of the object's size: the bytes that belong to no value have to be the same everywhere.
 fn room(l: *Lower, ty: Type) lower.Error!Ref {
@@ -554,11 +553,11 @@ fn handOver(l: *Lower, v: Type, r: Ref, into: ?Ref) lower.Error!Value {
 }
 fn loadLarge(l: *Lower, p: V, ty: Type) lower.Error!Ref {
     const t = try room(l, ty);
-    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
     return t;
 }
 fn storeLarge(l: *Lower, p: V, from: Ref, ty: Type) lower.Error!void {
-    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
 }
 
 // ---- _Atomic(T) without a function ----
@@ -611,8 +610,8 @@ fn changeLarge(l: *Lower, p: V, ty: Type, c: anytype, comptime f: fn (*Lower, Ty
     const y = try f(l, v, c, try l.read(v, want));
     try l.write(v, new, y);
     const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-    const done = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
-    try l.branch(try l.cmpc(.ne, .i32, done, 0), end, head, 1);
+    const done = (try l.callNamed("__atomic_compare_exchange", l.intRep(), &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep(), l.intRep() })).v;
+    try l.branch(try l.cmpc(.ne, l.intRep().int.ty, done, 0), end, head, 1);
     l.cur = end;
     return .{ try l.read(v, want), try l.read(v, new) };
 }

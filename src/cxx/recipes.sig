@@ -31,7 +31,7 @@ pub fn of(u: *const unit.Unit, d: u32) ?[]const u8 {
 fn hasVectors(l: *const Lower) bool {
     return switch (l.m.arch) {
         .aarch64 => true,
-        .wasm32, .arm, .thumb => l.m.cpu.?.vectors,
+        .wasm32, .wasm64, .arm, .thumb => l.m.cpu.?.vectors,
         else => false,
     };
 }
@@ -80,7 +80,7 @@ pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref
     return switch (l.m.arch) {
         .aarch64 => callOf(opt.arm64.vector, l, i, f, recipe, list, into),
         .arm, .thumb => if (l.m.cpu.?.vectors) callOf(opt.arm32.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs a processor with NEON"),
-        .wasm32 => if (l.m.cpu.?.vectors) callOf(opt.wasm.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs the feature simd128"),
+        .wasm32, .wasm64 => if (l.m.cpu.?.vectors) callOf(opt.wasm.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs the feature simd128"),
         else => l.no(i, "a function that is machine instructions is not supported yet on this processor"),
     };
 }
@@ -168,7 +168,7 @@ fn callOf(comptime P: type, l: *Lower, i: u32, f: u32, recipe: []const u8, list:
 /// An operator on two whole vectors in one or two instructions; null: element by element.
 /// `lanes` of `rep` each, `size` bytes in all.
 pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: Ref, y: Ref) Error!?Value {
-    const wasm = l.m.arch == .wasm32;
+    const wasm = l.m.arch.isWasm();
     if (!hasVectors(l) or l.m.o.strict_align or lanes < 2 or (size != 16 and (size != 8 or wasm))) return null;
     const float = rep == .flt;
     var signed = true;
