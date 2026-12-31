@@ -151,7 +151,8 @@ pub const Node = struct {
 pub const Arg = struct {
     kind: enum(u8) {
         type,
-        /// A constant: `lo` and `hi` are its bits, `ty` its type.
+        /// A constant: `lo` and `hi` are its bits, `ty` its type. As it is written, `x` can be the
+        /// variable that has the value: a parameter that is a reference takes that.
         value,
         /// The address of declaration `x` (or the reference to it), `lo` bytes further.
         address,

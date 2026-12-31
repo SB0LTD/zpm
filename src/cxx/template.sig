@@ -1052,10 +1052,26 @@ pub fn argFromExpr(p: *Parser, e: u32) Error!Arg {
             // Said aloud below.
             return aloud(p, e);
         };
-        return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        var a = try argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        // For a parameter that is a reference it is the variable that counts: `fit` decides.
+        if (a.kind == .value) a.x = staticVariable(u, e);
+        return a;
     }
     const v = try constant.value(p, try convert.rvalue(p, e));
     return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+}
+
+/// The variable that `e` names if it is there as long as the program, or none.
+fn staticVariable(u: *const Unit, e: u32) u32 {
+    var i = e;
+    while (u.tree(i).op == .paren) i = u.tree(i).a;
+    const x = u.tree(i);
+    if (x.op != .name or u.decl(x.a).kind != .variable or u.decl(x.a).scope == none or !u.types.isArithmetic(u.decl(x.a).ty)) return none;
+    if (u.decl(x.a).flags.static or u.scope(u.decl(x.a).scope).kind == .class) return x.a;
+    return switch (u.scope(u.decl(x.a).scope).kind) {
+        .global, .namespace => x.a,
+        else => none,
+    };
 }
 
 fn readable(p: *Parser, e: u32) Error!constant.Value {
@@ -1227,8 +1243,11 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
 
 /// Argument `a` for parameter `q` of a template whose earlier arguments are bound in `scope`.
 /// Null when it does not fit.
-fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
+fn fit(p: *Parser, q: unit.TemplateParam, given: Arg, scope: u32) Error!?Arg {
     const u = p.u;
+    var a = given;
+    const named = if (a.kind == .value) a.x else none;
+    if (a.kind == .value) a.x = none;
     switch (q.kind) {
         .type => return if (a.kind == .type) a else null,
         .template => {
@@ -1241,6 +1260,7 @@ fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
     if (a.kind == .expr and a.lo & Arg.pending == 0) return a;
     var ty = try decls.elsewhere(p, q.declaration, scope, Type, valueType);
     if (a.kind == .expr) return argForType(p, a.x, ty);
+    if (named != none and u.types.isRef(ty) and !u.types.isDependent(ty)) return argForType(p, try check.nameOf(p, named, u.tokens[q.declaration.start].loc), ty);
     if (u.types.classToFind(ty) != null and u.types.kind(a.ty) != .record) return argForType(p, try valueOfArg(p, a, u.tokens[q.declaration.start].loc), ty);
     if (check.hasAuto(p, ty)) ty = a.ty;
     if (u.types.isDependent(ty)) return a;
@@ -1270,6 +1290,21 @@ fn valueType(p: *Parser) Error!Type {
     return p.u.types.decay(d.ty);
 }
 
+/// Equal constants are equal arguments, whatever they were called.
+fn withoutNames(p: *Parser, written: types.Args) Error!types.Args {
+    const u = p.u;
+    const given = u.types.argsOf(written);
+    var any = false;
+    for (given) |a| any = any or (a.kind == .value and a.x != none);
+    var list: [256]Arg = undefined;
+    if (!any or given.len > list.len) return written;
+    for (given, list[0..given.len]) |a, *o| {
+        o.* = a;
+        if (a.kind == .value) o.x = none;
+    }
+    return u.types.list(list[0..given.len]);
+}
+
 /// The arguments in the form of the parameters: defaults added, packs gathered, constants of the
 /// right type. Null when they do not fit. `written` may be shorter for functions: see deduce.sig.
 pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?types.Args {
@@ -1281,7 +1316,7 @@ pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?typ
         if (!parser.isExpansion(u, a)) continue;
         const to_pack = i < x.nparams and u.template_params.at(x.params + @as(u32, @intCast(i))).pack;
         const beyond = x.nparams > 0 and i >= x.nparams and u.template_params.at(x.params + x.nparams - 1).pack;
-        if (!to_pack and !beyond) return written;
+        if (!to_pack and !beyond) return try withoutNames(p, written);
     }
     const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
     var list: [max_params]Arg = undefined;

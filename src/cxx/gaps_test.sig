@@ -221,3 +221,12 @@ test "auto parameters of members outside of their class template" {
         \\int main() { A<int> a{1}; int k = a.add('\2') + a.add(4); return k == 5 && a.n == 7 && a.both(2, 3L) == 13 ? 0 : 1; }
     , &.{});
 }
+
+test "constant variables for parameters that are references" {
+    try runs(
+        \\constexpr int n = 4; static const int m = 4; int v = 1; template <const int &R> struct by { static const int *at() { return &R; } };
+        \\template <class A, class B> constexpr bool same = false; template <class A> constexpr bool same<A, A> = true; template <int N> struct is {};
+        \\template <auto &R> const int *any() { return &R; } template <int N, class T> int plain(is<N>, T) { return N; }
+        \\int main() { return by<n>::at() == &n && by<m>::at() == &m && by<v>::at() == &v && !same<by<n>, by<m>> && same<is<n>, is<m>> && same<is<n>, is<4>> && any<n>() == &n && plain<n>(is<4>(), 1) == 4 ? 0 : 1; }
+    , &.{});
+}
