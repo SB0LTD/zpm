@@ -25,6 +25,7 @@ const gnu = @import("gnu.sig");
 const guides = @import("guides.sig");
 const ms_attr = @import("ms_attr.sig");
 const ms_syntax = @import("ms_syntax.sig");
+const ms_layout = @import("ms_layout.sig");
 const bindings = @import("bindings.sig");
 const access_ = @import("access.sig");
 const written = @import("written.sig");
@@ -1849,6 +1850,10 @@ pub fn pragma(p: *Parser) Error!void {
         u.weak_names[u.weak_count] = try u.symbols.intern(name);
         u.weak_count += 1;
         for (0..u.decls.len) |d| u.weaken(@intCast(d));
+        return p.next();
+    }
+    if (std.mem.cutPrefix(u8, text, "vtordisp")) |rest| {
+        if (!ms_layout.pragma(&p.vtordisp, rest)) return p.unsupported("this #pragma vtordisp is not supported");
         return p.next();
     }
     if (!std.mem.startsWith(u8, text, "pack")) {

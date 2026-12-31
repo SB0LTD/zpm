@@ -1944,7 +1944,14 @@ pub const Module = struct {
         switch (m.format) {
             .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
             .macho => try m.print("\t.subsections_via_symbols\n", .{}),
-            .coff => if (m.has_threads) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" /INCLUDE:{s}\"\n", .{if (m.arch == .x86) "___dyn_tls_init@12" else "__dyn_tls_init"}),
+            .coff => {
+                if (m.u.lines) |x| for (x.for_linker.slice()) |s| {
+                    try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" ", .{});
+                    for (m.u.text(s)) |c| try m.print("{s}{c}", .{ if (c == '"' or c == '\\') "\\" else "", c });
+                    try m.print("\"\n", .{});
+                };
+                if (m.has_threads) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" /INCLUDE:{s}\"\n", .{if (m.arch == .x86) "___dyn_tls_init@12" else "__dyn_tls_init"});
+            },
         }
     }
 

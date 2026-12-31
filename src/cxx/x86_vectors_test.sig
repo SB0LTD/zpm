@@ -100,6 +100,13 @@ test "functions for processors that have more" {
         \\_Pragma("clang attribute pop")
         \\int main() { return f(1); }
     , "");
+    try compiles("", head ++
+        \\#pragma clang attribute H.push([[gnu::target("cx16")]], apply_to = function)
+        \\int f() { return 0; }
+        \\#pragma clang attribute H.pop
+        \\int main() { return f(); }
+    , "");
+    try refused("", "#pragma clang attribute push(__attribute__((target(\"avx2\"))), apply_to=function)\n#pragma clang attribute H.pop\nint main() { return 0; }", "has no push");
     try refused("", "#pragma clang attribute pop\nint main() { return 0; }", "has no push");
     try refused("", "__attribute__((target(\"warp\"))) int main() { return 0; }", "not supported: target(\"warp\")");
 }

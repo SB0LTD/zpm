@@ -33,6 +33,7 @@ pub const Program = struct {
         try x.bench.p.run("main.cc");
         try std.testing.expectEqual(0, x.bench.log.errors);
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, target, options.features, x.bench.p.out.slice(), .small);
+        x.u.lines = &x.bench.p;
         x.p = try .init(&x.arena, &x.u);
         try decls.translationUnit(&x.p);
     }
@@ -325,6 +326,12 @@ test "places in classes" {
         \\#pragma pack(pop)
         \\struct W { K k; int i; }; static_assert(sizeof(W) == 16);
         \\static_assert(sizeof(long) == 4 && sizeof(wchar_t) == 2 && sizeof(long double) == 8);
+        \\#pragma vtordisp(push, 2) // always
+        \\struct Y2 : virtual B { virtual void f(); int x; }; static_assert(sizeof(Y2) == 40);
+        \\#pragma vtordisp(0)
+        \\struct X2 : virtual B { X2(); virtual void f(); int x; }; static_assert(sizeof(X2) == 32);
+        \\#pragma vtordisp(pop)
+        \\struct Y3 : virtual B { virtual void f(); int x; }; static_assert(sizeof(Y3) == 32);
         \\enum Big { big = 0xffffffff }; static_assert(big == -1 && sizeof(Big) == 4);
     );
     try good(x64,

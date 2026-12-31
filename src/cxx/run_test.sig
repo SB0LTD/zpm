@@ -1108,6 +1108,7 @@ const Outcome = struct {
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
+        x.u.lines = &x.bench.p;
         x.p = try .init(&x.arena, &x.u);
         try decls.translationUnit(&x.p);
         if (x.bench.log.errors != 0) return false;

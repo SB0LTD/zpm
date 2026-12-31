@@ -89,6 +89,7 @@ pub const Trait = enum(u8) {
     __is_unsigned,
     __is_void,
     __is_volatile,
+    __is_literal_type,
     __has_trivial_destructor,
     __has_unique_object_representations,
     __has_virtual_destructor,
@@ -96,6 +97,7 @@ pub const Trait = enum(u8) {
     __is_assignable,
     __is_base_of,
     __is_convertible,
+    __is_convertible_to,
     __is_nothrow_assignable,
     __is_nothrow_convertible,
     __is_same,
@@ -142,6 +144,7 @@ pub const Trait = enum(u8) {
             .__is_assignable,
             .__is_base_of,
             .__is_convertible,
+            .__is_convertible_to,
             .__is_nothrow_assignable,
             .__is_nothrow_convertible,
             .__is_same,
@@ -463,7 +466,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
-    return libraryFunction(name) != null or elementwise(name) != null or gnu_names.has(name);
+    return libraryFunction(name) != null or elementwise(name) != null or gnu_names.has(name) or @import("site.sig").isKnown(name);
 }
 
 fn isIn(name: []const u8, list: []const []const u8) bool {

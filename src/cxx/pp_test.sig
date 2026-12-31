@@ -125,6 +125,28 @@ test "what Visual C++ adds" {
     try expectText(&.{.{ "main.cc", "#define P 8\n#define Q P\n#pragma pack(push, Q)\nint\n#define END __pragma(warning(disable: 4, 5)) __pragma(pack(pop)) char\nEND" }}, o, "pack ( push , 8 ) int pack(pop) char");
     try expectText(&.{.{ "main.cc", "#if __has_cpp_attribute(msvc::no_unique_address) && !__has_cpp_attribute(no_unique_address) && __has_declspec_attribute(uuid)\nok\n#endif" }}, o, "ok");
     try expectMacro("__pragma(x)", "__pragma(x)");
+
+    var a: base.Arena = .{ .mem = &testkit.memory };
+    var b: testkit.Bench = undefined;
+    try b.setup(&a, &.{.{ "main.cc",
+        \\#define STEM "libcpmt"
+        \\#define DEBUG ""
+        \\#define TEXT_(x) #x
+        \\#define TEXT(x) TEXT_(x)
+        \\#define LEVEL 0
+        \\#pragma comment(lib, STEM DEBUG) // the library
+        \\#pragma comment(linker, "/alternatename:a=b")
+        \\#pragma comment(user, "me")
+        \\#pragma detect_mismatch("LEVEL", TEXT(LEVEL))
+        \\__pragma(comment(lib, "x\\y.lib")) int
+    }}, o);
+    try b.p.run("main.cc");
+    try std.testing.expectEqual(0, b.log.errors);
+    const list = b.p.for_linker.slice();
+    try std.testing.expectEqual(4, list.len);
+    for (list, [_][]const u8{ "/DEFAULTLIB:\"libcpmt\"", "/alternatename:a=b", "/FAILIFMISMATCH:\"LEVEL=0\"", "/DEFAULTLIB:\"x\\y.lib\"" }) |s, want| {
+        try std.testing.expectEqualStrings(want, b.symbols.text(s));
+    }
 }
 
 test "what ## makes and is no token" {

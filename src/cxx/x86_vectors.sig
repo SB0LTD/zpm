@@ -101,12 +101,21 @@ pub fn readTarget(p: *Parser) base.Error!base.Sym {
 pub fn region(p: *Parser, text: []const u8) base.Error!void {
     const u = p.u;
     if (u.target.arch != .x86_64 and u.target.arch != .x86) return;
-    const rest = std.mem.trim(u8, text, " \t");
+    var rest = std.mem.trim(u8, text, " \t");
+    // `NAME.push(...)` ends at `NAME.pop`.
+    var name: base.Sym = none;
+    if (std.mem.findScalar(u8, rest, '.')) |dot| {
+        const word = std.mem.trimEnd(u8, rest[0..dot], " \t");
+        if (std.mem.indexOfAny(u8, word, "( \t\"") == null) {
+            name = try u.symbols.intern(word);
+            rest = std.mem.trimStart(u8, rest[dot + 1 ..], " \t");
+        }
+    }
     if (std.mem.startsWith(u8, rest, "pop")) {
         var k = p.nregions;
         while (k > 0) {
             k -= 1;
-            if (p.regions[k].end != none) continue;
+            if (p.regions[k].end != none or p.regions[k].name != name) continue;
             p.regions[k].end = p.pos;
             return;
         }
@@ -151,7 +160,7 @@ pub fn region(p: *Parser, text: []const u8) base.Error!void {
         target = try u.symbols.intern(buf[0..len]);
     };
     if (p.nregions == p.regions.len) return p.unsupported("there are too many #pragma clang attribute");
-    p.regions[p.nregions] = .{ .start = p.pos, .target = target };
+    p.regions[p.nregions] = .{ .start = p.pos, .target = target, .name = name };
     p.nregions += 1;
 }
 /// What the pragmas around the token at hand say, or none.

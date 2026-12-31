@@ -309,6 +309,13 @@ pub const Field = struct {
     index: u32 = 0,
 };
 
+/// #pragma vtordisp: which virtual bases get one, and what was pushed, two bits each.
+pub const Vtordisp = struct {
+    now: Mode = .needed,
+    pushed: u64 = 0,
+    depth: u8 = 0,
+    pub const Mode = enum(u2) { never, needed, always };
+};
 pub const ClassKey = enum(u8) { class, @"struct", @"union" };
 
 pub const Class = struct {
@@ -352,6 +359,7 @@ pub const Class = struct {
     nfields: u32 = 0,
     /// #pragma pack or 0; the class's own alignas.
     pack: u32 = 0,
+    vtordisp: Vtordisp = .{},
     alignment: u32 = 0,
     // layout.sig
     size: u64 = 0,
@@ -467,6 +475,7 @@ pub const Template = struct {
     defined: bool = false,
     /// #pragma pack where it stands.
     packing: u32 = 0,
+    vtordisp: Vtordisp = .{},
     /// The scope its tokens are read in, below that of the arguments: a friend's is the class around it.
     lexical: u32 = none,
     /// Of a class template: guides.sig has made those from its constructors.
@@ -800,6 +809,9 @@ pub const Unit = struct {
     /// For what `Parser.name` remembers: how often packs were named, functions were named whose code
     /// was not asked for, and lambdas were read.
     pack_uses: u32 = 0,
+    /// Who knows the lines of the source, and how often a place in it was asked for: site.sig.
+    lines: ?*const pp.Preprocessor = null,
+    site_uses: u32 = 0,
     unasked: u32 = 0,
     unsure: u32 = 0,
     /// Of all tokens, once it was needed: ms_mangle.sig.
