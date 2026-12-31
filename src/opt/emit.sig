@@ -62,6 +62,7 @@ pub const Op = enum(u8) {
     call_reg,
     ret, // the epilogue; imm 1: then a jump to the symbol aux, 2: to the address in a
     ud2,
+    endbr, // a target of indirect branches
     /// A jump to the instruction `jump_entry` number a (all 64 bits) of those that follow, imm in
     /// all. They are in no other's way: control never runs into one.
     jump_table,
@@ -147,6 +148,10 @@ pub const Config = struct {
     dynamic: bool = false,
     /// Bytes the sink reserves between the saved registers and the frame, a multiple of 16.
     extra: u32 = 0,
+    /// Landing pads begin with `endbr`, and so does what follows a call if it may return again
+    /// (`twice`). The sink writes the one at the function's beginning, and its jump tables need none.
+    landing: bool = false,
+    twice: bool = false,
 };
 
 pub const Place = union(enum) { reg: u8, mem: Mem, imm: i64, addr: Mem };
@@ -616,6 +621,7 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = ra.scratch_gp }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .call_reg, .a = ra.scratch_gp }) else try e.out(.{ .op = .call_sym, .aux = i.aux });
+                    if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .endbr });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.locReg(c.ret[0]) }, spillTy(i.ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
                         if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.locReg(c.ret[1]) }, spillTy(f.insts[i.next].ty));
@@ -787,6 +793,17 @@ fn knowsGuards(comptime S: type) bool {
     }, "guardBegin");
 }
 
+/// Which blocks the unwinder jumps to.
+pub fn landingPads(f: *const Func, s: *Scratch) Error![]const bool {
+    const pads = try s.take(bool, f.nb);
+    @memset(pads, false);
+    for (f.rpo[0..f.nr]) |b| {
+        const t = f.term(b);
+        if (t != none and f.insts[t].op == .invoke) pads[f.blocks[b].succ[1]] = true;
+    }
+    return pads;
+}
+
 /// Where a jump to each block really goes: past blocks that turned out empty.
 /// `e.edge` collects the copies of an edge, `e.nm` counts them.
 pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
@@ -839,9 +856,11 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
     f.frame_at = .{ .reg = 6 };
     const fwd = try forward(f, s, &e);
+    const pads: []const bool = if (conf.landing) try landingPads(f, s) else &.{};
     for (f.rpo[0..f.nr], 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);
+        if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
