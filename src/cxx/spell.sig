@@ -236,7 +236,7 @@ pub const Speller = struct {
             },
             .float => return s.w.print("{e}", .{@as(f32, @bitCast(@as(u32, @truncate(a.lo))))}),
             .double => return s.w.print("{e}", .{@as(f64, @bitCast(a.lo))}),
-            .float16 => return s.w.print("{e}", .{@as(f16, @bitCast(@as(u16, @truncate(a.lo))))}),
+            .float16, .fp16 => return s.w.print("{e}", .{@as(f16, @bitCast(@as(u16, @truncate(a.lo))))}),
             .enum_ => {
                 const e = u.types.node(a.ty).b;
                 ty = if (u.decl(e).a == none) .basic(.int) else .of(u.decl(e).a);
@@ -384,6 +384,8 @@ fn simple(k: types.Kind) ?[]const u8 {
         .int128 => "__int128",
         .uint128 => "unsigned __int128",
         .float16 => "_Float16",
+        .fp16 => "__fp16",
+        .bf16 => "__bf16",
         .float => "float",
         .double => "double",
         .ldouble => "long double",

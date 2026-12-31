@@ -11,7 +11,7 @@ information, exceptions, thread_local variables, arguments behind `...` and atom
 
 The C++ that Sig ships (`lib/libcxx`, `lib/libcxxabi`, `lib/libunwind`, `lib/libtsan`: 1690 files,
 391,000 lines) and ordinary C++17/20 programs, with exceptions and RTTI, first for the Itanium ABI
-(Linux, macOS, MinGW). libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
+(Linux, macOS, MinGW), then with the library of Visual C++. libc++ is built as C++26 and asks for a compiler that says it is Clang 21.
 
 How often these libraries use a feature (matching lines; include, src of libc++, then the others):
 
@@ -94,6 +94,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `inline.sig`, `lto.sig` | which functions are copied to their callers; those of other files with `-flto` (`module.Module.lto.config`) |
 | `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
 | `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
 | `result.sig` | variables made in the place of the result; results when a destructor throws |
@@ -151,6 +152,15 @@ destroyed). `Module.cleanups` is one stack for all ways out; entries for parts o
 the entry below. The backend puts labels around those calls and has `landing.write` make the table. The
 personality functions are those of the C++ library: `__gxx_personality_v0`, and `__gxx_personality_seh0` on
 Windows. Functions that must not throw leave calls out of the table, which ends the program.
+
+**Visual C++** (`Target.libc = .msvc`: x86-64, ARM64 and 32-bit x86) has an ABI of its own, in the files `ms_*.sig`: names
+(`ms_mangle`), places in classes and pointers to members (`ms_layout`, `ms_member`), tables (`ms_vtable`, `ms_tables`), calls
+and code (`ms_gen`), exceptions (`ms_eh`), `__declspec` and other words (`ms_attr`, `ms_syntax`), macros (`ms_target`), the
+functions of `<intrin.h>` that are no functions (`ms_intrinsics`). Exceptions are thrown with `_CxxThrowException` and its
+descriptions of types, so they pass to and from code of `cl`; the functions made here catch them with landing pads and a
+personality function of their own, `__sig_eh_personality`, which the header `__msvc_exceptions.h` of the caller has. On 32-bit
+x86 exceptions are refused, as are `__try`, by-value arguments of classes that cannot be copied as bytes there, and `__vectorcall`
+with more floats than fit.
 
 **thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
 says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
@@ -263,7 +273,7 @@ Lines are estimates.
 | The refusals above | 1000 |
 | Coroutines: no memory where the caller could give it | 600 |
 | The tests of libc++ | 3000 changed |
-| Later: Microsoft ABI | 5000 |
+| Visual C++: exceptions on 32-bit x86, `__try` | 1000 |
 
 All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
 containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.

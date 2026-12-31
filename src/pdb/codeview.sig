@@ -575,7 +575,7 @@ const Writer = struct {
                 .base => try f.base(access, try x.use(y.type), ahead + y.offset),
                 .virtual_base => {
                     const offsets = try x.add(cv.anyPointer, .{ try x.add(cv.modifier, .{ Basic.@"i32", true, false }), cv.Pointer{ .size = x.word } });
-                    try f.virtualBase(access, false, try x.use(y.type), offsets, ahead, y.offset);
+                    try f.virtualBase(access, false, try x.use(y.type), offsets, ahead + y.bit / 8, y.offset);
                 },
                 .static => try f.staticData(access, try x.use(y.type), y.name),
                 .table => {

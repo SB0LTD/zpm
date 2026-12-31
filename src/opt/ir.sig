@@ -68,6 +68,13 @@
 //!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
 //!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
 //!                                                is shorter and enough to know whether any or all are set)
+//!   lengthen         x         -        -        the lowest lanes of x, integers of type `from`, each longer:
+//!                                                as many as `ty` has. imm: 0 with zeros above, 1 with the sign.
+//!                                                x is an f32, an f64 or a vector of 16 bytes: just that many
+//!                                                bytes. Only `vector.run` makes it, with `Options.widen`
+//!   pairs            x         y        -        x and y are vectors of i16 of the size of `ty`, whose elements are
+//!                                                i32: each is the sum of two products of neighbours, as numbers with
+//!                                                a sign. Only `vector.run` makes it, with `Options.dot`
 //!   machine          x         y        z        one instruction of the processor that no other operation
 //!                                                means, mostly on vectors. imm: which one, an index of the
 //!                                                processor's table (ARM64: arm64_vector.sig); scale: the
@@ -235,7 +242,7 @@ pub const Op = enum(u8) {
     fdiv,
     fmin, // x86 minps: b when either is NaN
     fmax,
-    fma, // a * b + c, one rounding
+    fma, // a * b + c, one rounding. x86-64, ARM64: imm 1: -(a * b) + c, 2: a * b - c, 3: both
     fneg,
     fabs,
     fsqrt,
@@ -296,7 +303,7 @@ pub const Op = enum(u8) {
     spill, // a: the value, aux: the spilled value
     copy,
     madd, // c + a * b (ARM64)
-    extr, // the bits of a:b from imm up (ARM64)
+    extr, // the bits of a:b from imm up (ARM64); x86-64: a turned right by imm bits, without b
     msub, // c - a * b
     // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
     addf, // add, and the flags
@@ -315,6 +322,9 @@ pub const Op = enum(u8) {
     bits,
     // control
     invoke,
+    // vectors
+    lengthen,
+    pairs,
     // one instruction of an x86 (x86_vector.sig)
     x86,
 
@@ -326,7 +336,7 @@ pub const Op = enum(u8) {
     }
     pub fn commutes(op: Op) bool {
         return switch (op) {
-            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax => true,
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax, .pairs => true,
             else => false,
         };
     }

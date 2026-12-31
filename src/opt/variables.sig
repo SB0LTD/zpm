@@ -54,7 +54,7 @@ pub const Where = union(enum) {
     pub const At = struct { slot: u32, off: i64 };
 };
 
-/// In front of the code of the instruction at `pos`, or `inside`: behind the first machine
+/// In front of the code of the instruction whose `Vars.rank` is `pos`, or `inside`: behind the first machine
 /// instruction made of it, which may write over what it read.
 pub const Point = struct { pos: u32, inside: bool };
 
@@ -70,12 +70,18 @@ pub const Vars = struct {
     places: []u32 = &.{},
     /// By block: the numbers of the first and of the last instruction.
     ends: [][2]u32 = &.{},
+    /// How many numbers the source's order has. `shared` makes others, which no track has.
+    counted: u32 = 0,
+    /// How many of those there may still be, behind `places`.
+    room: u32 = 0,
     tracks: []Track = &.{},
     nt: u32 = 0,
-    /// By value: the one that took its place.
+    /// By value: the one that took its place, or itself: it is something else now (`lost`).
     became: []V = &.{},
     locations: []Location = &.{},
     points: []Point = &.{},
+    /// By instruction: where it stands in the code that is written, as in `Point.pos`.
+    rank: []u32 = &.{},
 };
 
 /// What the allocator knew in its last round.
@@ -104,7 +110,7 @@ pub fn begin(f: *Func, s: *Scratch) void {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) n += 1;
     }
-    const need = (f.insts.len + n + 3 * @as(usize, f.nb)) * 4 + (2 * n + 4 * x.said.len + 64) * @sizeOf(Track) + 64;
+    const need = (f.insts.len + 2 * n + 16 + 3 * @as(usize, f.nb)) * 4 + (2 * n + 4 * x.said.len + 64) * @sizeOf(Track) + 64;
     if (need > (s.mem.len - s.pos) / 8) return;
     const mark = s.pos;
     const under = take(f, s, n) catch {
@@ -186,7 +192,10 @@ pub fn rotated(f: *Func, h: B) void {
 
 fn take(f: *Func, s: *Scratch, n: usize) Error![]u32 {
     const x = &f.vars;
-    x.places = try s.take(u32, n);
+    const room = n / 4 + 16;
+    x.places = (try s.take(u32, n + room))[0..n];
+    x.counted = @intCast(n);
+    x.room = @intCast(room);
     x.ends = try s.fill([2]u32, f.nb, .{ 0, 0 });
     x.tracks = try s.take(Track, 2 * n + 4 * x.said.len + 64);
     x.became = try s.fill(V, f.insts.len, none);
@@ -208,6 +217,34 @@ pub fn track(f: *Func, slot: u32, off: u32, size: u32, start: u32, end: u32, val
     x.nt += 1;
 }
 
+/// The value `v` is another one from now on, which no variable has.
+pub fn lost(f: *Func, v: V) void {
+    if (v < f.vars.became.len) f.vars.became[v] = v;
+}
+/// It is what it was again.
+pub fn found(f: *Func, v: V) void {
+    if (v < f.vars.became.len and f.vars.became[v] == v) f.vars.became[v] = none;
+}
+/// The instruction `v` also runs for another place of the source, where the variables may have other
+/// values: it keeps its line, and nothing is said about them.
+pub fn shared(f: *Func, v: V) void {
+    const x = &f.vars;
+    const i = &f.insts[v];
+    if (!x.on or i.loc == 0 or i.loc > x.counted) return;
+    const place = x.places[i.loc - 1];
+    const n = x.places.len;
+    if (n == x.counted or x.places[n - 1] != place) {
+        if (x.room == 0) {
+            i.loc = 0;
+            return;
+        }
+        x.room -= 1;
+        x.places = x.places.ptr[0 .. n + 1];
+        x.places[n] = place;
+    }
+    i.loc = @intCast(x.places.len);
+}
+
 /// What was in the field `scale` of a value that is removed: constants outlive that.
 fn opOf(f: *const Func, v: V) ir.Op {
     const i = &f.insts[v];
@@ -217,16 +254,18 @@ fn opOf(f: *const Func, v: V) ir.Op {
 const Code = struct { v: V, b: B, order: u32 };
 
 /// Fills `Vars.locations` and `Vars.points`. Needs what cfg.analyze knows of the code as it is.
-pub fn locate(comptime T: type, f: *Func, s: *Scratch, r: *const ra.Result) void {
+/// `placed`: the blocks in the order in which they are written.
+pub fn locate(comptime T: type, f: *Func, s: *Scratch, r: *const ra.Result, placed: []const B) void {
     const x = &f.vars;
     if (!x.on or x.nt == 0 or r.live.pos.len == 0) return;
     const mark = s.pos;
     const most = 2 * @as(usize, x.nt) + 64;
-    if (most * (@sizeOf(Location) + 2 * @sizeOf(Point)) + 24 * @as(usize, f.n) + 4096 > (s.mem.len - mark) / 4) return;
+    if (most * (@sizeOf(Location) + 2 * @sizeOf(Point)) + 28 * @as(usize, f.n) + 4096 > (s.mem.len - mark) / 4) return;
     const locations = s.take(Location, most) catch return;
     const points = s.take(Point, 2 * most) catch return;
+    x.rank = s.fill(u32, f.n, 0) catch return;
     const kept = s.pos;
-    var l: Locator(T) = .{ .f = f, .r = r, .out = locations };
+    var l: Locator(T) = .{ .f = f, .r = r, .placed = placed, .out = locations };
     l.run(s, points) catch {
         s.pos = mark;
         x.locations = &.{};
@@ -241,6 +280,7 @@ fn Locator(comptime T: type) type {
         const Self = @This();
         f: *Func,
         r: *const ra.Result,
+        placed: []const B,
         out: []Location,
         n: usize = 0,
         code: []Code = &.{},
@@ -266,21 +306,22 @@ fn Locator(comptime T: type) type {
         fn run(l: *Self, s: *Scratch, points: []Point) Error!void {
             const f = l.f;
             const x = &f.vars;
-            const pos = l.r.live.pos;
             var count: usize = 0;
-            for (f.rpo[0..f.nr]) |b| {
+            for (l.placed) |b| {
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) count += 1;
             }
             const code = try s.take(Code, count);
             l.spilled = try s.fill(V, f.n, none);
             var n: usize = 0;
-            for (f.rpo[0..f.nr]) |b| {
+            for (l.placed) |b| {
                 const first = n;
                 var last: u32 = 0;
                 var v = f.blocks[b].first;
                 while (v != none) : (v = f.insts[v].next) {
                     const i = &f.insts[v];
+                    // Between those around it, unless it is code itself.
+                    x.rank[v] = @intCast(2 * n);
                     switch (i.op) {
                         .phi, .param, .callres, .nop => continue,
                         .spill => l.spilled[i.aux] = v,
@@ -293,6 +334,7 @@ fn Locator(comptime T: type) type {
                         };
                         last = i.loc;
                     }
+                    x.rank[v] = @intCast(2 * n + 1);
                     code[n] = .{ .v = v, .b = b, .order = last };
                     n += 1;
                 }
@@ -356,7 +398,7 @@ fn Locator(comptime T: type) type {
             for (keys) |k| {
                 if (m > 0 and keys[m - 1] == k) continue;
                 keys[m] = k;
-                points[m] = .{ .pos = if (k / 2 == n) std.math.maxInt(u32) else pos[l.code[k / 2].v], .inside = k & 1 != 0 };
+                points[m] = .{ .pos = if (k / 2 == n) std.math.maxInt(u32) else k | 1, .inside = k & 1 != 0 };
                 m += 1;
             }
             for (l.out[0..l.n]) |*y| for ([_]*u32{ &y.start, &y.end }) |p| {
@@ -398,6 +440,7 @@ fn Locator(comptime T: type) type {
             while (became[v] != none) {
                 if (l.fuel == 0) return null;
                 l.fuel -= 1;
+                if (became[v] == v) return null;
                 v = became[v];
             }
             return v;
@@ -529,7 +572,7 @@ pub const Cursor = struct {
         const list = e.f.vars.points;
         if (c.next == list.len) return;
         try c.settle(e);
-        const p = e.r.live.pos[v];
+        const p = e.f.vars.rank[v];
         while (c.next < list.len and (list[c.next].pos < p or (list[c.next].pos == p and !list[c.next].inside))) try c.tell(e, false);
         if (c.next < list.len and list[c.next].pos == p) {
             c.armed = true;

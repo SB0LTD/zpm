@@ -299,6 +299,17 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
     }
 }
 
+/// `arith` for an operation of the source, whose operands may be products of the same expression.
+pub fn sourceArith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
+    if (rep == .flt and (op == .plus or op == .minus) and l.m.o.contract != .none and
+        // `target("no-fma")` of this function.
+        (l.m.arch != .x86_64 or l.m.features.fma))
+    {
+        if (opt.fuse.join(l.f, if (op == .plus) .fadd else .fsub, rep.flt, a.v, b.v, l.m.o.contract == .all)) |i| return .{ .v = try l.add(i) };
+    }
+    return l.arith(op, rep, a, b);
+}
+
 pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
     const checked = l.site != null and opt.ubsan.overflowCheck(l, i.signed) != null;

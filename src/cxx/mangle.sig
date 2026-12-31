@@ -16,6 +16,7 @@ const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
 const constant_ = @import("constant.sig");
+const ms = @import("ms_mangle.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -30,8 +31,10 @@ pub const Variant = enum {
     complete,
     /// Without them (C2, D2).
     base,
-    /// Also frees the memory (D0).
+    /// Also frees the memory (D0). Of Visual C++: where its argument says so.
     deleting,
+    /// Of Visual C++ only: also of an array, if its argument says so.
+    vector_deleting,
 };
 
 pub const max_subs = 512;
@@ -112,6 +115,12 @@ pub const Mangler = struct {
             try m.put(m.u.text(x.asm_name));
             return m.out[0..m.len];
         }
+        if (m.u.target.msvc()) {
+            var w: ms.Mangler = .init(m.u, m.out);
+            const s = try w.symbol(d, v);
+            m.len = s.len;
+            return s;
+        }
         if (m.isPlain(d)) {
             try m.put(m.u.text(x.name));
             return m.out[0..m.len];
@@ -138,6 +147,10 @@ pub const Mangler = struct {
     /// `_ZTA` and the value of the constexpr variable `d`, whose object is known: the name of an
     /// object that is a template argument.
     pub fn ofObject(m: *Mangler, d: u32) Error![]const u8 {
+        if (m.u.target.msvc()) {
+            var w: ms.Mangler = .init(m.u, m.out);
+            return w.ofObject(d);
+        }
         m.loc = m.u.decl(d).loc;
         try m.put("_ZTA");
         try m.objectArgument(d);
@@ -262,6 +275,10 @@ pub const Mangler = struct {
     /// expression; here `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
     /// tokens: every file that sees the same text gets the same name, but another compiler does not.
     fn constraint(m: *Mangler, d: u32) Error!void {
+        if (m.constraintOf(d)) |h| try m.print("Qu18requires{x:0>10}E", .{h & 0xff_ffff_ffff});
+    }
+    /// The hash of what is asked for, if anything is.
+    pub fn constraintOf(m: *Mangler, d: u32) ?u64 {
         const u = m.u;
         var h: std.hash.Fnv1a_64 = .init();
         var some = false;
@@ -276,7 +293,7 @@ pub const Mangler = struct {
             m.spelled(&h, x.requires, &some);
         }
         m.spelled(&h, u.funcOf(d).requires_tokens, &some);
-        if (some) try m.print("Qu18requires{x:0>10}E", .{h.final() & 0xff_ffff_ffff});
+        return if (some) h.final() else null;
     }
     fn spelled(m: *Mangler, h: *std.hash.Fnv1a_64, r: unit.Range, some: *bool) void {
         if (r.empty()) return;

@@ -15,6 +15,7 @@ const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const Op = enum(u8) {
     // general: d <- b, or d <- d op b; ty is the width
@@ -36,6 +37,7 @@ pub const Op = enum(u8) {
     shl, // d <- d shl b (imm or cl)
     shr,
     sar,
+    ror, // d <- d turned right by b (imm)
     shlx, // d <- a shl b
     shrx,
     sarx,
@@ -85,7 +87,7 @@ pub const Op = enum(u8) {
     fxor,
     fsqrt,
     fround, // imm: mode
-    fma213, // d <- d * a + b
+    fma213, // d <- d * a + b; imm 1: -(d * a) + b, 2: d * a - b, 3: -(d * a) - b
     fcmp, // ucomis a, b
     cvt_int_float, // from: general type
     cvt_float_int, // from: float type
@@ -113,7 +115,10 @@ pub const Op = enum(u8) {
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
+    lengthen, // d <- the lowest lanes of b, of type `from`, made as long as those of ty; imm 1: with the sign
+    unpack, // d <- a's and b's lower lanes in turns (16 bytes)
     zero,
+    vpairs, // d <- the sums of two neighbours of the products of the 16-bit lanes of a and b (pmaddwd)
     bytes, // instructions as `M.bytes`, which is there only during the call; aux names them (x86_vector.Which)
 };
 
@@ -447,6 +452,10 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = op, .ty = ty, .d = d, .b = .{ .reg = ra.rcx } });
                 },
+                .extr => {
+                    try e.copy(i.ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                },
                 .mulhu, .mulhs => {
                     try e.copy(i.ty, ra.rax, try e.reg(i.a));
                     const x = if (i.b == none) blk: {
@@ -491,6 +500,7 @@ fn E(comptime Sink: type) type {
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
                 .smin => try e.fbinary(.vmins, i, d),
+                .pairs => try e.fbinary(.vpairs, i, d),
                 .smax => try e.fbinary(.vmaxs, i, d),
                 .umin => try e.fbinary(.vminu, i, d),
                 .umax => try e.fbinary(.vmaxu, i, d),
@@ -544,7 +554,7 @@ fn E(comptime Sink: type) type {
                 },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
-                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });
+                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) }, .imm = i.imm });
                 },
                 .fneg, .fabs => {
                     if (i.ty.isVec()) return error.Unsupported;
@@ -603,6 +613,21 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .gp_to_sse, .ty = it, .d = ra.scratch_mem, .b = .{ .reg = a } });
                     }
                     try e.out(.{ .op = .splat, .ty = i.ty, .d = d, .b = .{ .reg = if (a < 16) ra.scratch_mem else a } });
+                },
+                .lengthen => {
+                    const a = try e.reg(i.a);
+                    if (e.conf.feat.avx or e.conf.feat.sse41) return e.out(.{ .op = .lengthen, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = a }, .imm = i.imm });
+                    if (i.ty.size() != 16) return error.Unsupported;
+                    // Twice as long each time: what is above comes from a register of zeros or signs.
+                    const t = ra.scratch_mem;
+                    try e.copy(.v4i32, d, a);
+                    var n = i.from.size();
+                    while (n < i.ty.elem().size()) : (n *= 2) {
+                        const ty = Ty.vec(Ty.int(n), 16);
+                        try e.out(.{ .op = .zero, .ty = .v4i32, .d = t });
+                        if (i.imm != 0) try e.out(.{ .op = .vcmpgt, .ty = ty, .d = t, .a = t, .b = .{ .reg = d } });
+                        try e.out(.{ .op = .unpack, .ty = ty, .d = d, .a = d, .b = .{ .reg = t } });
+                    }
                 },
                 .extract => {
                     var a = try e.reg(i.a);
@@ -745,7 +770,7 @@ pub fn clearsTop(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     if (i.ty != .i32) return false;
     return switch (i.op) {
-        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi => true,
+        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi, .extr => true,
         .bitcast => i.from == .f32,
         else => false,
     };
@@ -863,7 +888,8 @@ pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
-    variables.locate(ra.X86, f, s, r);
+    const placed = try placement.order(f, s);
+    variables.locate(ra.X86, f, s, r, placed);
     const mark = s.pos;
     defer s.pos = mark;
     const lay = try layout(f, r);
@@ -893,7 +919,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     f.built = .{ .size = 8 + pushed + conf.extra + frame.size, .saved = pushed };
     const fwd = try forward(f, s, &e);
     const pads: []const bool = if (conf.landing) try landingPads(f, s) else &.{};
-    for (f.rpo[0..f.nr], 0..) |b, i| {
+    for (placed, 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);
         if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
@@ -940,7 +966,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {
+        for (placed[i + 1 ..]) |n| if (fwd[n] == n) {
             next = n;
             break;
         };

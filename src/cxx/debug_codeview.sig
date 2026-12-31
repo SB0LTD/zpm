@@ -14,6 +14,8 @@ const lambda = @import("lambda.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const debug = @import("debug.sig");
+const ms_layout = @import("ms_layout.sig");
+const ms_vtable = @import("ms_vtable.sig");
 
 const none = base.none;
 const Error = lower.Error;
@@ -347,6 +349,7 @@ const Builder = struct {
         const at = try b.place(x.loc);
         const first = b.members.len;
         if (size != null) {
+            const visual = u.target.msvc();
             var virtual: u32 = 0;
             for (0..c.nbases) |k| {
                 const y = u.basesOf(decl)[k];
@@ -354,7 +357,8 @@ const Builder = struct {
                 _ = try b.members.add(.{
                     .kind = if (y.virtual) .virtual_base else .base,
                     .type = try b.num(y.ty.bare()),
-                    .offset = if (y.virtual) virtual else y.offset,
+                    .offset = if (!y.virtual) y.offset else if (visual) try ms_vtable.entryOf(u, decl, y.class, x.loc) else virtual,
+                    .bit = if (y.virtual and visual) @intCast(8 * ms_layout.vbptrOffset(u, decl)) else 0,
                     .access = access(y.access),
                 });
             }

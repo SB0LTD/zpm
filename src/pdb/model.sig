@@ -103,7 +103,8 @@ pub const Member = struct {
     type: u32 = none,
     /// Bytes from the start. Of a virtual base: its place in the table of these.
     offset: u64 = 0,
-    /// Of bits: from the start of the object, and how many.
+    /// Of bits: from the start of the object, and how many. Of a virtual base: where the pointer to
+    /// that table is.
     bit: u64 = 0,
     bits: u32 = 0,
     access: Access = .public,

@@ -17,6 +17,7 @@ pub const Features = struct {
     avx2: bool = false,
     fma: bool = false,
     sse41: bool = false,
+    sse42: bool = false,
     bmi2: bool = false,
     popcnt: bool = false,
     lzcnt: bool = false,
@@ -227,7 +228,32 @@ fn flags(f: *Func, at: V, c: V, uses: []u32) Error!struct { cc: ir.Cc, float: bo
     return .{ .cc = .ne, .float = false };
 }
 
+/// (x << n) | (x >> (bits - n)) turns the bits around: `extr` of one value.
+fn turn(f: *Func, v: V, uses: []u32) bool {
+    const i = &f.insts[v];
+    if (i.op != .@"or" and i.op != .xor and i.op != .add) return false;
+    if ((i.ty != .i32 and i.ty != .i64) or i.b == none or i.a == i.b) return false;
+    for ([_][2]V{ .{ i.a, i.b }, .{ i.b, i.a } }) |p| {
+        const l = f.insts[p[0]];
+        const r = f.insts[p[1]];
+        if (l.op != .shl or r.op != .shr or l.ty != i.ty or r.ty != i.ty) continue;
+        if (l.b != none or r.b != none or uses[p[0]] != 1 or uses[p[1]] != 1 or l.a != r.a) continue;
+        if (l.imm <= 0 or r.imm <= 0 or l.imm + r.imm != i.ty.bits()) continue;
+        i.op = .extr;
+        i.flags = .{};
+        i.a = l.a;
+        i.b = none;
+        i.imm = r.imm;
+        uses[l.a] -= 1;
+        f.remove(p[0]);
+        f.remove(p[1]);
+        return true;
+    }
+    return false;
+}
+
 fn lower(f: *Func, v: V, uses: []u32, feat: Features) Error!void {
+    if (turn(f, v, uses)) return;
     const i = &f.insts[v];
     switch (i.op) {
         .cbr => {

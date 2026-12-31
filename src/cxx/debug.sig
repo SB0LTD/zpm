@@ -751,7 +751,10 @@ pub const Debug = struct {
                 const b = u.basesOf(decl)[k];
                 var z: Entry = .{ .tag = .inheritance };
                 try d.typed(m, &z, .type, b.ty.bare());
-                if (b.virtual) {
+                if (b.virtual and u.target.msvc()) {
+                    // A table says where it is, whose numbers have a sign: the debugger is not told.
+                    z.add(.virtuality, .{ .byte = 1 });
+                } else if (b.virtual) {
                     // The vtable says where it is.
                     var p: Expression = .{};
                     p.byte(dwarf.op_dup);

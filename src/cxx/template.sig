@@ -1151,6 +1151,8 @@ fn argFromObject(p: *Parser, e: u32, ty: Type, where: u32) Error!Arg {
     const old = u.named(Unit.global, name);
     if (old != none) return .{ .kind = .address, .ty = ty, .x = old };
     u.decl(d).name = name;
+    // The names of Visual C++ would have more around it.
+    if (u.target.msvc()) u.decl(d).asm_name = name;
     try u.makeVisible(Unit.global, name, d);
     return .{ .kind = .address, .ty = ty, .x = d };
 }
@@ -1674,6 +1676,7 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
         d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
     }
     try decls.attributes(p, &spec.attributes);
+    try decls.conventions(p, &spec.attributes, &d, false);
     d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);
