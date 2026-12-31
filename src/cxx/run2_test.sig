@@ -1330,7 +1330,7 @@ test "captured arrays and packs, throwing by moving, literals of C" {
 
 test "arithmetic with 16-bit floats" {
     try runs(
-        \\typedef __UINT16_TYPE__ u16;
+        \\typedef unsigned short u16;
         \\static u16 bits(_Float16 x) { u16 r; __builtin_memcpy(&r, &x, 2); return r; }
         \\static _Float16 of(u16 x) { _Float16 r; __builtin_memcpy(&r, &x, 2); return r; }
         \\int main() {
