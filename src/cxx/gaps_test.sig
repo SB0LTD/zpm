@@ -417,6 +417,21 @@ test "constraints of two declarations are compared by what they say" {
     , &.{});
 }
 
+test "constraints of auto parameters can name other parameters" {
+    try runs(
+        \\template <class A, class B> concept Same = __is_same(A, B);
+        \\template <class T> int f(T t, Same<decltype(t)> auto x) { return 1; } template <class T> int f(T, auto) { return 2; }
+        \\template <class T> int g(T t, Same<decltype(t)> auto... xs) { return 3; } template <class T> int g(T, ...) { return 4; }
+        \\template <class T> struct S { static const bool value; bool operator=(T) const; };
+        \\template <class T> const bool S<T>::value = requires { T() + 1; } && sizeof(T) == 4;
+        \\template <class T> bool S<T>::operator=(T) const { return true; }
+        \\int main() {
+        \\  if (f(1, 2) != 1 || f(1, 'a') != 2 || g(1, 2, 3) != 3 || g(1, 2, 'a') != 4) return 1;
+        \\  const S<int> s{}; return S<int>::value && !S<char>::value && (s = 1) ? 0 : 2;
+        \\}
+    , &.{});
+}
+
 test "a constrained friend is another function for every instance" {
     try runs(
         \\template <class T> concept Any = sizeof(T) != 0;

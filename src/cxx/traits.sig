@@ -1,6 +1,7 @@
 //! @zpm/cxx: questions about types: the built-in type traits, constraints, concepts and
 //! requires-expressions.
 
+const std = @import("std");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
@@ -646,16 +647,58 @@ pub fn templateHolds(p: *Parser, t: u32, args: types.Args) Error!bool {
     for (0..x.nparams) |i| {
         const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
         if (q.constraint.empty()) continue;
-        const a = u.types.argsOf(args)[i];
-        if (q.pack) {
-            for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, typeOfConstant(u.types.argsOf(a.x)[k]), scope)) return false;
-        } else if (!try typeConstraint(p, q.constraint, typeOfConstant(a), scope)) return false;
+        // constraintsHold looks at it, when there is a function.
+        if (namesParameters(u, x.pattern, &q)) continue;
+        if (!try parameterHolds(p, &q, u.types.argsOf(args)[i], scope)) return false;
     }
     return satisfied(p, x.requires, scope);
 }
 
-/// The constraints behind the parameters of a function; those of its template were looked at before.
+/// What is said in front of a template's parameter, for its argument `a`.
+fn parameterHolds(p: *Parser, q: *const unit.TemplateParam, a: types.Arg, scope: u32) Error!bool {
+    const u = p.u;
+    if (!q.pack) return typeConstraint(p, q.constraint, typeOfConstant(a), scope);
+    for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, typeOfConstant(u.types.argsOf(a.x)[k]), scope)) return false;
+    return true;
+}
+
+/// Whether the constraint of `q` names parameters of the function `pattern`, as only one in front of `auto`
+/// can: `f(T t, C<decltype(t)> auto x)`.
+fn namesParameters(u: *const unit.Unit, pattern: u32, q: *const unit.TemplateParam) bool {
+    const r = q.constraint;
+    if (r.empty() or pattern == none or u.decl(pattern).kind != .function) return false;
+    if (!std.mem.startsWith(u8, u.text(u.decl(q.decl).name), "auto@")) return false;
+    for (r.start..r.end) |i| {
+        const t = &u.tokens[i];
+        if (t.kind != .ident) continue;
+        if (i > r.start) switch (u.tokens[i - 1].kind) {
+            .dot, .arrow, .colon_colon => continue,
+            else => {},
+        };
+        for (u.paramsOf(pattern)) |d| if (u.decl(d).name == t.sym) return true;
+    }
+    return false;
+}
+
+/// The constraints in front of `auto` parameters that name other parameters of the function `f`, an instance.
+fn autosHold(p: *Parser, f: u32) Error!bool {
+    const u = p.u;
+    const d = u.decl(f).*;
+    if (d.from == none or d.args == none or u.decl(d.from).kind != .template) return true;
+    const x = u.templateOf(d.from).*;
+    if (u.types.argsOf(d.args).len != x.nparams) return true;
+    for (0..x.nparams) |i| {
+        const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
+        if (!namesParameters(u, x.pattern, &q)) continue;
+        if (!try parameterHolds(p, &q, u.types.argsOf(d.args)[i], d.inner)) return false;
+    }
+    return true;
+}
+
+/// The constraints behind the parameters of a function, and those that name them; the others of its
+/// template were looked at before.
 pub fn constraintsHold(p: *Parser, f: u32) Error!bool {
+    if (!try autosHold(p, f)) return false;
     const r = p.u.funcOf(f).requires_tokens;
     if (r.empty()) return true;
     const saved = .{ p.class, p.this_type };
@@ -679,8 +722,19 @@ fn typeConstraint(p: *Parser, r: Range, first: types.Arg, scope: u32) Error!bool
     }
     p.enterScope(scope);
     p.unbound = 0;
+    p.lambda = none;
+    p.unevaluated += 1;
     p.pos = r.start;
-    return conceptOn(p, first);
+    // Arguments that cannot be made: it is not satisfied.
+    u.log.quiet += 1;
+    const refused = u.log.refused;
+    const good = conceptOn(p, first);
+    u.log.quiet -= 1;
+    return good catch |e| {
+        if (e == error.NoSpace) return e;
+        u.log.blame(refused);
+        return false;
+    };
 }
 
 /// At a concept's name with or without arguments: whether it holds for `first` and those.

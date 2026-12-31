@@ -1013,6 +1013,21 @@ fn outside(p: *Parser, h: Header, outer: u32, start: u32) Error!void {
     // To the end of the definition.
     p.pos = m;
     while (true) switch (p.kind()) {
+        // It can have braces of its own: `requires requires { ... } && C<T> { body }`.
+        .kw_requires => {
+            p.next();
+            try decls.skipConstraint(p);
+        },
+        // The value of a variable can be such an expression: that has no body behind it.
+        .equal => {
+            p.next();
+            if (u.tokens[p.pos - 2].kind == .kw_operator) continue;
+            while (!p.at(.semi)) switch (p.kind()) {
+                .l_paren, .l_square, .l_brace => try p.skipBalanced(),
+                .eof => return p.fail("';' is expected here"),
+                else => p.next(),
+            };
+        },
         .l_paren, .l_square => try p.skipBalanced(),
         .semi => {
             p.next();

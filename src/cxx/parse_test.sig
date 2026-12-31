@@ -88,8 +88,10 @@ fn symbol(src: []const u8, name: []const u8, want: []const u8) !void {
         var m: mangle.Mangler = .init(&x.u, &buf);
         const s = try m.symbol(i, .plain);
         if (std.mem.eql(u8, s, want)) return;
-        std.debug.print("found {s}\n", .{s});
+        std.debug.print("found  {s}\n", .{s});
     }
+    // Without a name above: no such function has a body, its call was lost.
+    std.debug.print("wanted {s}\n", .{want});
     return error.TestUnexpectedResult;
 }
 
