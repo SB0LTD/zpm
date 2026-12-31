@@ -212,3 +212,12 @@ test "atomic arithmetic on 16 bytes" {
         \\}
     , &.{});
 }
+
+test "auto parameters of members outside of their class template" {
+    try runs(
+        \\template <class T> struct A { T n; int add(auto x); template <class U> int both(U u, auto x) const; };
+        \\template <class T> int A<T>::add(auto x) { n += x; return sizeof x; }
+        \\template <class T> template <class U> int A<T>::both(U u, auto x) const { return n + u * x; }
+        \\int main() { A<int> a{1}; int k = a.add('\2') + a.add(4); return k == 5 && a.n == 7 && a.both(2, 3L) == 13 ? 0 : 1; }
+    , &.{});
+}

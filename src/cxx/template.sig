@@ -245,11 +245,8 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         }
         return p.next();
     }
-    var autos: [max_params]u32 = undefined;
-    if (outsideName(p)) {
-        if (try autosAhead(p, &autos) != 0) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
-        return outside(p, h, outer, start);
-    }
+    // `auto` parameters of a member are found when it is read for an instance of the class.
+    if (outsideName(p)) return outside(p, h, outer, start);
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
     return functionOrVariable(p, (try invent(p, h)).?, outer, access);
 }
@@ -1592,7 +1589,7 @@ fn membersOutside(p: *Parser, c: u32) Error!void {
         if (p.at(.kw_template)) try declaration(p, .public) else if ((p.at(.kw_class) or p.at(.kw_struct) or p.at(.kw_union) or p.at(.kw_enum)) and classAhead(p) != null) {
             var s: decls.Spec = .{};
             _ = try classes.classSpecifier(p, &s);
-        } else try decls.simpleDeclaration(p, false);
+        } else if (!try abbreviated(p, .public)) try decls.simpleDeclaration(p, false);
         p.depth = saved.depth;
     }
 }
