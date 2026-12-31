@@ -85,7 +85,13 @@ pub const State = struct {
     fn says(s: *const State, word: []const u8) bool {
         return std.mem.indexOf(u8, s.source, word) != null;
     }
+    /// Its answers are a row of messages, each with the one it is for in
+    /// front; see messages.sig.
+    pub fn addresses(s: *const State) bool {
+        return s.says("to=self") and s.says("<atem:function_calls>");
+    }
     pub fn thinks(s: *const State) bool {
+        if (s.addresses()) return true;
         // Those that also put marks around the answer are not known here.
         return !s.borrowed and s.says("<think>") and !s.says("<response>");
     }
@@ -219,6 +225,8 @@ pub const State = struct {
         s.slot_count = 0;
         s.text_len = 0;
         if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking or s.borrowed});
+        // The least that the template knows, when there is to be none.
+        if (!chat.thinking and s.addresses()) try s.put("{%- set reasoning_effort = 'low' -%}");
         // Phi reads its tools, as a text, from the system message.
         const inside = chat.tools.len > 0 and (s.says("message['tools']") or s.says("message.tools"));
         const plain = !fold and !inside and for (chat.messages) |m| {
@@ -355,6 +363,25 @@ test "a template of a model that can think, for one that can not" {
     try std.testing.expectError(error.CannotThink, render(chat, &seen));
 }
 
+test "a template that addresses its messages" {
+    const source = "{# to=self <atem:function_calls> #}{{ '<|start|>user<|message|>' + messages[0].content + '<|eot|>' }}{% if tools %}+{% endif %}{{ reasoning_effort | default('xhigh', true) }}{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+    Seen.state.open(source, &Seen.memory);
+    var scratch: [16]u8 = undefined;
+    const Case = struct { bool, []const u8, []const u8 };
+    for ([_]Case{
+        .{ true, "", "xhigh<|start|>assistant" },
+        .{ false, "", "low<|start|>assistant to=user<|message|>" },
+        .{ false, "[{\"name\":\"f\"}]", "+low<|start|>assistant" },
+    }) |case| {
+        var seen: Seen = .{};
+        try render(.{ .dialect = &Seen.state, .messages = &.{.{ .role = .user, .content = "Hi" }}, .tools = case[1], .thinking = case[0], .scratch = &scratch }, &seen);
+        const front = "<|start|>user<|message|>[Hi]<|eot|>";
+        try std.testing.expect(std.mem.startsWith(u8, seen.text[0..seen.len], front));
+        try std.testing.expectEqualStrings(case[2], seen.text[front.len..seen.len]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, thinkingEnd(&Seen.state), thought_end));
+}
+
 /// Why a request was refused, in plain words.
 pub fn reason(s: Dialect, err: anyerror) []const u8 {
     if (s.why_len > 0) return s.why[0..s.why_len];
@@ -400,13 +427,29 @@ pub fn render(chat: Chat, sink: anytype) !void {
         if (mark == 0) try sink.literal(got.text[at..end]) else try sink.data(got.text[at..end]);
         at = end;
     }
+    if (s.addresses()) {
+        // It says itself whom it writes to first, unless that can only be the
+        // user.
+        if (forUser(chat.thinking, chat.tools)) try sink.literal(" to=user<|message|>");
+        return;
+    }
     const open = std.mem.endsWith(u8, std.mem.trimEnd(u8, got.text, " \r\n"), "<think>");
     if (chat.thinking and !open) try sink.literal("<think>\n");
     if (!chat.thinking and open) try sink.literal("\n</think>\n\n");
 }
 
+/// Whether the prompt of a model that addresses its messages ends in one that
+/// is for the user.
+pub fn forUser(thinking: bool, tools: []const u8) bool {
+    return !thinking and tools.len == 0;
+}
+/// What ends a thought of such a model and leaves to it whom it writes to
+/// next, which may be a tool.
+pub const thought_end = "<|eom|><|start|>assistant";
+
 /// What ends the thinking of a request that used its budget.
 pub fn thinkingEnd(dialect: Dialect) []const u8 {
+    if (dialect.addresses()) return thought_end ++ " to=user<|message|>";
     return if (dialect.thinks()) "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n" else "";
 }
 /// Earlier answers go through the template again, so none is kept as tokens.

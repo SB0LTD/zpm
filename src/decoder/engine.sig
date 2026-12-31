@@ -45,6 +45,9 @@ pub const Options = struct {
     slots: usize = 1,
     /// Numbers of the memory of what was read.
     kind: kept.Kind = .f16,
+    /// Of models whose layers keep only a window of the text: how far a
+    /// conversation can go back without being read again.
+    spare: usize = (decoder.Plan{ .context = 0 }).spare,
     /// Tokens of a prompt read at once.
     batch: usize = card.batch,
     /// And between two tokens of answers that are written meanwhile; 0
@@ -258,6 +261,7 @@ pub const Engine = struct {
             .block = block,
             .slots = slots,
             .kind = options.kind,
+            .spare = options.spare,
             .batch = @max(1, options.batch / block) * block,
             .experts_here = options.experts_here,
             // No more rows at once than for the most answers.
@@ -302,7 +306,7 @@ pub const Engine = struct {
             one.count = @min(1, one.count);
             one.share_count = 0;
             one.each_layer = false;
-            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
+            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .spare = options.spare, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
                 d.engine.explain(err, plan);
                 const why = d.engine.problem();
                 return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
@@ -372,10 +376,15 @@ pub const Engine = struct {
         var h = std.hash.Wyhash.hash(@backingInt(e.decoder.plan.kind), m.family.name);
         for ([_]usize{ m.width, m.layers.len, m.heads, m.groups, m.head, m.vocabulary, @intFromBool(exact) }) |x| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&x));
         for (m.turns) |all| h = std.hash.Wyhash.hash(h, std.mem.sliceAsBytes(all));
+        if (decoder.ringOf(m, e.decoder.plan)) |places| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&places));
         if (e.blocks) |way| h = std.hash.Wyhash.hash(h, std.mem.asBytes(&way.length));
         // A little of each matrix tells one training from another.
         for (m.layers) |*l| inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
-            if (@FieldType(model.Layer, name) == model.Matrix) h = std.hash.Wyhash.hash(h, @field(l, name).bytes[0..@min(4096, @field(l, name).bytes.len)]);
+            if (@FieldType(model.Layer, name) == model.Matrix) {
+                const w = &@field(l, name);
+                // (what was kept before there were gates stays good)
+                if ((comptime !std.mem.eql(u8, name, "attention_gate")) or w.out > 0) h = std.hash.Wyhash.hash(h, w.bytes[0..@min(4096, w.bytes.len)]);
+            }
         };
         return h;
     }

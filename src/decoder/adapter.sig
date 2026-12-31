@@ -204,7 +204,7 @@ pub const Adapter = struct {
         const i = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
         if (i >= m.layers.len) return null;
         const l = &m.layers[i];
-        const part = std.meta.stringToEnum(enum { attn_q, attn_k, attn_v, attn_qkv, attn_output, ffn_gate, ffn_up, ffn_down }, rest[dot + 1 ..]) orelse return null;
+        const part = std.meta.stringToEnum(enum { attn_q, attn_k, attn_v, attn_qkv, attn_gate, attn_output, ffn_gate, ffn_up, ffn_down }, rest[dot + 1 ..]) orelse return null;
         const forward = l.router.out == 0;
         const one: *Matrix = switch (part) {
             .attn_qkv => return if (m.family.joined) .{ .to = .{ &l.q, &l.k, &l.v }, .count = 3 } else null,
@@ -213,6 +213,7 @@ pub const Adapter = struct {
             .attn_k => &l.k,
             .attn_v => &l.v,
             .attn_output => &l.o,
+            .attn_gate => if (m.family.gated) &l.attention_gate else return null,
             .ffn_gate => if (forward) &l.gate else return null,
             .ffn_down => if (forward) &l.down else return null,
         };

@@ -46,7 +46,7 @@ pub const teams = struct {
     /// The share that a head gives to each place it looks at, as `Look` in
     /// card_kernels.sig works it out and forgets it. A block is a head.
     /// p and n as there, but p2: where the shares go (f32: head, place), and
-    /// n1: which of the queries.
+    /// n1: which of the queries, n5: places of a head's line there.
     fn Share(comptime kind: k.Kept) type {
         return struct {
             const q_room = 8;
@@ -64,14 +64,14 @@ pub const teams = struct {
                 k.wait();
                 const place = at(u32, a.p[4] + 8 * @as(u64, query))[1];
                 const first = place + 1 - @min(place + 1, a.n[9]) + t;
-                const to = at(f32, a.p[2] + 4 * @as(u64, head) * a.n[7]);
+                const to = at(f32, a.p[2] + 4 * @as(u64, head) * a.n[5]);
                 var most: f32 = -3.0e38;
                 var key = first;
                 while (key <= place) : (key += threads) {
                     var score: f32 = 0;
                     var lane: u32 = 0;
                     while (lane < size) : (lane += 32) {
-                        const c = C.fetch(a.p[1] + group, size, a.n[7], key, lane);
+                        const c = C.fetch(a.p[1] + group, size, a.n[7], key % a.n[7], lane);
                         var some: f32 = 0;
                         inline for (k.UpTo(8).all) |l| {
                             const q = k.getEight(@Vector(4, f32), s, q_room + lane + l * 4);

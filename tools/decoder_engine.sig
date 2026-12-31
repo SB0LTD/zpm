@@ -38,6 +38,9 @@
 //!                        fit there (0)
 //!   --cache-type T       f16, q8 or q4: numbers of the memory of what was
 //!                        read (f16)
+//!   --keep-back N        of models whose layers keep only a window of the
+//!                        text (Muse): so many tokens can a conversation go
+//!                        back without being read again (4096)
 //!   --batch N            tokens of a prompt read at once (512; the processor
 //!                        reads at most 128)
 //!   --shared-batch N     and how many between two tokens of answers that are
@@ -163,7 +166,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", @"keep-back", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -202,6 +205,7 @@ pub fn main(init: std.process.Init) !u8 {
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
             .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),
             .@"cache-type" => options.kind = std.meta.stringToEnum(@TypeOf(options.kind), value) orelse wrong("--cache-type is f16, q8 or q4"),
+            .@"keep-back" => options.spare = Given.number(value, "--keep-back"),
             .batch => options.batch = Given.number(value, "--batch"),
             .@"shared-batch" => options.shared_batch = Given.number(value, "--shared-batch"),
             .lora => {
@@ -298,7 +302,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     const plan = &it.decoder.plan;
     const card = &it.card;
     const thinks = it.chat.thinks();
-    const cache = card.layers() * plan.slots * it.decoder.shape.slotBytes();
+    const cache = it.decoder.cacheBytes(m.layers.len - card.layers());
     const made = it.made.bytes.len > 0;
     const in_blocks = it.blocks != null;
     var out: protocol.Ready = .{
@@ -328,7 +332,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {
-        const read = p.layers.len * plan.slots * p.shape.slotBytes();
+        const read = p.cacheBytes();
         _ = out.cards.add(.{ .name = p.card.label(), .layers = @intCast(p.layers.len), .mb = .{ .weights = megabytes(p.used - p.work -| read), .cache = megabytes(read), .work = megabytes(p.work) } });
     };
     for (card.idle[0..card.idle_count]) |*x| _ = out.notes.add(.{ .code = "card_not_used", .value = .{ .name = x.label() }, .reason = x.why });

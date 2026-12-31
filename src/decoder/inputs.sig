@@ -80,6 +80,7 @@ pub const Inputs = struct {
     const crowd = [_]Name{ .{ "ffn_gate_inp", .all }, .{ "ffn_gate_exps", .forward }, .{ "ffn_up_exps", .forward }, .{ "ffn_down_exps", .down } };
     const common = [_]Name{ .{ "ffn_gate_shexp", .all }, .{ "ffn_up_shexp", .all }, .{ "ffn_down_shexp", .shared_down }, .{ "ffn_gate_inp_shexp", .all } };
     const apart = [_]Name{ .{ "attn_q", .attention }, .{ "attn_k", .attention }, .{ "attn_v", .attention }, .{ "attn_output", .heads } };
+    const gated = apart ++ [_]Name{.{ "attn_gate", .attention }};
     const joined = [_]Name{ .{ "attn_qkv", .attention }, .{ "attn_output", .heads } };
 
     /// The file, as GGUF. `chunks`: how many samples there were.
@@ -88,7 +89,7 @@ pub const Inputs = struct {
         const list = try space.take(Entry, s.m.layers.len * 12);
         var n: usize = 0;
         for (s.m.layers, 0..) |*l, i| {
-            const attention: []const Name = if (s.m.family.joined) &joined else &apart;
+            const attention: []const Name = if (s.m.family.joined) &joined else if (s.m.family.gated) &gated else &apart;
             const forward: []const Name = if (l.router.out > 0) &crowd else if (s.m.family.joined_gate) plain[1..] else &plain;
             const shared: []const Name = if (l.shared_router.out > 0) &common else &.{};
             for ([_][]const Name{ attention, forward, shared }) |some| for (some) |name| {

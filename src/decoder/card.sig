@@ -326,6 +326,7 @@ const Layer = struct {
     k: Held,
     v: Held,
     o: Held,
+    attention_gate: Held,
     gate: Held,
     up: Held,
     down: Held,
@@ -422,7 +423,8 @@ pub const Part = struct {
     /// Tokens read at once, and those that need not be a prompt's.
     batch: usize = 0,
     lines: usize = 0,
-    shape: kept.Shape = undefined,
+    /// Numbers of a row of keys as it lies in memory.
+    line: usize = 0,
     pairs: []Pair = &.{},
     pair_count: usize = 0,
     /// The largest rank of the adapters and length of what they give.
@@ -483,6 +485,7 @@ pub const Part = struct {
         if (w.out == 0 or c.count == 1) return .all(w);
         // Where all heads are normed together each card needs them all.
         const together = m.family.norms_after;
+        if (comptime eq(u8, name, "attention_gate")) return .rows(w, c.first_head * m.head, c.heads * m.head);
         if (comptime eq(u8, name, "q")) return if (together) .all(w) else .rows(w, c.first_head * m.head, c.heads * m.head);
         if (comptime eq(u8, name, "k")) return if (together) .all(w) else .rows(w, c.first_group * m.head, c.groups * m.head);
         if (comptime eq(u8, name, "v")) return .rows(w, c.first_group * m.head, c.groups * m.head);
@@ -502,7 +505,7 @@ pub const Part = struct {
     pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
         const without = decoder.expertsHere(m, p.plan, index);
-        var all: u64 = aligned(p.plan.slots * p.shape.slotBytes());
+        var all: u64 = aligned(p.plan.slots * p.shapeOf(m, index).slotBytes());
         inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
@@ -516,8 +519,23 @@ pub const Part = struct {
         return all;
     }
 
+    /// How the memory of a layer lies here.
+    fn shapeOf(p: *const Part, m: *const model.Model, layer: usize) kept.Shape {
+        return .of(p.plan.kind, m.head, p.cut.groups, decoder.placesOf(m, p.plan, layer));
+    }
+
+    /// Bytes of the memory of what was read, of its layers.
+    pub fn cacheBytes(p: *const Part) u64 {
+        const m = p.m orelse return 0;
+        var all: u64 = 0;
+        for (p.first..p.first + p.layers.len) |i| all += p.plan.slots * p.shapeOf(m, i).slotBytes();
+        return all;
+    }
+
     /// Whether the kernels can run this model.
     pub fn knows(m: *const model.Model, plan: decoder.Plan) bool {
+        // The gate multiplies whole lines, which have to be full of heads.
+        if (m.family.gated and m.head % 64 != 0) return false;
         return kept.Shape.of(plan.kind, m.head, m.groups, plan.context).size <= 512 and m.width % 4 == 0 and m.head % 4 == 0;
     }
     pub fn begin(p: *Part, m: *const model.Model, plan: decoder.Plan) void {
@@ -536,7 +554,7 @@ pub const Part = struct {
     /// Before it takes memory.
     pub fn cutTo(p: *Part, m: *const model.Model, cut: Cut) void {
         p.cut = cut;
-        p.shape = .of(p.plan.kind, m.head, cut.groups, p.plan.context);
+        p.line = kept.Shape.of(p.plan.kind, m.head, cut.groups, p.plan.context).size;
     }
     /// Bytes it takes beside its layers.
     pub fn fixed(p: *Part, m: *const model.Model) u64 {
@@ -575,9 +593,9 @@ pub const Part = struct {
         const q_line = kernels.lineOf(p.asked(m)[0]);
         const k_line = kernels.lineOf(p.asked(m)[1]);
         const used = p.usedOf(m);
-        const inner = @max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner));
+        const inner = @max(@max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner)), if (m.family.gated) wide else 0);
         const n = p.batch;
-        const loose = if (p.plan.kind == .f16) 0 else 2 * n * p.cut.groups * p.shape.size;
+        const loose = if (p.plan.kind == .f16) 0 else 2 * n * p.cut.groups * p.line;
         const list = .{
             .{ &p.x, 4 * n * width },
             .{ &p.fresh, 4 * n * width },
@@ -585,7 +603,7 @@ pub const Part = struct {
             .{ &p.q, 4 * n * q_line },
             .{ &p.k, 4 * n * k_line },
             .{ &p.v, 4 * n * k_line },
-            .{ &p.heads, 2 * n * p.cut.heads * p.shape.size },
+            .{ &p.heads, 2 * n * p.cut.heads * p.line },
             .{ &p.loose[0], loose },
             .{ &p.loose[1], loose },
             .{ &p.gate, 4 * n * inner },
@@ -659,6 +677,7 @@ pub const Part = struct {
                 .k = try p.matrix(p.slice(m, "k", &from.k), p.biasOf(m, 1, from.k_bias), pool, room, progress),
                 .v = try p.matrix(p.slice(m, "v", &from.v), p.biasOf(m, 2, from.v_bias), pool, room, progress),
                 .o = try p.matrix(p.slice(m, "o", &from.o), if (p.cut.index == 0) from.o_bias else &.{}, pool, room, progress),
+                .attention_gate = try p.matrix(p.slice(m, "attention_gate", &from.attention_gate), &.{}, pool, room, progress),
                 .gate = if (without) .{} else try p.matrix(p.slice(m, "gate", &from.gate), &.{}, pool, room, progress),
                 .up = if (without) .{} else try p.matrix(p.slice(m, "up", &from.up), &.{}, pool, room, progress),
                 .down = if (without) .{} else try p.matrix(p.slice(m, "down", &from.down), &.{}, pool, room, progress),
@@ -673,7 +692,7 @@ pub const Part = struct {
                 .after_forward = try p.vector(from.after_forward),
                 .q_norm = try p.vector(from.q_norm),
                 .k_norm = try p.vector(from.k_norm),
-                .memory = p.hold(p.plan.slots * p.shape.slotBytes()),
+                .memory = p.hold(p.plan.slots * p.shapeOf(m, i).slotBytes()),
             };
         }
     }
@@ -741,7 +760,8 @@ pub const Part = struct {
         try p.card.put(p.placed(layer, slot, group) + at, from);
     }
     fn placed(p: *const Part, layer: usize, slot: usize, group: usize) u64 {
-        return p.layers[layer - p.first].memory + slot * p.shape.slotBytes() + group * p.shape.groupBytes();
+        const shape = p.shapeOf(p.m.?, layer);
+        return p.layers[layer - p.first].memory + slot * shape.slotBytes() + group * shape.groupBytes();
     }
 
     /// Rows on their way through the layers.
@@ -919,7 +939,7 @@ pub const Part = struct {
         const groups = p.cut.groups;
         const sees = if (m.near(layer)) m.window else 1 << 30;
         for (s.ask.rows, look.wanted[0..s.n], 0..) |row, wanted, i| if (wanted) {
-            a = argsOf(.{ p.heads, l.memory, w.shares, 0, p.rows }, .{ s.n, i, p.shape.size, p.cut.heads, m.heads / m.groups, 0, m.head, p.plan.context, 0, sees, 2 * groups }, m.score_scale);
+            a = argsOf(.{ p.heads, l.memory, w.shares, 0, p.rows }, .{ s.n, i, p.line, p.cut.heads, m.heads / m.groups, p.plan.context, m.head, decoder.placesOf(m, p.plan, layer), 0, sees, 2 * groups }, m.score_scale);
             a.f[1] = m.attention_cap;
             switch (p.plan.kind) {
                 inline else => |kind| try p.lookTeam(@field(watching.Team, "share_" ++ @tagName(kind)), a),
@@ -1047,12 +1067,13 @@ pub const Part = struct {
         const k_line = kernels.lineOf(k_size);
         const turned = m.turns[0].len;
         const together = @intFromBool(m.family.turn == .neighbours);
-        const size = p.shape.size;
+        const shape = p.shapeOf(m, layer);
+        const size = shape.size;
         const both = 2 * groups;
         const near = m.near(layer);
         const table = p.turns + 8 * p.batch * turned * @intFromBool(near and s.tables > 1);
         const sees = if (near) m.window else 1 << 30;
-        const values = l.memory + groups * p.shape.groupBytes();
+        const values = l.memory + groups * shape.groupBytes();
         const pairs = n * m.head / 2;
         try p.join(p.x, s.given, l.attention_norm, p.normed[s.how], n, s.kind);
         if (s.taps) |t| if (t.wants(layer)) {
@@ -1073,25 +1094,31 @@ pub const Part = struct {
         const k = p.k + 4 * m.head * if (k_size > groups * m.head) p.cut.first_group else 0;
         try c.each(.turn, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
         if (p.plan.kind == .f16) {
-            try c.each(.turn, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, p.plan.context, both, size, turning }, 0));
+            try c.each(.turn, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, shape.places, both, size, turning }, 0));
         } else {
             try c.each(.turn, pairs * groups, argsOf(.{ k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, groups, k_line, together, n, 0, size, turning }, 0));
-            for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * groups * n, argsOf(.{ from, held, p.rows }, .{ size, groups, n, p.plan.context, both, @backingInt(p.plan.kind) }, 0));
+            for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * groups * n, argsOf(.{ from, held, p.rows }, .{ size, groups, n, shape.places, both, @backingInt(p.plan.kind) }, 0));
         }
-        var a = argsOf(.{ p.heads, l.memory, values, p.mixed[s.how], p.rows }, .{ n, ask.rows[0].place, size, heads, m.heads / m.groups, wide, m.head, p.plan.context, s.kind, sees, both, ask.rows[0].slot }, m.score_scale);
+        // What a gate stands behind stays whole until then.
+        const gated = l.attention_gate.out > 0;
+        var a = argsOf(.{ p.heads, l.memory, values, if (gated) p.up else p.mixed[s.how], p.rows }, .{ n, ask.rows[0].place, size, heads, m.heads / m.groups, wide, m.head, shape.places, if (gated) @backingInt(kernels.Store.f32) else s.kind, sees, both, ask.rows[0].slot }, m.score_scale);
         if (ask.prompt) a.p[4] = 0;
         a.p[5] = p.plan.block - 1;
         a.f[1] = m.attention_cap;
         try c.team(switch (p.plan.kind) {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
+        if (gated) {
+            try p.times(&s.work, p.normed[s.how], width, &.{.{ .h = &l.attention_gate, .to = p.gate, .line = wide }});
+            try c.each(.gated, n * wide, argsOf(.{ p.gate, p.up, p.mixed[s.how] }, .{ s.kind, 2 }, 0));
+        }
         try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
     }
     /// The norm of what a part of a layer gave, in the families that have it.
     fn after(p: *Part, s: *const Pass, gain: u64) Error!void {
         const m = p.m.?;
         const width = kernels.lineOf(m.width);
-        if (gain != 0) try p.card.team(.norm, argsOf(.{ p.fresh, gain, p.fresh }, .{ m.width, s.n, 1, width, width, 0 }, m.eps));
+        if (gain != 0) try p.card.team(.norm, argsOf(.{ p.fresh, gain, p.fresh }, .{ m.width, s.n, 1, width, width, 0 }, m.after_eps));
     }
     /// What attention gave is added, and what the forward part makes of it
     /// goes to `fresh`.

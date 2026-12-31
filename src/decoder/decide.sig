@@ -409,6 +409,7 @@ pub const Decider = struct {
         d.read += n;
         var at: usize = 0;
         while (at < d.held_len and at + 1 < n and d.held[at] == ids[at]) at += 1;
+        at = e.decoder.reusable(0, at);
         d.held_len = 0;
         while (at + 1 < n) {
             const some: usize = @min(n - 1 - at, e.decoder.batch);

@@ -31,8 +31,9 @@ pub const Family = struct {
     norms_after: bool = false,
     /// Every so many layers one does not turn its heads.
     still_every: usize = 0,
-    /// Scores go no further than a limit, softly.
+    /// Scores go no further than a limit, softly; those of tokens only.
     capped: bool = false,
+    out_capped: bool = false,
     /// The shares of all experts make 1, not those of the chosen; and one
     /// more expert is shared by all tokens.
     shared: bool = false,
@@ -47,6 +48,19 @@ pub const Family = struct {
     experts: bool = false,
     /// The header may give factors for words, layers and scores.
     scaled: bool = false,
+    /// The header's factor for the scores multiplies them; elsewhere it
+    /// divides.
+    out_times: bool = false,
+    /// Words are normed, without a gain, before the first layer.
+    normed_words: bool = false,
+    /// What the heads give goes through a gate of its own, number by number,
+    /// before the last matrix of attention.
+    gated: bool = false,
+    /// Added in the root of the norms after a part, when it is not what the
+    /// header says of the others.
+    after_eps: ?f32 = null,
+    /// Layers that see a window keep no more of the text than that.
+    ring: bool = false,
 };
 pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
@@ -63,6 +77,7 @@ const families = [_]Family{
     .{ .name = "phi3", .joined = true, .joined_gate = true },
     .{ .name = "gemma2", .long_words = true, .bend = .gelu, .wide_every = 2, .capped = true },
     .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
+    .{ .name = "muse-glimmer", .turn = .neighbours, .folded = true, .still_every = 4, .wide_every = 4, .out_capped = true, .out_times = true, .normed_words = true, .gated = true, .after_eps = 1e-8, .ring = true },
 };
 
 pub const Matrix = struct {
@@ -100,6 +115,9 @@ pub const Layer = struct {
     k: Matrix,
     v: Matrix,
     o: Matrix,
+    /// As q; 1 / (1 + exp(-x)) of what it gives is how much of each number
+    /// of the heads goes on. Empty in most families.
+    attention_gate: Matrix,
     q_bias: Vector,
     k_bias: Vector,
     v_bias: Vector,
@@ -150,6 +168,8 @@ pub const Model = struct {
     /// The longest text it was made for.
     context: usize,
     eps: f32,
+    /// That of the norms after a part of a layer.
+    after_eps: f32,
     /// Radians per place, one for each pair that turns; the rest of a head
     /// stays. The second for layers that see only a window.
     turns: [2][]f64,
@@ -193,6 +213,11 @@ pub const Model = struct {
     /// Whether a layer sees only `window` places.
     pub fn near(m: *const Model, layer: usize) bool {
         return m.window > 0 and (m.family.wide_every == 0 or (layer + 1) % m.family.wide_every != 0);
+    }
+    /// Numbers of the rooms that hold a row between the forward part's
+    /// matrices, which the gate of attention uses as well.
+    pub fn innerRoom(m: *const Model) usize {
+        return if (m.family.gated) @max(m.inner, m.heads * m.head) else m.inner;
     }
     /// Whether a layer leaves its heads as they are at every place.
     pub fn still(m: *const Model, layer: usize) bool {
@@ -286,12 +311,13 @@ pub const Model = struct {
         const shared = if (m.family.shared) try m.countOr("expert_shared_feed_forward_length", m.inner) else 0;
         m.inner = @max(m.inner, shared);
         m.window = try m.countOr("attention.sliding_window", if (m.family.wide_every == 2) 4096 else 0);
+        if (m.family.ring) try m.checkWindow(layers);
         if (m.family.norms_after and m.window > 0) return m.no("some of its layers see only a window, which is not known here for {s}", .{m.family.name});
         if (m.own("rope.dimension_sections") != null) return m.no("it gives its tokens places in a picture, which is not known here", .{});
         m.attention_cap = if (m.family.capped) @floatCast(m.real("attn_logit_softcapping") orelse 50) else 0;
-        m.out_cap = if (m.family.capped) @floatCast(m.real("final_logit_softcapping") orelse 30) else 0;
+        m.out_cap = if (m.family.capped or m.family.out_capped) @floatCast(m.real("final_logit_softcapping") orelse if (m.family.capped) 30 else 0) else 0;
         // The largest Gemma 2 and Gemma 3 are the ones that differ in this.
-        const scaled = if (m.family.wide_every != 0 and layers == @as(usize, if (m.family.wide_every == 2) 46 else 62)) m.width / m.heads else m.head;
+        const scaled = if (m.family.long_words and m.family.wide_every != 0 and layers == @as(usize, if (m.family.wide_every == 2) 46 else 62)) m.width / m.heads else m.head;
         m.score_scale = 1 / @sqrt(@as(f32, @floatFromInt(scaled)));
         m.word_gain = if (m.family.long_words) @sqrt(@as(f32, @floatFromInt(m.width))) else 1;
         m.part_gain = 1;
@@ -303,7 +329,9 @@ pub const Model = struct {
             m.out_gain = @floatCast(1 / (m.real("logit_scale") orelse 1));
             if (!std.math.isFinite(m.out_gain)) return error.Damaged;
         }
+        if (m.family.out_times) m.out_gain = @floatCast(m.real("logit_scale") orelse return m.no("the header lacks logit_scale", .{}));
         m.eps = @floatCast(m.real("attention.layer_norm_rms_epsilon") orelse return m.no("the header lacks attention.layer_norm_rms_epsilon", .{}));
+        m.after_eps = m.family.after_eps orelse m.eps;
 
         const words = m.tensor("token_embd.weight") orelse return m.no("the table of words is not in the file", .{});
         m.vocabulary = @intCast(words.info.dims[1]);
@@ -339,6 +367,7 @@ pub const Model = struct {
                 .k = if (m.family.joined) all.some(wide, narrow) else try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
                 .v = if (m.family.joined) all.some(wide + narrow, narrow) else try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
                 .o = try m.matrix(N.of(&b, i, "attn_output.weight"), m.width, wide),
+                .attention_gate = if (m.family.gated) try m.matrix(N.of(&b, i, "attn_gate.weight"), wide, m.width) else .{},
                 .q_bias = try m.maybe(N.of(&b, i, "attn_q.bias"), wide),
                 .k_bias = try m.maybe(N.of(&b, i, "attn_k.bias"), narrow),
                 .v_bias = try m.maybe(N.of(&b, i, "attn_v.bias"), narrow),
@@ -358,6 +387,20 @@ pub const Model = struct {
                 .after_forward = try m.maybe(N.of(&b, i, "post_ffw_norm.weight"), m.width),
             };
             if ((l.q_norm.len == 0) != (l.k_norm.len == 0)) return error.Damaged;
+            // Without these it would be another model.
+            if (m.family.gated and (l.q_norm.len == 0 or l.after_attention.len == 0 or l.after_forward.len == 0)) return m.no("layer {d} lacks some of its norms", .{i});
+        }
+    }
+    /// The header says of each layer whether it sees only a window: that has
+    /// to be as the family has it.
+    fn checkWindow(m: *Model, layers: usize) Error!void {
+        if (m.window == 0) return m.no("the header lacks attention.sliding_window", .{});
+        const k = m.own("attention.sliding_window_pattern") orelse return;
+        var it = k.items() orelse return m.no("it says in a way that is not known here which of its layers see only a window", .{});
+        if (it.count != layers) return error.Damaged;
+        for (0..layers) |i| {
+            const near_one = (it.nextUnsigned() orelse return error.Damaged) != 0;
+            if (near_one != m.near(i)) return m.no("other layers see all of the text than in the models of this family that are known here", .{});
         }
     }
 
@@ -369,7 +412,7 @@ pub const Model = struct {
         const half = turned / 2;
         const base = m.real("rope.freq_base") orelse 10000;
         m.turn_gain = 1;
-        for (&m.turns, [2]f64{ base, if (m.family.wide_every > 0) m.real("rope.freq_base_swa") orelse if (m.family.wide_every == 2) base else 10000 else base }) |*all, b| {
+        for (&m.turns, [2]f64{ base, if (m.family.wide_every > 0) m.real("rope.freq_base_swa") orelse if (m.family.wide_every == 2 or !m.family.long_words) base else 10000 else base }) |*all, b| {
             all.* = m.space.take(f64, half) catch return error.NotEnoughMemory;
             for (all.*, 0..) |*t, i| t.* = std.math.pow(f64, b, -2 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(turned)));
         }

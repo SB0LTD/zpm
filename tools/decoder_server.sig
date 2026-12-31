@@ -21,6 +21,7 @@ const Sampler = serve.Sampler(engine.most_vocabulary);
 const ears = decoder.ears;
 const Look = decoder.look.Look;
 const looking = decoder.look;
+const speech = decoder.messages;
 const Sink = chat.TokenSink(engine.Codec, Own);
 /// Puts a recording's tokens where its mark stood.
 const Own = struct {
@@ -42,7 +43,9 @@ const Heard = struct { hash: u64 = 0, rows: usize = 0, at: usize = 0 };
 /// Tokens of a prompt read between two of the answers' tokens.
 const share = .{ .card = 128, .processor = 32 };
 const max_text = (chat.max_token_bytes + 4) * 3 + 64;
-const max_shown = Calls.roomFor(max_text);
+const max_shown = @max(Calls.roomFor(max_text), speech.Reader.roomFor(max_text));
+/// What stands around the messages of a model that addresses them.
+const Marks = struct { start: u32, message: u32, end: u32 };
 
 const Slot = struct {
     state: enum { free, reading, writing } = .free,
@@ -94,6 +97,11 @@ const Slot = struct {
     joiner: protocol.Utf8Joiner = .{},
     splitter: protocol.ReasoningSplitter = undefined,
     calls: Calls = .{ .on = false },
+    /// In the place of both, for a model that addresses its messages; and
+    /// whether it was given tools and had a thought closed for it.
+    reader: speech.Reader = .{},
+    tools: bool = false,
+    closed: bool = false,
     finder: protocol.StopFinder = .{},
     /// What the answer is held to, and the time that took.
     held: form.Held,
@@ -116,7 +124,7 @@ const Slot = struct {
         } else false;
     }
     fn thinking(s: *const Slot) bool {
-        return s.splitter.state == .reasoning;
+        return if (s.reader.on) s.reader.thinking() else s.splitter.state == .reasoning;
     }
 };
 
@@ -137,6 +145,10 @@ pub const Server = struct {
     slots: []Slot,
     closing: [128]u32,
     closing_len: usize,
+    /// What closes a thought and leaves open who comes next.
+    again: [32]u32,
+    again_len: usize,
+    marks: ?Marks,
     turn: u64,
     ended: bool,
     cost: guess.Cost,
@@ -199,6 +211,17 @@ pub const Server = struct {
         try sink.literal(chat.thinkingEnd(&e.chat));
         try sink.flush();
         s.closing_len = sink.count;
+        s.again_len = 0;
+        s.marks = null;
+        if (e.chat.addresses()) if (e.text.special("<|start|>")) |a| if (e.text.special("<|message|>")) |b| if (e.text.special("<|eom|>")) |c| {
+            s.marks = .{ .start = a, .message = b, .end = c };
+            // Its calls are no objects of JSON.
+            s.odd_calls = true;
+            var other: Sink = .{ .codec = codec, .own = .{ .server = s }, .out = &s.again, .text = &s.text };
+            try other.literal(chat.thought_end);
+            try other.flush();
+            s.again_len = other.count;
+        };
         s.known = .{};
         s.cost = .{ .always = e.guess_always };
         if (e.decoder.plan.ahead > 0) try s.measure();
@@ -484,6 +507,11 @@ pub const Server = struct {
         // that the closing and an eighth of the answer still fit.
         const spare = s.closing_len + @max(1, limit / 8);
         slot.budget = if (!request.thinking or s.e.blocks != null or s.closing_len == 0 or limit <= spare) null else @min(request.thinking_budget orelse (limit / 2), limit - spare);
+        slot.reader.begin(s.marks != null, if (chat.forUser(request.thinking, request.tools)) .user else .head, request.tools);
+        slot.tools = request.tools.len > 0;
+        slot.closed = false;
+        // It writes to itself first whether it was asked to think or not.
+        if (slot.reader.on and !request.thinking and slot.tools and limit > spare) slot.budget = 0;
         slot.joiner = .{};
         // Those that fill in blocks may answer without having thought.
         slot.splitter = .init(request.thinking and s.e.blocks == null);
@@ -531,6 +559,7 @@ pub const Server = struct {
         for (s.slots) |*slot| if (slot.state == .free) {
             const most = @min(slot.read, tokens.len - 1);
             slot.common = if (std.mem.eql(f32, &slot.strengths, strengths)) std.mem.findDiff(u32, slot.tokens[0..most], tokens[0..most]) orelse most else 0;
+            slot.common = s.e.decoder.reusable(s.numberOf(slot), slot.common);
             // The same conversation, or only the same beginning.
             const goes_on = slot.common > 0 and 2 * slot.common >= slot.read;
             const better = if (best) |b| if (goes_on != best_goes_on) goes_on else if (goes_on) slot.common > b.common else if ((slot.read == 0) != (b.read == 0)) slot.read == 0 else slot.turn < b.turn else true;
@@ -574,8 +603,9 @@ pub const Server = struct {
         e.decoder.strengths[number] = slot.strengths;
         slot.read = s.blocksOf(slot.common);
         slot.drafted = @min(slot.drafted, slot.common);
+        if (e.draft) |small| slot.drafted = small.decoder.reusable(number, slot.drafted);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
-            if (shelf.find(e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
+            if (shelf.find(&e.decoder, e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
                 if (shelf.load(&e.decoder, number, &found)) slot.read = s.blocksOf(found.common) else |err| {
                     std.log.warn("a kept conversation can not be read: {s}", .{@errorName(err)});
                     slot.read = 0;
@@ -1118,7 +1148,18 @@ pub const Server = struct {
             slot.state = .free;
             return s.fail(slot.id, code.engine_failed, if (err == error.NothingFits) "the model has no token that goes on with this form" else "the model gave numbers that are none");
         };
-        if (slot.budget) |most| if (!slot.thinking()) {
+        const reader = &slot.reader;
+        if (reader.on) {
+            if (slot.budget) |most| if (reader.where == .self and slot.written() >= most and slot.joiner.len == 0 and slot.limit - slot.written() > s.closing_len) {
+                // The first time a tool may come next; a second thought ends
+                // in the answer.
+                const words = if (slot.tools and !slot.closed) s.again[0..s.again_len] else s.closing[0..s.closing_len];
+                if (slot.closed or !slot.tools) slot.budget = null;
+                slot.closed = true;
+                for (words) |one| _ = try s.add(slot, one);
+                return;
+            };
+        } else if (slot.budget) |most| if (!slot.thinking()) {
             slot.budget = null;
         } else if (slot.written() >= most and slot.joiner.len == 0 and slot.limit - slot.written() > s.closing_len) {
             // Used up. The closing is the model's own words from here on.
@@ -1184,7 +1225,14 @@ pub const Server = struct {
             if (was == .form and held.mode != .form) slot.calls.on = true;
             slot.form_ns += s.host.nowNs() -| start;
         }
-        var parts = try slot.splitter.push(try slot.joiner.push(try s.codec.decode(token, slot.written() == 1, &bytes), &joined), &split);
+        const own = try s.codec.decode(token, slot.written() == 1, &bytes);
+        const came = try slot.joiner.push(own, &joined);
+        if (s.marks) |marks| {
+            const kind: speech.Reader.Token = if (token == marks.start) .start else if (token == marks.message) .message else if (token == marks.end) .end else .text;
+            var said: [speech.Reader.roomFor(max_text)]u8 = undefined;
+            return s.showMessage(slot, try slot.reader.push(kind, if (kind == .text) came else came[0..came.len -| own.len], &said));
+        }
+        var parts = try slot.splitter.push(came, &split);
         // What came in one token with the end of the thinking.
         if (before and held.mode != .none) parts.text = held.prefix(parts.text);
         return s.show(slot, parts);
@@ -1193,6 +1241,15 @@ pub const Server = struct {
         try s.delta(slot, .reasoning, parts.reasoning);
         var turned: [max_shown]u8 = undefined;
         return s.last(slot, try slot.calls.push(parts.text, &turned));
+    }
+    fn showMessage(s: *Server, slot: *Slot, parts: protocol.ReasoningSplitter.Parts) !bool {
+        try s.delta(slot, .reasoning, parts.reasoning);
+        // What it says on the way is no part of an answer in a form.
+        if (slot.held.mode == .form and slot.reader.where != .user) {
+            try s.delta(slot, .reasoning, parts.text);
+            return false;
+        }
+        return s.last(slot, parts.text);
     }
     fn last(s: *Server, slot: *Slot, text: []const u8) !bool {
         if (text.len == 0) return false;
@@ -1207,7 +1264,12 @@ pub const Server = struct {
         var split: [128]u8 = undefined;
         var rest: [64]u8 = undefined;
         var turned: [Calls.roomFor(0)]u8 = undefined;
-        const cut = try s.show(slot, try slot.splitter.push(slot.joiner.finish(&joined), &split)) or
+        var said: [speech.Reader.roomFor(64)]u8 = undefined;
+        const cut = if (slot.reader.on)
+            try s.showMessage(slot, try slot.reader.push(.text, slot.joiner.finish(&joined), &said)) or
+                try s.showMessage(slot, try slot.reader.finish(&said))
+        else
+            try s.show(slot, try slot.splitter.push(slot.joiner.finish(&joined), &split)) or
             try s.show(slot, try slot.splitter.finish(&rest)) or
             try s.last(slot, try slot.calls.finish(&turned));
         if (!cut) try s.delta(slot, .text, slot.finder.finish());

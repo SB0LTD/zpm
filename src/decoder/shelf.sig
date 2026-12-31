@@ -4,7 +4,8 @@
 //! many. Nothing that goes wrong here stops an answer.
 const std = @import("std");
 const exported = @import("model_export");
-const Decoder = @import("decoder.sig").Decoder;
+const decoder = @import("decoder.sig");
+const Decoder = decoder.Decoder;
 
 /// Shorter ones are read again as fast.
 pub const least = 128;
@@ -18,7 +19,10 @@ const Head = extern struct {
     bytes: u64,
 };
 
-pub const Found = struct { name: [40]u8, name_len: usize, common: usize, len: usize };
+/// `reached`: how far the conversation had been read once, which tells what
+/// the layers that keep only a window still have. It stands behind the tokens
+/// in the files of models with such layers.
+pub const Found = struct { name: [40]u8, name_len: usize, common: usize, len: usize, reached: usize };
 
 pub const Shelf = struct {
     folder: []const u8,
@@ -39,9 +43,9 @@ pub const Shelf = struct {
         return true;
     }
 
-    const Seen = struct { head: Head, common: usize, size: u64, time: i96 };
+    const Seen = struct { head: Head, common: usize, size: u64, time: i96, reached: u64 = 0 };
     /// How much of `tokens` a file begins with.
-    fn look(s: *const Shelf, dir: std.Io.Dir, name: []const u8, print: u64, tokens: []const u32) !Seen {
+    fn look(s: *const Shelf, dir: std.Io.Dir, name: []const u8, print: u64, tokens: []const u32, ring: bool) !Seen {
         const file = try dir.openFile(s.io, name, .{});
         defer file.close(s.io);
         const stat = try file.stat(s.io);
@@ -60,22 +64,34 @@ pub const Shelf = struct {
             out.common += same;
             if (same < want) break;
         }
+        out.reached = out.head.len;
+        if (ring and try file.readPositionalAll(s.io, std.mem.asBytes(&out.reached), head.len + 4 * out.head.len) != 8) return error.Damaged;
         return out;
     }
     fn ours(entry: std.Io.Dir.Entry) bool {
         return entry.name.len <= 40 and std.mem.endsWith(u8, entry.name, ending);
     }
 
-    /// The file that begins most like `tokens`.
-    pub fn find(s: *const Shelf, print: u64, tokens: []const u32) ?Found {
+    /// The first place that a layer still has.
+    fn firstOf(d: *const Decoder, layer: usize, reached: usize) usize {
+        const places = d.shape(layer).places;
+        return if (places < d.plan.context) reached -| places else 0;
+    }
+
+    /// The file that begins most like `tokens`, of those that `d` can go on
+    /// from.
+    pub fn find(s: *const Shelf, d: *const Decoder, print: u64, tokens: []const u32) ?Found {
         const dir = s.open() orelse return null;
         defer dir.close(s.io);
+        const ring = decoder.ringOf(d.m, d.plan) != null;
         var best: ?Found = null;
         var it = dir.iterate();
         while (it.next(s.io) catch null) |entry| if (ours(entry)) {
-            const seen = s.look(dir, entry.name, print, tokens) catch continue;
+            const seen = s.look(dir, entry.name, print, tokens, ring) catch continue;
             if (seen.common < @max(least, 1 + if (best) |b| b.common else 0)) continue;
-            best = .{ .name = undefined, .name_len = entry.name.len, .common = seen.common, .len = @intCast(seen.head.len) };
+            const reached = std.math.cast(usize, seen.reached) orelse continue;
+            if (!d.goesBack(reached, seen.common)) continue;
+            best = .{ .name = undefined, .name_len = entry.name.len, .common = seen.common, .len = @intCast(seen.head.len), .reached = reached };
             @memcpy(best.?.name[0..entry.name.len], entry.name);
         };
         return best;
@@ -87,28 +103,45 @@ pub const Shelf = struct {
         const name = f.name[0..f.name_len];
         const file = try dir.openFile(s.io, name, .{});
         defer file.close(s.io);
-        var at: u64 = @sizeOf(Head) + 4 * f.len;
-        for (0..d.m.layers.len) |layer| for (0..2 * d.m.groups) |group| for (d.shape.parts(f.len), d.shape.parts(f.common)) |whole, part| {
-            var done: usize = 0;
-            while (done < part.len) {
-                const now = room[0..@min(room.len, part.len - done)];
-                if (try file.readPositionalAll(s.io, now, at + done) != now.len) return error.Damaged;
-                try d.put(layer, slot, group, part.at + done, now);
-                done += now.len;
-            }
-            at += whole.len;
-        };
+        var at: u64 = @sizeOf(Head) + 4 * f.len + if (decoder.ringOf(d.m, d.plan) != null) @as(u64, 8) else 0;
+        d.reached[slot] = f.reached;
+        for (0..d.m.layers.len) |layer| {
+            const shape = d.shape(layer);
+            const first = firstOf(d, layer, f.reached);
+            const all = shape.runs(first, f.len);
+            for (0..2 * d.m.groups) |group| for ([_]usize{ 0, 2 }) |i| {
+                // In the file the places follow each other.
+                var from = at;
+                for (shape.runs(first, f.common)[i..][0..2]) |part| {
+                    var done: usize = 0;
+                    while (done < part.len) {
+                        const now = room[0..@min(room.len, part.len - done)];
+                        if (try file.readPositionalAll(s.io, now, from + done) != now.len) return error.Damaged;
+                        try d.put(layer, slot, group, part.at + done, now);
+                        done += now.len;
+                    }
+                    from += part.len;
+                }
+                at += all[i].len + all[i + 1].len;
+            };
+        }
         // Written again, its beginning makes it the one used last.
         const again = dir.openFile(s.io, name, .{ .mode = .read_write }) catch return;
         defer again.close(s.io);
         again.writePositionalAll(s.io, "sigkept1", 0) catch {};
     }
 
-    /// Keeps what stands in `slot`. A file that it goes on from is deleted.
+    /// Keeps what stands in `slot`. A file that it goes on from is deleted,
+    /// unless only that one could go back so far.
     pub fn save(s: *const Shelf, d: *Decoder, slot: usize, print: u64, tokens: []const u32) !void {
         if (tokens.len < least) return;
-        var bytes: u64 = @sizeOf(Head) + 4 * tokens.len;
-        for (d.shape.parts(tokens.len)) |part| bytes += part.len * 2 * d.m.groups * d.m.layers.len;
+        const ring = decoder.ringOf(d.m, d.plan) != null;
+        const reached: u64 = @max(d.reached[slot], tokens.len);
+        if (!d.goesBack(@intCast(reached), tokens.len)) return;
+        var bytes: u64 = @sizeOf(Head) + 4 * tokens.len + if (ring) @as(u64, 8) else 0;
+        for (0..d.m.layers.len) |layer| for (d.shape(layer).runs(firstOf(d, layer, @intCast(reached)), tokens.len)) |part| {
+            bytes += part.len * 2 * d.m.groups;
+        };
         if (bytes > s.limit) return;
         const dir = s.open() orelse return error.FileNotFound;
         defer dir.close(s.io);
@@ -121,11 +154,11 @@ pub const Shelf = struct {
             var len: usize = 0;
             var it = dir.iterate();
             while (try it.next(s.io)) |entry| if (ours(entry)) {
-                const seen = s.look(dir, entry.name, print, tokens) catch Seen{ .head = undefined, .common = 0, .size = 0, .time = first };
+                const seen = s.look(dir, entry.name, print, tokens, ring) catch Seen{ .head = undefined, .common = 0, .size = 0, .time = first };
                 // All of it is there already.
                 if (seen.common == tokens.len) return;
                 sum += seen.size;
-                const time = if (seen.common > 0 and seen.common == seen.head.len) first else seen.time;
+                const time = if (!ring and seen.common > 0 and seen.common == seen.head.len) first else seen.time;
                 if (time < oldest) {
                     oldest = time;
                     @memcpy(name[0..entry.name.len], entry.name);
@@ -146,7 +179,8 @@ pub const Shelf = struct {
             var out: Out = .{ .s = s, .file = file };
             try out.put(std.mem.asBytes(&Head{ .print = print, .len = tokens.len, .bytes = bytes }));
             try out.put(std.mem.sliceAsBytes(tokens));
-            for (0..d.m.layers.len) |layer| for (0..2 * d.m.groups) |group| for (d.shape.parts(tokens.len)) |part| {
+            if (ring) try out.put(std.mem.asBytes(&reached));
+            for (0..d.m.layers.len) |layer| for (0..2 * d.m.groups) |group| for (d.shape(layer).runs(firstOf(d, layer, @intCast(reached)), tokens.len)) |part| {
                 var done: usize = 0;
                 while (done < part.len) {
                     if (out.used == room.len) try out.flush();

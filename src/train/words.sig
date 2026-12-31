@@ -13,7 +13,8 @@ const Memory = @import("memory.sig").Memory;
 const older = @import("pieces.sig");
 
 const Vocabulary = index.VocabularyIndex(1 << 18, 1 << 19);
-const Merges = index.MergeIndex(1 << 19, 2048);
+// (GPT-4o's and Muse's have more than 400,000)
+const Merges = index.MergeIndex(1 << 20, 2048);
 
 pub const Error = error{ TokenizerBroken, TokenizerUnsupported, NotEnoughMemory, TokenCapacity };
 

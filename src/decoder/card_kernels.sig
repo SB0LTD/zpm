@@ -274,9 +274,14 @@ inline fn fourBytes(comptime kind: []const u8, a: u32, b: u32, c: u32) u32 {
 pub inline fn placeGroup(table: u64, row: u32, groups: u32, head: u32) u32 {
     return at(u32, table + 8 * @as(u64, row))[0] * groups + head;
 }
-/// The same for the row's place, counted in rows.
+/// The same for the row's place, counted in rows. A group may have fewer
+/// places than the text: then they are a ring.
 inline fn placeOf(table: u64, row: u32, groups: u32, head: u32, places: u32) u64 {
-    return @as(u64, placeGroup(table, row, groups, head)) * places + at(u32, table + 8 * @as(u64, row))[1];
+    return @as(u64, placeGroup(table, row, groups, head)) * places + at(u32, table + 8 * @as(u64, row))[1] % places;
+}
+/// A spot of a ring that may be past its end, by less than a round.
+pub inline fn wrapped(spot: u32, places: u32) u32 {
+    return if (spot >= places) spot - places else spot;
 }
 
 pub const list = struct {
@@ -339,7 +344,7 @@ pub const list = struct {
         }
         const four = a.n[5] == @backingInt(Kept.q4);
         const bits = a.p[1] + @as(u64, placeGroup(a.p[2], row, a.n[4], head)) * a.n[3] * (if (four) a.n[0] / 2 + a.n[0] / 16 else a.n[0] + a.n[0] / 16);
-        const place = at(u32, a.p[2] + 8 * @as(u64, row))[1];
+        const place = at(u32, a.p[2] + 8 * @as(u64, row))[1] % a.n[3];
         const scale = toHalf(if (four) most / -8 else @abs(most) / 127);
         const opened = half(scale);
         const by = if (opened != 0) 1 / opened else 0;
@@ -368,10 +373,10 @@ pub const list = struct {
         store(a.n[1], a.p[2], i, y + at(f32, a.p[0])[i] * (a.f[0] * share));
     }
     /// out = bent(gate) * up. p: gate, up, out. n: how `out` is stored, 1 to
-    /// bend as Gemma does.
+    /// bend as Gemma does, 2 for 1 / (1 + exp(-gate)).
     pub fn gated(i: u32, a: Args) void {
         const g = at(f32, a.p[0])[i];
-        const bent = if (a.n[1] == 0) g / (1 + exp(-g)) else blk: {
+        const bent = if (a.n[1] == 0) g / (1 + exp(-g)) else if (a.n[1] == 2) 1 / (1 + exp(-g)) else blk: {
             // g / 2 * (1 + tanh y)
             const y = 0.7978845608028654 * (g + 0.044715 * g * g * g);
             break :blk g / (1 + exp(-2 * y));
@@ -857,7 +862,8 @@ pub const teams = struct {
     // query at place p sees the keys up to p.
     // n: queries, 1: said below, length of a row of q, k and v (a multiple of
     // 32), heads, heads that share a group, length of a line of out, numbers
-    // of a head, places of a group, how `out` is stored, how many places back
+    // of a head, places of a group (place p of a text stands at p % places,
+    // and no query sees more than so many), how `out` is stored, how many places back
     // a query sees, itself included, groups that a slot has.
 
     /// For one or a few queries, each of any slot: a block makes 128 numbers
@@ -889,7 +895,10 @@ pub const teams = struct {
                 const place = at(u32, a.p[4] + 8 * @as(u64, query))[1];
                 const end = (place | @as(u32, @truncate(a.p[5]))) + 1;
                 var key = place + 1 - @min(place + 1, a.n[9]) + t;
+                var next = key % a.n[7];
                 while (key < end) : (key += threads) {
+                    const spot = next;
+                    next = wrapped(next + threads, a.n[7]);
                     var score: f32 = 0;
                     // Whole rows are asked for before they are needed.
                     const pieces = part / 32;
@@ -897,7 +906,7 @@ pub const teams = struct {
                     while (lane < size) : (lane += part) {
                         var k: [pieces]C = undefined;
                         inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
-                            k[j] = C.fetch(a.p[1] + group, size, a.n[7], key, lane + j * 32);
+                            k[j] = C.fetch(a.p[1] + group, size, a.n[7], spot, lane + j * 32);
                         };
                         inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
                             var some: f32 = 0;
@@ -919,7 +928,7 @@ pub const teams = struct {
                     sum += share;
                     var v: [pieces]C = undefined;
                     inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
-                        v[j] = C.fetch(a.p[2] + group, size, a.n[7], key, first + j * 32);
+                        v[j] = C.fetch(a.p[2] + group, size, a.n[7], spot, first + j * 32);
                     };
                     inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
                         const by = share * v[j].scale;
@@ -974,14 +983,15 @@ pub const teams = struct {
                 return a.n[3] * ((a.n[6] + part - 1) / part) * ((a.n[0] + queries - 1) / queries);
             }
             /// Rows of numbers from `lane` on, `count` of them, for the tensor
-            /// cores: from `place` on in a group.
+            /// cores: from `place` on in a group, and on from its beginning after
+            /// its end. `places` 0: they are no group's.
             inline fn lay(comptime as: Kept, comptime count: u32, t: u32, from: u64, places: u32, place: u32, rows: u32, size: u32, lane: u32, s: Shared, start: u32) void {
                 var x: [count / 8]Eight = undefined;
                 inline for (UpTo(count / 8).all) |i| {
                     const piece = t + i * threads;
                     const inside = piece / 16 < rows and lane + (piece % 16) * 8 < size;
                     const row = @min(piece / 16, rows - 1);
-                    const got = Cell(as).halves(from, size, places, place + row, @min(lane + (piece % 16) * 8, size - 8));
+                    const got = Cell(as).halves(from, size, places, if (places == 0) place + row else wrapped(place + row, places), @min(lane + (piece % 16) * 8, size - 8));
                     x[i] = if (inside) got else @splat(0);
                 }
                 inline for (UpTo(count / 8).all) |i| {
@@ -1011,12 +1021,13 @@ pub const teams = struct {
                 var key: u32 = a.n[1] + query + 1 - @min(a.n[1] + query + 1, a.n[9]);
                 while (key < seen) : (key += keys) {
                     const now = @min(keys, seen - key);
+                    const spot = key % a.n[7];
                     var c: Scores = @splat(@splat(0));
                     var lane: u32 = 0;
                     while (lane < size) : (lane += part) {
                         if (size > part) lay(.f16, queries, t, q_from, 0, 0, rows, size, lane, s, 0);
-                        lay(kind, keys, t, a.p[1] + kept, a.n[7], key, now, size, lane, s, k_start);
-                        if (lane == 0) values(t, a.p[2] + kept, a.n[7], key, now, size, first, s);
+                        lay(kind, keys, t, a.p[1] + kept, a.n[7], spot, now, size, lane, s, k_start);
+                        if (lane == 0) values(t, a.p[2] + kept, a.n[7], spot, now, size, first, s);
                         wait();
                         inline for (UpTo(part / 16).all) |step| if (lane + step * 16 < size) {
                             var q: [4]u32 = undefined;
@@ -1095,7 +1106,7 @@ pub const teams = struct {
                 inline for (UpTo(4).all) |i| {
                     const piece = t + i * threads;
                     const lane = first + (piece % 16) * 8;
-                    const got = Cell(kind).halves(from, size, places, place + @min(piece / 16, rows - 1), @min(lane, size - 8));
+                    const got = Cell(kind).halves(from, size, places, wrapped(place + @min(piece / 16, rows - 1), places), @min(lane, size - 8));
                     const x: Eight = if (piece / 16 < rows and lane < size) got else @splat(0);
                     inline for (UpTo(8).all) |j| to[((piece % 16) * 8 + j) * v_pitch * 2 + piece / 16] = @truncate(x[j / 2] >> ((j % 2) * 16));
                 }
