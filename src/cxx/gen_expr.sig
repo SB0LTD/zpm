@@ -108,7 +108,11 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .va_arg => return variadic.next(l, i, &x),
         .block_literal => return gen_block.literal(l, &x),
         .byref_record => return gen_block.recordValue(l, &x),
-        .record => return .{ .v = try l.addr(try l.global(try l.m.recordOf(x.a))) },
+        .record => {
+            const rec = u.records.at(x.a).*;
+            if (rec.kind == .library) return .{ .v = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.outside(u.text(rec.a)) }) };
+            return .{ .v = try l.addr(try l.global(try l.m.recordOf(x.a))) };
+        },
         .label_address => return .{ .v = try l.con(l.ptr, x.a) },
         .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
@@ -369,6 +373,16 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
     const c = u.classOf(class);
     const f = u.fieldOf(d).*;
     const ty = u.decl(d).ty;
+    if (c.objc != none) {
+        // The runtime says where it is: the class above may have grown.
+        const g = try l.m.recordOf(try u.record(.ivar_offset, d, 0));
+        const wide = l.m.arch == .x86_64;
+        const off = try l.load(if (wide) .i64 else .i32, try l.global(g), false);
+        const long = if (wide or l.ptr == .i32) off else try l.conv(.sext, .i64, .i32, off);
+        const to: Ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(r), long) };
+        if (!f.is_bits) return .{ .ref = to, .ty = ty };
+        return .{ .ref = to, .ty = ty, .bits = .{ .shift = @intCast((8 * f.offset + f.bit) % 8), .width = f.bits, .unit = .void } };
+    }
     const packed_ = c.is_packed or c.pack != 0;
     if (!f.is_bits) return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(f.offset)), f.offset), .ty = ty };
     if (f.bits == 0) return error.Unsupported;
@@ -905,6 +919,8 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         self = r[0];
         target = .{ .ptr = r[1] };
         fty = u.types.node(u.tree(c.b).ty).a;
+    } else if (c.op == .record and u.records.at(c.a).kind == .library) {
+        return libraryCall(l, x, &c, into);
     } else if (blocks.functionOf(u, c.ty)) |of| {
         // The block is the first argument of its function.
         self = (try l.expr(e)).v;
@@ -933,6 +949,42 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     const r = try l.resultOf(u.types.node(fty).a);
     l.nothrow = try gen_unwind.isQuiet(l, f, fty);
     return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
+}
+
+/// A call of a function of the runtime of Objective-C, by its name.
+fn libraryCall(l: *Lower, x: *const Tree, c: *const Tree, into: ?Ref) Error!Value {
+    const u = l.u;
+    const rec = u.records.at(c.a).*;
+    const fty = u.types.pointee(c.ty);
+    const args = try arguments(l, fty, x.b, 0);
+    if (x.loc != 0) l.loc = x.loc;
+    const result = u.types.node(fty).a;
+    const r = try l.resultOf(result);
+    const variadic = u.types.node(fty).flags.variadic;
+    var name = u.text(rec.a);
+    var place = into;
+    if (rec.b != 0) {
+        var s = l.newState(variadic);
+        const how = s.ret(r.t);
+        const memory = how.kind == .pointer;
+        if (l.m.arch == .x86_64) {
+            // The runtime has one for each way that a result comes back which it has to clear for nil.
+            const kind = u.types.kind(result);
+            if (memory) {
+                name = if (rec.b == 2) "objc_msgSendSuper2_stret" else "objc_msgSend_stret";
+            } else if (rec.b == 1 and kind == .ldouble) {
+                name = "objc_msgSend_fpret";
+            } else if (rec.b == 1 and kind == .complex and u.types.kind(u.types.node(result).a) == .ldouble) name = "objc_msgSend_fp2ret";
+        }
+        // A message to nil writes nothing there.
+        if (memory and rec.b == 1) {
+            const z = try l.measure(result);
+            if (place == null) place = try l.tempFor(result);
+            try l.clear(place.?, z.size);
+        }
+    }
+    l.nothrow = u.types.node(fty).flags.noexcept;
+    return l.call(.{ .sym = try l.m.library(name) }, variadic, r.rep, r.t, args, false, place);
 }
 
 fn returnsTwice(name: []const u8) bool {

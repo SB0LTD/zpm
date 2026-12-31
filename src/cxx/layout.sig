@@ -435,7 +435,8 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
 
     // A POD keeps the padding at its end for itself. Apple's ARM64 asks for a POD of C++11.
     const pod11 = c.trivial_copy and c.trivial_destructor and c.standard_layout and !c.has_default_init and !c.has_user_constructor;
-    const keeps = if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
+    // The instance variables of a class below begin behind the last one of this.
+    const keeps = if (c.objc != none) false else if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
     c.nv_align = s.alignment;
     c.nv_size = if (keeps) alignUp(@max(s.size, 1), s.alignment) else s.size;
     if (keeps) s.setData(c.nv_size);

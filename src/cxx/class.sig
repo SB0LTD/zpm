@@ -278,6 +278,30 @@ pub fn finishKnown(p: *Parser, d: u32, mark: u32, aggregate: bool) Error!void {
     try implicitMembers(p, d);
 }
 
+/// At the `{` with the instance variables of class `d`: they are pushed on the stack.
+pub fn instanceVariables(p: *Parser, d: u32) Error!void {
+    const u = p.u;
+    const where = p.loc();
+    const saved = .{ p.scope, p.class };
+    defer {
+        p.scope = saved[0];
+        p.class = saved[1];
+    }
+    p.next();
+    p.scope = u.decl(d).inner;
+    p.class = d;
+    var m: Members = .{ .access = .public, .fields = u.stack.len };
+    while (!p.eat(.r_brace)) {
+        if (p.at(.eof)) return p.failAt(where, "the class has no '}'", none);
+        if (p.eat(.at)) {
+            // `@private` and so on only advise.
+            p.next();
+            continue;
+        }
+        try member(p, &m);
+    }
+}
+
 const BaseContext = struct { class: u32, key: unit.ClassKey };
 
 /// Pushes the class and its flags: access, and 4 for virtual.

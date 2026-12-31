@@ -46,6 +46,7 @@ const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const records_ = @import("records.sig");
+const objc_data = @import("objc_data.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 
@@ -567,6 +568,8 @@ pub const Module = struct {
     /// What the program says of `g` or of what it is in, or the options say of all that is defined.
     fn visibilityOf(m: *const Module, g: *const Global) unit.Visibility {
         const u = m.u;
+        // A protocol is there in every file that uses it, and each program has its own.
+        if (g.what == .record and g.decl == none and g.binding == .weak) return .hidden;
         var d = if (g.what == .type_info or g.what == .type_name) u.types.declOf(g.ty) orelse none else g.decl;
         while (d != none) {
             const x = u.decl(d);
@@ -600,6 +603,8 @@ pub const Module = struct {
 
     /// The text of a mangled name, kept.
     pub fn kept(m: *Module, name: []const u8) Error![]const u8 {
+        // As it stands: `asm("name")`, and methods.
+        if (name.len > 1 and name[0] == 1) return m.u.text(try m.u.symbols.intern(name[1..]));
         // Mach-O has an underscore in front of every name of C.
         if (m.format != .macho) return m.u.text(try m.u.symbols.intern(name));
         const at = try m.fmtText("_{s}", .{name});
@@ -1071,6 +1076,7 @@ pub const Module = struct {
             if (x.kind == .variable and x.flags.defined and u.scope(x.scope).kind == .global) try m.need(try m.variableOf(d));
         };
         if (bad) return error.Invalid;
+        return objc_data.roots(m);
     }
     fn root(m: *Module, d: u32) Error!void {
         const u = m.u;

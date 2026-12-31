@@ -34,6 +34,8 @@ const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const rules = @import("rules.sig");
+const objc = @import("objc.sig");
+const objc_expr = @import("objc_expr.sig");
 const blocks = @import("blocks.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
@@ -193,6 +195,8 @@ pub fn settle(p: *Parser, i: u32) Error!void {
     if (i == none) return;
     const x = u.tree(i).*;
     if (x.flags.checked or x.flags.dependent) return;
+    // A property, or an element of an object: messages.
+    if (u.options.objc) if (try objc_expr.desugar(p, i, &x)) return;
     try settleKids(p, &x);
     // The children are ready; a new tree with the same place replaces this one.
     var y = try typed(p, &x);
@@ -328,6 +332,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
+        .property => return p.failAt(x.loc, "this use of a property is not supported", none),
         .int, .real, .string, .null_ptr, .label_address, .materialize, .compound_literal, .block_literal, .byref, .byref_record, .record, .default_arg => return y,
         .co_await => return coroutines.waiting(p, x),
         .statement_expr => {
@@ -892,6 +897,14 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
     const ta = u.tree(a).ty.bare();
     const tb = u.tree(b).ty.bare();
     if (ta == tb) return ta;
+    if (objc.isObject(u, ta) and objc.isObject(u, tb)) {
+        const up = objc.fit(u, ta, tb) orelse .unrelated;
+        const down = objc.fit(u, tb, ta) orelse .unrelated;
+        if (up == .up or up == .exact) return tb;
+        if (down == .up or down == .exact) return ta;
+        if (up == .unrelated and down == .unrelated) return objc.idType(u);
+        return if (up == .dynamic) tb else ta;
+    }
     if (u.options.c) if (try rules.withVoid(p, ta, tb)) |r| return r;
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
@@ -1089,7 +1102,7 @@ fn index(p: *Parser, x: *const Tree) Error!Tree {
 // ---- calls ----
 
 /// What a call of a function with result `r` is.
-fn asResult(p: *const Parser, y: *Tree, r: Type) void {
+pub fn asResult(p: *const Parser, y: *Tree, r: Type) void {
     y.ty = p.u.types.deref(r);
     y.category = switch (p.u.types.kind(r)) {
         .lref => .lvalue,

@@ -377,7 +377,7 @@ fn pinned(l: *Lower, i: u32) lower.Error!?u32 {
     if (x.op != .name) return null;
     const d = u.decl(x.a);
     if (d.kind != .variable or d.asm_name == none or !lower.isAutomatic(u, x.a)) return null;
-    const n = named(l, u.text(d.asm_name)) orelse return l.no(i, "a variable in this register is not supported");
+    const n = named(l, std.mem.trimStart(u8, u.text(d.asm_name), "\x01")) orelse return l.no(i, "a variable in this register is not supported");
     switch (n) {
         .loc => |loc| {
             const r: Loc = @bitCast(loc);

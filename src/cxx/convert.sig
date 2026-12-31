@@ -23,6 +23,7 @@ const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
 const rules = @import("rules.sig");
+const objc = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -65,7 +66,7 @@ pub const How = struct {
     explicit: bool = false,
 };
 
-fn isNullConstant(p: *const Parser, e: u32) bool {
+pub fn isNullConstant(p: *const Parser, e: u32) bool {
     const t = p.u.tree(e);
     return t.op == .int and exprs.integerOf(t) == 0 and p.u.types.isInteger(t.ty) and p.u.types.kind(t.ty) != .bool;
 }
@@ -185,6 +186,14 @@ fn strict(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
                 return c;
             }
             if (f != .pointer) return c;
+            if (p.u.options.objc) if (objc.fit(p.u, from, to)) |how| {
+                if (how == .unrelated and !p.u.options.c) return c;
+                c.rank = if (how == .exact) .exact else .conversion;
+                // `id` is as far as void*.
+                if (how == .up and objc.isId(p.u, to)) c.up = 255;
+                c.loose = .{ .warning = if (how == .unrelated) "this object becomes one of another class" else "" };
+                return c;
+            };
             const a = t.pointee(from);
             const b = t.pointee(to);
             if (qualifies(p, from, to)) {

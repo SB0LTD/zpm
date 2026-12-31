@@ -137,6 +137,8 @@ pub const Cleanup = struct {
     alignment: u32 = 0,
     /// Of `end_catch`: destroying the exception may throw.
     noisy: bool = false,
+    /// Of `end_catch`: a handler of Objective-C.
+    objc: bool = false,
     /// The code that undoes this and all below it when an exception passes.
     way: B = none,
 
@@ -146,6 +148,8 @@ pub const Cleanup = struct {
         end_catch,
         /// A `__block` variable in its record in `slot`.
         byref,
+        /// Statement `n` of the tree `at_exit`; `noisy`: when an exception passes too.
+        run,
         // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
@@ -2005,9 +2009,10 @@ pub const Lower = struct {
             .object => {},
             .frame => return gen_coroutine.release(l, c),
             .byref => return gen_block.release(l, c),
+            .run => return l.stmt(c.n),
             .end_catch => {
                 l.nothrow = !c.noisy;
-                _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                _ = try l.call(.{ .sym = try l.m.library(if (c.objc) "objc_end_catch" else "__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
                 return;
             },
             else => return,
@@ -2030,8 +2035,29 @@ pub const Lower = struct {
         while (i > depth) {
             i -= 1;
             l.hole = .{ i, end };
-            try l.clean(l.m.cleanups.at(i));
+            if (l.m.cleanups.at(i).kind == .run) try l.runStatement(i, end) else try l.clean(l.m.cleanups.at(i));
         }
+    }
+    /// The statement of cleanup `i`, which is anything: blocks inside of it end as well, and still
+    /// what is above `i` is over for exceptions.
+    fn runStatement(l: *Lower, i: u32, end: u32) Error!void {
+        var kinds: [256]Cleanup.Kind = undefined;
+        const list = l.m.cleanups.items[i..end];
+        if (list.len > kinds.len) return error.NoSpace;
+        const n = list[0].n;
+        for (list, kinds[0..list.len]) |*c, *k| {
+            k.* = c.kind;
+            c.kind = .dead;
+        }
+        defer for (l.m.cleanups.items[i..end], kinds[0 .. end - i]) |*c, k| {
+            c.kind = k;
+        };
+        const saved = .{ l.scope, l.child };
+        defer {
+            l.scope = saved[0];
+            l.child = saved[1];
+        }
+        return l.stmt(n);
     }
     /// The end of a block.
     pub fn leave(l: *Lower, depth: u32) Error!void {

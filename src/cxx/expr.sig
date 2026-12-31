@@ -22,6 +22,8 @@ const builtins = @import("builtins.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const rules = @import("rules.sig");
+const objc = @import("objc.sig");
+const objc_expr = @import("objc_expr.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -525,7 +527,7 @@ fn readPostfix(p: *Parser, first: u32) Error!u32 {
         switch (p.kind()) {
             .l_square => {
                 // `requires C<T> [[nodiscard]] int f();`: two of them always begin attributes.
-                if (p.peek(1) == .l_square) return e;
+                if (decls.atBrackets(p)) return e;
                 p.next();
                 const i = if (p.at(.l_brace)) try bracedList(p) else try inBrackets(p);
                 try p.expect(.r_square);
@@ -569,6 +571,7 @@ fn readMember(p: *Parser, object: u32, arrow: bool, where: u32) Error!u32 {
         if (n.special == .conversion) return p.failAt(n.loc, "a conversion function of a dependent object is not supported yet", none);
         return p.over(.dependent_member, where, &.{e}, .{ .op = .dependent_member, .a = e, .b = n.sym, .c = n.args, .flags = .{ .arrow = arrow } });
     }
+    if (!arrow and objc.pointee(u, u.tree(e).ty) != null) return objc_expr.member(p, e, where);
     const t = if (arrow) u.types.pointee(u.tree(e).ty) else u.tree(e).ty;
     const class = u.classType(t);
     if (class) |c| {
@@ -629,6 +632,13 @@ fn givenArgs(p: *Parser, e: u32, args: types.Args) void {
 
 // ---- primary expressions ----
 
+/// A number, a character, `true` or `false`.
+pub fn literalAt(p: *Parser) Error!u32 {
+    const e = try readPrimary(p);
+    try check.settle(p, e);
+    return e;
+}
+
 fn readPrimary(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
@@ -653,7 +663,8 @@ fn readPrimary(p: *Parser) Error!u32 {
             return thisTree(p, where);
         },
         .l_paren => return readParen(p),
-        .l_square => return lambdas.expression(p),
+        .l_square => return if (objc_expr.atMessage(p)) objc_expr.message(p) else lambdas.expression(p),
+        .at => return objc_expr.at(p),
         .caret => return if (u.options.blocks) lambdas.expression(p) else p.fail("blocks are switched off: -fblocks"),
         .kw__Generic => return rules.generic(p),
         .kw_requires => return traits.requiresExpression(p),
@@ -733,6 +744,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             if (std.meta.stringToEnum(features.Trait, u.text(p.token().sym))) |t| {
                 if (p.peek(1) == .l_paren and !t.givesType()) return traits.traitValue(p, t);
             }
+            if (u.options.objc) if (try objc_expr.atName(p)) |e| return e;
         },
         else => {},
     }
@@ -795,6 +807,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
 }
 
 pub fn thisTree(p: *Parser, where: u32) Error!u32 {
+    if (p.u.options.objc) if (try objc_expr.selfTree(p, where)) |e| return e;
     if (try lambdas.this(p, where)) |e| return e;
     return p.over(.this, where, &.{}, .{ .op = .this, .ty = p.this_type });
 }
@@ -1189,7 +1202,7 @@ fn characterType(u: *const unit.Unit, e: literal.Encoding) Type {
     });
 }
 
-fn stringTree(p: *Parser, where: u32, at: u32, bytes: u32, encoding: literal.Encoding) Error!u32 {
+pub fn stringTree(p: *Parser, where: u32, at: u32, bytes: u32, encoding: literal.Encoding) Error!u32 {
     const u = p.u;
     const c = characterType(u, encoding);
     const size = literal.unitSize(encoding, u.target.wcharSize());

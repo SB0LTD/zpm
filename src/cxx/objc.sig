@@ -23,6 +23,27 @@ const Unit = unit.Unit;
 const Parser = parser.Parser;
 const Type = types.Type;
 
+/// What attributes say about classes, methods and parameters.
+pub const Marks = struct {
+    root: bool = false,
+    exception: bool = false,
+    weak_import: bool = false,
+    returns_retained: bool = false,
+    returns_unretained: bool = false,
+    consumes_self: bool = false,
+    consumed: bool = false,
+    /// `NSObject`: a pointer of C that is an object all the same.
+    object: bool = false,
+    runtime_name: Sym = none,
+
+    pub fn join(a: *Marks, b: *const Marks) void {
+        inline for (.{ "root", "exception", "weak_import", "returns_retained", "returns_unretained", "consumes_self", "consumed", "object" }) |f| {
+            @field(a, f) = @field(a, f) or @field(b, f);
+        }
+        if (b.runtime_name != none) a.runtime_name = b.runtime_name;
+    }
+};
+
 /// Methods and properties in the order of the text, and lists of protocols.
 pub const Members = struct {
     first_method: u32 = none,
@@ -44,7 +65,10 @@ pub const Interface = struct {
     hidden: bool = false,
     /// `weak_import`, or newer than the system it is made for.
     weak: bool = false,
+    /// The class above and the type arguments it is given (raw types). Of a type parameter: the class
+    /// that has it.
     super: u32 = none,
+    super_args: u32 = none,
     members: Members = .{},
     /// Type parameters: a list of their classes.
     params: u32 = none,
@@ -90,6 +114,8 @@ pub const Method = struct {
     variadic: bool = false,
     /// Declared by a property.
     of_property: bool = false,
+    /// Written by the compiler for one.
+    made: bool = false,
     /// Attributes about ownership.
     returns_retained: bool = false,
     returns_unretained: bool = false,
@@ -99,6 +125,8 @@ pub const Method = struct {
     /// A list of raw types; of `in`, `out` and so on: a list of masks, the result's first, or none.
     params: u32,
     qualifiers: u32 = none,
+    /// The class it is written in, or none in a protocol.
+    owner: u32 = none,
     /// Of one in an `@implementation`: the function.
     function: u32 = none,
     /// Of the same container; of the same selector.
@@ -239,6 +267,17 @@ pub fn plain(u: *const Unit, x: *const Interface) *Interface {
     return if (x.of == none) u.objc.interfaces.at(u.classOf(x.decl).objc) else infoOf(u, x.of).?;
 }
 
+/// The class with this name, or none.
+pub fn classNamed(u: *const Unit, name: Sym) u32 {
+    var d = u.named(Unit.global, name);
+    while (d != none) : (d = u.decl(d).next) {
+        if (u.decl(d).kind != .alias) continue;
+        const x = info(u, u.decl(d).ty) orelse continue;
+        if (x.what == .class and x.of == none) return x.decl;
+    }
+    return none;
+}
+
 /// A class that is never complete.
 pub fn special(u: *Unit, name: []const u8, what: Interface.What) Error!u32 {
     const c = try u.classes.add(.{ .decl = u.decls.len, .key = .@"struct" });
@@ -316,8 +355,18 @@ pub fn stand(p: *Parser, ty: Type, receiver: ?*const Interface, own: Type) Error
     switch (to.what) {
         .instance => return keepCv(own, ty),
         .param => {
-            const args = if (receiver) |r| u.list(r.args) else &.{};
-            return keepCv(if (to.index < args.len) .of(args[to.index]) else to.bound, ty);
+            // The class above may have it: what this one gives it counts then.
+            var r: ?*const Interface = receiver;
+            while (r) |x| {
+                if (x.what != .class) break;
+                if (plain(u, x).decl == to.super) {
+                    const args = u.list(x.args);
+                    if (to.index < args.len) return keepCv(.of(args[to.index]), ty);
+                    break;
+                }
+                r = try above(p, x);
+            }
+            return keepCv(to.bound, ty);
         },
         else => {},
     }
@@ -332,6 +381,16 @@ pub fn stand(p: *Parser, ty: Type, receiver: ?*const Interface, own: Type) Error
     @memcpy(protocols[0..from.len], from);
     const v = try variant(u, to.of, protocols[0..from.len], u.stack.from(mark));
     return keepCv(try t.pointer(u.decl(v).ty), ty);
+}
+/// The class above that of `x`, with the arguments that it has for `x`.
+fn above(p: *Parser, x: *const Interface) Error!?*const Interface {
+    const u = p.u;
+    const own = plain(u, x);
+    if (own.super == none) return null;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    for (0..u.list(own.super_args).len) |i| _ = try u.stack.add((try stand(p, .of(u.list(own.super_args)[i]), x, .basic(.void))).raw());
+    return infoOf(u, try variant(u, own.super, &.{}, u.stack.from(mark)));
 }
 fn keepCv(x: Type, from: Type) Type {
     var y = x;
@@ -354,7 +413,7 @@ pub fn protocolOf(u: *Unit, name: Sym, loc: u32) Error!u32 {
     return protocolNamed(u, name) orelse u.objc.protocols.add(.{ .name = name, .loc = loc });
 }
 
-fn methodIn(u: *const Unit, m: *const Members, selector: Sym, of_class: bool) u32 {
+pub fn methodIn(u: *const Unit, m: *const Members, selector: Sym, of_class: bool) u32 {
     var i = m.first_method;
     while (i != none) : (i = u.objc.methods.at(i).next) {
         const x = u.objc.methods.at(i);
@@ -391,7 +450,7 @@ pub fn findMethod(u: *const Unit, d: u32, selector: Sym, of_class: bool) u32 {
     return if (of_class) findMethod(u, root, selector, false) else none;
 }
 
-fn propertyIn(u: *const Unit, m: *const Members, name: Sym, of_class: bool) u32 {
+pub fn propertyIn(u: *const Unit, m: *const Members, name: Sym, of_class: bool) u32 {
     var i = m.first_property;
     while (i != none) : (i = u.objc.properties.at(i).next) {
         const x = u.objc.properties.at(i);
@@ -464,6 +523,9 @@ pub fn runtimeName(u: *const Unit, x: *const Interface) []const u8 {
 
 /// How `from` becomes `to`, both pointers and at least one of them to an object: null when these rules
 /// say nothing about it.
+pub fn isId(u: *const Unit, ty: Type) bool {
+    return if (pointee(u, ty)) |x| x.what == .id else false;
+}
 pub const Fit = enum { exact, up, dynamic, unrelated };
 pub fn fit(u: *const Unit, from: Type, to: Type) ?Fit {
     const a = pointee(u, from);

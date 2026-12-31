@@ -22,6 +22,8 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const objc = @import("objc.sig");
+const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -44,6 +46,7 @@ pub const Attributes = struct {
     is_packed: bool = false,
     excluded: bool = false,
     marks: Marks = .{},
+    objc: objc.Marks = .{},
     /// alignas and aligned: the strictest, or 0.
     alignment: u32 = 0,
     abi_tag: Sym = none,
@@ -66,6 +69,7 @@ pub const Attributes = struct {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         a.marks.join(b.marks);
+        a.objc.join(&b.objc);
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
@@ -144,10 +148,23 @@ pub const Mode = enum { named, abstract, either };
 
 // ---- attributes ----
 
+/// At `[[`, which begins attributes, and not a message to the result of a message.
+pub fn atBrackets(p: *Parser) bool {
+    if (!p.at(.l_square) or p.peek(1) != .l_square) return false;
+    if (!p.u.options.objc) return true;
+    const m = p.mark();
+    defer p.back(m);
+    p.u.log.quiet += 1;
+    defer p.u.log.quiet -= 1;
+    p.next();
+    p.skipBalanced() catch return true;
+    return p.at(.r_square);
+}
+
 pub fn attributes(p: *Parser, a: *Attributes) Error!void {
     while (true) switch (p.kind()) {
         .l_square => {
-            if (p.peek(1) != .l_square) return;
+            if (!atBrackets(p)) return;
             p.next();
             p.next();
             var scope: Sym = none;
@@ -288,6 +305,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.abi_tag = try u.symbols.intern(buf[0..len]);
         return;
     }
+    if (u.options.objc and try objc_decl.attribute(p, a, n, open, where)) return;
     if (try linking(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
@@ -451,10 +469,22 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
 fn asmName(p: *Parser, a: *Attributes) Error!void {
     if (!p.eat(.kw_asm)) return;
     try p.expect(.l_paren);
-    const s = p.u.text(p.token().sym);
-    if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
-    a.asm_name = try p.u.symbols.intern(s[1 .. s.len - 1]);
-    p.next();
+    // Neighbours are one string. `\x01`: as it stands, without the underscore of Mach-O.
+    var buf: [1024]u8 = undefined;
+    const mac = p.u.target.os == .macos;
+    buf[0] = 1;
+    var n: usize = @intFromBool(mac);
+    if (!p.at(.string_lit)) return p.fail("a name in quotes is expected here");
+    while (p.at(.string_lit)) : (p.next()) {
+        const s = p.u.text(p.token().sym);
+        if (s.len < 2 or s[0] != '"') return p.fail("a name in quotes is expected here");
+        if (s.len > buf.len - n) return error.NoSpace;
+        @memcpy(buf[n..][0 .. s.len - 2], s[1 .. s.len - 1]);
+        n += s.len - 2;
+    }
+    const first: usize = if (mac and n > 1 and buf[1] == '_') 2 else 0;
+    if (n <= first) return p.fail("a name in quotes is expected here");
+    a.asm_name = try p.u.symbols.intern(buf[first..n]);
     return p.expect(.r_paren);
 }
 
@@ -723,7 +753,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                         break;
                     }
                 };
-                s.ty = t;
+                s.ty = if (u.options.objc and p.at(.less)) try objc_decl.angled(p, t) else t;
                 continue;
             },
             else => break,
@@ -1423,6 +1453,7 @@ fn inBlock(p: *const Parser) bool {
 pub fn translationUnit(p: *Parser) Error!void {
     if (p.u.options.c) p.c_linkage = true;
     try variadic.declare(p);
+    if (p.u.options.objc) try objc.declare(p.u);
     // Clang knows these two without a header.
     if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
         const name = p.u.symbols.find(text) orelse continue;
@@ -1453,8 +1484,11 @@ fn recover(p: *Parser, start: u32) Error!void {
     p.limit = parser.no_limit;
     p.making = none;
     p.detached = none;
+    p.aside = false;
+    p.finally = false;
     // From its beginning: brackets are counted right only from there.
     p.pos = start;
+    if (objc_decl.skipWhole(p)) return;
     while (true) switch (p.kind()) {
         .eof => return,
         .semi => {
@@ -1485,6 +1519,15 @@ pub fn declaration(p: *Parser) Error!void {
         .kw___extension__ => {
             p.next();
             return declaration(p);
+        },
+        .at => return objc_decl.directive(p, &.{}),
+        .kw___attribute__ => if (u.options.objc) {
+            // In front of `@interface`.
+            const m = p.mark();
+            var a: Attributes = .{};
+            try attributes(p, &a);
+            if (p.at(.at)) return objc_decl.directive(p, &a);
+            p.back(m);
         },
         .kw_namespace => return namespace(p, false),
         .kw_inline => if (p.peek(1) == .kw_namespace) {
@@ -1904,6 +1947,11 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
+    if (p.aside) {
+        if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
+        _ = try p.late.add(.{ .kind = .body, .decl = f });
+        return true;
+    }
     // Inside a class bodies wait until it is complete.
     if (p.open_classes != 0) {
         u.decl(f).flags.@"inline" = true;

@@ -214,6 +214,8 @@ pub const Func = struct {
     sees: u32 = none,
     /// Of a coroutine: its record in `Unit.coroutines`.
     co: u32 = none,
+    /// Of a method of Objective-C: `Unit.objc.methods`.
+    method: u32 = none,
 };
 
 /// What a coroutine does besides its body (coroutine.sig). All but the lists are settled trees.
@@ -489,6 +491,9 @@ pub const Op = enum(u8) {
     byref_record,
     /// The address of the record `a` of `Unit.records`.
     record,
+    /// Of Objective-C: `x.b` or `x[i]`, which is a message: `a` the object, `b` the property (none: `c`
+    /// is the index), `value`: the class when `a` is none. It is gone when it is settled.
+    property,
     /// `a` op ... op `b`; one of the two may be none; `sub`: operator.
     fold,
     expansion,
@@ -542,9 +547,12 @@ pub const Op = enum(u8) {
     label,
     /// `a`: block, `b`: list of handlers. `alt`: the whole body of a constructor or destructor.
     try_block,
-    /// `a`: variable or none (`...`), `b`: block.
+    /// `a`: variable or none (`...`), `b`: block. `sub` 1: `@catch`.
     handler,
     asm_stmt,
+    /// `a`: a statement that is carried out when the block around ends; `sub` 1: also when an exception
+    /// ends it.
+    at_exit,
     /// `b`: what is evaluated first, or none; `a`: the call that tells the promise.
     co_return,
     /// In the handler around the body of a coroutine: `a`: the call that tells the promise.

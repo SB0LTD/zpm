@@ -57,7 +57,7 @@ pub fn hasFeature(o: *const Options, name: []const u8) ?bool {
         if (eql(u8, name, "objc_arc")) return o.arc;
         if (eql(u8, name, "objc_weak") or eql(u8, name, "objc_arc_weak")) return o.arc or o.weak;
         for ([_][]const u8{
-            "objc_nonfragile_abi",      "objc_instancetype",     "objc_fixed_enum",          "objc_generics",       "objc_generics_variance",
+            "objc_nonfragile_abi",      "objc_bool",            "objc_instancetype",     "objc_fixed_enum",          "objc_generics",       "objc_generics_variance",
             "objc_kindof",              "objc_class_property",   "objc_array_literals",      "objc_dictionary_literals", "objc_boxed_expressions",
             "objc_subscripting",        "objc_property_explicit_atomic", "objc_default_synthesize_properties", "objc_protocol_qualifier_mangling",
         }) |f| if (eql(u8, name, f)) return true;

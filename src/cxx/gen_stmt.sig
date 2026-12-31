@@ -202,6 +202,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             try l.stmt(x.c);
         },
         .try_block => try gen_unwind.tryStatement(l, i, &x),
+        .at_exit => _ = try l.m.cleanups.add(.{ .kind = .run, .n = x.a, .noisy = x.sub == 1, .scope = l.scope, .child = l.child }),
         .co_return => try gen_coroutine.returning(l, &x),
         .co_unhandled => try gen_coroutine.unhandled(l, &x),
         else => return l.no(i, "code for this statement is not supported yet"),
@@ -596,6 +597,10 @@ fn passes(l: *Lower, jump: u32, i: u32, depth: u32) Error!void {
     const u = l.u;
     var e = i;
     while (u.tree(e).op == .label) e = u.tree(e).c;
+    if (u.tree(e).op == .at_exit) {
+        for (l.m.cleanups.items[0..depth]) |c| if (c.kind == .run and c.n == u.tree(e).a) return;
+        return l.no(jump, jumps_past);
+    }
     if (u.tree(e).op != .decl_stmt) return;
     for (u.list(u.tree(e).b)) |d| try alive(l, jump, d, depth);
 }

@@ -90,6 +90,10 @@ pub const Parser = struct {
     limit: u32 = lookup.no_limit,
     /// What the declarator being read says about its variable behind a `*` or `^`.
     marks: decls.Marks = .{},
+    /// Bodies of functions are put aside in `late`: in an @implementation.
+    aside: bool = false,
+    /// In the block of a `@finally`, which cannot be left in the middle.
+    finally: bool = false,
     /// `>` ends what is being read: directly inside template arguments.
     greater_closes: bool = false,
     /// Reading a template's parameters, signature or argument pattern with nothing bound; how deep.

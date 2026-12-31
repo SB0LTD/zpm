@@ -9,6 +9,7 @@ const unit = @import("unit.sig");
 const layout = @import("layout.sig");
 const blocks = @import("blocks.sig");
 const encode = @import("encode.sig");
+const objc_data = @import("objc_data.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 
@@ -23,6 +24,48 @@ pub const Kind = enum(u8) {
     block_literal,
     /// `a`: the class of a block: what the library wants to know about it.
     block_descriptor,
+    /// A function or variable of the runtime with the name `a`: it is not made here. `b` 1: it sends a
+    /// message, 2: one to the class above; code gives it the form that the result needs.
+    library,
+
+    // Of Objective-C, objc_data.sig. Classes and fields are declarations; protocols and
+    // implementations are numbers in `Unit.objc`.
+    /// `a`: characters, `b`: a `objc_data.Where`.
+    text,
+    /// `@"a"`
+    string,
+    /// `a`: a name.
+    selector_reference,
+    class_reference,
+    /// `a`: the class whose superclass gets the message; `b` 1: the message is one to the class.
+    super_reference,
+    class,
+    metaclass,
+    /// `b` 1: of the metaclass.
+    class_info,
+    /// `a`: a field.
+    ivar_offset,
+    protocol,
+    protocol_label,
+    protocol_reference,
+    /// `a`: an implementation.
+    category,
+    /// `a`: an implementation; `b` 1: methods of the class.
+    methods,
+    /// `a`: a protocol; `b`: `objc_data.groupOf`.
+    protocol_methods,
+    protocol_types,
+    /// `a`: a class.
+    ivars,
+    /// `a`: an implementation, or with 2 in `b` a protocol; 1 in `b`: of the class itself.
+    properties,
+    /// `a`: a list in `Unit.extra`.
+    protocols,
+    /// `a`: the class, or that of `id`.
+    eh_type,
+    /// `a`: a `objc_data.List`.
+    list,
+    image_info,
 };
 
 pub const Record = struct { kind: Kind, a: u32, b: u32 };
@@ -106,6 +149,7 @@ pub fn write(m: *Module, g: *const Global, backend: anytype) Error!void {
             try o.word(0);
             return backend.object(m, &o.object(g, .relro));
         },
+        else => return objc_data.write(m, g, &x, backend),
     }
 }
 
@@ -131,6 +175,7 @@ pub fn inMemory(m: *Module, ty: Type) Error!bool {
 /// The global of record `n`, whose bytes `write` makes later.
 pub fn describe(m: *Module, n: u32) Error!Global {
     const x = m.u.records.at(n).*;
+    if (x.kind != .block_literal and x.kind != .block_descriptor) return objc_data.describe(m, &x);
     return .{
         .link = try m.own(@tagName(x.kind)),
         .name = "",
