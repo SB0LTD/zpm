@@ -2115,21 +2115,21 @@ fn Shape(comptime Sink: type) type {
                 },
 
                 .machine => {
-                    const op = vector.opOf(i.imm);
-                    if (op == .v128_const) {
+                    const what = vector.opOf(i.imm);
+                    if (what == .v128_const) {
                         const lo = &f.insts[i.a];
                         const hi = &f.insts[i.b];
                         if (lo.op != .iconst or hi.op != .iconst) return e.conf.no("a vector out of two numbers");
-                        return e.out(.{ .op = op, .imm = lo.imm, .high = hi.imm });
+                        return e.out(.{ .op = what, .imm = lo.imm, .high = hi.imm });
                     }
                     for ([_]V{ i.a, i.b, i.c }) |x| if (x != none) try e.value(x);
-                    switch (as.immOf(op)) {
-                        .lane => try e.out(.{ .op = op, .aux = i.scale }),
+                    switch (as.immOf(what)) {
+                        .lane => try e.out(.{ .op = what, .aux = i.scale }),
                         .lanes => {
                             const x = vector.lanes(i);
-                            try e.out(.{ .op = op, .imm = x[0], .high = x[1] });
+                            try e.out(.{ .op = what, .imm = x[0], .high = x[1] });
                         },
-                        else => try e.op(op),
+                        else => try e.op(what),
                     }
                 },
                 .lea => _ = try e.address(i, true),
