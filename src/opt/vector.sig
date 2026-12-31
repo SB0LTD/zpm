@@ -13,6 +13,7 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const simplify = @import("simplify.sig");
+const pointers = @import("pointers.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -56,6 +57,7 @@ const max_unroll = 4;
 /// `ask`: a comparison that says which of two values an element gets. `short`: a load of elements
 /// that are shorter than the others, which only extensions and comparisons use.
 const Kind = enum { index, next, cond, end, sum, load, short, store, ask, op };
+/// `base` is none when the counter is itself a pointer.
 const Access = struct { v: V, base: V, off: i64, write: bool, size: u32 };
 
 const Loop = struct {
@@ -67,9 +69,13 @@ const Loop = struct {
     n: usize = 0,
     index: V = none,
     next: V = none,
+    /// What the counter goes up by: 1, or the bytes of an element.
+    unit: u8 = 1,
     limit: V = none, // or limit_imm
     limit_imm: i64 = 0,
     start: V = none,
+    /// The limit is compared as a number with a sign.
+    signed: bool = false,
     elem: Ty = .void, // an integer of the elements' size
     acc: [16]Access = undefined,
     na: usize = 0,
@@ -115,13 +121,26 @@ const Loop = struct {
 pub fn run(f: *Func, s: *Scratch, o: Options) Error!bool {
     if (o.bytes < 16) return false;
     var changed = false;
+    const mark = s.pos;
+    defer s.pos = mark;
+    var out: ?[]const bool = null;
     const nb = f.nb;
     for (0..nb) |i| {
         const b: B = @intCast(i);
         if (f.blocks[b].order == none or b == 0) continue;
         if (f.blocks[b].succ[0] != b and f.blocks[b].succ[1] != b) continue;
         var l: Loop = .{ .f = f, .b = b };
-        if (!understand(&l, o)) continue;
+        if (!understand(&l, o)) {
+            // Perhaps it does with one counter for all its pointers.
+            if (l.pre == none) continue;
+            if (out == null) out = try pointers.outside(f, s);
+            const back = try pointers.run(f, b, l.pre, out.?) orelse continue;
+            l = .{ .f = f, .b = b };
+            if (!understand(&l, o)) {
+                pointers.undo(f, &back);
+                continue;
+            }
+        }
         // A loop too close to the capacity stays: vectors are a gift, not a need.
         if (f.insts.len - f.n < 1500 or f.blocks.len - f.nb < 8 or f.extra.len - f.ne < 64 or f.slots.len - f.ns < 32) return changed;
         try rewrite(&l, s, o);
@@ -165,11 +184,14 @@ fn understand(l: *Loop, o: Options) bool {
         y = none;
     } else if (y == none) l.limit_imm = c.imm;
     if (blk.succ[0] != b) cc = cc.invert();
-    if (cc != .ult and cc != .ne) return false;
+    if (cc != .ult and cc != .ne and cc != .slt) return false;
+    l.signed = cc == .slt;
     l.limit = y;
     l.next = x;
     const nx = &f.insts[x];
-    if (nx.block != b or nx.op != .add or nx.b != none or nx.imm != 1) return false;
+    if (nx.block != b or nx.op != .add or nx.b != none) return false;
+    if (nx.imm != 1 and nx.imm != 2 and nx.imm != 4 and nx.imm != 8) return false;
+    l.unit = @intCast(nx.imm);
     l.index = nx.a;
     const ix = &f.insts[l.index];
     if (ix.op != .phi or ix.block != b or f.inputs(l.index)[1 - in] != l.next) return false;
@@ -218,11 +240,12 @@ fn understand(l: *Loop, o: Options) bool {
                 if (!short and !l.sized(i.ty)) return false;
                 var base = i.a;
                 var idx = i.b;
-                if (idx == none) return false;
-                if (i.scale == 0 and base == l.index) std.mem.swap(V, &base, &idx);
-                if (idx != l.index or (@as(u32, 1) << @intCast(i.scale)) != i.ty.size()) return false;
+                var scale = i.scale;
+                if (idx == none) scale = 0;
+                if (scale == 0 and base == l.index) std.mem.swap(V, &base, &idx);
+                if (idx != l.index or (@as(u32, l.unit) << @intCast(scale)) != i.ty.size()) return false;
                 // A stack address may be written down in the loop itself.
-                if (!l.fixed(base) and f.insts[base].op != .slot) return false;
+                if (base != none and !l.fixed(base) and f.insts[base].op != .slot) return false;
                 l.acc[l.na] = .{ .v = w, .base = base, .off = i.imm, .write = i.op == .store, .size = i.ty.size() };
                 l.na += 1;
                 k.* = if (short) .short else if (i.op == .load) .load else .store;
@@ -336,12 +359,14 @@ fn l_in(l: *const Loop, x: V) bool {
 /// How far base `x` is ahead of base `y`, when that is known.
 fn sameBase(f: *const Func, x: V, y: V) ?i64 {
     if (x == y) return 0;
+    if (x == none or y == none) return null;
     const p = &f.insts[x];
     const q = &f.insts[y];
     if ((p.op == .slot or p.op == .sym) and p.op == q.op and p.aux == q.aux) return p.imm -% q.imm;
     return null;
 }
 fn apart(f: *const Func, x: V, y: V) bool {
+    if (x == none or y == none) return false;
     const p = &f.insts[x];
     const q = &f.insts[y];
     const px = p.op == .slot or p.op == .sym;
@@ -382,6 +407,11 @@ const Out = struct {
         e.f.blocks[e.b].succ = .{ t, x };
         e.f.blocks[e.b].hint = hint;
     }
+    /// Where the array of `x` begins.
+    fn address(e: *Out, l: *const Loop, x: Access) Error!V {
+        if (x.base == none) return e.con(e.f.ptr, x.off);
+        return e.two(.add, e.f.ptr, try e.outer(l, x.base), try e.con(e.f.ptr, x.off));
+    }
     /// A value from in front of the loop, or a constant or stack address written in it.
     fn outer(e: *Out, l: *const Loop, x: V) Error!V {
         if (l.fixed(x)) return x;
@@ -404,7 +434,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     var work: usize = 0;
     for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .short or k == .op or k == .ask);
     const unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
-    const step = lanes * @as(i64, @intCast(unroll));
+    const step = lanes * @as(i64, @intCast(unroll)) * l.unit;
 
     var from_k: usize = 0;
     for (f.preds(b), 0..) |p, k| if (p == pre) {
@@ -430,8 +460,9 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     const limit = if (l.limit == none) try e.con(f.ptr, l.limit_imm) else l.limit;
     const left = try e.two(.sub, f.ptr, limit, l.start);
     var ok = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ugt, .a = left, .b = try e.con(f.ptr, step) });
-    if ((f.constOf(l.start) orelse 1) != 0) {
-        const c = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ult, .a = l.start, .b = limit });
+    // A limit below 0 looks like many rounds.
+    if (l.signed or (f.constOf(l.start) orelse 1) != 0) {
+        const c = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = if (l.signed) .slt else .ult, .a = l.start, .b = limit });
         ok = try e.two(.@"and", .i8, ok, c);
     }
     // The first byte and the end, for each size of element.
@@ -448,14 +479,14 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             for ([_]u32{ x.size, y.size }) |n| {
                 const k = @ctz(n);
                 if (los[k] != none) continue;
-                const sh = try e.con(f.ptr, k);
+                const sh = try e.con(f.ptr, k - @ctz(l.unit));
                 los[k] = try e.two(.shl, f.ptr, l.start, sh);
                 his[k] = try e.two(.shl, f.ptr, limit, sh);
             }
             const xk = @ctz(x.size);
             const yk = @ctz(y.size);
-            const xb = try e.two(.add, f.ptr, try e.outer(l, x.base), try e.con(f.ptr, x.off));
-            const yb = try e.two(.add, f.ptr, try e.outer(l, y.base), try e.con(f.ptr, y.off));
+            const xb = try e.address(l, x);
+            const yb = try e.address(l, y);
             const c1 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, xb, his[xk]), .b = try e.two(.add, f.ptr, yb, los[yk]) });
             const c2 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, yb, his[yk]), .b = try e.two(.add, f.ptr, xb, los[xk]) });
             ok = try e.two(.@"and", .i8, ok, try e.two(.@"or", .i8, c1, c2));
@@ -516,14 +547,14 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                 const x = for (l.acc[0..l.na]) |x| {
                     if (x.v == v) break x;
                 } else unreachable;
-                const base = try e.outer(l, x.base);
+                const base = if (x.base == none) vi else try e.outer(l, x.base);
                 for (0..unroll) |u| {
                     m[u] = try w.add(.{
                         .op = i.op,
                         .ty = part,
                         .a = base,
-                        .b = vi,
-                        .scale = i.scale,
+                        .b = if (x.base == none) none else vi,
+                        .scale = if (x.base == none) 0 else i.scale,
                         .imm = i.imm + @as(i64, @intCast(u)) * width,
                         .c = if (k == .store) try operand(l, &e, map, i.c, u, i.ty, o) else none,
                     });

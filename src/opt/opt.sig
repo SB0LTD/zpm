@@ -18,7 +18,9 @@ pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const counters = @import("counters.sig");
 pub const shape = @import("shape.sig");
+pub const pointers = @import("pointers.sig");
 pub const dse = @import("dse.sig");
 pub const combine = @import("combine.sig");
 pub const split64 = @import("split64.sig");
@@ -102,6 +104,12 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         _ = try sanitize.run(f, s, t);
         try watch.after("sanitize");
     }
+    if (try counters.run(f, s)) {
+        try watch.after("counters");
+        _ = try simplify.run(f, s);
+        try cfg.analyze(f, s);
+        try watch.after("simplify after counters");
+    }
     if (o.unaligned and try combine.run(f, s)) try watch.after("combine");
     if (try dse.run(f, s)) try watch.after("dse");
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
@@ -156,7 +164,9 @@ test {
     _ = loops;
     _ = switches;
     _ = vector;
+    _ = counters;
     _ = shape;
+    _ = pointers;
     _ = dse;
     _ = combine;
     _ = split64;
