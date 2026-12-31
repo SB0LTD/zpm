@@ -238,6 +238,54 @@ fn expectKinds(all: Kinds, target: Target) !void {
         };
     }
 }
+test "a name for a symbol of another file" {
+    // As libtsan has it: calls of `memcpy` go to its own function, and no symbol `memcpy` is left.
+    const calls = [_]struct { []const u8, Target }{
+        .{ "call memcpy@PLT\n", elf64 },
+        .{ "bl memcpy\n", arm_elf },
+        .{ "call memcpy@plt\n", rv64 },
+    };
+    for (calls) |x| {
+        var buf: [600]u8 = undefined;
+        const out = try whole(try std.fmt.bufPrint(&buf, "memcpy = __sanitizer_internal_memcpy\nmemset = __sanitizer_internal_memset\n.text\n{s}", .{x[0]}), x[1]);
+        try testing.expect(out.relocs.len != 0);
+        try testing.expectEqualStrings("__sanitizer_internal_memcpy", out.symbols[out.relocs[0].target.symbol].name);
+        for (out.symbols) |s| try testing.expect(!std.mem.eql(u8, s.name, "memcpy") and std.mem.indexOf(u8, s.name, "memset") == null);
+    }
+    // Others cannot be told that one of their names is somebody else's.
+    try refused(".globl f\n.set f, g\n", elf64);
+    // Its interceptors: the names of the C library lead to a jump to a function that may be replaced.
+    const out = try whole(
+        \\.weak __interceptor_read
+        \\.set __interceptor_read, ___interceptor_read
+        \\.text
+        \\.weak read
+        \\.set read, __interceptor_trampoline_read
+        \\.globl __interceptor_trampoline_read
+        \\.type  __interceptor_trampoline_read, @function
+        \\__interceptor_trampoline_read:
+        \\.cfi_startproc
+        \\jmp __interceptor_read@plt
+        \\.cfi_endproc
+        \\.size  __interceptor_trampoline_read, .-__interceptor_trampoline_read
+        \\.globl ___interceptor_read
+        \\.type ___interceptor_read, @function
+        \\___interceptor_read:
+        \\ret
+        \\
+    , elf64);
+    var weak: u32 = 0;
+    for (out.symbols) |s| if (s.binding == .weak) {
+        weak += 1;
+        try testing.expect(s.place == .section and s.kind == .func);
+    };
+    try testing.expectEqual(2, weak);
+    var jumps: u32 = 0;
+    for (out.relocs) |r| if (r.target == .symbol and std.mem.eql(u8, out.symbols[r.target.symbol].name, "__interceptor_read")) {
+        jumps += 1;
+    };
+    try testing.expectEqual(1, jumps);
+}
 test "relocations" {
     try expectKinds(&.{
         .{ "call f", 4, -4 },
