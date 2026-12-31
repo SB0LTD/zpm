@@ -854,9 +854,9 @@ const Asm = struct {
         return error.Unsupported;
     }
     fn float(x: *Asm, word: []const u8, rest: []const u8) Failure!void {
-        if (std.mem.eql(u8, word, "fldl")) {
+        if (std.mem.eql(u8, word, "fldl") or std.mem.eql(u8, word, "flds") or std.mem.eql(u8, word, "fld")) {
             if (x.depth == x.st.len) return error.Unsupported;
-            x.st[x.depth] = @bitCast((try x.read(try x.operand(rest), 8))[0]);
+            x.st[x.depth] = if (word.len == 3) try x.place(rest) else if (word[3] == 'l') @bitCast((try x.read(try x.operand(rest), 8))[0]) else @as(f32, @bitCast(@as(u32, @truncate((try x.read(try x.operand(rest), 4))[0]))));
             x.depth += 1;
             return;
         }
@@ -866,6 +866,12 @@ const Asm = struct {
             top.* = -top.*;
             return;
         }
+        if (std.mem.eql(u8, word, "fadd") or std.mem.eql(u8, word, "fsub")) {
+            const from = std.mem.cutSuffix(u8, rest, ", %st") orelse return error.Unsupported;
+            const b = try x.place(from);
+            top.* = if (word[1] == 'a') top.* + b else top.* - b;
+            return;
+        }
         if (std.mem.eql(u8, word, "fstpl")) {
             try x.write(try x.operand(rest), 8, .{ @bitCast(top.*), 0, 0, 0 });
         } else if (std.mem.eql(u8, word, "fsubp")) {
@@ -873,6 +879,11 @@ const Asm = struct {
             x.st[x.depth - 2] = top.* - x.st[x.depth - 2];
         } else if (!std.mem.eql(u8, word, "fstp") or !std.mem.eql(u8, rest, "%st(0)")) return error.Unsupported;
         x.depth -= 1;
+    }
+    /// The number at `%st(n)`.
+    fn place(x: *const Asm, name: []const u8) Failure!f64 {
+        const n: u32 = if (std.mem.eql(u8, name, "%st")) 0 else if (name.len == 6 and std.mem.startsWith(u8, name, "%st(")) name[4] -% '0' else return error.Unsupported;
+        return if (n < x.depth) x.st[x.depth - 1 - n] else error.Unsupported;
     }
     fn calc(word: []const u8, a: u64, b: u64) Failure!u64 {
         if (std.mem.eql(u8, word, "add")) return a +% b;
@@ -1734,6 +1745,18 @@ test "_Atomic objects" {
         \\  return __c11_atomic_exchange(&b, x, 5).v[1] == 5 && __c11_atomic_load(&b, 0).v[2] == 3 ? 0 : 4;
         \\}
     , &.{});
+    // In constants they are their values.
+    try runs(
+        \\struct R { char c[3]; constexpr int sum() const { return c[0] + c[1] + c[2]; } }; struct P { int x; long *p; }; long v;
+        \\template <class T> struct atom { mutable _Atomic(T) a; constexpr atom() noexcept(__is_nothrow_constructible(T)) : a(T()) {} constexpr atom(T t) noexcept : a(t) {} };
+        \\constinit _Atomic(R) r = R{{1, 2, 3}}; constinit atom<P> p{P{7, &v}}; constinit atom<R> z; constinit _Atomic(R) rs[2] = {R{{4, 5, 6}}, R{{7, 8, 9}}};
+        \\constexpr int get() { _Atomic(R) x = R{{1, 2, 3}}; R y = x; return y.sum(); } static_assert(get() == 6);
+        \\int main() {
+        \\  if (__c11_atomic_load(&r, 5).sum() != 6 || __c11_atomic_load(&p.a, 5).p != &v || __c11_atomic_load(&p.a, 5).x != 7) return 1;
+        \\  R e = {{4, 5, 6}}; if (!__c11_atomic_compare_exchange_strong(&rs[0], &e, R{{1, 1, 1}}, 5, 5)) return 2;
+        \\  return __c11_atomic_load(&z.a, 0).sum() == 0 && __c11_atomic_load(&rs[1], 0).sum() == 24 && __c11_atomic_load(&rs[0], 0).sum() == 3 ? 0 : 3;
+        \\}
+    , &.{});
     try refused("int main() { int a = 0; return __c11_atomic_load(&a, 5); }", "_Atomic");
 }
 
@@ -2015,6 +2038,12 @@ test "asm with the x87 stack and with two registers for a value" {
         \\  if (r != -2) return 3;
         \\  asm("fchs" : "+t"(a));
         \\  if (a != -3) return 4;
+        \\  a = 3; asm("fadd %1, %0" : "+t"(a) : "f"(b));
+        \\  if (a != 8) return 6;
+        \\  asm("fld %1\n\tfadd %2, %0" : "=&t"(r) : "f"(a), "f"(b));
+        \\  if (r != 16) return 7;
+        \\  asm("fsub %3, %0" : "=t"(r) : "0"(a), "u"(1.0), "fm"(2.5f));
+        \\  if (r != 5.5) return 8;
         \\  unsigned __int128 w = ((unsigned __int128)7 << 64) | 9;
         \\  asm("xchgq %%rax, %%rdx" : "+A"(w));
         \\  if ((unsigned long)w != 7 || (unsigned long)(w >> 64) != 9) return 5;
@@ -2023,6 +2052,7 @@ test "asm with the x87 stack and with two registers for a value" {
         \\}
     , &.{}, .x86_64);
     try refused("int main() { double r; asm(\"\" : \"=u\"(r)); return 0; }", "but not the first");
+    try refused("int main() { double r; asm(\"\" : \"=f\"(r)); return 0; }", "needs the constraint 't' or 'u'");
     try refused("int main() { int r; asm(\"\" : \"=t\"(r)); return 0; }", "floating point number");
 }
 

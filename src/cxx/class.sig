@@ -719,8 +719,14 @@ fn complete(p: *Parser, d: u32) Error!void {
     }
     c.standard_layout = standard and one_access and with_data <= 1;
     const younger = u.options.standard >= 20;
-    c.aggregate = !(c.has_user_constructor and (younger or hasProvided(u, d))) and all_public and !c.polymorphic and !has_virtual_base and all_public_bases;
+    // A base of a base that is virtual has nobody in a list who makes it: as with GCC, such a class has none.
+    c.aggregate = !(c.has_user_constructor and (younger or hasProvided(u, d))) and all_public and !c.polymorphic and !hasVirtualBase(u, d) and all_public_bases;
     c.pod = plain and all_public and c.nbases == 0 and !c.polymorphic and !c.has_user_constructor and !has_own_copy and !has_destructor and !c.has_default_init;
+}
+
+fn hasVirtualBase(u: *const Unit, d: u32) bool {
+    for (u.basesOf(d)) |b| if (b.virtual or hasVirtualBase(u, b.class)) return true;
+    return false;
 }
 
 fn hasData(u: *const Unit, d: u32) bool {
@@ -848,7 +854,7 @@ fn fromTemplate(p: *Parser, d: u32) Error!u32 {
     var f = u.named(u.decl(d).inner, try decls.constructorName(p));
     while (f != none) : (f = u.decl(f).next) {
         if (u.decl(f).kind != .template) continue;
-        if (try deduce.deduceCall(p, f, none, &.{}, u.decl(d).loc)) |made| return made;
+        if (try deduce.deduceCall(p, f, none, &.{}, u.decl(d).loc, null)) |made| return made;
     }
     return none;
 }

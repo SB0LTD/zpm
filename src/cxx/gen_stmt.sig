@@ -18,6 +18,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const result = @import("result.sig");
+const gen_virtual = @import("gen_virtual.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -473,6 +474,10 @@ pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
     if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };
+    if (l.g.what == .thunk and l.g.result != null) {
+        if (v != .v) return error.Unsupported;
+        v = .{ .v = try gen_virtual.movedResult(l, v.v) };
+    }
     return l.returnValue(v);
 }
 

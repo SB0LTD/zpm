@@ -426,7 +426,7 @@ fn makeAggregate(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!voi
     const mark = l.m.cleanups.len;
     for (0..c.nbases) |k| {
         const b = u.basesOf(class)[k];
-        if (b.virtual or c.nvbases != 0) return l.no(e, "a list for a class with virtual bases is not supported yet");
+        if (b.virtual or c.nvbases != 0) return error.Unsupported;
         if (xs[k] == none) continue;
         try makeAs(l, xs[k], at(to, @intCast(b.offset)), b.ty.bare(), .base);
         try gen_unwind.keepPlace(l, at(to, @intCast(b.offset)), b.ty, .base, 0);

@@ -1,8 +1,7 @@
 //! @zpm/cxx: the values of constant expressions: checked trees are carried out, constexpr
 //! functions included. Objects are kept as cells, one for every number, pointer and reference in
 //! them, found by their place; so members, bases and elements are read and written like variables.
-//! Memory of `new` and the search for whole objects are in memory.sig. Not supported yet, and an
-//! error where a constant is needed: _Atomic classes. Vectors and complex numbers are in wide.sig.
+//! Memory of `new` and the search for whole objects are in memory.sig, vectors and complex numbers in wide.sig.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -306,7 +305,7 @@ pub const Runner = struct {
                 for (0..v.n) |k| try r.cell(where, v.of, at + v.place(@intCast(k)), if (v.bits) 1 else v.size * 8, shared, v.bits);
             },
             .atomic => {
-                if (wide.isObject(t, t.node(ty).a)) return p.failAt(where, "an _Atomic class in a constant is not supported yet", none);
+                if (wide.isObject(t, ty)) return r.shape(where, t.node(ty).a, at, shared);
                 try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false);
             },
             else => try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false),
@@ -587,9 +586,10 @@ pub const Runner = struct {
     // ---- making objects ----
 
     /// Gives the object, number or reference of type `ty` at `at` the value of tree `e`; none: it keeps none.
-    pub fn init(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
+    pub fn init(r: *Runner, e: u32, at: Address, to: Type) Error!void {
         if (e == none) return;
         const t = &r.p.u.types;
+        const ty = wide.valueType(t, to);
         switch (t.kind(ty)) {
             .record, .array => return r.make(e, at, ty),
             else => {
@@ -638,7 +638,14 @@ pub const Runner = struct {
                     return;
                 }
                 const from = u.tree(x.a);
-                if (from.category != .prvalue or !from.ty.sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
+                if (!wide.valueType(&u.types, from.ty).sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
+                if (from.category != .prvalue) {
+                    // The value of an _Atomic object.
+                    if (u.types.kind(from.ty) != .atomic) return r.fail(e, "this cast in a constant is not supported yet");
+                    const v = try r.eval(x.a);
+                    if (v != .address) return r.fail(e, "this is no constant");
+                    return r.copyPart(e, false, false, at, v.address, ty, false);
+                }
                 return r.make(x.a, at, ty);
             },
             .lambda => for (u.list(x.b), 0..) |v, k| {
@@ -761,8 +768,9 @@ pub const Runner = struct {
         return r.clearAs(i, at, ty, false);
     }
     /// `part`: a base, which leaves its virtual bases to the whole object.
-    fn clearAs(r: *Runner, i: u32, at: Address, ty: Type, part: bool) Error!void {
+    fn clearAs(r: *Runner, i: u32, at: Address, whole_: Type, part: bool) Error!void {
         const u = r.p.u;
+        const ty = wide.valueType(&u.types, whole_);
         switch (u.types.kind(ty)) {
             .array => {
                 const of = u.types.node(ty).a;
@@ -906,8 +914,9 @@ pub const Runner = struct {
         }
         if (!assigns) try r.begins(i, to, class);
     }
-    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type, part: bool) Error!void {
+    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, whole_: Type, part: bool) Error!void {
         const u = r.p.u;
+        const ty = wide.valueType(&u.types, whole_);
         switch (u.types.kind(ty)) {
             .array => {
                 const of = u.types.node(ty).a;
@@ -989,8 +998,9 @@ pub const Runner = struct {
         const p = r.p;
         const u = p.u;
         try r.step(i);
-        const t = u.tree(i).*;
+        var t = u.tree(i).*;
         if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
+        if (t.category == .prvalue) t.ty = wide.valueType(&u.types, t.ty);
         if (t.op == .postfix or (t.op == .assign and t.category == .prvalue)) if (u.types.kind(u.tree(t.a).ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
         const is_object = u.types.kind(t.ty) == .record or u.types.kind(t.ty) == .array;
         if (is_object and t.category == .prvalue and t.op != .paren and t.op != .throw) {

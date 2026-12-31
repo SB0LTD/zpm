@@ -674,7 +674,25 @@ test "arguments of alias templates that are found" {
         \\    return n == 2 && t.b == 'a' && u.a == 1 ? 0 : 1;
         \\}
     , &.{});
-    try refused("template <class T, class U> struct A { A(T) {} T t; }; template <class T> using B = A<T, int>; int main() { B b(1); return 0; }", "");
+    // Aliases that say some of the arguments, or compute them.
+    try runs(
+        \\template <class T> struct usual { T *p = 0; }; template <class T> struct other { int id; other(int i) : id(i) {} };
+        \\template <class T, class A = usual<T>> struct list { T first; A a; list(T t) : first(t), a{} {} list(T t, const A &a) : first(t), a(a) {} };
+        \\namespace pm { template <class T> using list = ::list<T, other<T>>; }
+        \\template <class T, class U> struct A { A(T, U *) {} T t; }; template <class T> using B = A<T, const char>; template <class T> using C = A<T *, int>;
+        \\template <class T, int N> struct arr { T a[N]; }; template <class T, class... U> arr(T, U...) -> arr<T, 1 + sizeof...(U)>; template <int N> using ints = arr<int, N>; template <class T> using two = arr<T, 2>;
+        \\template <class T> concept small = sizeof(T) < 4; template <small T> using tiny = usual<T>;
+        \\template <class A, class B> struct from { from(A) {} from(B, int = 0) {} }; template <class T> using fixed = from<long, T>;
+        \\int main() {
+        \\    pm::list l(1, other<int>(4)); static_assert(__is_same(decltype(l), list<int, other<int>>));
+        \\    B b(1, "x"); static_assert(__is_same(decltype(b), A<int, const char>)); int n = 0; C c(&n, &n); static_assert(__is_same(decltype(c), A<int *, int>));
+        \\    ints i{1, 2, 3}; static_assert(sizeof(i) == 12); two t{'a', 'b'}; static_assert(sizeof(t) == 2);
+        \\    fixed f('a', 1); static_assert(__is_same(decltype(f), from<long, char>));
+        \\    return l.a.id == 4 && i.a[2] == 3 && t.a[1] == 'b' ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("template <class T, class U> struct A { A(T, U) {} }; template <class T> using B = A<T, T>; int main() { B b(1, 'a'); return 0; }", "cannot be found");
+    try refused("template <class T, class U> struct A { A(T, U) {} }; template <class T> using B = A<T *, int>; int main() { B b(1, 1); return 0; }", "cannot be found");
     try refused("template <class T> using P = T *; int main() { P p(0); return 0; }", "needs arguments");
 }
 

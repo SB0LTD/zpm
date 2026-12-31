@@ -11,7 +11,7 @@
 //! register, and the code after the `asm` looks at that. So what the text writes is there on all ways,
 //! and what the blocks in between have to destroy is destroyed.
 //!
-//! Not done, with an error at its place: the constraint `f`; flags as outputs (`=@cc`), the x87 stack (`t`, `u`)
+//! Not done, with an error at its place: flags as outputs (`=@cc`), the x87 stack (`t`, `u`, `f`)
 //! and two registers for one value (`A`) are only here for x86-64 (flags for ARM64 too), `asm goto`
 //! for x86-64, ARM64 and RISC-V. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
@@ -172,7 +172,9 @@ const Want = struct {
     /// One register by name.
     fixed: bool = false,
     /// The top of the x87 stack, or the one below.
-    st: ?u1 = null,
+    st: ?u3 = null,
+    /// `f`: any place of the x87 stack; `st` says which one it got.
+    any_st: bool = false,
     /// rax and rdx: together for 16 bytes, one of them for less.
     pair: bool = false,
     /// `=@ccz`: not a register of the text, but whether this condition holds behind it.
@@ -354,6 +356,7 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
             },
             't' => w.st = 0,
             'u' => w.st = 1,
+            'f' => w.any_st = true,
             'S' => w.gp |= 1 << 6,
             'D' => w.gp |= 1 << 7,
             'Q' => w.gp |= 0xf,
@@ -577,11 +580,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var store: [max_operands]Item = @splat(.{});
     const items = store[0..count];
     var s: State = .{};
-    var popped: [2]bool = .{ false, false };
+    var popped: [8]bool = @splat(false);
     for (list[3 + 3 * count ..][0..list[2]]) |c| {
         const name = textOf(u, c);
-        if (eql(u8, name, "st") or eql(u8, name, "st(0)")) popped[0] = true;
-        if (eql(u8, name, "st(1)")) popped[1] = true;
+        if (eql(u8, name, "st")) popped[0] = true;
+        if (name.len == 5 and std.mem.startsWith(u8, name, "st(") and name[3] >= '0' and name[3] < '8') popped[name[3] - '0'] = true;
     }
     for (list[3 + 3 * count ..][0..list[2]]) |c| switch (named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) {
         .nothing => {},
@@ -621,6 +624,22 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         w.fixed = @popCount(w.gp) + @popCount(w.sse) == 1;
         if (w.tied) |t| if (it.out or t >= nout) return l.no(o[1], "this is not the number of an output");
     }
+
+    // `f`: the first free places of the x87 stack, behind those that have one by their constraint.
+    var filled: u8 = 0;
+    for (items) |*it| {
+        const st = if (it.want.tied) |t| items[t].want.st else if (it.out and !it.want.both) null else it.want.st;
+        if (st) |k| filled |= @as(u8, 1) << k;
+    }
+    for (items) |*it| if (it.want.any_st) {
+        if (it.out) return l.no(it.tree, "an output on the x87 stack needs the constraint 't' or 'u'");
+        // Another alternative takes what is no floating point number.
+        if (x87Size(l, it) == null and (it.want.gp != 0 or it.want.mem)) continue;
+        const k = @ctz(~filled);
+        if (k > 7) return l.no(it.tree, too_many);
+        it.want.st = @intCast(k);
+        filled |= @as(u8, 1) << @intCast(k);
+    };
 
     // Constants, and what must be in memory.
     for (items) |*it| {
@@ -679,7 +698,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var args: [2 * max_operands][2]u32 = undefined;
     var n: usize = 0;
     // What is on the x87 stack: the text that puts it there, and whether the text of the asm takes it away.
-    var loads: [2][]const u8 = .{ "", "" };
+    var loads: [8][]const u8 = @splat("");
     for (items) |*it| {
         if (it.imm != null) continue;
         const as = if (it.want.tied) |t| &items[t] else it;
@@ -747,7 +766,12 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         n += 1;
     }
 
-    if (loads[1].len != 0 and loads[0].len == 0) return l.no(i, "the second place of the x87 stack is filled, but not the first");
+    // The last one first.
+    var pushes: []const u8 = "";
+    for (loads, 0..) |load, k| {
+        if (load.len != 0 and k != 0 and loads[k - 1].len == 0) return l.no(i, "a place of the x87 stack is filled, but not the one before it");
+        if (load.len != 0) pushes = try l.format("{s}{s}", .{ load, pushes });
+    }
 
     // What comes out: two in registers the code generator knows, the others through memory.
     var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] };
@@ -776,6 +800,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             n += 1;
             const name = try regName(l, p);
             if (it.want.st) |q| {
+                if (q > 1) return error.Unsupported;
                 if (stores[q].len != 0) return l.no(it.tree, "two operands of the asm are in one register");
                 stores[q] = try l.format("\tfstp{c} (%{s})\n", .{ x87Size(l, it).?, name });
             } else after = try l.format("{s}\tmovq %rax, (%{s})\n\tmovq %rdx, 8(%{s})\n", .{ after, name, name });
@@ -812,7 +837,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         .name = it.name,
         .size = if (it.want.st != null) 0 else if (it.isPair()) 8 else @intCast(@min(it.size, 16)),
         .value = if (it.imm) |v| v else if (tiedTo(items, it).want.st) |k|
-            .{ .reg = if (k == 0) "st" else "st(1)" }
+            .{ .reg = if (k == 0) "st" else try l.format("st({d})", .{k}) }
         else if (tiedTo(items, it).isPair())
             .{ .reg = "rax" }
         else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
@@ -848,7 +873,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         else => return l.m.fail(if (x.loc != 0) x.loc else l.loc, "asm: {s}", u.symbols.intern(diag.message()) catch none),
     };
     w.pos += text.len;
-    const r = try l.blob(try l.format("{s}{s}{s}\n{s}{s}{s}", .{ loads[1], loads[0], text, ways, conditions, after }), args[0..n], o);
+    const r = try l.blob(try l.format("{s}{s}\n{s}{s}{s}", .{ pushes, text, ways, conditions, after }), args[0..n], o);
 
     nret = @intFromBool(labels.len != 0);
     for (items[0..nout], kept[0..nout]) |*it, k| {

@@ -383,6 +383,129 @@ pub fn aliasArgs(p: *Parser, t: u32, pattern: types.Args, args: types.Args) Erro
     return if (p.u.types.argsDependent(own)) null else own;
 }
 
+/// An alias template that stands for a class with the arguments `args`, which its parameters are in.
+pub const Alias = struct { t: u32, class: u32, args: types.Args };
+
+/// Whether alias `a` has arguments that make it `found`, the result of a guide.
+pub fn fitsAlias(p: *Parser, a: Alias, found: Type, where: u32) Error!bool {
+    const u = p.u;
+    const c = u.classType(found) orelse return false;
+    if (u.decl(c).from != a.class) return false;
+    const own = try aliasArgs(p, a.t, a.args, u.decl(c).args) orelse return false;
+    const ty = try aliasClass(p, a, own, where) orelse return false;
+    return ty.sameBare(found);
+}
+
+fn aliasClass(p: *Parser, a: Alias, own: types.Args, where: u32) Error!?Type {
+    const u = p.u;
+    u.log.quiet += 1;
+    defer u.log.quiet -= 1;
+    const refused = u.log.refused;
+    const ty = template.aliasFor(p, a.t, own, where) catch |e| {
+        if (e == error.NoSpace) return e;
+        u.log.blame(refused);
+        return null;
+    };
+    const c = u.classType(ty) orelse return null;
+    return if (u.decl(c).from == a.class) ty else null;
+}
+
+/// The arguments of the class in the result of guide `t`, or none.
+fn resultArgs(d: *const Deduced, t: u32, class: u32) types.Args {
+    const u = d.p.u;
+    const ty = u.types.node(u.decl(u.templateOf(t).pattern).ty).a;
+    const n = u.types.node(ty);
+    return if (n.kind == .template_id and n.b == class) n.hi else none;
+}
+
+/// What the alias says whatever its own arguments are, before anything is found from the values of a
+/// call: as if the program had written it. False: this guide makes no such class.
+fn beforeAlias(d: *Deduced, t: u32, a: Alias) Error!bool {
+    const u = d.p.u;
+    const own = resultArgs(d, t, a.class);
+    if (own == none) return true;
+    const n = u.types.argsOf(own).len;
+    if (n != u.types.argsOf(a.args).len) return true;
+    for (0..n) |i| {
+        const given = u.types.argsOf(a.args)[i];
+        const open = switch (given.kind) {
+            .type => u.types.isDependent(given.ty),
+            .pack => u.types.argsDependent(given.x),
+            .expr => true,
+            .template => u.decl(given.x).kind == .template_param,
+            else => false,
+        };
+        if (!open and !try unifyArg(d, u.types.argsOf(own)[i], given)) return false;
+    }
+    for (d.known, 0..) |k, i| if (k != null and i < 64) {
+        d.written |= @as(u64, 1) << @intCast(i);
+    };
+    return true;
+}
+
+/// What is known of a parameter that is the whole of `x`.
+fn knownOf(d: *const Deduced, x: Arg) Error!?Arg {
+    const u = d.p.u;
+    const q: unit.TemplateParam = switch (x.kind) {
+        .type => {
+            const n = u.types.node(x.ty);
+            if (n.kind != .param or x.ty.hasCv() or n.b >> 16 != d.depth) return null;
+            return if (n.flags.pack) null else d.known[n.b & 0xffff];
+        },
+        .template => if (u.decl(x.x).kind == .template_param) u.paramOf(x.x).* else return null,
+        .expr => valueParam(d, x.x) orelse return null,
+        .pack => {
+            const as = u.types.argsOf(x.x);
+            if (as.len != 1) return null;
+            const one = expansionOf(d, as[0]) orelse return null;
+            const index: u32 = switch (one.kind) {
+                .type => if (u.types.kind(one.ty) == .param and !one.ty.hasCv() and u.types.node(one.ty).b >> 16 == d.depth) u.types.node(one.ty).b & 0xffff else return null,
+                .template => if (u.decl(one.x).kind == .template_param and u.paramOf(one.x).depth == d.depth) u.paramOf(one.x).index else return null,
+                .expr => (valueParam(d, one.x) orelse return null).index,
+                else => return null,
+            };
+            if (index >= 64 or (d.packs >> @intCast(index)) & 1 == 0) return null;
+            var items: [256]Arg = undefined;
+            var n: usize = 0;
+            for (d.items[0..d.nitems]) |e| if (e.param == index) {
+                items[n] = e.arg;
+                n += 1;
+            };
+            return .{ .kind = .pack, .x = try u.types.list(items[0..n]) };
+        },
+        else => return null,
+    };
+    return if (q.depth == d.depth and !q.pack) d.known[q.index] else null;
+}
+
+/// What the alias says of those arguments that the values of the call do not name, as an allocator that
+/// is not the usual one. False: it cannot give the class for what was found.
+fn behindAlias(d: *Deduced, t: u32, a: Alias, where: u32) Error!bool {
+    const p = d.p;
+    const u = p.u;
+    const list = resultArgs(d, t, a.class);
+    if (list == none or u.types.argsOf(list).len != u.types.argsOf(a.args).len) return true;
+    var of: Deduced = .{ .p = p, .depth = u.templateOf(a.t).depth };
+    for (0..u.types.argsOf(list).len) |i| {
+        const known = try knownOf(d, u.types.argsOf(list)[i]) orelse continue;
+        const x = u.types.argsOf(a.args)[i];
+        if (try unifyArg(&of, x, known)) continue;
+        // A parameter `B<T>` of the alias takes objects of classes made from B<T>; here it was found from the
+        // values that it is their own class.
+        if (x.kind == .type and known.kind == .type and u.types.kind(x.ty) == .template_id and u.classType(known.ty) != null) {
+            const refused = u.log.refused;
+            p.failAt(where, "finding the arguments of the alias template '{s}' from an object of this class is not supported yet", u.decl(a.t).name) catch {};
+            u.log.blame(refused);
+        }
+        return false;
+    }
+    // Not all of them: then the guide alone must say the rest, and `fitsAlias` looks at that.
+    const own = try gather(&of, a.t, where, false) orelse return true;
+    if (u.types.argsDependent(own)) return true;
+    const ty = try aliasClass(p, a, own, where) orelse return false;
+    return unifyArgs(d, list, u.decl(u.classType(ty).?).args);
+}
+
 /// The argument list of a partial specialization, read again with its parameters known.
 fn substituted(p: *Parser, t: u32, own: types.Args) Error!?types.Args {
     const u = p.u;
@@ -597,13 +720,15 @@ fn isWritten(d: *const Deduced, i: u32) bool {
 }
 
 /// The function `t` makes for a call, or null when it cannot be called like this.
-pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, where: u32) Error!?u32 {
+/// `alias`: what is looked for are the arguments of a class by the name of that alias.
+pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, where: u32, alias: ?Alias) Error!?u32 {
     const u = p.u;
     const x = u.templateOf(t).*;
     if (x.kind != .function or x.pattern == none) return null;
     const ty = u.decl(x.pattern).ty;
     var d: Deduced = .{ .p = p, .depth = x.depth, .of_class = if (x.guides != none) u.templateOf(x.guides).nparams else 0 };
     if (!try explicit(&d, t, written)) return null;
+    if (alias) |a| if (!try beforeAlias(&d, t, a)) return null;
     const n = u.types.params_of(ty).len;
     var i: usize = 0;
     for (0..n) |k| {
@@ -640,6 +765,7 @@ pub fn deduceCall(p: *Parser, t: u32, written: types.Args, args: []const u32, wh
         i += 1;
     }
     if (i < args.len and !u.types.node(ty).flags.variadic) return null;
+    if (alias) |a| if (!try behindAlias(&d, t, a, where)) return null;
     const all = try gather(&d, t, where, true) orelse return null;
     if (u.types.argsDependent(all)) return null;
     u.log.quiet += 1;

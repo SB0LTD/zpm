@@ -1279,8 +1279,8 @@ pub const Mangler = struct {
                             if (x.set and x.at >= at + q.at and x.at < at + q.at + q.bits and isIn(u, q.ty, x.ty)) break true;
                         } else false;
                         if (!has or isZero(cells, at + q.at, q.bits)) continue;
-                        const name = u.decl(u.fieldsOf(class)[i]).name;
-                        if (name == none) return m.refuse("an object with an unnamed union as a template argument is not supported yet");
+                        const name = firstName(u, u.fieldsOf(class)[i], 0);
+                        if (name == none) return m.refuse("an object with a union whose members have no names cannot be a template argument");
                         try m.put("di");
                         try m.source(u.text(name));
                         try m.piece(cells, q.ty, at + q.at);
@@ -1305,6 +1305,16 @@ pub const Mangler = struct {
             },
         }
         return m.put("E");
+    }
+    /// The name of a member; of an unnamed class or union that of the first member in it that has one.
+    fn firstName(u: *const Unit, d: u32, depth: u32) base.Sym {
+        if (u.decl(d).name != none or u.fieldOf(d).is_bits or depth > 60) return u.decl(d).name;
+        const c = u.classType(u.decl(d).ty) orelse return none;
+        for (u.fieldsOf(c)) |f| {
+            const s = firstName(u, f, depth + 1);
+            if (s != none) return s;
+        }
+        return none;
     }
     /// Whether a number of type `ty` can be one of those in a `whole`.
     fn isIn(u: *const Unit, whole: Type, ty: Type) bool {

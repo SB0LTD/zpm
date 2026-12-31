@@ -28,8 +28,13 @@ const not_constant = "this is no constant";
 pub fn isObject(t: *const types.Types, ty: Type) bool {
     return switch (t.kind(ty)) {
         .record, .array, .vector, .complex => true,
+        .atomic => isObject(t, t.node(ty).a),
         else => false,
     };
+}
+/// An _Atomic object with more than one cell is here what its value is: nobody else can see it change.
+pub fn valueType(t: *const types.Types, ty: Type) Type {
+    return if (t.kind(ty) == .atomic and isObject(t, ty)) t.node(ty).a.bare() else ty;
 }
 
 /// How the elements lie. Those of a complex number are its two halves.

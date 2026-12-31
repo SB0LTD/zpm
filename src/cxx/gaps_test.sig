@@ -425,3 +425,36 @@ test "a constrained friend is another function for every instance" {
         \\int main() { return f(A<char>()) == 1 && f(A<int>()) == 4 && g(A<char>(), 'a') == 2 && g(A<int>(), 1) == 8 && n<5>() == 5 && sizeof(pick<1>()) == 1 && sizeof(pick<'a'>()) == sizeof(long) ? 0 : 1; }
     , &.{});
 }
+
+test "variadic functions that are called through another base" {
+    try runs(
+        \\struct A { long a = 1; virtual int sum(int n, ...) = 0; virtual A *next(int n, ...) { return 0; } };
+        \\struct B { long b = 2; virtual int sum(int n, ...) = 0; virtual B *next(int n, ...) { return 0; } virtual double real(int n, ...) { return 0; } };
+        \\struct C : A, B { long c = 3; int sum(int n, ...) override; C *next(int n, ...) override; double real(int n, ...) override; };
+        \\int C::sum(int n, ...) { static int calls; __builtin_va_list l; __builtin_va_start(l, n); int r = (int)c + 100 * ++calls; for (int i = 0; i < n; i++) r += __builtin_va_arg(l, int); __builtin_va_end(l); return r; }
+        \\C *C::next(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); C *r = __builtin_va_arg(l, C *); __builtin_va_end(l); if (n) return r; return this; }
+        \\double C::real(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); double r = c; while (n--) r += __builtin_va_arg(l, double); __builtin_va_end(l); return r; }
+        \\struct V { long v = 4; virtual int get(int n, ...) { return 0; } }; struct D : virtual V { long d = 5; int get(int n, ...) override { __builtin_va_list l; __builtin_va_start(l, n); int r = d + v; while (n--) r += __builtin_va_arg(l, int); __builtin_va_end(l); return r; } }; struct E : D { long e = 6; };
+        \\int main() {
+        \\  C x, y; A *a = &x; B *b = &x; E e; V *v = &e;
+        \\  if (a->sum(8, 1, 2, 3, 4, 5, 6, 7, 8) != 139 || b->sum(8, 1, 2, 3, 4, 5, 6, 7, 8) != 239) return 1;
+        \\  if (b->next(1, &y) != &y || b->next(1, (C *)0) != 0 || b->next(0, &y) != b || a->next(1, &y) != &y) return 2;
+        \\  return b->real(3, 0.5, 1.5, 2.0) == 7 && v->get(3, 1, 2, 3) == 15 ? 0 : 3;
+        \\}
+    , &.{});
+}
+
+test "lists for classes whose bases have virtual bases" {
+    try runs(
+        \\struct V { int v = 1; }; struct B : virtual V { int b = 2; }; struct D : B { int d = 3; };
+        \\int main() { D x{}; D y = {}; D z{x}; return x.v == 1 && y.b == 2 && z.d == 3 && !__is_aggregate(D) ? 0 : 1; }
+    , &.{});
+}
+
+test "objects with unnamed unions as template arguments" {
+    try runs(
+        \\struct box { int kind; union { int n; char c; }; constexpr box(int n) : kind(0), n(n) {} constexpr box(char c) : kind(1), c(c) {} };
+        \\template <box B> int get() { static int calls; return ++calls * 100 + (B.kind ? B.c : B.n); }
+        \\int main() { get<box(5)>(); return get<box(5)>() == 205 && get<box(6)>() == 106 && get<box('a')>() == 197 && __is_same(decltype(&get<box(5)>), int (*)()) ? 0 : 1; }
+    , &.{});
+}

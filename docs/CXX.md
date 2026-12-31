@@ -183,11 +183,19 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
-template arguments found through an alias template that fixes some of the arguments of its class, objects with an unnamed union or with addresses of parts as template
-arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on
-x86-64, AArch64 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64 and the constraint `f`, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
-function template, thunks of variadic functions, lists for classes with virtual bases. In constants: `_Atomic` classes.
+Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, objects with
+addresses of parts as template arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on x86-64, AArch64
+and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64, flags as outputs elsewhere
+than on x86-64 and AArch64, default arguments in more than two declarations of a function template. In constants: `++`
+and `+=` of `_Atomic` objects.
+
+**Aliases without arguments** (`B b(1);` with `template <class T> using B = A<T, int>;`): the guides are those of `A`. What `B`
+fixes counts as written, the rest of `A`'s arguments comes from those of `B` once these are found, and guides whose class `B`
+cannot give are left out. Refused: `B<T> = A<other<T>>` with an object of a class made from `other<T>`.
+
+**Thunks of variadic functions** are the function once more, with `this` moved at the start and the result at every `return`.
+
+A class with a base that has virtual bases is no aggregate, as with GCC; Clang takes it for one.
 
 **`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
 object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside

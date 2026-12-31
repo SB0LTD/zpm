@@ -591,6 +591,8 @@ pub const Call = struct {
     /// argument in `Parser.convs` from here, `args.len` each.
     builtin: u32 = none,
     builtins: u32 = 0,
+    /// Guides for a class by the name of this alias.
+    alias: ?deduce.Alias = null,
 };
 
 pub const Result = union(enum) {
@@ -670,13 +672,14 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
         var from: u32 = none;
         if (u.decl(d).kind == .template) {
             from = d;
-            f = try deduce.deduceCall(p, d, c.explicit_args, if (explicit) with_object else behind, c.where) orelse continue;
+            f = try deduce.deduceCall(p, d, c.explicit_args, if (explicit) with_object else behind, c.where, c.alias) orelse continue;
         } else if (c.explicit_args != none) continue;
         if (u.decl(f).kind != .function) continue;
         if (!takes(p, f, behind.len)) continue;
         if (u.decl(f).flags.hidden and u.funcOf(f).implicit) continue;
         if (c.no_explicit and u.funcOf(f).explicit) continue;
         if (!try traits.constraintsHold(p, f)) continue;
+        if (c.alias) |a| if (!try deduce.fitsAlias(p, a, u.types.node(u.decl(f).ty).a, c.where)) continue;
         const at = p.convs.len;
         var good = true;
         const has_object = c.object != none and u.memberOf(f) != null and u.funcOf(f).role != .constructor;

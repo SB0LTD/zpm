@@ -246,32 +246,45 @@ fn search(l: *Lower, o: V, from: Type, to: Type) Error!V {
 
 // ---- thunks ----
 
+/// In a variadic function that is its own thunk: the object is the one of its class.
+pub fn moveThis(l: *Lower) Error!void {
+    return l.store(l.ptr, try l.slotRef(l.this_slot), try movedThis(l), false);
+}
+fn movedThis(l: *Lower) Error!V {
+    const g = l.g;
+    var o = try l.this();
+    if (g.this.fixed != 0) o = try l.binc(.add, l.ptr, o, g.this.fixed);
+    if (g.this.vcall != 0) o = try byTable(l, o, g.this.vcall);
+    return o;
+}
+/// The result `x` as the caller of a thunk expects it.
+pub fn movedResult(l: *Lower, x: V) Error!V {
+    const r = l.g.result orelse return x;
+    if (l.u.types.isRef(l.ret_ty)) return moved(l, x, r);
+    const y = try maybe(l, x);
+    try y.give(l, try moved(l, x, r));
+    return y.end(l);
+}
+
 /// The whole function `Lower.g`: `this` is moved, the function called, its result moved.
 pub fn thunk(l: *Lower) Error!void {
     const u = l.u;
     const g = l.g;
     const d = g.decl;
-    if (u.types.node(u.decl(d).ty).flags.variadic) return l.fail("a virtual function with '...' that is called for a base at another place is not supported yet");
     try l.parametersOf(d, true);
     const f = try l.m.functionOf(d, g.variant);
     const params = u.paramsOf(d);
     const args = try l.m.work.take(Arg, params.len + 1);
-    var o = try l.this();
-    if (g.this.fixed != 0) o = try l.binc(.add, l.ptr, o, g.this.fixed);
-    if (g.this.vcall != 0) o = try byTable(l, o, g.this.vcall);
-    args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
+    args[0] = .{ .x = .{ .v = try movedThis(l) }, .t = try l.abiRep(l.ptrRep(), 0) };
     for (params, args[1..]) |p, *a| {
         const r = try l.localRef(p) orelse return error.Unsupported;
         a.* = try gen_expr.passed(l, u.decl(p).ty, r);
     }
     const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) } else null;
     const x = try l.call(.{ .sym = try l.m.calleeOf(f) }, false, l.result.rep, l.result.t, args, f.noreturn_, into);
-    const r = g.result orelse return l.returnValue(if (into != null) .none else x);
+    if (g.result == null) return l.returnValue(if (into != null) .none else x);
     if (x != .v) return error.Unsupported;
-    if (u.types.isRef(l.ret_ty)) return l.returnValue(.{ .v = try moved(l, x.v, r) });
-    const y = try maybe(l, x.v);
-    try y.give(l, try moved(l, x.v, r));
-    return l.returnValue(.{ .v = try y.end(l) });
+    return l.returnValue(.{ .v = try movedResult(l, x.v) });
 }
 /// `o` moved by what its vtable says at `place`.
 fn byTable(l: *Lower, o: V, place: i64) Error!V {

@@ -360,7 +360,11 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .destroyer => try gen_object.destroyer(&l, g.decl, g.n, g.ty),
         .start => try gen_object.start(&l),
         .invoker => try gen_object.invoker(&l, g.decl),
-        .thunk => try gen_virtual.thunk(&l),
+        // Nobody can pass on arguments whose number is not known: such a thunk is the function once more.
+        .thunk => if (m.u.types.node(m.u.decl(g.decl).ty).flags.variadic) {
+            l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try l.wholeFunction(g.decl, g.variant);
+        } else try gen_virtual.thunk(&l),
         .thread_wrapper => try gen_object.threadWrapper(&l, g.decl),
         .thread_init => try gen_object.threadInit(&l, g.decl),
         .thread_start => try gen_object.threadStart(&l),
@@ -545,6 +549,7 @@ pub const Lower = struct {
         if (written) try l.m.readBody(d);
         if (u.funcOf(d).co != none) return gen_coroutine.start(l, d);
         try l.parameters(d);
+        if (l.g.what == .thunk) try gen_virtual.moveThis(l);
         const y = u.funcOf(d).*;
         l.body = y.body;
         switch (y.role) {
