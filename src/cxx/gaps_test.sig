@@ -194,3 +194,8 @@ test "numbers of 16 bits" {
         \\}
     , &.{});
 }
+
+test "asm that is not possible" {
+    try refused("int main() { int z; __asm__(\"testl %1, %1\" : \"=@ccq\"(z) : \"r\"(1)); return z; }", "no condition");
+    try refused("int main() { float z; __asm__(\"testl %1, %1\" : \"=@ccz\"(z) : \"r\"(1)); return z != 0; }", "into an integer");
+}

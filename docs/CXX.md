@@ -183,7 +183,7 @@ template arguments found through an alias template that fixes some of the argume
 arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
 arguments, atomic arithmetic by built-in functions on more than 8 bytes, assignment to several elements of a vector at
 once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto`, operands
-of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
+of `asm` on the x87 stack or in two registers, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
 function template, thunks of variadic functions, lists for classes with virtual bases,
 `long double` that becomes `_Float16`. In constants: `_Atomic` classes.
 

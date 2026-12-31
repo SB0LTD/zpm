@@ -7,8 +7,8 @@
 //! name, constraint and expression of each operand, then the clobbers. `alt`: without operands,
 //! where `%` means nothing.
 //!
-//! Not done, with an error at its place: `asm goto`, operands on the x87 stack, flags as outputs
-//! (`=@cc`), and the constraint `A`. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! Not done, with an error at its place: `asm goto`, operands on the x87 stack, and the constraint
+//! `A`; flags as outputs (`=@cc`) are only here for x86-64 and ARM64. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -147,6 +147,8 @@ const Want = struct {
     both: bool = false,
     /// One register by name.
     fixed: bool = false,
+    /// `=@ccz`: not a register of the text, but whether this condition holds behind it.
+    flag: []const u8 = "",
 };
 
 const Item = struct {
@@ -269,6 +271,12 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
         return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = c.both, .tied = c.tied };
     }
     var w: Want = .{};
+    if (std.mem.cutPrefix(u8, text, "=@cc")) |c| {
+        const known = if (x86) "a ae b be c e g ge l le na nae nb nbe nc ne ng nge nl nle no np ns nz o p pe po s z" else "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le";
+        var words = std.mem.tokenizeScalar(u8, known, ' ');
+        while (words.next()) |x| if (eql(u8, x, c)) return .{ .gp = general(l), .flag = c };
+        return l.no(i, "this is no condition of the processor");
+    }
     var k: usize = 0;
     while (k < text.len) : (k += 1) switch (text[k]) {
         // The first alternative is as good as the others.
@@ -337,6 +345,24 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
     };
     return w;
 }
+
+/// 1 in general register `n` if the condition holds, or else 0. The flags stay as they are.
+fn conditionText(x86: bool, condition: []const u8, n: u32, buf: *[80]u8) []const u8 {
+    if (!x86) return std.fmt.bufPrint(buf, "\tcset w{d}, {s}\n", .{ n, condition }) catch unreachable;
+    const name = x86_gp[n];
+    if (n >= 8) return std.fmt.bufPrint(buf, "\tset{s} %{s}b\n\tmovzbl %{s}b, %{s}d\n", .{ condition, name, name, name }) catch unreachable;
+    const low = if (n < 4) name[1..2] else name[1..];
+    return std.fmt.bufPrint(buf, "\tset{s} %{s}l\n\tmovzbl %{s}l, %e{s}\n", .{ condition, low, low, name[1..] }) catch unreachable;
+}
+
+test "conditions as outputs" {
+    var buf: [80]u8 = undefined;
+    try std.testing.expectEqualStrings("\tsetz %al\n\tmovzbl %al, %eax\n", conditionText(true, "z", 0, &buf));
+    try std.testing.expectEqualStrings("\tsetnbe %sil\n\tmovzbl %sil, %esi\n", conditionText(true, "nbe", 6, &buf));
+    try std.testing.expectEqualStrings("\tsetc %r9b\n\tmovzbl %r9b, %r9d\n", conditionText(true, "c", 9, &buf));
+    try std.testing.expectEqualStrings("\tcset w3, ne\n", conditionText(false, "ne", 3, &buf));
+}
+
 fn range(w: *Want, lo: i64, hi: i64) void {
     if (w.imm) {
         w.lo = @min(w.lo, lo);
@@ -526,6 +552,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         const w = &it.want;
         if (it.out) {
             it.lval = try l.place(it.tree);
+            if (w.flag.len != 0 and l.repOf(u.types.unatomic(it.ty).bare()) != .int) return l.no(it.tree, "a condition is put into an integer");
             if (it.lval.bits != null and w.gp == 0) return l.no(it.tree, "a bit-field here is not supported");
         }
         // A string or an array that has to be in memory is that itself.
@@ -626,9 +653,14 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     var nret: usize = 0;
     var kept: [max_operands]?Ref = @splat(null);
     var after: []const u8 = "";
+    var conditions: []const u8 = "";
     for (items[0..nout], kept[0..nout]) |*it, *k| {
         if (it.mem) continue;
         const loc = it.reg.?;
+        if (it.want.flag.len != 0) {
+            var buf: [80]u8 = undefined;
+            conditions = try l.format("{s}{s}", .{ conditions, conditionText(l.m.arch == .x86_64, it.want.flag, @as(Loc, @bitCast(loc)).n, &buf) });
+        }
         if (nret < 2) {
             o.ret[nret] = .{ .ty = regType(it.size, State.index(loc) == 1), .loc = loc };
             nret += 1;
@@ -667,7 +699,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         else => return l.m.fail(if (x.loc != 0) x.loc else l.loc, "asm: {s}", u.symbols.intern(diag.message()) catch none),
     };
     w.pos += text.len;
-    const r = try l.blob(try l.format("{s}\n{s}", .{ text, after }), args[0..n], o);
+    const r = try l.blob(try l.format("{s}\n{s}{s}", .{ text, conditions, after }), args[0..n], o);
 
     nret = 0;
     for (items[0..nout], kept[0..nout]) |*it, k| {

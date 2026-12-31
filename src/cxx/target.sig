@@ -362,6 +362,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         },
         else => try more.predefined(t, w),
     }
+    // `asm("..." : "=@ccz"(x))`, inline_asm.sig.
+    if (t.arch == .x86_64 or t.arch == .aarch64) try defineInt(w, "__GCC_ASM_FLAG_OUTPUTS__", 1);
     if (!t.charSigned()) try defineInt(w, "__CHAR_UNSIGNED__", 1);
     // What stands before the name of a C function in assembly.
     try w.writeAll(if (mac or (win and p_size == 4)) "#define __USER_LABEL_PREFIX__ _\n" else "#define __USER_LABEL_PREFIX__\n");
