@@ -51,6 +51,7 @@ pub const bindings = @import("bindings.sig");
 pub const vectors = @import("vectors.sig");
 pub const inline_asm = @import("inline_asm.sig");
 pub const dealloc = @import("dealloc.sig");
+pub const result = @import("result.sig");
 pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
 pub const gen_coroutine = @import("gen_coroutine.sig");
@@ -112,6 +113,7 @@ test {
     _ = @import("warnings.sig");
     _ = @import("warnings_test.sig");
     _ = inline_asm;
+    _ = result;
     _ = coroutine;
     _ = gen_coroutine;
     _ = @import("pp_test.sig");

@@ -84,6 +84,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         if (u.decl(f).from == none) p.pack.index = k.at_index;
     }
     p.loops = 0;
+    p.inside = 0;
     p.switches = 0;
     p.catching = false;
     p.try_scope = none;
@@ -127,6 +128,8 @@ pub fn statementExpression(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
     if (p.function == none) return p.fail("statements stand only in functions");
+    p.inside += 1;
+    defer p.inside -= 1;
     const c = try compound(p, true);
     const l = u.list(u.tree(c).b);
     var n = l.len;
@@ -404,6 +407,7 @@ pub fn statement(p: *Parser) Error!u32 {
             p.next();
             const e = if (p.at(.semi)) none else if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.assignmentOrComma(p);
             try p.expect(.semi);
+            if (p.inside != 0) u.funcOf(p.function).returns_inside = true;
             return p.make(.{ .op = .@"return", .a = try check.returned(p, e, where), .loc = where });
         },
         .kw_goto => {

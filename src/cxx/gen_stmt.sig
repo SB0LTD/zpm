@@ -401,6 +401,13 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     }
     const z = try l.measure(x.ty);
     if (!gen_coroutine.fits(l, @max(x.alignment, z.alignment))) return l.fail("a variable with this alignment in a coroutine is not supported yet");
+    if (try result.isResult(l, d)) {
+        try l.setLocal(d, .{ .pointer = l.ret_slot });
+        if (x.init != none) try beginAt(l, d, try result.place(l));
+        try l.atEnd(l.ret_slot, x.ty, d);
+        if (lower.needsDestroying(u, x.ty)) l.m.cleanups.at(l.m.cleanups.len - 1).behind = true;
+        return;
+    }
     const slot = try l.newSlot(z.size, @max(x.alignment, z.alignment));
     try l.setLocal(d, .{ .slot = slot });
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
@@ -413,13 +420,16 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
 }
 /// Gives variable `d` in `slot` its value. What it refers to lives as long as it does.
 fn begin(l: *Lower, d: u32, slot: u32) Error!void {
+    return beginAt(l, d, try l.slotRef(slot));
+}
+fn beginAt(l: *Lower, d: u32, to: Ref) Error!void {
     const x = l.u.decl(d).*;
     const saved = l.extended;
     defer l.extended = saved;
     l.extended = .{};
     try gen_object.extend(l, x.init, l.u.types.isRef(x.ty));
     const old = l.beginFull();
-    try l.initialize(x.init, .{ .ref = try l.slotRef(slot), .ty = x.ty });
+    try l.initialize(x.init, .{ .ref = to, .ty = x.ty });
     return l.endFull(old);
 }
 
@@ -445,9 +455,11 @@ pub fn resultValue(l: *Lower, e: u32) Error!Value {
 
 pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     const old = l.beginFull();
-    var v = try resultValue(l, x.a);
+    // A variable that was made in the place of the result stays there.
+    const d = result.standing(l, x.a);
+    var v: Value = if (d != none) .none else try resultValue(l, x.a);
     try l.endFull(old);
-    try l.unwind(0);
+    try result.leave(l, d);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
     if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };

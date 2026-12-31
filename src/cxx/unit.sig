@@ -192,6 +192,8 @@ pub const Func = struct {
     explicit_this: bool = false,
     /// Its body is being read.
     reading: bool = false,
+    /// It has a `return` within an expression, `({ return x; })`.
+    returns_inside: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
     /// Parameters: declarations, `nparams` from `params` in `extra`.

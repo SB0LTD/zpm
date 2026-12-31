@@ -241,3 +241,35 @@ test "traits look at access" {
         \\int main() { return 0; }
     , &.{});
 }
+
+test "a returned variable is made in the place of the result" {
+    const start =
+        \\extern "C" void note(int); void *here;
+        \\struct A { int n; long more[4]; A(int n) : n(n) { note(n); } A(const A &o) : n(o.n + 100) { note(n); } A(A &&o) : n(o.n + 200) { note(n); } ~A() { note(-n); } };
+        \\
+    ;
+    try runs(start ++
+        \\A one(int k) { A a(k); here = &a; a.n++; if (k > 5) return a; for (int i = 0; i < 2; i++) a.n++; return a; }
+        \\int main() { A x = one(1); A y = one(6); return here == &y && x.n == 4 && y.n == 7 ? 0 : 1; }
+    , &.{ 1, 6, -7, -4 });
+    try runs(start ++
+        \\A two(bool b) { if (b) { A a(1); return a; } { A c(2); if (c.n == 3) return c; } A d(3); return d; }
+        \\A not(bool b) { A a(4); A c(5); if (b) return a; return c; }
+        \\int main() { { A x = two(true); } { A y = two(false); } { A z = not(false); } return 0; }
+    , &.{ 1, -1, 2, -2, 3, -3, 4, 5, 205, -5, -4, -205 });
+    try runs(start ++
+        \\A last(int k) { A a(k); try { A b(k + 1); if (k) throw 1; return b; } catch (int) { note(50); } return a; }
+        \\template <class T> T made(int k) { T t{k}; return t; } struct P { long a[5]; }; P plain(P p, int k) { P q = p; q.a[k] = k; return q; }
+        \\int main() { { A x = last(7); } { A y = made<A>(9); auto l = [](int k) { A a(k); return a; }; A z = l(3); } P p{}; p = plain(p, 2); p = plain(p, 3); return p.a[2] == 2 && p.a[3] == 3 ? 0 : 1; }
+    , &.{ 7, 8, -8, 50, 207, -7, -207, 9, 3, -3, -9 });
+}
+
+test "a result is destroyed when the destructor of a variable throws" {
+    try runs(
+        \\extern "C" void note(int); bool bad;
+        \\struct A { int n; A(int n) : n(n) { note(n); } A(A &&o) : n(o.n + 200) { note(n); } ~A() { note(-n); } }; struct B { ~B() noexcept(false) { if (bad) throw 5; } };
+        \\A f() { A x(1); B b; return A(2); } A g() { A a(3); B b; A c(4); return a; } A h() { B b; A a(6); return a; }
+        \\template <class F> void run(F f) { try { A r = f(); note(10); } catch (int k) { note(k); } }
+        \\int main() { bad = true; run(f); run(g); run(h); bad = false; run(g); return 0; }
+    , &.{ 1, 2, -2, -1, 5, 3, 4, -4, -3, 5, 6, -6, 5, 3, 4, -4, 10, -3 });
+}

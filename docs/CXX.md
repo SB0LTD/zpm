@@ -94,6 +94,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
 | `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
 | `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
+| `result.sig` | variables made in the place of the result; results when a destructor throws |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -226,10 +227,10 @@ Differences without an error at the place:
   what they stand for, and lambdas and unnamed classes do not say where they stand.
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
 - Two empty classes of one type can get the same address when one is in a virtual base.
-- An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
 - The type of a handler is not checked against those before it, which may take everything.
 - In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
-- A returned variable is moved, not made in its last place.
+- A returned variable is made in the place of the result (`result.sig`) when its class is returned in memory and every
+  `return` in the rest of its block names it; a parameter never is. Constants always move or copy it.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
 - Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
