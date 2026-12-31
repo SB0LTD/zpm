@@ -80,6 +80,13 @@ pub const Value = union(enum) {
     nothing,
 };
 
+/// A weak function or variable has the address 0 when nobody defines it.
+fn mayBeMissing(u: *const unit.Unit, a: Address) bool {
+    if (a.base != .decl or a.offset != 0) return false;
+    const d = u.decl(a.x);
+    return d.flags.weak and (d.kind == .function or d.kind == .variable);
+}
+
 /// One number, pointer or reference in an object.
 pub const Cell = struct {
     value: Value = .nothing,
@@ -1359,6 +1366,7 @@ pub const Runner = struct {
             const same = x.sameObject(y);
             switch (k) {
                 .equal_equal, .bang_equal => {
+                    if ((x.isNull() and mayBeMissing(u, y)) or (y.isNull() and mayBeMissing(u, x))) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                     const equal = same and x.offset == y.offset;
                     return .{ .int = @intFromBool(equal == (k == .equal_equal)) };
                 },
@@ -1418,6 +1426,7 @@ pub const Runner = struct {
                 }
             },
             .address => |a| {
+                if (t.kind(to) == .bool and mayBeMissing(u, a)) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                 if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull() or a.offset != 0) };
                 if (t.kind(to) == .pointer or t.kind(to) == .nullptr or t.kind(to) == .member_ptr) return v;
             },

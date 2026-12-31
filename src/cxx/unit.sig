@@ -646,6 +646,9 @@ pub const Unit = struct {
     objects: List(constant.Object),
     constants: List(constant.Cell),
     linkages: List(Linkage),
+    /// Of `#pragma weak`.
+    weak_names: [32]Sym = undefined,
+    weak_count: u32 = 0,
     coroutines: List(Coroutine),
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
@@ -850,11 +853,19 @@ pub const Unit = struct {
     /// Adds a declaration as a member of its scope, findable by its name if it has one.
     pub fn declare(u: *Unit, d: Decl) Error!u32 {
         const i = try u.decls.add(d);
+        if (u.weak_count != 0) u.weaken(i);
         const s = u.scope(d.scope);
         if (s.last == none) s.first = i else u.decl(s.last).sibling = i;
         s.last = i;
         if (d.name != none) try u.makeVisible(d.scope, d.name, i);
         return i;
+    }
+    /// Whether the linker knows `d` by its name alone, and `#pragma weak` has that name.
+    pub fn weaken(u: *Unit, d: u32) void {
+        const x = u.decl(d);
+        if (x.name == none or std.mem.indexOfScalar(Sym, u.weak_names[0..u.weak_count], x.name) == null) return;
+        const global_variable = x.kind == .variable and x.scope == global;
+        if (global_variable or (x.flags.c_linkage and (x.kind == .function or x.kind == .variable))) x.flags.weak = true;
     }
     /// A declaration nobody finds by its name.
     pub fn declareUnnamed(u: *Unit, d: Decl) Error!u32 {

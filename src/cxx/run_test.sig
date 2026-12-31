@@ -2492,6 +2492,30 @@ test "attributes for the linker" {
     try std.testing.expectEqual(1, x.bench.log.errors);
 }
 
+test "weak names: attributes and #pragma weak" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" int before(int);
+        \\#pragma weak before
+        \\#pragma weak behind
+        \\extern "C" { int behind(int); int strong(int); extern int data __attribute__((weak)); }
+        \\bool is_there = behind != nullptr;
+        \\bool other_there = &data;
+        \\int main() { return (before != nullptr ? before(1) : 2) + (behind ? behind(1) : 3) + strong(1); }
+    , settings[0]));
+    try x.m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak before\n", "\t.weak behind\n", "\t.weak data\n" }) |s| try std.testing.expect(std.mem.indexOf(u8, text, s) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\t.weak strong\n") == null);
+    // Both variables get their values when the program runs.
+    try std.testing.expect(x.m.starts != 0);
+    try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
+}
+
 test "templates of the compiler" {
     try runs(
         \\template <class T, T... I> struct Seq { static constexpr int n = sizeof...(I); static constexpr int sum = (0 + ... + (int)I); };

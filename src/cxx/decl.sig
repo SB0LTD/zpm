@@ -1550,6 +1550,18 @@ pub fn declaration(p: *Parser) Error!void {
 
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
+    if (std.mem.startsWith(u8, text, "weak ")) {
+        const u = p.u;
+        const name = std.mem.trim(u8, text[4..], " \t");
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t=,()") != null) return p.unsupported("#pragma weak with anything but a name is not supported");
+        // Names of C++ are not looked up by what the linker calls them.
+        if (std.mem.startsWith(u8, name, "_Z")) return p.unsupported("#pragma weak with a mangled name is not supported");
+        if (u.weak_count == u.weak_names.len) return p.unsupported("this many #pragma weak are not supported");
+        u.weak_names[u.weak_count] = try u.symbols.intern(name);
+        u.weak_count += 1;
+        for (0..u.decls.len) |d| u.weaken(@intCast(d));
+        return p.next();
+    }
     if (!std.mem.startsWith(u8, text, "pack")) {
         // Visibility and the like say nothing about what the program does.
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
