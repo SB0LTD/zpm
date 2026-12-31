@@ -1988,7 +1988,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
             const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result;
             if (!waiting) return p.failAt(d.loc, "'{s}' was declared with another result type", name);
         }
-        x.flags.@"inline" = x.flags.@"inline" or s.flags.@"inline" or s.flags.constexpr;
+        const @"inline" = s.flags.@"inline" or s.flags.constexpr;
+        if (@"inline" and !x.flags.@"inline" and u.memberOf(old) != null) u.funcOf(old).inline_later = true;
+        x.flags.@"inline" = x.flags.@"inline" or @"inline";
         x.flags.constexpr = x.flags.constexpr or s.flags.constexpr;
         x.flags.weak = x.flags.weak or s.attributes.weak;
         x.flags.noreturn = x.flags.noreturn or s.attributes.noreturn;

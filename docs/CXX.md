@@ -226,13 +226,12 @@ Differences without an error at the place:
 - `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
   what they stand for, and lambdas and unnamed classes do not say where they stand.
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
-- Two empty classes of one type can get the same address when one is in a virtual base.
 - The type of a handler is not checked against those before it, which may take everything.
 - In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
 - A returned variable is made in the place of the result (`result.sig`) when its class is returned in memory and every
   `return` in the rest of its block names it; a parameter never is. Constants always move or copy it.
-- The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
-  of the class later in the file still counts.
+- The key function of a class can be one that becomes inline outside of it, as with Clang and GCC: then every file with
+  that function has the vtable. On ARM, WebAssembly and Apple's ARM64 it is the next function.
 - Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
   memory. CodeView is not written.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
