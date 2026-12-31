@@ -393,7 +393,8 @@ pub const Types = struct {
     }
     /// What `hi` of a vector says: made by `neon_vector_type` or `neon_polyvector_type`, which are
     /// other types than those of GCC with the same elements, and have other names.
-    pub const Neon = enum(u32) { none, vector, polynomial };
+    /// `scalable`, `predicate`: a type of SVE that `arm_sve_vector_bits` gave a size (sve.sig).
+    pub const Neon = enum(u32) { none, vector, polynomial, scalable, predicate };
     pub fn neonVector(s: *Types, of: Type, count: u32, kind_: Neon) Error!Type {
         return s.intern(.{ .kind = .vector, .a = of.bare(), .b = count, .hi = @backingInt(kind_) });
     }
@@ -728,7 +729,12 @@ pub const Types = struct {
                 // Of bool: one bit for each.
                 const bytes = if (s.kind(s.node(t).a) == .bool) (@as(u64, count) + 7) / 8 else e.size * count;
                 const z = std.math.ceilPowerOfTwo(u64, bytes) catch return null;
-                return .{ .size = z, .alignment = @intCast(@min(z, s.target.vectorAlign())) };
+                const most: u32 = switch (s.neonOf(t)) {
+                    .scalable => 16,
+                    .predicate => 2,
+                    else => s.target.vectorAlign(),
+                };
+                return .{ .size = z, .alignment = @intCast(@min(z, most)) };
             },
             .special => {
                 const z = Special.of(s.node(t).b).size() orelse return null;

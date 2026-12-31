@@ -1385,6 +1385,7 @@ pub const Lower = struct {
         // Integers and floats of 128 bits have rules of their own there.
         if (t.complex and l.abi == .sparcv8 and l.repOf(l.u.types.node(ty).a) != .flt) return l.fail("complex numbers other than of float and double as arguments or results are not supported on this processor");
         if (l.u.types.kind(ty) == .vector) {
+            if (sve_.passed(&l.u.types, ty) != null) return l.fail("a vector of SVE with a size is not supported as an argument or result here");
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
             if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
@@ -1492,6 +1493,7 @@ pub const Lower = struct {
             },
             .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a, deep),
             .vector => {
+                if (sve_.passed(&u.types, ty) != null) return l.fail("a structure with vectors of SVE as an argument or result is not supported");
                 const size: u32 = @intCast(try l.sizeOf(ty));
                 try addLeaf(list, .{ .off = off, .size = size, .kind = if (size <= 4) .int else .vector, .deep = deep });
             },
@@ -1555,7 +1557,7 @@ pub const Lower = struct {
     /// `is_method`: the function works on an object.
     pub fn resultFor(l: *Lower, ty: Type, is_method: bool) Error!Result {
         // Not by the usual ways.
-        if (sve_.of(&l.u.types, ty) != null) return .{ .rep = .mem, .t = try l.abiRep(.none, 0) };
+        if (sve_.passed(&l.u.types, ty) != null) return .{ .rep = .mem, .t = try l.abiRep(.none, 0) };
         if (l.u.target.msvc()) {
             if (try ms_member.hiddenResult(l, ty, is_method)) |r| return r;
             return .{ .rep = l.repOf(ty), .t = try l.abiType(ty, true) };
@@ -1815,7 +1817,7 @@ pub const Lower = struct {
             .ignore, .stack => {},
             .pointer => {
                 const p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
-                if (sve_.of(&l.u.types, l.ret_ty)) |s| {
+                if (sve_.passed(&l.u.types, l.ret_ty)) |s| {
                     if (x == .at) try sve_.copy(l, s, .{ .p = p }, x.at);
                 } else if (x != .none) try l.writeRep(l.result.rep, .{ .p = p }, x, false, l.result.t.size);
                 // x86-64 and Windows give the address back.

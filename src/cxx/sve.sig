@@ -19,6 +19,9 @@
 //! can be copied into its callers like any other; `f` itself only saves the registers, puts the arguments
 //! into memory and calls it (`writeEntry`). The same entry has `aarch64_vector_pcs`, which keeps v8 to v23.
 //!
+//! With -msve-vector-bits, `arm_sve_vector_bits` gives a type a size: it is then a vector of GCC that travels
+//! like these.
+//!
 //! Not done, with an error at its place: more than eight registers of a tuple as arguments, functions with
 //! `...`, constructors, results of three or four floats together with such arguments, COFF.
 
@@ -34,6 +37,8 @@ const recipes = @import("recipes.sig");
 const registers = @import("registers.sig");
 const gen_expr = @import("gen_expr.sig");
 const Special = @import("special.sig").Special;
+const Element = @import("special.sig").Element;
+const Parser = @import("parser.sig").Parser;
 
 const none = base.none;
 const Error = lower.Error;
@@ -54,6 +59,73 @@ pub fn of(t: *const types.Types, ty: Type) ?Special {
     if (t.kind(ty) != .special) return null;
     const s: Special = .of(t.node(ty).b);
     return if (s.family == .sve) s else null;
+}
+/// The same for a type that `arm_sve_vector_bits` gave a size: a vector as those of GCC, whose bytes are
+/// what the registers hold, since they have this size then.
+pub fn ofFixed(t: *const types.Types, n: types.Node) ?Special {
+    if (n.kind != .vector) return null;
+    const k: types.Types.Neon = @fromBackingInt(n.hi);
+    if (k == .predicate) return .{ .family = .sve, .element = .bool };
+    if (k != .scalable) return null;
+    const size = t.scalarSize(n.a).?.size;
+    const e: Element = switch (t.kind(n.a)) {
+        .bf16 => .bfloat16,
+        .fp16, .float16 => .float16,
+        .float => .float32,
+        .double => .float64,
+        else => switch (size) {
+            1 => if (t.isSigned(n.a)) .int8 else .uint8,
+            2 => if (t.isSigned(n.a)) .int16 else .uint16,
+            4 => if (t.isSigned(n.a)) .int32 else .uint32,
+            else => if (t.isSigned(n.a)) .int64 else .uint64,
+        },
+    };
+    return .{ .family = .sve, .element = e };
+}
+/// What travels in the scalable registers: both kinds.
+pub fn passed(t: *const types.Types, ty: Type) ?Special {
+    return of(t, ty) orelse ofFixed(t, t.node(ty).*);
+}
+/// `ty` with a size of `bits`.
+pub fn fixed(p: *Parser, ty: Type, bits: u32, where: u32) Error!Type {
+    const t = &p.u.types;
+    const s = of(t, ty) orelse return p.failAt(where, "'arm_sve_vector_bits' is for the types of SVE", none);
+    if (s.count != 1 or s.element == .count or s.element == .mfloat8) return p.failAt(where, "'arm_sve_vector_bits' is not supported for this type", none);
+    if (p.u.options.sve_bits == 0) return p.failAt(where, "'arm_sve_vector_bits' needs -msve-vector-bits with the size of the vectors", none);
+    if (bits != p.u.options.sve_bits) return p.failAt(where, "'arm_sve_vector_bits' must have the size of -msve-vector-bits", none);
+    if (s.element == .bool) return t.neonVector(.basic(.uchar), bits / 64, .predicate);
+    const long = p.u.target.longSize() == 8 and !p.u.target.isPrefixed();
+    const k: types.Kind = switch (s.element) {
+        .int8 => .schar,
+        .uint8 => .uchar,
+        .int16 => .short,
+        .uint16 => .ushort,
+        .int32 => .int,
+        .uint32 => .uint,
+        .int64 => if (long) .long else .llong,
+        .uint64 => if (long) .ulong else .ullong,
+        .float16 => .fp16,
+        .bfloat16 => .bf16,
+        .float32 => .float,
+        .float64 => .double,
+        .mfloat8, .bool, .count => unreachable,
+    };
+    return t.neonVector(.basic(k), bits / (8 * s.element.bytes()), .scalable);
+}
+/// Whether one of the two is of SVE and the other the same with a size, or a vector of GCC with this size
+/// and these elements: then each becomes the other by itself.
+pub fn same(p: *const Parser, from: Type, to: Type) bool {
+    const t = &p.u.types;
+    const forth = of(t, from) != null;
+    const s = of(t, from) orelse of(t, to) orelse return false;
+    const n = t.node(if (forth) to else from).*;
+    if (s.count != 1 or n.kind != .vector or p.u.options.sve_bits == 0) return false;
+    if (ofFixed(t, n)) |x| return x.raw() == s.raw();
+    if (s.element == .bool or s.element == .count or s.element == .mfloat8 or n.hi != 0 or n.dependent) return false;
+    if (t.scalarSize(n.a)) |z| if (z.size * n.b != p.u.options.sve_bits / 8) return false;
+    var like = n;
+    like.hi = @backingInt(types.Types.Neon.scalable);
+    return t.kind(n.a) != .bool and (ofFixed(t, like) orelse return false).raw() == s.raw();
 }
 fn isPredicate(s: Special) bool {
     return s.element == .bool or s.element == .count;
@@ -394,8 +466,8 @@ pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref
 
 /// A function of this type is given such values or gives one.
 fn hasValues(t: *const types.Types, fty: Type) bool {
-    if (of(t, t.node(fty).a) != null) return true;
-    for (t.params_of(fty)) |p| if (of(t, p) != null) return true;
+    if (passed(t, t.node(fty).a) != null) return true;
+    for (t.params_of(fty)) |p| if (passed(t, p) != null) return true;
     return false;
 }
 /// The linker has to know that a function of this type keeps other registers than others.
@@ -423,7 +495,7 @@ pub fn announce(l: *Lower, fty: Type, g: ?*Global) Error!void {
     const inside = if (g) |x| x.body.len != 0 and x.own_binding != .weak else false;
     // The text of a call does not say what it calls.
     if (!inside) if (g) |x| try l.m.need(x);
-    l.sve.next = .{ .on = true, .inside = inside, .result = of(t, t.node(fty).a) };
+    l.sve.next = .{ .on = true, .inside = inside, .result = passed(t, t.node(fty).a) };
 }
 
 /// An argument of such a type: a copy that is the function's.
@@ -444,7 +516,7 @@ pub const Passing = struct {
 
     /// Whether `a` goes this way. `by`: its address is an ordinary argument.
     pub fn add(x: *Passing, l: *Lower, st: *opt.cabi.State, a: *const lower.Arg) Error!enum { no, done, by } {
-        const s = of(&l.u.types, a.ty orelse return .no) orelse return .no;
+        const s = passed(&l.u.types, a.ty orelse return .no) orelse return .no;
         if (!x.next.on) return l.fail("a scalable vector as an argument is not supported here");
         if (a.x != .at) return error.Unsupported;
         if (x.places.take(st, s)) |first| {
@@ -497,13 +569,13 @@ fn entry(l: *Lower, k: u32) Error!u32 {
 }
 /// The function gives back such a value: where to.
 pub fn takeResult(l: *Lower) Error!void {
-    if (of(&l.u.types, l.ret_ty) == null) return;
+    if (passed(&l.u.types, l.ret_ty) == null) return;
     l.ret = .{ .kind = .pointer };
     l.ret_slot = try entry(l, 0);
 }
 /// Parameter `d`; false: it is of another type.
 pub fn parameter(l: *Lower, st: *opt.cabi.State, d: u32) Error!bool {
-    const s = of(&l.u.types, l.u.decl(d).ty) orelse return false;
+    const s = passed(&l.u.types, l.u.decl(d).ty) orelse return false;
     if (l.sve.list == none) return l.fail("a scalable vector as a parameter is not supported here");
     if (l.sve.places.take(st, s) != null) {
         try l.setLocal(d, .{ .pointer = try entry(l, l.sve.places.n) });
@@ -528,7 +600,7 @@ pub fn writeEntry(m: *Module, g: *const Global) Error!void {
     var l: Lower = .{ .m = m, .p = m.p, .u = u, .f = undefined, .ptr = .int(m.wordSize()), .g = g, .abi = m.abi, .loc = loc };
     const with_this = lower.hasThis(u, d);
     var st = l.newState(false);
-    const result = of(t, t.node(fty).a);
+    const result = passed(t, t.node(fty).a);
     if (result == null) _ = st.ret((try l.resultFor(t.node(fty).a, with_this)).t);
     if (with_this) _ = st.arg(try l.abiRep(l.ptrRep(), 0), true);
     var places: Places = .{};
@@ -536,7 +608,7 @@ pub fn writeEntry(m: *Module, g: *const Global) Error!void {
     var items: [12]Item = undefined;
     var units: u32 = 0;
     for (u.paramsOf(d)) |x| {
-        const s = of(t, u.decl(x).ty) orelse {
+        const s = passed(t, u.decl(x).ty) orelse {
             _ = st.arg(try l.paramType(u.decl(x).ty), true);
             continue;
         };

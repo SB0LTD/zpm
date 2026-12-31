@@ -940,7 +940,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
         if (l.u.target.msvc()) try gen_unwind.keepPlace(l, try l.slotRef(slot), ty, .complete, 0) else try l.later(slot, ty, false);
         return passed(l, ty, try l.slotRef(slot));
     }
-    if (sve.of(&l.u.types, ty)) |s| return .{ .x = try sve.argument(l, s, e), .ty = ty, .t = try l.abiRep(.none, 0) };
+    if (sve.passed(&l.u.types, ty)) |s| return .{ .x = try sve.argument(l, s, e), .ty = ty, .t = try l.abiRep(.none, 0) };
     if (gen_arc.lends(l, e)) |k| return .{ .x = .{ .v = try gen_arc.lend(l, k) }, .ty = ty, .t = try l.abiType(ty, false) };
     return .{ .x = try l.expr(e), .ty = ty, .t = try l.abiType(ty, false) };
 }

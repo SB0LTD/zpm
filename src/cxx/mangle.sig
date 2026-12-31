@@ -24,6 +24,7 @@ const ms = @import("ms_mangle.sig");
 const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
 const processor = @import("special.sig");
+const scalable = @import("sve.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -778,6 +779,13 @@ pub const Mangler = struct {
     /// The vectors of `arm_neon.h`: as `__Int8x16_t` on ARM64, elsewhere and at Apple as `__simd128_int8_t`.
     fn neon(m: *Mangler, n: types.Node) Error!void {
         const u = m.u;
+        if (scalable.ofFixed(&u.types, n)) |s| {
+            var name: [40]u8 = undefined;
+            const own = s.name(&name);
+            const bytes = u.types.scalarSize(n.a).?.size * n.b;
+            // As if it were a class template of the type and the size of the vector in bits.
+            return m.print("9__SVE_VLSIu{d}{s}Lj{d}EE", .{ own.len, own, @as(u64, if (s.element == .bool) 64 else 8) * bytes });
+        }
         const of = u.types.scalarSize(n.a).?.size;
         const with_sign = u.types.isSigned(n.a);
         const float = switch (u.types.kind(n.a)) {
@@ -2050,6 +2058,8 @@ test "types" {
     const sve = try t.special(.{ .family = .sve, .element = .float32 });
     const pred = try t.special(.{ .family = .sve, .element = .bool });
     try b.expectType("PFu13__SVFloat32_tS_u10__SVBool_tS0_E", try t.pointer(try t.func(sve, &.{ sve, pred, pred }, .{})));
+    try b.expectType("9__SVE_VLSIu12__SVUint16_tLj256EE", try t.neonVector(.basic(.ushort), 16, .scalable));
+    try b.expectType("9__SVE_VLSIu10__SVBool_tLj256EE", try t.neonVector(.basic(.uchar), 4, .predicate));
     try b.expectType("10svint8x2_t", try t.special(.{ .family = .sve, .element = .int8, .count = 2 }));
     const rvv = try t.special(.{ .family = .rvv, .element = .int8, .group = -3 });
     try b.expectType("PFu15__rvv_int8mf8_tu15__rvv_int8mf8_tE", try t.pointer(try t.func(rvv, &.{rvv}, .{})));
