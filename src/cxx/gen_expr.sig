@@ -281,6 +281,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
             if (kind != .reinterpret) if (try gen_virtual.differ(l, p.ty, x.ty)) |c| {
                 p.ref = try gen_virtual.related(l, p.ref, c[0], c[1]);
             };
+            if (kind != .reinterpret and !l.san.on.empty()) try ubsan.downcast(l, i, false, try l.addr(p.ref), p.ty, x.ty);
             p.ty = x.ty;
             return p;
         },
@@ -812,8 +813,10 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     }
     if (a == .pointer and b == .pointer) {
         if (kind == .reinterpret) return x;
-        const c = try gen_virtual.differ(l, t.pointee(from), t.pointee(to)) orelse return x;
-        return .{ .v = try gen_virtual.relatedPointer(l, x.v, c[0], c[1], false) };
+        const c = try gen_virtual.differ(l, t.pointee(from), t.pointee(to));
+        const p = if (c) |k| try gen_virtual.relatedPointer(l, x.v, k[0], k[1], false) else x.v;
+        try ubsan.downcast(l, i, true, p, t.pointee(from), t.pointee(to));
+        return .{ .v = p };
     }
     if (from.sameBare(to)) return x;
     const rf = l.repOf(from);
@@ -946,6 +949,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     } else if (c.op == .binary and u.types.kind(c.ty) == .bound_member) {
         const o = if (c.sub == @backingInt(Kind.arrow_star)) (try l.expr(c.a)).v else try l.address(c.a);
         const m = (try l.expr(c.b)).at;
+        try ubsan.object(l, c.a, c.sub == @backingInt(Kind.arrow_star), .member_call, o);
         const r = try boundFunction(l, o, m);
         self = r[0];
         target = .{ .ptr = r[1] };
@@ -1126,6 +1130,8 @@ pub fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) E
         values[k] = try l.expr(a);
         reps[k] = l.repOf(l.u.tree(a).ty);
     }
+    if (x.loc != 0) l.loc = x.loc;
+    try ubsan.libraryArguments(l, name, values[0..args.len]);
     return l.callNamed(name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
 }
 

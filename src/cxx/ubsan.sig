@@ -3,9 +3,9 @@
 //! these functions where it makes the instructions that a check is about.
 //!
 //! The checks are those of Clang, with its exceptions: an array at the end of a class may be longer
-//! than it says, and the address right behind an array is fine as long as nobody uses it. Not
-//! looked for: objects that are too small for their type (`object-size`), and what needs type
-//! information (`vptr`, `function`).
+//! than it says, and the address right behind an array is fine as long as nobody uses it. Whether
+//! an object is large enough for its type is asked where the expression itself says which object it
+//! is, in optimized code. Not looked for: what needs type information (`vptr`, `function`).
 
 const std = @import("std");
 const opt = @import("opt");
@@ -16,6 +16,8 @@ const unit = @import("unit.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const debug = @import("debug.sig");
+const gen_virtual = @import("gen_virtual.sig");
+const layout = @import("layout.sig");
 const checks = opt.ubsan;
 const ir = opt.ir;
 const V = ir.V;
@@ -252,7 +254,9 @@ pub fn reach(l: *Lower, e0: u32, use: checks.Use, r: LVal) Error!void {
     const z = try measure(l, r.ty) orelse return;
     const alignment = if (r.ref.loose != 0) @min(z.alignment, r.ref.loose) else z.alignment;
     if (x.loc != 0) l.loc = x.loc;
-    try checks.address(l, use, try l.addr(r.ref), alignment, r.ty);
+    const at = try l.addr(r.ref);
+    try checks.address(l, use, at, alignment, r.ty);
+    try enough(l, use, e, false, at, alignment, try needed(l, r.ty, z.size), r.ty);
 }
 /// A member of the object at `p` is about to be named, or called. `e`: the tree of the object, or
 /// with `arrow` of the pointer to it.
@@ -268,6 +272,134 @@ pub fn object(l: *Lower, e0: u32, arrow: bool, use: checks.Use, p: V) Error!void
     const z = try measure(l, ty) orelse return;
     if (x.loc != 0) l.loc = x.loc;
     try checks.address(l, use, p, z.alignment, ty);
+    try enough(l, use, e, true, p, z.alignment, try needed(l, ty, z.size), ty);
+}
+/// A constructor makes an object of type `ty` at `p`, or `new` several: `size` bytes. `e`: the tree of
+/// the pointer that the program gives for that, or none.
+pub fn constructed(l: *Lower, e: u32, p: V, ty: Type, size: u64) Error!void {
+    if (l.san.on.empty()) return;
+    const z = try measure(l, ty) orelse return;
+    try checks.address(l, .constructor_call, p, z.alignment, ty);
+    if (e != none) try enough(l, .constructor_call, e, true, p, z.alignment, size, ty);
+}
+/// Tree `e` said that an object of class `from` is one of a class made from that, `to`; `p`: where
+/// that one is then. `pointer`: `e` is a pointer to it and may be null.
+pub fn downcast(l: *Lower, e: u32, pointer: bool, p: V, from: Type, to: Type) Error!void {
+    if (l.san.on.empty()) return;
+    const u = l.u;
+    const a = u.classType(from) orelse return;
+    const b = u.classType(to) orelse return;
+    if (a == b or !u.classOf(a).complete or !u.classOf(b).complete) return;
+    _ = try layout.findBase(u, b, a) orelse return;
+    const z = try l.measure(to);
+    if (u.tree(e).loc != 0) l.loc = u.tree(e).loc;
+    const use: checks.Use = if (pointer) .downcast_pointer else .downcast_reference;
+    try checks.address(l, use, p, z.alignment, to);
+    try enough(l, use, e, pointer, p, z.alignment, try needed(l, to, z.size), to);
+}
+
+// ---- how much room there is ----
+
+/// The bytes an object of type `ty` and this size needs: others may use what is behind its last member.
+fn needed(l: *Lower, ty: Type, size: u64) Error!u64 {
+    const class = l.u.classType(ty) orelse return size;
+    try layout.layOut(l.u, class);
+    const n = l.u.classOf(class).data_size;
+    return if (n != 0) @min(n, size) else size;
+}
+/// `size` bytes at `p` are used. `e`: the tree of what is there, or with `pointer` of `p`.
+fn enough(l: *Lower, use: checks.Use, e: u32, pointer: bool, p: V, alignment: u32, size: u64, ty: Type) Error!void {
+    if (!l.m.o.optimize or !checks.on(l, .object_size)) return;
+    const r = (if (pointer) try pointee(l, e, 0) else try placeIn(l, e, 0)) orelse return;
+    const left: u64 = if (r.off < 0) 0 else @intCast(@max(0, r.size -| r.off));
+    if (left < size) try checks.tooSmall(l, use, p, alignment, ty);
+}
+/// The size of an object that has a name, and how far into it something is.
+const Room = struct { size: i64, off: i64 = 0 };
+fn entire(l: *Lower, ty: Type) Error!?Room {
+    const z = try measure(l, ty) orelse return null;
+    return .{ .size = std.math.cast(i64, z.size) orelse return null };
+}
+/// Which object the lvalue `e` is in; null: nobody knows.
+fn placeIn(l: *Lower, e: u32, depth: u32) Error!?Room {
+    if (depth > 50 or e == none) return null;
+    const u = l.u;
+    const x = u.tree(e).*;
+    switch (x.op) {
+        .paren => return placeIn(l, x.a, depth + 1),
+        .string => return entire(l, x.ty),
+        .name => {
+            const d = u.decl(x.a);
+            // What another file has, or replaces, may be larger.
+            if ((d.kind != .variable and d.kind != .parameter) or u.types.isRef(d.ty) or d.flags.@"extern" or d.flags.weak) return null;
+            return entire(l, d.ty);
+        },
+        .unary => return if (x.sub == @backingInt(Kind.star)) pointee(l, x.a, depth + 1) else null,
+        .member => {
+            const d = u.decl(x.b);
+            if (d.kind != .field or u.types.isRef(d.ty)) return null;
+            var r = (if (x.flags.arrow) try pointee(l, x.a, depth + 1) else try placeIn(l, x.a, depth + 1)) orelse return null;
+            try layout.layOut(u, u.memberOf(x.b) orelse return null);
+            const f = u.fieldOf(x.b);
+            if (f.is_bits) return null;
+            r.off +|= std.math.cast(i64, f.offset) orelse return null;
+            return r;
+        },
+        .cast => {
+            const r = try placeIn(l, x.a, depth + 1) orelse return null;
+            return related(l, r, u.tree(x.a).ty, x.ty, @fromBackingInt(x.sub));
+        },
+        else => return null,
+    }
+}
+/// Which object the pointer `e` points into.
+fn pointee(l: *Lower, e: u32, depth: u32) Error!?Room {
+    if (depth > 50 or e == none) return null;
+    const u = l.u;
+    const t = &u.types;
+    const x = u.tree(e).*;
+    if (t.kind(x.ty) != .pointer) return null;
+    switch (x.op) {
+        .paren => return pointee(l, x.a, depth + 1),
+        .unary => return if (x.sub == @backingInt(Kind.amp)) placeIn(l, x.a, depth + 1) else null,
+        .cast => {
+            const y = u.tree(x.a);
+            if (t.kind(y.ty) == .array) return placeIn(l, x.a, depth + 1);
+            // What a variable points at is known only when it runs.
+            if (t.kind(y.ty) != .pointer or y.category != .prvalue) return null;
+            const r = try pointee(l, x.a, depth + 1) orelse return null;
+            return related(l, r, t.pointee(y.ty), t.pointee(x.ty), @fromBackingInt(x.sub));
+        },
+        .binary => {
+            const minus = x.sub == @backingInt(Kind.minus);
+            if (!minus and x.sub != @backingInt(Kind.plus)) return null;
+            const swap = t.kind(u.tree(x.a).ty) != .pointer;
+            var r = try pointee(l, if (swap) x.b else x.a, depth + 1) orelse return null;
+            const v = try l.m.tryValue(if (swap) x.a else x.b) orelse return null;
+            if (v != .int) return null;
+            const n = std.math.cast(i64, v.int) orelse return null;
+            const of = try measure(l, t.pointee(x.ty)) orelse return null;
+            const by = n *| (std.math.cast(i64, of.size) orelse return null);
+            r.off = if (minus) r.off -| by else r.off +| by;
+            return r;
+        },
+        else => return null,
+    }
+}
+/// `r` seen as a `to`: a base of `from`, or a class that has it as one, is somewhere else.
+fn related(l: *Lower, r0: Room, from: Type, to: Type, kind: unit.CastKind) Error!?Room {
+    if (kind == .reinterpret) return r0;
+    if (kind == .dynamic or kind == .bit) return null;
+    const c = try gen_virtual.differ(l, from, to) orelse return r0;
+    var r = r0;
+    if (try layout.findBase(l.u, c[0], c[1])) |q| {
+        if (q.through != none or q.ambiguous) return null;
+        r.off +|= std.math.cast(i64, q.offset) orelse return null;
+    } else if (try layout.findBase(l.u, c[1], c[0])) |q| {
+        if (q.through != none or q.ambiguous) return null;
+        r.off -|= std.math.cast(i64, q.offset) orelse return null;
+    }
+    return r;
 }
 /// The address of tree `e`, which a reference is bound to.
 pub fn bound(l: *Lower, e: u32) Error!V {
@@ -331,14 +463,33 @@ pub fn conversion(l: *Lower, x: Value, rf: Rep, rt: Rep, from: Type, to: Type) E
 /// the object, which counts.
 pub fn arguments(l: *Lower, f: u32, args: []const lower.Arg, self: bool) Error!void {
     if (f == none or !checks.on(l, .nonnull_attribute)) return;
-    const k = l.u.linkageOf(f) orelse return;
-    if (k.nonnull == 0) return;
+    const u = l.u;
+    const d = u.decl(f);
+    const k: *const unit.Linkage = blk: {
+        if (u.linkageOf(f)) |own| if (own.nonnull != 0) break :blk own;
+        // The C library's own functions say it without words.
+        if (self or !l.m.o.builtins or !d.flags.c_linkage or d.flags.defined or u.memberOf(f) != null) return;
+        const w = checks.wanted(u.text(d.name)) orelse return;
+        const size = if (w.size) |n| if (n < args.len and args[n].x == .v) args[n].x.v else return else none;
+        for (args, 0..) |a, n| {
+            if (!w.has(n) or a.x != .v or u.types.kind(a.ty orelse continue) != .pointer) continue;
+            try checks.argument(l, a.x.v, @intCast(n + 1), .{}, size);
+        }
+        return;
+    };
     for (args, 0..) |a, n| {
         if (n >= 32) return;
         if ((k.nonnull >> @intCast(n)) & 1 == 0 or a.x != .v or (self and n == 0)) continue;
         if (l.u.types.kind(a.ty orelse continue) != .pointer) continue;
-        try checks.argument(l, a.x.v, @intCast(n + 1), placeOf(l, k.nonnull_loc));
+        try checks.argument(l, a.x.v, @intCast(n + 1), placeOf(l, k.nonnull_loc), none);
     }
+}
+/// The same for `__builtin_memcpy` and others of the C library that the compiler knows itself.
+pub fn libraryArguments(l: *Lower, name: []const u8, values: []const Value) Error!void {
+    if (!checks.on(l, .nonnull_attribute)) return;
+    const w = checks.wanted(name) orelse return;
+    const size = if (w.size) |n| if (n < values.len and values[n] == .v) values[n].v else return else none;
+    for (values, 0..) |x, n| if (w.has(n) and x == .v) try checks.argument(l, x.v, @intCast(n + 1), .{}, size);
 }
 /// `v` is about to be returned.
 pub fn returned(l: *Lower, v: Value) Error!void {

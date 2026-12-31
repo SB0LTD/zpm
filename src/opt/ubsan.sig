@@ -466,10 +466,17 @@ pub fn isThere(l: anytype, p: V) bool {
     }
 }
 
+/// Null becomes null there: nothing is wrong with that.
+fn mayBeNull(use: Use) bool {
+    return switch (use) {
+        .downcast_pointer, .upcast, .upcast_to_virtual_base, .dynamic_operation => true,
+        else => false,
+    };
+}
 /// The address `p` is used for an object of type `ty` that wants this alignment.
 pub fn address(l: anytype, use: Use, p: V, alignment: u32, ty: Of(@TypeOf(l)).SanType) !void {
     if (isThere(l, p)) return;
-    const zero = if (on(l, .null)) try l.cmpc(.eq, l.ptr, p, 0) else ir.none;
+    const zero = if (on(l, .null) and !mayBeNull(use)) try l.cmpc(.eq, l.ptr, p, 0) else ir.none;
     const askew = if (on(l, .alignment) and alignment > 1) try l.cmpc(.ne, l.ptr, try l.binc(.@"and", l.ptr, p, alignment - 1), 0) else ir.none;
     const tail = [2]Field{ .{ .byte = std.math.log2_int(u32, @max(1, alignment)) }, .{ .byte = @backingInt(use) } };
     const x: Of(@TypeOf(l)).Operand = .{ .x = .{ .v = p }, .rep = l.ptrRep() };
@@ -539,10 +546,61 @@ pub fn assumption(l: anytype, not: V) !void {
     if (on(l, .builtin)) try report(l, .builtin, not, "invalid_builtin", &.{}, &.{.{ .byte = @backingInt(Builtin.assume) }}, &.{});
 }
 
+/// The arguments of a function of the C library that are never null: the first is bit 0. `size`: the
+/// argument that says how many bytes there are; with none of them null is fine.
+pub const Wanted = struct {
+    mask: u8,
+    size: ?u8 = null,
+
+    pub fn has(w: Wanted, k: usize) bool {
+        return k < 8 and (w.mask >> @intCast(k)) & 1 != 0;
+    }
+};
+/// What the C standard says of the function `name`, whatever its declaration says.
+pub fn wanted(name: []const u8) ?Wanted {
+    const Known = struct { []const u8, Wanted };
+    const list = [_]Known{
+        .{ "memcpy", .{ .mask = 0b11, .size = 2 } },
+        .{ "memmove", .{ .mask = 0b11, .size = 2 } },
+        .{ "mempcpy", .{ .mask = 0b11, .size = 2 } },
+        .{ "memset", .{ .mask = 0b1, .size = 2 } },
+        .{ "memcmp", .{ .mask = 0b11, .size = 2 } },
+        .{ "memchr", .{ .mask = 0b1, .size = 2 } },
+        .{ "strlen", .{ .mask = 0b1 } },
+        .{ "strnlen", .{ .mask = 0b1, .size = 1 } },
+        .{ "strcpy", .{ .mask = 0b11 } },
+        .{ "stpcpy", .{ .mask = 0b11 } },
+        .{ "strcat", .{ .mask = 0b11 } },
+        .{ "strcmp", .{ .mask = 0b11 } },
+        .{ "strncpy", .{ .mask = 0b11, .size = 2 } },
+        .{ "stpncpy", .{ .mask = 0b11, .size = 2 } },
+        .{ "strncat", .{ .mask = 0b11, .size = 2 } },
+        .{ "strncmp", .{ .mask = 0b11, .size = 2 } },
+        .{ "strchr", .{ .mask = 0b1 } },
+        .{ "strrchr", .{ .mask = 0b1 } },
+        .{ "strstr", .{ .mask = 0b11 } },
+        .{ "strpbrk", .{ .mask = 0b11 } },
+        .{ "strspn", .{ .mask = 0b11 } },
+        .{ "strcspn", .{ .mask = 0b11 } },
+        .{ "strdup", .{ .mask = 0b1 } },
+        .{ "strndup", .{ .mask = 0b1, .size = 1 } },
+    };
+    for (list) |x| if (std.mem.eql(u8, x[0], name)) return x[1];
+    return null;
+}
+
 /// Argument `n` (from 1) is null and its function says that it is not. `at`: where it says so.
-pub fn argument(l: anytype, v: V, n: u32, at: Place) !void {
+/// `size`: only if this number is not 0; or none.
+pub fn argument(l: anytype, v: V, n: u32, at: Place, size: V) !void {
     if (!on(l, .nonnull_attribute) or isThere(l, v)) return;
-    try report(l, .nonnull_attribute, try l.cmpc(.eq, l.ptr, v, 0), "nonnull_arg", &.{}, &.{ .{ .place = at }, .{ .long = n } }, &.{});
+    var bad = try l.cmpc(.eq, l.ptr, v, 0);
+    if (size != ir.none) {
+        const i = l.f.insts[size];
+        if (i.op != .iconst) {
+            bad = try l.bin(.@"and", .i8, bad, try l.cmpc(.ne, l.f.typeOf(size), size, 0));
+        } else if (i.imm == 0) return;
+    }
+    try report(l, .nonnull_attribute, bad, "nonnull_arg", &.{}, &.{ .{ .place = at }, .{ .long = n } }, &.{});
 }
 /// The function returns null and says that it does not. Its data begins with where it says so; the
 /// place of the `return` is another argument.
@@ -628,6 +686,14 @@ test "names of checks" {
     try expect(o.stop.has(.null));
     o.turnRecover(.all, true);
     try expect(!o.stop.has(.null) and o.stop.has(.@"unreachable"));
+}
+test "what functions of the C library want" {
+    const expect = std.testing.expect;
+    const copy = wanted("memcpy").?;
+    try expect(copy.has(0) and copy.has(1) and !copy.has(2) and !copy.has(40) and copy.size.? == 2);
+    const fill = wanted("memset").?;
+    try expect(fill.has(0) and !fill.has(1));
+    try expect(wanted("strlen").?.size == null and wanted("free") == null);
 }
 test "types as the library reads them" {
     var b: [Type.room]u8 = undefined;

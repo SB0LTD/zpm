@@ -76,6 +76,8 @@ pub const Options = struct {
     /// -fsanitize-coverage=
     coverage: opt.coverage.Options = .{},
     wrapv: bool = false,
+    /// Functions with the names of the C library's are those; not with -fno-builtin.
+    builtins: bool = true,
     /// -ftls-model=
     tls_model: ?@import("cpu.sig").Model = null,
     strict_align: bool = false,
