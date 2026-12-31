@@ -930,7 +930,8 @@ pub const Asm = struct {
                 continue;
             }
             if (!active) return directives.condition(a, w, &l, false);
-            if (n == '=') {
+            // On BPF `=` never gives a symbol its value: `r11 = 0` names no register.
+            if (n == '=' and !a.arch().isBpf()) {
                 l.i += 1;
                 const strict = l.at(0) == '=';
                 if (strict) l.i += 1;
