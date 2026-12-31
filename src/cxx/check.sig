@@ -25,6 +25,7 @@ const stmts = @import("stmt.sig");
 const classes = @import("class.sig");
 const template = @import("template.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
@@ -1187,6 +1188,7 @@ pub fn asResult(p: *const Parser, y: *Tree, r: Type) void {
 
 pub fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tree {
     const u = p.u;
+    if (try arg_pack.called(p, f, args, where)) |g| return callFunction(p, g, args, where);
     try needResult(p, f, where);
     if (old_c.isUnsaid(u, u.decl(f).ty)) {
         want(p, f);

@@ -102,6 +102,28 @@ test "GNU C: transparent unions, alignments of typedefs" {
     try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "needs -mgeneral-regs-only");
 }
 
+test "always_inline without the optimizer" {
+    const src =
+        \\static inline __attribute__((always_inline)) int two(int x) { return x + 2; }
+        \\static inline __attribute__((always_inline)) int four(int x) { for (int i = 0; i < 2; i++) x = two(x); return x; }
+        \\int main(void) { return four(3) != 7 || two(1) != 3; }
+    ;
+    try t.copiedAway(c_test.c17, src, "two");
+    try t.copiedAway(c_test.c17, src, "four");
+}
+
+test "the arguments behind the parameters" {
+    try t.runsIn(c_test.c17,
+        \\static int sum(int n, ...) { __builtin_va_list a; __builtin_va_start(a, n); double r = 0; while (n--) r += __builtin_va_arg(a, double); __builtin_va_end(a); return r; }
+        \\extern inline __attribute__((always_inline, gnu_inline)) int all(int k, ...) {
+        \\  if (__builtin_va_arg_pack_len() == 0) return -k;
+        \\  return k * sum(__builtin_va_arg_pack_len(), __builtin_va_arg_pack());
+        \\}
+        \\int main(void) { float f = 1; return all(5) != -5 || all(2, f) != 2 || all(2, 1.0, 2.0) != 6 || all(3, 4.0) != 12; }
+    , &.{});
+    try t.refusedIn(c_test.c17, "int f(int, ...); int g(int a, ...) { return f(a, __builtin_va_arg_pack()); } int (*h)(int, ...) = g; int main(void) { return h(1); }", "only known in a function");
+}
+
 test "pragmas of others" {
     try t.runsIn(c_test.c17,
         \\#pragma once_upon a time

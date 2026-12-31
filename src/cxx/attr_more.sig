@@ -64,6 +64,20 @@ const Word = enum {
     patchable_function_entry,
 };
 
+/// ARM: 0 for those that go on at the instruction before the address they are given, 1 for the others.
+/// MIPS: 0 when the interrupt controller says how urgent it is, otherwise the number of its line and 1.
+fn kindOf(arm: bool, s: []const u8) ?u8 {
+    if (s.len == 0) return 0;
+    if (arm) {
+        for ([_][]const u8{ "IRQ", "FIQ", "ABORT", "SWI", "UNDEF" }, [_]u8{ 0, 0, 0, 1, 1 }) |name, k| if (eql(u8, s, name)) return k;
+        return null;
+    }
+    if (eql(u8, s, "eic")) return 0;
+    const line = std.mem.cutPrefix(u8, s, "vector=") orelse s;
+    for ([_][]const u8{ "sw0", "sw1", "hw0", "hw1", "hw2", "hw3", "hw4", "hw5" }, 1..) |name, k| if (eql(u8, line, name)) return @intCast(k);
+    return null;
+}
+
 /// The attribute `n`, which has been read, with its arguments. False when it is none of these.
 pub fn word(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
     const t = p.u.target;
@@ -85,6 +99,7 @@ pub fn word(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) E
                     if (t.arch == .riscv32 or t.arch == .riscv64) {
                         if (eql(u8, s, "supervisor")) x.interrupt = .supervisor else if (!eql(u8, s, "machine")) return p.failAt(where, "this kind of interrupt is not known", none);
                     }
+                    if (t.arch.isArm() or t.arch.isMips()) x.interrupt_kind = kindOf(t.arch.isArm(), s) orelse return p.failAt(where, "this kind of interrupt is not known", none);
                 }
                 try p.expect(.r_paren);
             }

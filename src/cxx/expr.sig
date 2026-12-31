@@ -19,6 +19,7 @@ const lambdas = @import("lambda.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
 const gnu = @import("gnu.sig");
@@ -102,6 +103,7 @@ pub fn expressionList(p: *Parser, closer: Kind) Error!void {
     p.greater_closes = false;
     defer p.greater_closes = saved;
     while (!p.at(closer)) {
+        if (p.u.options.c) if (try arg_pack.spread(p)) break;
         try p.element({}, listItem, listOpen);
         if (!p.eat(.comma)) break;
     }
@@ -805,7 +807,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.r_paren);
             return vla.finish(p, &lengths, kept.said(p, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), p.written), where);
         },
-        .kw___builtin_offsetof => return builtins.offsetOf(p),
+        .kw___builtin_offsetof => return builtins.offsetOf(p, false),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {
             if (p.function == none) return p.fail("there is no function here");
             var buf: [4096]u8 = undefined;

@@ -311,8 +311,35 @@ pub const Mangler = struct {
                 try m.behindParameters(u.types.node(ty).a);
             }
         }
+        try m.enabling(d);
         try m.parameters(ty);
         try m.constraint(d);
+    }
+
+    /// `Ua9enable_ifI`, for every condition `X`, the expression and `E`, and `E`.
+    fn enabling(m: *Mangler, d: u32) Error!void {
+        const u = m.u;
+        const l = u.list(u.funcOf(d).conditions);
+        if (l.len == 0) return;
+        try m.put("Ua9enable_ifI");
+        if (u.decl(d).flags.internal or u.decl(d).flags.static) {
+            // Nobody else reads it: where the conditions stand is enough.
+            try m.print("Li{d}E", .{l[1]});
+        } else {
+            const saved = .{ m.nest, m.behind };
+            defer {
+                m.nest, m.behind = saved;
+            }
+            m.nest += 1;
+            m.behind = false;
+            var k: usize = 0;
+            while (k < l.len) : (k += 3) {
+                try m.put("X");
+                try m.expression(l[k]);
+                try m.put("E");
+            }
+        }
+        return m.put("E");
     }
 
     /// The type of a result: parameters of the function in it are those of the list it stands behind.

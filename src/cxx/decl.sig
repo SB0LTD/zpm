@@ -20,6 +20,7 @@ const template = @import("template.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
 const gnu = @import("gnu.sig");
@@ -64,6 +65,11 @@ pub const Attributes = struct {
     /// `static T f() __attribute__((weakref("g")))`: another name of `g`, which may be missing.
     weakref: bool = false,
     excluded: bool = false,
+    /// C: there may be several of this name, as in C++.
+    overloadable: bool = false,
+    /// Of `enable_if`: what is between its brackets.
+    conditions: [6]Range = @splat(.{}),
+    conditions_n: u8 = 0,
     marks: Marks = .{},
     objc: objc.Marks = .{},
     /// alignas and aligned: the strictest, or 0.
@@ -94,9 +100,13 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "transparent", "weakref", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "transparent", "weakref", "excluded", "overloadable", "thread", "selectany", "novtable", "empty_bases" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
+        for (b.conditions[0..b.conditions_n]) |c| if (a.conditions_n < a.conditions.len) {
+            a.conditions[a.conditions_n] = c;
+            a.conditions_n += 1;
+        };
         a.marks.join(b.marks);
         a.objc.join(&b.objc);
         a.alignment = @max(a.alignment, b.alignment);
@@ -122,7 +132,10 @@ pub const Attributes = struct {
         inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked", "force_align", "weak_import", "internal" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
-        if (y.interrupt != .no) x.interrupt = y.interrupt;
+        if (y.interrupt != .no) {
+            x.interrupt = y.interrupt;
+            x.interrupt_kind = y.interrupt_kind;
+        }
         x.versions.join(y.versions);
         x.common = y.common orelse x.common;
         x.unprotected = x.unprotected or y.unprotected;
@@ -388,6 +401,21 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
     if (try linking(p, a, n, open, where)) return;
     if (try sanitizing(p, a, n, open, where)) return;
     if (try attr_more.word(p, a, n, open, where)) return;
+    if (open and eql(u8, n, "enable_if")) {
+        const start = p.pos + 1;
+        try p.skipBalanced();
+        if (a.conditions_n == a.conditions.len) return p.failAt(where, "there are too many attributes 'enable_if'", none);
+        a.conditions[a.conditions_n] = .{ .start = start, .end = p.pos - 1 };
+        a.conditions_n += 1;
+        return;
+    }
+    if (open and eql(u8, n, "address_space")) {
+        p.next();
+        const space = try constant.integer(p, try exprs.constantExpression(p));
+        // Number 0 is where everything else is.
+        if (space != 0) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
+        return p.expect(.r_paren);
+    }
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
     inline for ([_]Flag{
@@ -404,6 +432,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "packed", "is_packed" },
         .{ "using_if_exists", "if_exists" },
         .{ "transparent_union", "transparent" },
+        .{ "overloadable", "overloadable" },
     }) |f| if (eql(u8, n, f[0])) {
         @field(a, f[1]) = true;
         return;
@@ -413,8 +442,8 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "address_space", "overloadable", "enable_if" }) |x| {
-        if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
+    for ([_][]const u8{ "address_space", "enable_if" }) |x| {
+        if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' needs arguments", word);
     }
     const arch = u.target.arch;
     const refused = if (eql(u8, n, "force_align_arg_pointer")) arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
@@ -2164,7 +2193,7 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.always_inline = a.always_inline;
     // Nobody puts it where its instructions are not allowed.
     f.no_inline = a.no_inline or (a.target != none and !a.always_inline);
-    f.c_linkage = p.c_linkage;
+    f.c_linkage = p.c_linkage and !(a.overloadable and p.u.options.c);
     f.internal = p.u.decl(p.u.scope(p.u.namespaceAround(p.scope)).decl).flags.internal;
     return f;
 }
@@ -2330,6 +2359,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         }
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
+    if (u.options.c) arg_pack.look(p, f, x.body_tokens);
     u.decl(f).flags.defined = true;
     if (p.exact_math) try pragmas.markExact(p, f);
     if (p.aside) {
@@ -2446,8 +2476,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     while (old != none) : (old = u.decl(old).next) {
         const x = u.decl(old);
         if (x.kind != .function or x.from != none) continue;
-        const both_c = p.c_linkage and x.flags.c_linkage;
+        const both_c = p.c_linkage and x.flags.c_linkage and !s.attributes.overloadable;
         if (!sameSignature(p, x.ty, ty) and !both_c) continue;
+        if (!sameConditions(p, old, &s.attributes)) continue;
         if (role == .conversion and u.types.node(x.ty).a != u.types.node(ty).a) continue;
         const constraint = u.funcOf(old).requires_tokens;
         // A friend with a constraint is another function for every instance of its class, [temp.friend].
@@ -2518,7 +2549,10 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
                 y.init = z.init;
                 y.b = if (z.b != none) z.b else part.scope;
             }
-        } else if (!vague) try adoptParameters(p, old, part, !fresh);
+        } else if (!vague) {
+            try adoptParameters(p, old, part, !fresh);
+            try readConditions(p, old, &s.attributes, part.scope);
+        }
         return old;
     }
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
@@ -2574,6 +2608,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     u.decl(f).inner = part.scope;
     try setLinkage(p, f, &s.attributes);
     try adoptParameters(p, f, part, false);
+    try readConditions(p, f, &s.attributes, part.scope);
     if (!part.noexcept_tokens.empty() and p.unbound == 0) {
         if (!part.requires_tokens.empty() and p.isInstance()) {
             // Where its constraints do not hold it need not make sense: when somebody asks.
@@ -2592,6 +2627,37 @@ pub fn isInInstance(u: *const unit.Unit, c: u32) bool {
     if (u.decl(c).from != none) return true;
     while (s != none) : (s = u.scope(s).parent) if (u.scope(s).kind == .template and u.scope(s).first != none) return true;
     return false;
+}
+
+// ---- enable_if ----
+
+/// The conditions of function `f`, which name its parameters.
+fn readConditions(p: *Parser, f: u32, a: *const Attributes, scope: u32) Error!void {
+    const u = p.u;
+    const all = a.conditions[0..a.conditions_n];
+    if (all.len == 0) return;
+    if (p.unbound != 0 or isInInstance(u, u.memberOf(f) orelse none)) return p.failAt(u.decl(f).loc, "the attribute 'enable_if' is not supported in templates", none);
+    var list: [3 * 6]u32 = undefined;
+    for (all, 0..) |r, i| list[3 * i ..][0..3].* = .{ try elsewhere(p, r, scope, u32, condition), r.start, r.end };
+    u.funcOf(f).conditions = try u.makeList(list[0 .. 3 * all.len]);
+}
+/// `x > 3, "x is too small"`
+fn condition(p: *Parser) Error!u32 {
+    const e = try check.toBool(p, try exprs.assignment(p));
+    try p.expect(.comma);
+    while (p.at(.string_lit) or p.at(.comma)) p.next();
+    return e;
+}
+/// Functions that differ in them only are not the same.
+fn sameConditions(p: *const Parser, f: u32, a: *const Attributes) bool {
+    const old = p.u.list(p.u.funcOf(f).conditions);
+    // Where there is only one of a name, it need not be said again.
+    if (a.conditions_n == 0 and p.u.decl(f).flags.c_linkage) return true;
+    if (old.len != 3 * @as(usize, a.conditions_n)) return false;
+    for (a.conditions[0..a.conditions_n], 0..) |r, i| {
+        if (!template.sameTokens(p, r, .{ .start = old[3 * i + 1], .end = old[3 * i + 2] })) return false;
+    }
+    return true;
 }
 
 fn newDetached(u: *unit.Unit, d: unit.Decl, f: unit.Func) Error!u32 {

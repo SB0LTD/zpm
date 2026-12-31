@@ -43,8 +43,8 @@ pub fn has(b: Builtin) bool {
 
 // ---- offsetof ----
 
-/// `__builtin_offsetof(T, a.b[2])`
-pub fn offsetOf(p: *Parser) base.Error!u32 {
+/// `__builtin_offsetof(T, a.b[2])`. `bits`: `__builtin_bitoffsetof`, which also takes bit-fields.
+pub fn offsetOf(p: *Parser, bits: bool) base.Error!u32 {
     const u = p.u;
     const where = p.loc();
     p.next();
@@ -58,6 +58,8 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
     var open = u.types.node(ty).open_pack;
     var dependent = u.types.isDependent(ty);
     var at: u64 = 0;
+    // Of a bit-field, which nothing follows.
+    var bit: u64 = 0;
     var now = ty.bare();
     var first = true;
     while (true) : (first = false) {
@@ -86,18 +88,19 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
         const d = found.one(u);
         u.stack.len = found.mark;
         if (d == none) return p.failAt(loc, "there is no member '{s}'", name);
-        if (u.decl(d).kind != .field or u.fieldOf(d).is_bits or u.types.isRef(u.decl(d).ty)) return p.failAt(loc, "'{s}' has no offset", name);
+        if (u.decl(d).kind != .field or (u.fieldOf(d).is_bits and !bits) or u.types.isRef(u.decl(d).ty)) return p.failAt(loc, "'{s}' has no offset", name);
         try access.member(p, d, 0, class, loc);
         try layout.layOut(u, class);
         at +%= try offsetIn(p, class, d, loc);
+        if (u.fieldOf(d).is_bits) bit = u.fieldOf(d).bit;
         now = u.decl(d).ty.bare();
         if (u.options.keep) _ = try u.stack.addAll(&.{ 0, d });
     }
     try p.expect(.r_paren);
     const size = try checks.sizeType(p);
     if (dependent) return p.make(.{ .op = .offset_of, .ty = size, .flags = .{ .dependent = true, .open_pack = open }, .loc = where });
-    const r = try exprs.integer(p, where, at, size);
-    if (u.options.keep) u.kept.originals[r] = kept.said(p, try p.make(.{ .op = .offset_of, .a = ty.raw(), .b = try u.popList(steps), .ty = size, .loc = where, .flags = .{ .checked = true } }), shape);
+    const r = try exprs.integer(p, where, if (bits) at *% 8 +% bit else at, size);
+    if (u.options.keep and !bits) u.kept.originals[r] = kept.said(p, try p.make(.{ .op = .offset_of, .a = ty.raw(), .b = try u.popList(steps), .ty = size, .loc = where, .flags = .{ .checked = true } }), shape);
     return r;
 }
 

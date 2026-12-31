@@ -215,6 +215,43 @@ test "C: definitions without a value" {
     try refused("int a = 1; int a = 2; int main(void) { return a; }", "defined twice");
 }
 
+test "C: several functions of one name, and conditions on their arguments" {
+    const kinds =
+        \\#define over __attribute__((overloadable))
+        \\typedef void nothing;
+        \\static nothing over kind(...);
+        \\static int over kind(int x) { return 1; }
+        \\static int over kind(double x) { return 2; }
+        \\static int over kind(const char *x) { return 3; }
+        \\static int over kind(const void *x) { return 4; }
+        \\static int over kind(double _Complex x);
+        \\static int over kind(double _Complex x) { return 5; }
+        \\int plain(int); int over plain(double x) { return 7; } int plain(int x) { return 6; }
+        \\
+    ;
+    try runs(kinds ++
+        \\#define when(c) __attribute__((enable_if(c, "no")))
+        \\static int over size(int n) when(n > 0) { return 1; }
+        \\static int over size(int n) { return 0; }
+        \\static int over size(int n) when(n > 0) when(n < 10) { return 2; }
+        \\int main(void) {
+        \\  int n = 5; char c = 0; char *s = 0; double _Complex z = 1;
+        \\  if (kind(n) != 1 || kind(c) != 1 || kind(1.5) != 2 || kind(s) != 3 || kind(&n) != 4 || kind(z) != 5) return 1;
+        \\  if (plain(1) != 6 || plain(1.0) != 7 || sizeof(__typeof__(kind(1.5f))) != sizeof(int)) return 2;
+        \\  return size(n) != 0 || size(20) != 1 || size(5) != 2 || size(-1) != 0;
+        \\}
+    , &.{});
+    try refused("int f(int n) __attribute__((enable_if(n > 0, \"\"))); int main(void) { return f(-1); }", "cannot be called");
+}
+
+test "C: the bit where a member begins" {
+    try runs(
+        \\struct S { int a; struct { int b : 3, c : 4; char d[4]; } in; };
+        \\_Static_assert(__builtin_bitoffsetof(struct S, in.d[1]) == 8 * __builtin_offsetof(struct S, in.d[1]), "");
+        \\int main(void) { return __builtin_bitoffsetof(struct S, in.c) != 35 || __builtin_bitoffsetof(struct S, a) != 0; }
+    , &.{});
+}
+
 test "C: designators" {
     try runs(
         \\struct P { int x, y; };
