@@ -70,6 +70,9 @@ pub const Options = struct {
     /// The source is assembly: a `#` in front of a line that is no directive begins a comment, one in a
     /// macro may stand before anything, and `##` makes what it makes.
     assembly: bool = false,
+    /// The source is no C but text with directives, such as a script of Windows' resources: see
+    /// `Lexer.loose`. Every `#pragma` stays, but for those of the preprocessor. For `pp_text.kept`.
+    loose: bool = false,
     /// Remember where macros are defined and end, for `events`.
     events: bool = false,
     /// `-C`: comments that stand outside of directives are tokens, `other` and beginning with `/`.
@@ -341,7 +344,7 @@ pub const Preprocessor = struct {
         p.owes_line = false;
         switch (t.kind) {
             .ident => {
-                if (!p.options.assembly) x.kind = p.symbols.list.at(t.sym).kind;
+                if (!p.options.assembly and !p.options.loose) x.kind = p.symbols.list.at(t.sym).kind;
                 if (x.kind == .dropped) return;
             },
             .greater_greater => {
@@ -377,6 +380,7 @@ pub const Preprocessor = struct {
         p.next_base += @intCast(src.len + 1);
         p.open[p.nopen] = .{ .file = f, .lexer = .init(src), .conds = p.conds.len };
         p.open[p.nopen].lexer.assembly = p.options.assembly;
+        p.open[p.nopen].lexer.loose = p.options.loose;
         p.nopen += 1;
     }
 
@@ -785,9 +789,10 @@ pub const Preprocessor = struct {
         const text = p.text_buf[0..n];
         var l: lex.Lexer = .init(text);
         l.assembly = p.options.assembly;
+        l.loose = p.options.loose;
         const r = l.next();
         if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) {
-            if (p.options.assembly) return .{ .kind = .other, .flags = .{ .space = a.flags.space }, .sym = try p.symbols.intern(text), .loc = name.loc };
+            if (p.options.assembly or p.options.loose) return .{ .kind = .other, .flags = .{ .space = a.flags.space }, .sym = try p.symbols.intern(text), .loc = name.loc };
             // `raw` tells it from a character of the text that is no token either.
             const bad: Token = .{ .kind = .other, .flags = .{ .space = a.flags.space, .raw = true }, .sym = try p.symbols.intern(text), .loc = name.loc };
             if (p.defining or p.makesComment(bad)) return bad;
@@ -1484,6 +1489,7 @@ pub const Preprocessor = struct {
             }
             return null;
         }
+        if (p.options.loose) return try p.pragmaToken(text, at);
         if (pragmas.reaches(text)) return try p.pragmaToken(text, at);
         if (eql(u8, first, "GCC") or eql(u8, first, "clang")) {
             const second = wordOf(&l);
