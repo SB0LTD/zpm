@@ -674,7 +674,7 @@ pub const Module = struct {
     pub fn library(m: *Module, name: []const u8) Error!u32 {
         const link = m.u.text(try m.u.symbols.intern(try m.linkName(name)));
         if (m.links.get(try m.u.symbols.intern(link))) |g| try m.need(m.globals.at(g));
-        return m.symNamed(link, false);
+        return m.symNamed(link, m.callsByTable());
     }
     /// Instructions; they live as long as the function.
     pub fn blob(m: *Module, text: []const u8) Error!u32 {
@@ -720,9 +720,15 @@ pub const Module = struct {
         }
         return m.symNamed(g.link, m.isIndirect(g));
     }
+    /// Whether calls of what may be in another file go through the table of addresses: the jumps that the
+    /// linker makes for 32-bit x86 expect the address of that table in ebx, which nobody keeps there.
+    fn callsByTable(m: *const Module) bool {
+        return m.arch == .x86 and m.format == .elf and (m.o.pic or m.o.pie);
+    }
     /// The same for a call: the linker makes a jump where one is needed.
     pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
         if (!m.inl.later) try m.need(g);
+        if (g.body.len == 0 and m.callsByTable()) return m.symNamed(g.link, m.isIndirect(g));
         if (g.body.len != 0) return m.symNamed(if (g.own_binding == .weak) g.entry else g.body, false);
         return m.symNamed(g.link, false);
     }
