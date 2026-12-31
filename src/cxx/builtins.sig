@@ -539,7 +539,11 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
             return .{ .v = try l.floatCon(t, std.mem.readInt(u64, b[0..8], .little)) };
         },
         .x87 => b[7] |= 0x20,
-        .quad => b[13] |= 0x40,
+        .quad => if (l.u.target.twoDoubles()) {
+            b[14] |= 0x04;
+        } else {
+            b[13] |= 0x40;
+        },
         else => return error.Unsupported,
     }
     const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;

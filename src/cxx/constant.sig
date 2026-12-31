@@ -1225,7 +1225,11 @@ pub const Runner = struct {
                 32 => @floatCast(@as(f32, @floatCast(x))),
                 64 => @floatCast(@as(f64, @floatCast(x))),
                 80 => @floatCast(@as(f80, @floatCast(x))),
-                else => x,
+                else => if (r.p.u.target.twoDoubles()) blk: {
+                    const high: f64 = @floatCast(x);
+                    if (!std.math.isFinite(high)) break :blk high;
+                    break :blk @as(f128, high) + @as(f64, @floatCast(x - high));
+                } else x,
             },
             else => x,
         };

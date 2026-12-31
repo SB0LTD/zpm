@@ -1550,7 +1550,11 @@ pub const Module = struct {
             32 => @as(u32, @bitCast(@as(f32, @floatCast(v)))),
             64 => @as(u64, @bitCast(@as(f64, @floatCast(v)))),
             80 => @as(u80, @bitCast(@as(f80, @floatCast(v)))),
-            else => @bitCast(v),
+            else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) blk: {
+                const high: f64 = @floatCast(v);
+                const low: f64 = if (std.math.isFinite(high)) @floatCast(v - high) else 0;
+                break :blk @as(u128, @as(u64, @bitCast(high))) << 64 | @as(u64, @bitCast(low));
+            } else @bitCast(v),
         };
         var b: [16]u8 = undefined;
         std.mem.writeInt(u128, &b, x, .little);
