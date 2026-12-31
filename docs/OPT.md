@@ -31,7 +31,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 |---|---|
 | `cfg.sig` | block order, predecessors, dominators, loops, merging of blocks |
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
-| `whole.sig` | which callees are worth a copy, by size, known arguments, loops and rare places; for all front ends |
+| `whole.sig` | which callees are worth a copy, by size, known arguments, loops and rare places, and larger ones with a single call; nothing stays behind a call that never returns; for all front ends |
 | `lto.sig` | functions as checked bytes with a version, for copies between the files of a program |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
@@ -41,7 +41,11 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `counters.sig` | loop counters of 32 bits that index memory get 64 |
 | `pointers.sig` | loops that walk with pointers, or count down, get one counter; taken back when the loop does not become vectors |
 | `shape.sig` | what C wrote as `if (c) sum += x`, or computes in `int` for bytes, in the form vectors want |
-| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane; loads of shorter elements are lengthened (`Options.widen`) |
+| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane; loads of shorter elements are lengthened (`Options.widen`), sums of products of short numbers use `pairs` (`Options.dot`, x86-64) |
+| `slp.sig` | neighbours that are written one after the other with the same computation: one vector of 16 bytes (x86-64, ARM64) |
+| `fuse.sig` | a product and a sum in one step: within an expression when the front end asks (`join`), or of operations marked `fast` (`Options.fma`) |
+| `tails.sig` | blocks that do the same and go on to the same place become one |
+| `passes.sig` | names of the passes that `Options.off` leaves out; the Sig compiler reads them from the environment: `SIG_OPT_OFF=slp,tails` |
 | `placement.sig` | code that runs rarely stands last and weighs less in the choice of registers (x86-64, ARM64: the order; all: the weight) |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |

@@ -92,6 +92,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `inline.sig`, `lto.sig` | which functions are copied to their callers; those of other files with `-flto` (`module.Module.lto.config`) |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
