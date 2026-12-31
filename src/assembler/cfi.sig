@@ -561,12 +561,13 @@ pub const SehFrame = struct {
     except: bool = false,
     written: u32 = none,
     line: u32,
-    /// ARM64: where the epilogues begin, and their operations.
-    epilogues: [32]Epilogue = undefined,
+    /// ARM64: its own of `Asm.seh_epilogues`.
+    epilogues_first: u32 = 0,
     epilogues_len: u32 = 0,
     in_epilogue: bool = false,
 };
-const Epilogue = struct { at: u32, first: u32, count: u32 = 0 };
+/// Where it begins, its operations, and the place of their codes.
+pub const Epilogue = struct { at: u32, first: u32, count: u32 = 0, index: u32 = 0 };
 
 fn amount(a: *Asm, l: *Lex, multiple: i64, max: i64) Error!u32 {
     _ = l.eat('#');
@@ -763,15 +764,17 @@ fn writePdata(a: *Asm, f: *SehFrame) Error!void {
 fn armOp(a: *Asm, f: *SehFrame, d: []const u8, w: []const u8, l: *Lex) Error!void {
     if (eql(u8, d, "startepilogue")) {
         if (f.in_epilogue) return a.fail("{s} inside of an epilogue", .{w});
-        if (f.epilogues_len == f.epilogues.len) return a.unsupported("a function with more than {d} epilogues is not supported", .{f.epilogues.len});
-        f.epilogues[f.epilogues_len] = .{ .at = try a.here(), .first = a.seh_ops.len };
+        // The header has 16 bits for their number.
+        if (f.epilogues_len == 0xffff) return a.unsupported("a function with more than 65535 epilogues is not supported", .{});
+        const at = try a.seh_epilogues.add(&a.arena, .{ .at = try a.here(), .first = a.seh_ops.len });
+        if (f.epilogues_len == 0) f.epilogues_first = at;
         f.epilogues_len += 1;
         f.in_epilogue = true;
         return;
     }
     if (eql(u8, d, "endepilogue")) {
         if (!f.in_epilogue) return a.fail("{s} without .seh_startepilogue", .{w});
-        const e = &f.epilogues[f.epilogues_len - 1];
+        const e = a.seh_epilogues.at(f.epilogues_first + f.epilogues_len - 1);
         e.count = a.seh_ops.len - e.first;
         f.in_epilogue = false;
         return;
@@ -868,16 +871,15 @@ fn armInfo(a: *Asm, f: *SehFrame) Error!void {
         try addCode(a, &codes, &n, i);
     }
     try addByte(a, &codes, &n, 0xe4);
-    const prologue = n;
-    var index: [32]u32 = undefined;
-    for (f.epilogues[0..f.epilogues_len], 0..) |e, k| {
+    for (0..f.epilogues_len) |k| {
+        const e = a.seh_epilogues.at(f.epilogues_first + @as(u32, @intCast(k)));
         const from = n;
         for (e.first..e.first + e.count) |x| try addCode(a, &codes, &n, @intCast(x));
         try addByte(a, &codes, &n, 0xe4);
-        index[k] = @intCast(from);
-        // The same as the prologue's: use those.
-        if (n - from == prologue and eql(u8, codes[from..n], codes[0..prologue])) {
-            index[k] = 0;
+        e.index = @intCast(from);
+        // They are read from the first to the one for the end: what is there already does as well.
+        if (std.mem.indexOf(u8, codes[0..from], codes[from..n])) |there| {
+            e.index = @intCast(there);
             n = from;
         }
     }
@@ -890,9 +892,10 @@ fn armInfo(a: *Asm, f: *SehFrame) Error!void {
     const length = try a.combine(.shr, try lines.difference(a, f.end, f.start), try a.constant(2));
     try a.data(try a.combine(.@"or", length, try a.constant(head)), 4);
     if (long) try a.int(f.epilogues_len | (words << 16), 4);
-    for (f.epilogues[0..f.epilogues_len], 0..) |e, k| {
+    for (0..f.epilogues_len) |k| {
+        const e = a.seh_epilogues.at(f.epilogues_first + @as(u32, @intCast(k)));
         const at = try a.combine(.shr, try lines.difference(a, e.at, f.start), try a.constant(2));
-        try a.data(try a.combine(.@"or", at, try a.constant(index[k] << 22)), 4);
+        try a.data(try a.combine(.@"or", at, try a.constant(e.index << 22)), 4);
     }
     try a.bytes(codes[0..n]);
 }

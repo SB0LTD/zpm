@@ -713,6 +713,7 @@ pub const Asm = struct {
     cfi_ops: Pool(cfi.Op, 5) = .{},
     seh_frames: Pool(cfi.SehFrame, 2) = .{},
     seh_ops: Pool(cfi.SehOp, 4) = .{},
+    seh_epilogues: Pool(cfi.Epilogue, 4) = .{},
     rows: Pool(LineRow, 5) = .{},
     files: Pool(SourceFile, 3) = .{},
     cv: codeview.State = .{},
