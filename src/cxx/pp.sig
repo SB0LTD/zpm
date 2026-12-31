@@ -1054,21 +1054,21 @@ pub const Preprocessor = struct {
     fn search(p: *Preprocessor, name: Sym, quoted: bool, next: bool) Error!?Found {
         const text = p.symbols.text(name);
         if (text.len == 0) return null;
-        const current = p.topFile().*;
+        const from = p.topFile().*;
         if (text[0] == '/' or text[0] == '\\' or (text.len > 1 and text[1] == ':')) {
             const f = try p.load(name) orelse return null;
-            return .{ .path = name, .file = f, .dir = none, .system = current.system };
+            return .{ .path = name, .file = f, .dir = none, .system = from.system };
         }
         const nq: u32 = @intCast(p.options.quote_dirs.len);
         // Directories are numbered: those for quotes, then the others.
         var i: u32 = if (quoted) 0 else nq;
-        if (next and current.dir != none) {
-            i = @max(i, current.dir + 1);
+        if (next and from.dir != none) {
+            i = @max(i, from.dir + 1);
         } else if (quoted) {
-            const own = p.symbols.text(current.path);
+            const own = p.symbols.text(from.path);
             const slash = std.mem.lastIndexOfAny(u8, own, "/\\");
             const path = try p.joinPath(if (slash) |k| own[0 .. k + 1] else "", name);
-            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = current.dir, .system = current.system };
+            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = from.dir, .system = from.system };
         }
         while (i < nq + p.options.dirs.len) : (i += 1) {
             const d = if (i < nq) p.options.quote_dirs[i] else p.options.dirs[i - nq];
@@ -1080,7 +1080,7 @@ pub const Preprocessor = struct {
             const private = try p.joinPath(d.path, (try p.inFramework(name, true)).?);
             if (try p.load(private)) |f| return .{ .path = private, .file = f, .dir = i, .system = d.system };
         }
-        return try p.inUmbrella(name, current);
+        return try p.inUmbrella(name, from);
     }
 
     /// `A/b.h` as `A.framework/Headers/b.h`; null without a directory in the name.
@@ -1095,9 +1095,9 @@ pub const Preprocessor = struct {
     }
 
     /// A header of `X.framework` finds those of the frameworks inside it, `X.framework/Frameworks`.
-    fn inUmbrella(p: *Preprocessor, name: Sym, current: File) Error!?Found {
+    fn inUmbrella(p: *Preprocessor, name: Sym, from: File) Error!?Found {
         const inner = try p.inFramework(name, false) orelse return null;
-        const own = p.symbols.text(current.path);
+        const own = p.symbols.text(from.path);
         var end = own.len;
         while (std.mem.lastIndexOf(u8, own[0..end], ".framework/")) |k| : (end = k) {
             const dir = own[0 .. k + ".framework/".len];
@@ -1106,7 +1106,7 @@ pub const Preprocessor = struct {
             try p.put(&n, "Frameworks/");
             try p.put(&n, p.symbols.text(inner));
             const path = try p.symbols.intern(p.text_buf[0..n]);
-            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = current.dir, .system = current.system };
+            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = from.dir, .system = from.system };
         }
         return null;
     }

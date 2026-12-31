@@ -1222,8 +1222,8 @@ pub const Module = struct {
         while (text != none) {
             const x = m.u.tree(text).*;
             if (m.out == null) return m.fail(x.loc, "asm outside of functions needs an assembler, which is not supported here", none);
-            const own = m.marks();
-            try m.print("\t.text\n{s}{s}\n{s}", .{ own[0], m.u.strings.items[x.a..][0..x.b], own[1] });
+            const app_marks = m.marks();
+            try m.print("\t.text\n{s}{s}\n{s}", .{ app_marks[0], m.u.strings.items[x.a..][0..x.b], app_marks[1] });
             text = x.c;
         }
         m.roots() catch |e| if (e != error.Invalid) return e else {
@@ -1566,7 +1566,7 @@ pub const Module = struct {
             else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) blk: {
                 const high: f64 = @floatCast(v);
                 const low: f64 = if (std.math.isFinite(high)) @floatCast(v - high) else 0;
-                break :blk @as(u128, @as(u64, @bitCast(high))) << 64 | @as(u64, @bitCast(low));
+                break :blk (@as(u128, @as(u64, @bitCast(high))) << 64) | @as(u64, @bitCast(low));
             } else @bitCast(v),
         };
         var b: [16]u8 = undefined;

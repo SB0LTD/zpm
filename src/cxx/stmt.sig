@@ -332,7 +332,7 @@ pub fn declarationStatement(p: *Parser) Error!u32 {
     if (u.options.keep) {
         // The items of kept.sig between these two that belong to this scope.
         x.c = scope;
-        x.value = items | @as(u64, u.kept.items.len) << 32;
+        x.value = items | (@as(u64, u.kept.items.len) << 32);
     }
     return p.make(x);
 }
