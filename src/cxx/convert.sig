@@ -3,9 +3,10 @@
 //! `sequence` says how an expression would become a type and how good that is, without changing
 //! anything; `apply` does it. `resolve` picks the function of a call and converts the arguments.
 //!
-//! Not looked at: access (private, protected). Conversion function templates are not candidates.
+//! Access is only looked at when somebody asks quietly (access.sig). Conversion function templates are not candidates.
 
 const std = @import("std");
+const access = @import("access.sig");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
@@ -427,7 +428,7 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         for (0..u.stack.len - mark) |i| {
             const f = u.stack.items[mark + i];
             if (u.funcOf(f).explicit and !how.explicit) continue;
-            const object = try objectConv(p, f, u.tree(e), false);
+            const object = if (u.funcOf(f).explicit_this) try sequence(p, e, u.types.params_of(u.decl(f).ty)[0], .{ .user = false }) else try objectConv(p, f, u.tree(e), false);
             if (!object.good()) continue;
             const r = t.node(u.decl(f).ty).a;
             const after = try resultTo(p, r, to, where);
@@ -445,7 +446,12 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
             const order = compare(p, &object, &best_object);
             const second = @as(i8, @intFromBool(@backingInt(after.rank) < @backingInt(best.then))) - @as(i8, @intFromBool(@backingInt(after.rank) > @backingInt(best.then)));
             // A function is preferred to one made from a template.
-            const third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            var third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            if (third == 0 and order == 0 and second == 0 and u.decl(f).args != none and f != best.by) {
+                const own = u.decl(f).from;
+                const other = u.decl(best.by).from;
+                if (own != none and other != none and u.decl(own).kind == .template and u.decl(other).kind == .template) third = try deduce.moreSpecialized(p, own, other);
+            }
             const total = if (order != 0) order else if (second != 0) second else third;
             if (total > 0) {
                 best = c;
@@ -956,6 +962,7 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how:
     return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);
 }
 fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool) Error!u32 {
+    try access.check(p, f, none, where);
     check.want(p, f);
     return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = zeroed } });
 }

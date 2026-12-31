@@ -1,7 +1,7 @@
 //! The part of the assembler that knows no processor: statements, macros, expressions, symbols,
 //! sections, layout and relocations. directives.sig has the directives; x86.sig, arm64.sig,
 //! arm.sig, riscv.sig, loongarch.sig, mips.sig, powerpc.sig, s390x.sig,
-//! avr.sig, m68k.sig and wasm.sig the instructions.
+//! avr.sig, m68k.sig, bpf.sig and wasm.sig the instructions.
 //!
 //! A section is a chain of fragments. Most hold bytes; the others have a size that is only known
 //! once the addresses are (alignment, `.org`, jumps with a short and a long form, LEB128). What an
@@ -17,6 +17,7 @@ const arm = @import("arm.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const avr = @import("avr.sig");
+const bpf = @import("bpf.sig");
 const m68k = @import("m68k.sig");
 const wasm = @import("wasm.sig");
 const mips = @import("mips.sig");
@@ -156,6 +157,11 @@ pub const Mod = enum(u8) {
     la_pc_lo,
     la_got_hi,
     la_got_lo,
+    /// The upper half of an address: 20 bits, 12 bits.
+    la_pc64_lo,
+    la_pc64_hi,
+    la_got64_lo,
+    la_got64_hi,
     la_ie_hi,
     la_ie_lo,
     la_le_hi,
@@ -428,6 +434,11 @@ pub const Fix = enum(u8) {
     b_port5,
     b_port6,
     b_ldi,
+    // BPF: the whole instruction; distances from the next one, in places, and an address
+    f_jump,
+    f_jal,
+    f_call,
+    f_lddw,
     // WebAssembly: a LEB128 number of 5 and of 10 bytes; aux: `wasm.Use`
     w_leb,
     w_leb64,
@@ -446,6 +457,7 @@ pub const Fix = enum(u8) {
             .p_b24, .p_b14, .p_r16 => true,
             .v_pc => true,
             .b_7, .b_13 => true,
+            .f_jump, .f_jal, .f_call => true,
             else => false,
         };
     }
@@ -455,7 +467,8 @@ pub const Fix = enum(u8) {
             .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16, .p_d16, .p_ds16, .p_r16 => 2,
             .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
             .b_7, .b_13, .b_16, .b_6, .b_adiw, .b_port5, .b_port6, .b_ldi => 2,
-            .d64, .p64, .x_abs64, .r_call, .l_call36 => 8,
+            .d64, .p64, .x_abs64, .r_call, .l_call36, .f_jump, .f_jal, .f_call => 8,
+            .f_lddw => 16,
             .w_leb => 5,
             .w_leb64 => 10,
             .raw, .x_tlscall, .p_mark => 0,
@@ -474,6 +487,8 @@ pub const Fixup = struct {
     adj: i32 = 0,
     expr: u32,
     line: u32,
+    /// `.reloc` at a label that comes later: where, as an expression. `frag` is not there yet.
+    place: u32 = none,
 };
 
 pub const FragKind = enum(u8) {
@@ -895,6 +910,8 @@ pub const Asm = struct {
                 l.i = e + 1;
                 continue;
             }
+            // `r1 = 5` is an instruction there.
+            if (active and a.arch().isBpf() and bpf.begins(&l)) return a.instruction("", &l);
             const quoted = c == '"';
             const w = if (quoted) try a.name(&l) else blk: {
                 const w = l.word();
@@ -974,6 +991,7 @@ pub const Asm = struct {
             .sparc64, .sparc => try sparc64.instruction(a, w, l),
             .avr => try avr.instruction(a, w, l),
             .m68k => try m68k.instruction(a, w, l),
+            .bpfel, .bpfeb => try bpf.instruction(a, w, l),
             .wasm32, .wasm64 => try wasm.instruction(a, w, l),
         }
         if (!l.done()) return a.fail("unexpected '{s}' after the instruction", .{l.rest()});
@@ -2180,6 +2198,18 @@ pub const Asm = struct {
             a.cur = x.chain;
             try a.flushLiterals();
         }
+        for (0..a.fixups.len) |i| {
+            const f = a.fixups.at(@intCast(i));
+            if (f.place == none) continue;
+            a.line = f.line;
+            const v = try a.eval(f.place);
+            const x = (if (v.plus != none and v.minus == none) a.locate(v.plus) else null) orelse return a.fail("the place of this .reloc is not defined", .{});
+            const off = x.off +% v.off;
+            if (off < 0 or off > 0xffff_ffff) return a.fail(".reloc outside of the section", .{});
+            f.frag = x.frag;
+            f.at = @intCast(off);
+            f.place = none;
+        }
         if (a.arch().isArm32()) try arm.settle(a);
         if (a.arch().isPpc()) try powerpc.settle(a);
         if (a.frame != none) return a.fail("a .cfi_startproc has no .cfi_endproc", .{});
@@ -2305,6 +2335,7 @@ pub const Asm = struct {
                         .sparc64, .sparc => sparc64.nops(b),
                         .avr => @memset(b, 0),
                         .m68k => m68k.nops(b),
+                        .bpfel, .bpfeb => bpf.nops(b),
                         .wasm32, .wasm64 => @memset(b, 1),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
@@ -2501,6 +2532,7 @@ pub const Asm = struct {
             .sparc64, .sparc => try sparc64.relocation(a, kind, v.mod, a.aux_now),
             .avr => try avr.relocation(a, kind, v.mod),
             .m68k => try m68k.relocation(a, kind, v.mod),
+            .bpfel, .bpfeb => try bpf.relocation(a, kind, v.mod),
             .wasm32, .wasm64 => return a.fail("there is no such relocation", .{}),
         } };
     }
@@ -2518,6 +2550,7 @@ pub const Asm = struct {
             .sparc64, .sparc => sparc64.dataReloc(a, kind, mod),
             .avr => avr.dataReloc(a, kind, mod),
             .m68k => m68k.dataReloc(a, kind, mod),
+            .bpfel, .bpfeb => bpf.dataReloc(a, kind, mod),
             .wasm32, .wasm64 => a.fail("there is no such relocation", .{}),
         };
     }
@@ -2652,6 +2685,7 @@ pub const Asm = struct {
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
                 .sparc64, .sparc => try sparc64.patch(a, f, b, x, mod),
                 .avr => try avr.patch(a, f, b, x, mod),
+                .bpfel, .bpfeb => try bpf.patch(a, f, b, x, mod),
                 else => return a.fail("the value cannot be put here", .{}),
             },
         }
@@ -2824,7 +2858,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
             .sparc64, .sparc => '!',
             .avr => ';',
             .m68k => '|',
-            .wasm32, .wasm64 => '#',
+            .wasm32, .wasm64, .bpfel, .bpfeb => '#',
             .aarch64 => if (t.format == .macho) ';' else 0,
             .arm, .thumb => '@',
         },
@@ -2839,6 +2873,10 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         if (t.format != .elf) return a.unsupported("MIPS has only ELF", .{});
         a.flags = mips.flags(t.arch, t.release6);
         a.mips.now.six = t.release6;
+        if (o.pic) {
+            a.mips.now.pic = true;
+            a.flags |= 6;
+        }
     }
     if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
@@ -2847,6 +2885,17 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
     if (t.arch == .sparc and t.v8plus) a.flags = 0x100;
     if (t.format != .elf and t.arch == .m68k) return a.unsupported("68020 has only ELF", .{});
     if (t.format != .elf and t.arch.isWasm()) return a.unsupported("WebAssembly has one format", .{});
+    if (t.arch.isBpf()) {
+        if (t.format != .elf) return a.unsupported("BPF has only ELF", .{});
+        // Nobody walks its stack, and there is no relocation for such a table.
+        a.eh_frame = false;
+        a.flags = switch (t.bpf) {
+            .kernel, .sbpf0 => 0,
+            .sbpf1 => 1,
+            .sbpf2 => 2,
+            .sbpf3 => 3,
+        };
+    }
     if (t.arch == .avr) {
         if (t.format != .elf) return a.unsupported("AVR has only ELF", .{});
         a.flags = 2;

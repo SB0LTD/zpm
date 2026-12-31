@@ -631,6 +631,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                 return .{ .ret = c.r[0][0], .trace = trace, .mem = c.m.b[0..globals].* };
             },
             .ud2 => return error.Trap,
+            .endbr => {},
             .fmov => c.r[i.d] = c.r[i.b.reg],
             .fload => c.r[i.d] = try c.m.load(c.addr(i.b.mem), i.ty),
             .fstore => try c.m.store(c.addr(i.b.mem), i.ty, c.r[i.a]),
@@ -1268,6 +1269,8 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
         .feat = .{ .avx = avx, .avx2 = avx, .fma = avx, .bmi2 = avx, .sse41 = true, .popcnt = true, .lzcnt = true, .bmi = true },
         .in_align = 16,
         .call_align = if (avx) 32 else 16,
+        .landing = avx,
+        .twice = avx,
     };
     var p: Program = .{ .code = try s.take(emit.M, 100000), .labels = try s.fill(u32, 4000, none) };
     try opt.select.run(&f, &s, conf.feat);
@@ -1565,7 +1568,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .adr => try c.set(i.d, .i64, 4 * here + imm),
             .br => {
                 pc = c.r[i.a][0] / 4;
-                if (pc >= p.n or p.code[pc].op != .b) return error.BadRegister;
+                if (pc >= p.n or (if (conf.landing) p.code[pc].op != .hint or p.code[pc].imm != as.Hint.bti_j else p.code[pc].op != .b)) return error.BadRegister;
             },
             .tail => return error.Unsupported,
             .bcond => if (try c.is(i.cc)) {
@@ -1613,6 +1616,15 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                 return .{ .ret = c.r[0][0], .trace = trace, .mem = c.m.b[0..globals].* };
             },
             .brk => return error.Trap,
+            .hint => switch (i.imm) {
+                as.Hint.paciasp, as.Hint.pacibsp, as.Hint.autiasp, as.Hint.autibsp => {
+                    // Not the processor's cipher, but both have to see the same stack pointer and key.
+                    if ((i.imm & 2 != 0) != conf.key_b) return error.BadReturn;
+                    c.r[30][0] ^= ((@as(u64, @bitCast(c.sp)) *% 0x9e37_79b9) << 48) | (1 << 63);
+                },
+                as.Hint.bti_c, as.Hint.bti_j => {},
+                else => return error.Unsupported,
+            },
             .sym => try c.set(i.d, .i64, @bitCast(base + i.imm)),
             .fmov => try c.setV(i.d, ty, c.r[i.a]),
             .fmov_imm => {
@@ -1715,7 +1727,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
 
 /// The rest of `check` for ARM64.
 fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
-    const conf: opt.arm64.Config = .{ .lse = r.boolean(), .varargs = r.uintLessThan(u32, 4) == 0, .adjacent = r.boolean() };
+    const conf: opt.arm64.Config = .{ .lse = r.boolean(), .varargs = r.uintLessThan(u32, 4) == 0, .adjacent = r.boolean(), .landing = r.boolean(), .twice = r.boolean(), .sign = r.enumValue(@FieldType(opt.arm64.Config, "sign")), .key_b = r.boolean() };
     var p: Program64 = .{
         .code = try s.take(as.M, 100000),
         .labels = try s.fill(u32, 4000, none),

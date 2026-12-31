@@ -65,6 +65,11 @@ pub fn options(m: *const module.Module, a: *const Asked) checks.Options {
     o.on = o.on.without(a.no_ubsan);
     // -fwrapv gives these a meaning.
     if (m.o.wrapv) o.on = o.on.without(.of(&.{ .signed_integer_overflow, .shift_base, .pointer_overflow }));
+    // -ftrapv is no sanitizer: no attribute leaves it out.
+    if (m.o.trap_overflow and !o.on.has(.signed_integer_overflow)) {
+        o.turn(.of(&.{.signed_integer_overflow}), true);
+        o.turnTrap(.of(&.{.signed_integer_overflow}), true);
+    }
     return o;
 }
 

@@ -116,6 +116,8 @@ pub const Parser = struct {
     /// Loops and switches around the statement being read; what the innermost switch compares.
     loops: u32 = 0,
     switches: u32 = 0,
+    /// Expressions with statements around the one being read.
+    inside: u32 = 0,
     switch_type: Type = types.no_type,
     /// In the block of a handler; the first `return` of the function; a word of coroutines in what
     /// `if constexpr` leaves out.

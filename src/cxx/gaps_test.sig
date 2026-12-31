@@ -1,0 +1,302 @@
+//! @zpm/cxx: programs that are compiled and run, as in run_test.sig: what Clang takes besides the
+//! standard, and corners of the language that the libraries do not need.
+
+const run_test = @import("run_test.sig");
+const runs = run_test.runs;
+const refused = run_test.refused;
+const runsAs = run_test.runsAs;
+const compiles = run_test.compiles;
+
+test "operators of enumerations that only have one of a pair" {
+    try runs(
+        \\enum class E { a, b }; enum F { c, d };
+        \\int asked = 0;
+        \\bool operator==(E x, E y) { ++asked; return (int)x % 1 == (int)y % 1; }
+        \\bool operator==(F x, int y) { ++asked; return (int)x == y + 1; }
+        \\int main() {
+        \\  if (E::a != E::b || asked != 1) return 1;
+        \\  if (!(d == 0) || !(0 == d) || asked != 3) return 2;
+        \\  return d != 0 || 0 != d || asked != 5 ? 3 : 0;
+        \\}
+    , &.{});
+}
+
+test "an overloaded = has its right side first" {
+    try runs(
+        \\extern "C" void note(int);
+        \\struct S { int n; S &operator=(int k) { n = k; return *this; } S &operator+=(const S &o) { n += o.n; return *this; } };
+        \\struct T { int n; };
+        \\struct U { int n; }; U &operator-=(U &a, int k) { a.n -= k; return a; }
+        \\S s[2]; T t[2]; U u;
+        \\S &left(int k) { note(k); return s[0]; } int right(int k) { note(k); return k; }
+        \\T &plain(int k) { note(k); return t[k & 1]; } U &other(int k) { note(k); return u; }
+        \\int main() {
+        \\  left(2) = right(1);
+        \\  left(4) += (note(3), s[0]);
+        \\  t[1].n = 7; plain(6) = plain(5);
+        \\  other(8) -= right(7);
+        \\  int i = 0; S a[2] = {{5}, {6}}; a[i] = i++;
+        \\  return s[0].n == 2 && t[0].n == 7 && u.n == -7 && a[1].n == 0 && a[0].n == 5 ? 0 : 1;
+        \\}
+    , &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+}
+
+test "elements of vectors by their names" {
+    try runs(
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef int i2 __attribute__((ext_vector_type(2)));
+        \\int calls = 0;
+        \\f4 made() { ++calls; return f4{1, 2, 3, 4}; }
+        \\int main() {
+        \\  f4 v = {1, 2, 3, 4}; f4 *p = &v;
+        \\  v.x = 9; p->w += 1; v.s1 = 7;
+        \\  if (v[0] != 9 || v[3] != 5 || v.y != 7 || v.b != 3) return 1;
+        \\  auto r = v.wzyx; auto lo = v.lo; auto odd = p->odd;
+        \\  if (r.x != 5 || r.y != 3 || r.z != 7 || r.w != 9 || lo.x != 9 || lo.y != 7 || odd.x != 7 || odd.y != 5) return 2;
+        \\  if (made().xy.y != 2 || made().z != 3 || calls != 2 || sizeof(v.xy) != 8) return 3;
+        \\  i2 n = {3, 4}; int &e = n.y; e = 8;
+        \\  if (n.x + n.s1 != 11) return 4;
+        \\  v = f4{1, 2, 3, 4};
+        \\  v.xy = v.yx; if (v.x != 2 || v.y != 1 || v.z != 3) return 5;
+        \\  (++calls, p)->wz += v.xy; if (v.w != 6 || v.z != 4 || calls != 3) return 6;
+        \\  auto s = (v.hi = v.lo); if (v.z != 2 || v.w != 1 || s.x != 2 || s.y != 1) return 7;
+        \\  v.odd = f4{9, 9, 9, 9}.lo; return v.y == 9 && v.w == 9 && v.x == 2 ? 0 : 8;
+        \\}
+    , &.{});
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { i2 a = {1, 2}; a.xx = a; return 0; }", "named twice");
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { const i2 a = {1, 2}; a.xy = a; return 0; }", "const");
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { i2 a = {1, 2}; return a.z; }", "no element 'z'");
+    try refused("typedef int i2 __attribute__((vector_size(8))); int main() { i2 a = {1, 2}; return a.x; }", "no members");
+}
+
+test "functions for the elements of vectors" {
+    try runs(
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef int i4 __attribute__((ext_vector_type(4)));
+        \\int main() {
+        \\  f4 a = {1, -2, 3, __builtin_nanf("")}, b = {4, -5, 2, 6};
+        \\  f4 m = __builtin_elementwise_max(a, b), n = __builtin_elementwise_min(a, b);
+        \\  if (m.x != 4 || m.y != -2 || m.z != 3 || m.w != 6 || n.x != 1 || n.y != -5 || n.w != 6) return 1;
+        \\  if (__builtin_reduce_max(b) != 6 || __builtin_reduce_min(b) != -5 || __builtin_reduce_max(a) != 3) return 2;
+        \\  i4 c = {3, -4, 0, 7}; i4 d = __builtin_elementwise_abs(c); i4 q = __builtin_elementwise_popcount(c);
+        \\  if (d.y != 4 || d.w != 7 || q.x != 2 || q.y != 30) return 3;
+        \\  if (__builtin_elementwise_max(2, 5) != 5 || __builtin_ordered_reduce_fadd(b, 1.0f) != 8) return 4;
+        \\  return 0;
+        \\}
+    , &.{});
+    try refused("typedef float f4 __attribute__((ext_vector_type(4))); int main() { f4 a = {1}; return __builtin_reduce_xor(a) != 0; }", "integers");
+}
+
+test "vector_size of what a template is given" {
+    try runs(
+        \\template <class T, int N> struct pack { typedef T type __attribute__((vector_size(N * sizeof(T)))); type v; };
+        \\template <class T> using wide __attribute__((vector_size(16))) = T;
+        \\template <class T> T first(T x __attribute__((vector_size(16)))) { return x[0]; }
+        \\template <class T, int N> int count(typename pack<T, N>::type x) { return sizeof x / sizeof(T); }
+        \\int main() {
+        \\  pack<int, 4> p = {{1, 2, 3, 4}}; wide<double> d = {1, 2}; wide<float> f = {5, 6, 7, 8};
+        \\  return p.v[3] == 4 && d[1] == 2 && first<float>(f) == 5 && count<int, 4>(p.v) == 4 ? 0 : 1;
+        \\}
+    , &.{});
+}
+
+test "arrays in the middle of an expression" {
+    try runs(
+        \\int sum(const int *p, int n) { int s = 0; for (int i = 0; i != n; ++i) s += p[i]; return s; }
+        \\const char *const *names = (const char *const[]){"ab", "cd"};
+        \\int *table = (int[3]){4, 5};
+        \\int total(const char *s) { int n = 0; while (*s) n += *s++; return n; }
+        \\using three = int[3];
+        \\int main() {
+        \\  if (sum((int[]){1, 2, 3}, 3) != 6 || sum(three{4, 5}, 3) != 9 || (int[]){7, 8}[1] != 8) return 1;
+        \\  if (sizeof((int[]){1, 2, 3}) != 12 || names[1][0] != 'c' || table[1] != 5 || table[2] != 0) return 2;
+        \\  table[2] = 6;
+        \\  return total((char[]){"abc"}) == 'a' + 'b' + 'c' && table[2] == 6 ? 0 : 3;
+        \\}
+    , &.{});
+}
+
+test "functions whose object is a parameter" {
+    try runsAs(23,
+        \\struct A {
+        \\  int n;
+        \\  operator int(this const A &a) { return a.n; }
+        \\  A &operator=(this A &a, const A &b) { a.n = b.n + 1; return a; }
+        \\  A &operator=(this A &a, int k) { a.n = k; return a; }
+        \\};
+        \\int main() { A a{1}, b{5}; a = b; int n = a; b = 9; return n == 6 && b + 1 == 10 ? 0 : 1; }
+    , &.{});
+}
+
+test "several numbers in brackets" {
+    try runsAs(23,
+        \\struct M { int a[2][3]; int &operator[](int i, int j) { return a[i][j]; } int operator[]() { return 42; } int operator[](int i) { return a[i][0]; } };
+        \\template <class... I> int at(M &m, I... i) { return m[i...]; }
+        \\int main() { M m = {{{1, 2, 3}, {4, 5, 6}}}; m[1, 2] += 10; int p[2] = {3, 4};
+        \\  return m[1, 2] == 16 && m[] == 42 && m[1] == 4 && at(m, 0, 1) == 2 && at(m) == 42 && p[1] == 4 ? 0 : 1; }
+    , &.{});
+}
+
+test "the type of a name in a lambda that copies it" {
+    try runs(
+        \\template <class A, class B> constexpr bool same = false; template <class A> constexpr bool same<A, A> = true;
+        \\int main() {
+        \\  int x = 1, y = 2;
+        \\  auto f = [x, &y] { static_assert(same<decltype((x)), const int &> && same<decltype(x), int> && same<decltype((y)), int &>); return x + y; };
+        \\  auto g = [=]() mutable { static_assert(same<decltype((x)), int &>); return x; };
+        \\  auto h = [=] { static_assert(same<decltype((x)), const int &>); return x; };
+        \\  return f() + g() + h() - 5;
+        \\}
+    , &.{});
+}
+
+test "names of functions" {
+    try runs(
+        \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+        \\namespace ns { enum class Color { red, green = 5 }; enum Plain { one = 1 }; inline namespace v1 { template <class T, class... A> struct box { static const char *who(T *, A...) { return __PRETTY_FUNCTION__; } }; } }
+        \\template <class T> const char *type() { return __PRETTY_FUNCTION__; }
+        \\template <auto V> constexpr const char *value() { return __PRETTY_FUNCTION__; }
+        \\template <class T, int N> T *first(T (&a)[N], const char *&out) { out = __PRETTY_FUNCTION__; return a; }
+        \\struct S { const char *a, *b; S() : a(__func__), b(__PRETTY_FUNCTION__) {} const char *get(int, ...) const { return __PRETTY_FUNCTION__; } virtual const char *v() { return __PRETTY_FUNCTION__; } bool operator<(const S &) { return same(__func__, "operator<"); } };
+        \\int main() {
+        \\  if (!same(type<int>(), "const char *type() [T = int]") || !same(type<const char *const &>(), "const char *type() [T = const char *const &]")) return 1;
+        \\  if (!same(type<void (*)(int, S)>(), "const char *type() [T = void (*)(int, S)]") || !same(type<int[3]>(), "const char *type() [T = int[3]]")) return 2;
+        \\  if (!same(value<ns::Color::green>(), "const char *value() [V = ns::Color::green]") || !same(value<(ns::Color)3>(), "const char *value() [V = (ns::Color)3]")) return 3;
+        \\  if (!same(value<ns::one>(), "const char *value() [V = ns::one]") || !same(value<-4>(), "const char *value() [V = -4]") || !same(value<'x'>(), "const char *value() [V = 'x']")) return 4;
+        \\  int a[2]; const char *p; first(a, p);
+        \\  if (!same(p, "T *first(T (&)[N], const char *&) [T = int, N = 2]")) return 5;
+        \\  if (!same(ns::box<int, char, bool>::who(0, 'a', true), "static const char *ns::box<int, char, bool>::who(int *, char, bool) [T = int, A = <char, bool>]")) return 6;
+        \\  S s; if (!same(s.a, "S") || !same(s.b, "S::S()") || !same(s.get(1), "const char *S::get(int, ...) const") || !same(s.v(), "virtual const char *S::v()") || !(s < s)) return 7;
+        \\  return same(__PRETTY_FUNCTION__, "int main()") ? 0 : 8;
+        \\}
+    , &.{});
+}
+
+test "an error in a template names the instances" {
+    const src = "template <class T> int inner(T x) { return x.nothing; }\ntemplate <class T> struct A { int go(T t) { return inner(t); } };\nint main() { A<int> a; return a.go(1); }";
+    try refused(src, "'inner<int>'");
+    try refused(src, "'A<int>::go'");
+}
+
+test "conversion templates in their order" {
+    try runs(
+        \\struct any { template <class T> operator T *() const { return nullptr; } template <class T> operator T() const { return T(7); } };
+        \\struct ref { int n = 3; template <class T> operator T &() { return n; } template <class T> operator const T *() const { return nullptr; } template <class T> operator T *() const { return (T *)&n; } };
+        \\int main() { any a; int *p = a; int n = a; ref r; const int *q = r; return p == nullptr && n == 7 && q == nullptr ? 0 : 1; }
+    , &.{});
+}
+
+test "numbers of 16 bits" {
+    try runs(
+        \\typedef _Float16 H; union bits { H h; unsigned short n; };
+        \\H from(unsigned n) { bits b; b.n = n; return b.h; } unsigned of(H h) { bits b; b.h = h; return b.n; }
+        \\template <class T> unsigned as(T x) { return of((H)x); }
+        \\int main() {
+        \\  volatile float vf = 1.5f; H a = (H)vf, b = (H)0.25f; b += a; if (of(b) != 0x3f00 || (float)b != 1.75f || !(a < b) || a == b) return 1;
+        \\  for (unsigned n = 0; n != 0x7c01; ++n) if (as((float)from(n)) != n || as((double)from(n | 0x8000)) != (n | 0x8000)) return 2;
+        \\  volatile double d[] = {65519.99, 65520, 1e300, 0x1p-25, 0x1.8p-25, 0x1p-24, 0x1.002p0, 0x1.006p0, 0x1.0020000001p0, -0x1.ffep-15, 1e-300};
+        \\  const unsigned r[] = {0x7bff, 0x7c00, 0x7c00, 0, 1, 1, 0x3c00, 0x3c02, 0x3c01, 0x8400, 0};
+        \\  for (int i = 0; i != 11; ++i) if (as(d[i]) != r[i]) return 3 + i;
+        \\  volatile double z = 0; if (((as(z / z) & 0x7fff) <= 0x7c00) || from(0x7e00) == from(0x7e00)) return 14;
+        \\  volatile long long big = 1ll << 40; H c = (H)-7; ++c; return as(big) == 0x7c00 && (int)c == -6 && (unsigned)(H)3 == 3 && a * b / b - a == 0 && !(H)0 ? 0 : 15;
+        \\}
+    , &.{});
+}
+
+test "a long double that becomes a number of 16 bits" {
+    // The machine of these tests has no numbers of 128 bits.
+    try compiles("_Float16 f(long double x) { return (_Float16)x; } int main() { return 0; }", .riscv64, .lp64d, 10);
+}
+
+test "asm that is not possible" {
+    try refused("int main() { int z; __asm__(\"testl %1, %1\" : \"=@ccq\"(z) : \"r\"(1)); return z; }", "no condition");
+    try refused("int main() { float z; __asm__(\"testl %1, %1\" : \"=@ccz\"(z) : \"r\"(1)); return z != 0; }", "into an integer");
+}
+
+test "atomic arithmetic on 16 bytes" {
+    try runs(
+        \\typedef __int128 T; T n = 5;
+        \\int main() {
+        \\  const T high = (T)1 << 100;
+        \\  if (__atomic_fetch_add(&n, high, 5) != 5 || n != high + 5 || __atomic_sub_fetch(&n, high + 6, 0) != -1) return 1;
+        \\  if (__atomic_fetch_and(&n, high | 3, 5) != -1 || __atomic_or_fetch(&n, 4, 5) != (high | 7) || __sync_fetch_and_xor(&n, high) != (high | 7) || n != 7) return 2;
+        \\  if (__atomic_nand_fetch(&n, 5, 5) != ~(T)5 || __atomic_fetch_max(&n, high, 5) != ~(T)5 || n != high || __atomic_min_fetch(&n, -high, 5) != -high) return 3;
+        \\  return 0;
+        \\}
+    , &.{});
+}
+
+test "auto parameters of members outside of their class template" {
+    try runs(
+        \\template <class T> struct A { T n; int add(auto x); template <class U> int both(U u, auto x) const; };
+        \\template <class T> int A<T>::add(auto x) { n += x; return sizeof x; }
+        \\template <class T> template <class U> int A<T>::both(U u, auto x) const { return n + u * x; }
+        \\int main() { A<int> a{1}; int k = a.add('\2') + a.add(4); return k == 5 && a.n == 7 && a.both(2, 3L) == 13 ? 0 : 1; }
+    , &.{});
+}
+
+test "constant variables for parameters that are references" {
+    try runs(
+        \\constexpr int n = 4; static const int m = 4; int v = 1; template <const int &R> struct by { static const int *at() { return &R; } };
+        \\template <class A, class B> constexpr bool same = false; template <class A> constexpr bool same<A, A> = true; template <int N> struct is {};
+        \\template <auto &R> const int *any() { return &R; } template <int N, class T> int plain(is<N>, T) { return N; }
+        \\int main() { return by<n>::at() == &n && by<m>::at() == &m && by<v>::at() == &v && !same<by<n>, by<m>> && same<is<n>, is<m>> && same<is<n>, is<4>> && any<n>() == &n && plain<n>(is<4>(), 1) == 4 ? 0 : 1; }
+    , &.{});
+}
+
+test "traits look at access" {
+    try runs(
+        \\class A { A(const A &); A &operator=(const A &); ~A(); public: A(); operator int(); }; class B { B(int); friend int main(); operator long(); public: B(); B(const B &) = default; };
+        \\class P { protected: P &operator=(const P &); }; struct Q : P { using P::operator=; }; struct R { R(const R &) = default; private: R(int); }; template <class T> class S { S(); public: S(T); };
+        \\static_assert(!__is_constructible(A, const A &) && !__is_constructible(A) && !__is_assignable(A &, const A &) && !__is_destructible(A) && __is_convertible(A &, int));
+        \\static_assert(__is_constructible(B) && !__is_constructible(B, int) && !__is_convertible(int, B) && __is_constructible(B, B) && !__is_convertible(B, long));
+        \\static_assert(!__is_assignable(P &, P) && __is_assignable(Q &, P) && __is_constructible(R, R) && !__is_constructible(R, int) && !__is_constructible(S<int>) && __is_constructible(S<int>, int));
+        \\int main() { return 0; }
+    , &.{});
+}
+
+test "a requires looks at access" {
+    try runs(
+        \\class A { int n; void f(); A(int); protected: int p; public: A(); int open; void g(); template <class T> static constexpr bool own = requires(T t) { t.n; t.f(); T(1); }; };
+        \\class F { int n; friend int main(); }; struct D : A { template <class T> static constexpr bool up = requires(T t) { t.p; }; };
+        \\template <class T> concept has_n = requires(T t) { t.n; }; template <class T> concept has_f = requires(T *t) { t->f(); };
+        \\template <class T> auto sized(T t, int) -> decltype(t.n, 1) { return 1; } template <class T> int sized(T, long) { return 2; }
+        \\struct N { int n; void f(); };
+        \\static_assert(!has_n<A> && !has_f<A> && has_n<N> && has_f<N> && has_n<F> && A::own<A> && D::up<D>);
+        \\template <class T> concept has_p = requires(T t) { t.p; }; template <class T> concept others = requires(T t) { t.open; t.g(); T(); }; static_assert(!has_p<A> && others<A>);
+        \\template <class T> concept from_int = requires { T(1); }; static_assert(!from_int<A> && from_int<int>);
+        \\int main() { return sized(A(), 0) == 2 && sized(N(), 0) == 1 ? 0 : 1; }
+    , &.{});
+}
+
+test "a returned variable is made in the place of the result" {
+    const start =
+        \\extern "C" void note(int); void *here;
+        \\struct A { int n; long more[4]; A(int n) : n(n) { note(n); } A(const A &o) : n(o.n + 100) { note(n); } A(A &&o) : n(o.n + 200) { note(n); } ~A() { note(-n); } };
+        \\
+    ;
+    try runs(start ++
+        \\A one(int k) { A a(k); here = &a; a.n++; if (k > 5) return a; for (int i = 0; i < 2; i++) a.n++; return a; }
+        \\int main() { A x = one(1); A y = one(6); return here == &y && x.n == 4 && y.n == 7 ? 0 : 1; }
+    , &.{ 1, 6, -7, -4 });
+    try runs(start ++
+        \\A two(bool b) { if (b) { A a(1); return a; } { A c(2); if (c.n == 3) return c; } A d(3); return d; }
+        \\A both(bool b) { A a(4); A c(5); if (b) return a; return c; }
+        \\int main() { { A x = two(true); } { A y = two(false); } { A z = both(false); } return 0; }
+    , &.{ 1, -1, 2, -2, 3, -3, 4, 5, 205, -5, -4, -205 });
+    try runs(start ++
+        \\A last(int k) { A a(k); try { A b(k + 1); if (k) throw 1; return b; } catch (int) { note(50); } return a; }
+        \\template <class T> T made(int k) { T t{k}; return t; } struct P { long a[5]; }; P plain(P p, int k) { P q = p; q.a[k] = k; return q; }
+        \\int main() { { A x = last(7); } { A y = made<A>(9); auto l = [](int k) { A a(k); return a; }; A z = l(3); } P p{}; p = plain(p, 2); p = plain(p, 3); return p.a[2] == 2 && p.a[3] == 3 ? 0 : 1; }
+    , &.{ 7, 8, -8, 50, 207, -7, -207, 9, 3, -3, -9 });
+}
+
+test "a result is destroyed when the destructor of a variable throws" {
+    try runs(
+        \\extern "C" void note(int); bool bad;
+        \\struct A { int n; A(int n) : n(n) { note(n); } A(A &&o) : n(o.n + 200) { note(n); } ~A() { note(-n); } }; struct B { ~B() noexcept(false) { if (bad) throw 5; } };
+        \\A f() { A x(1); B b; return A(2); } A g() { A a(3); B b; A c(4); return a; } A h() { B b; A a(6); return a; }
+        \\template <class F> void run(F f) { try { A r = f(); note(10); } catch (int k) { note(k); } }
+        \\int main() { bad = true; run(f); run(g); run(h); bad = false; run(g); return 0; }
+    , &.{ 1, 2, -2, -1, 5, 3, 4, -4, -3, 5, 6, -6, 5, 3, 4, -4, 10, -3 });
+}

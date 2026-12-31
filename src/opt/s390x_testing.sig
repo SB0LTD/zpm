@@ -699,6 +699,25 @@ test "the arguments of a variadic function lie where its caller left room" {
     // The fourth of `small`'s parameters arrives in f6.
     try std.testing.expectEqual(99 + 7, try small(.{ .varargs = true }, &.{ .i64, .i64, .i64, .f64 }, &.{ 5, 6, 99, 7 }, .i64, F.third));
 }
+test "a large frame touches its pages" {
+    const F = struct {
+        fn far(comptime size: u32) *const fn (f: *ir.Func, b: B, x: []const ir.V) ir.Error!ir.V {
+            return struct {
+                fn body(f: *ir.Func, b: B, x: []const ir.V) ir.Error!ir.V {
+                    const a = try f.append(b, .{ .op = .slot, .ty = f.ptr, .aux = try f.newSlot(size, 3) });
+                    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = a, .c = x[0], .flags = .{ .@"volatile" = true } });
+                    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = a, .c = x[1], .imm = size - 8, .flags = .{ .@"volatile" = true } });
+                    return f.append(b, .{ .op = .load, .ty = .i32, .a = a, .flags = .{ .@"volatile" = true } });
+                }
+            }.body;
+        }
+    };
+    inline for (.{ 2000, 4096, 5000, 9000, 12288, 14000 }) |size| {
+        for ([_]bool{ false, true }) |frame| {
+            try std.testing.expectEqual(77, try small(.{ .probe = true, .frame = frame }, &.{ .i32, .i32 }, &.{ 77, 5 }, .i32, F.far(size)));
+        }
+    }
+}
 test "a tail call gives its frame back and jumps" {
     for ([_]bool{ false, true }) |indirect| {
         var s: ir.Scratch = .{ .mem = &test_mem };

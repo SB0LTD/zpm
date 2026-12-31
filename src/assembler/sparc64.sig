@@ -331,6 +331,19 @@ const Inst = struct {
             number = p[1];
             pc = p[2] == .pc;
             if (p[2] == .got) e = try a.node(.{ .op = .wrap, .a = e, .mod = .got });
+            if (number == 9 or number == 12) {
+                const x = try a.eval(e);
+                if (x.plus != none and x.minus == none and x.mod == .none) {
+                    if (eql(u8, a.symbols.at(x.plus).name, "_GLOBAL_OFFSET_TABLE_")) {
+                        // Everybody means the distance from here.
+                        number = if (number == 9) 17 else 16;
+                        pc = true;
+                    } else if (a.opt.pic) {
+                        number = if (number == 9) 15 else 13;
+                        e = try a.node(.{ .op = .wrap, .a = e, .mod = .got });
+                    }
+                }
+            }
             // %lo(x)+8
             if (p[2] == .plain and (l.peek() == '+' or l.peek() == '-')) {
                 const more_ = try a.expr(l);
@@ -706,7 +719,7 @@ fn other(i: *Inst, w: []const u8) Error!bool {
                 i.first = false;
                 const x = try i.address();
                 try i.emit(arith(0x38) | (15 << 25) | x);
-            } else try i.label(0x4000_0000, 7);
+            } else try i.label(0x4000_0000, if (a.opt.pic) 18 else 7);
             // How many arguments there are, which nobody asks for.
             const at = l.i;
             if (l.eat(',') and l.peek() != '%') {
@@ -1049,7 +1062,7 @@ pub fn nops(b: []u8) void {
 pub fn relocation(a: *Asm, kind: Fix, mod: Mod, number: u8) Error!Asm.Relocation {
     if (kind != .v_abs and kind != .v_pc) return a.unsupported("there is no relocation for this value here", .{});
     if (mod == .plt) {
-        if (number != 7) return a.unsupported("only a call goes through the PLT", .{});
+        if (number != 7 and number != 18) return a.unsupported("only a call goes through the PLT", .{});
         return .{ .kind = 18, .by_symbol = true };
     }
     if (mod != .none and mod != .got) return a.unsupported("there is no relocation for this value here", .{});

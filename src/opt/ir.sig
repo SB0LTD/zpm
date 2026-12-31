@@ -503,6 +503,17 @@ pub const Slot = struct {
     /// It lies above the slots without this, next to the saved registers: what runs over the end
     /// of another one reaches it first.
     top: bool = false,
+    /// What the front end put there: something that a program may run over the end of. `buffer`: one
+    /// of characters that is large enough for the oldest kind of stack protector to care.
+    holds: enum(u8) { value, array, buffer } = .value,
+    /// protect.sig: how close to the `top` ones it lies.
+    near: u8 = 0,
+
+    /// Slots with a greater one lie above those with a smaller one.
+    pub fn rank(x: *const Slot) u8 {
+        return if (x.top) ranks - 1 else x.near;
+    }
+    pub const ranks = 5;
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -616,6 +627,53 @@ pub const Threads = struct {
     };
 };
 
+/// Which functions get a value between their variables and what the caller needs again, and how they
+/// look whether it is still there before they return (protect.sig).
+pub const Canary = struct {
+    which: enum {
+        /// Those with a `buffer`, or with memory from the stack whose size only the program knows.
+        buffers,
+        /// Those with any array, or a variable whose address goes anywhere.
+        strong,
+        all,
+    },
+    /// The function moves its stack pointer.
+    dynamic: bool = false,
+    /// Where the value comes from.
+    from: union(enum) {
+        /// The caller's symbol: a variable of the program.
+        variable: u32,
+        /// The caller's symbol: called, it leaves the value in the register `ret`, and changes only
+        /// what is in `gp_clobber`.
+        code: struct { sym: u32, ret: u32, gp_clobber: u32 },
+    },
+    /// The value in the frame is mixed with the frame's address.
+    mixed: bool = false,
+    /// The function that ends the program.
+    fail: struct {
+        sym: u32,
+        argument: enum {
+            none,
+            /// What was in the frame, without the frame's address.
+            value,
+            /// The address of an empty text.
+            text,
+        } = .none,
+        /// Where the argument goes.
+        loc: u32 = none,
+        /// Bytes of stack for arguments, and how many of them the function takes off.
+        stack: u32 = 0,
+        pop: u32 = 0,
+        gp_clobber: u32,
+        sse_clobber: u32,
+    },
+    /// Calls that do not return, but through which an exception may leave the function, look too.
+    noreturn_: bool = false,
+    /// The caller's symbol of code in front of returns that gives the frame back: the look comes
+    /// before it.
+    last: u32 = none,
+};
+
 /// Memory carved front to back; `mark` and `reset` give it back.
 pub const Scratch = struct {
     mem: []align(16) u8,
@@ -669,6 +727,8 @@ pub const Func = struct {
     halves: ?*const Halves = null,
     /// Every access to memory is announced to this library.
     threads: ?*const Threads = null,
+    /// `optimize` protects the function with it.
+    canary: ?*const Canary = null,
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
     /// For the lines of debug information; both may stay empty. When they are full, code just

@@ -73,9 +73,11 @@ test {
     _ = @import("sparc64.sig");
     _ = @import("avr.sig");
     _ = @import("m68k.sig");
+    _ = @import("bpf.sig");
     _ = @import("wasm.sig");
     _ = @import("wasm_object.sig");
     _ = @import("wasm_tests.sig");
+    _ = @import("reloc_names.sig");
     _ = object;
     _ = inline_asm;
     _ = constraints;
