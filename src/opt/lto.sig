@@ -529,7 +529,7 @@ fn one(in: *In, f: *Func, b: u32, v: V, nb: u32, kinds: []const Kind) Invalid!In
             var words: [ir.Call.words]u32 = undefined;
             for (&words) |*x| x.* = try in.word();
             const c: *align(4) const ir.Call = @ptrCast(&words);
-            if (c.more[0] != none or c.more[1] != none) return error.Invalid;
+            for (c.more) |x| if (x != none) return error.Invalid;
             for (c.ret) |x| if (x != none and !isPlace(x, false)) return error.Invalid;
             if (c.noreturn_ > 1 or c.stack_size > 1 << 24 or c.nargs > in.bytes.len) return error.Invalid;
             for (words) |x| try put(f, x);

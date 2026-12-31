@@ -1722,8 +1722,9 @@ fn E(comptime Sink: type) type {
                         if (!e.conf.ppc32) try e.access(.ld, as.toc, sp, e.conf.table());
                     }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, e.whole(ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, e.whole(f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, e.whole(f.insts[other].ty));
                     }
                     try e.flush();
                 },

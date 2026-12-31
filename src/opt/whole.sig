@@ -239,7 +239,7 @@ test "inline over functions" {
         const b = try f.newBlock();
         const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(7) });
         const info = try f.newExtra(ir.Call.words + 2);
-        f.extra[info..][0 .. ir.Call.words + 2].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, 1, x, ir.Loc.gp(7) };
+        f.extra[info..][0 .. ir.Call.words + 2].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, none, none, none, none, 1, x, ir.Loc.gp(7) };
         const r = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 3, .info = info });
         var k = kept;
         k.cost = max_once;
@@ -269,7 +269,7 @@ test "inline over functions" {
         var f: Func = try .init(&s, caps);
         const b = try f.newBlock();
         const info = try f.newExtra(2 * ir.Call.words);
-        for ([_]u32{ 0, ir.Call.words }) |n| f.extra[info + n ..][0..ir.Call.words].* = .{ 0xfff, 0, none, none, 0, 0, 0, none, none, 0 };
+        for ([_]u32{ 0, ir.Call.words }) |n| f.extra[info + n ..][0..ir.Call.words].* = .{ 0xfff, 0, none, none, 0, 0, 0, none, none, none, none, none, none, 0 };
         f.has_call = true;
         const r = try f.append(b, .{ .op = .call, .aux = 3, .info = info });
         _ = try f.append(b, .{ .op = .call, .aux = 3, .info = info + ir.Call.words });
@@ -289,7 +289,7 @@ test "inline over functions" {
         const b = try f.newBlock();
         const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(7) });
         const info = try f.newExtra(ir.Call.words + 2);
-        f.extra[info..][0 .. ir.Call.words + 2].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, 1, x, ir.Loc.gp(7) };
+        f.extra[info..][0 .. ir.Call.words + 2].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, none, none, none, none, 1, x, ir.Loc.gp(7) };
         f.has_call = true;
         const r = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 3, .info = info });
         _ = try f.append(b, .{ .op = .invoke, .aux = 0 });

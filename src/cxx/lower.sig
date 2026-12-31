@@ -44,6 +44,7 @@ const variadic_ = @import("variadic.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
+const vector_calls = @import("vector_calls.sig");
 const twin = @import("twin.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const inline_ = @import("inline.sig");
@@ -246,11 +247,23 @@ pub const Extended = struct {
 };
 
 /// `throws`: an exception may leave it.
-pub const Blob = struct { gp: u32 = 0, sse: u32 = 0, ret: [2]Out = .{ .{}, .{} }, noreturn_: bool = false, throws: bool = false, stack: u32 = 0, pop: u32 = 0 };
+pub const Blob = struct {
+    gp: u32 = 0,
+    sse: u32 = 0,
+    ret: [2]Out = .{ .{}, .{} },
+    noreturn_: bool = false,
+    throws: bool = false,
+    stack: u32 = 0,
+    pop: u32 = 0,
+    /// The results behind the first two, and where their values go.
+    more: []const Out = &.{},
+    got: []V = &.{},
+};
 pub const Out = struct { ty: Ty = .void, loc: u32 = none };
 pub const Target = union(enum) { sym: u32, ptr: V };
 /// `ty`: for the sign of what is widened; null: signed.
-pub const Arg = struct { x: Value, ty: ?Type = null, t: cabi.Type, named: bool = true };
+/// `begins`: it is the first element of this vector, whose elements follow: vector_calls.sig.
+pub const Arg = struct { x: Value, ty: ?Type = null, t: cabi.Type, named: bool = true, begins: ?*const cabi.Type = null };
 /// What a function gives back. `by_address`: an object made in memory of the caller.
 /// `hidden`: see ms_member.sig.
 pub const Result = struct { rep: Rep, t: cabi.Type, by_address: bool = false, hidden: ms_member.Hidden = .usual };
@@ -628,9 +641,11 @@ pub const Lower = struct {
     /// first word of what the next base is given.
     vtt_slot: u32 = none,
     part: u32 = 0,
-    /// PowerPC: parameters in vector registers, which are stored when all others are.
+    /// PowerPC and z/Architecture: parameters in vector registers, which are stored when all others are.
     vrs: [12]more_calls.Vr = undefined,
     nvrs: u32 = 0,
+    late: [8]vector_calls.Late = undefined,
+    nlate: u32 = 0,
     /// Of a destructor: what `return` goes to.
     epilogue: B = none,
 
@@ -847,7 +862,7 @@ pub const Lower = struct {
             const t = l.f.blocks[b].last;
             if (t == none or l.f.insts[t].op != .ret) continue;
             const info = try l.f.newExtra(ir.Call.words);
-            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, none, none, 0 };
+            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, none, none, none, none, none, none, 0 };
             _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
         }
         return sym;
@@ -1414,12 +1429,14 @@ pub const Lower = struct {
             if (sve_.passed(&l.u.types, ty) != null) return l.fail("a vector of SVE with a size is not supported as an argument or result here");
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
-            if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
-            // Those of a few bytes travel as an integer.
-            leaf[0] = .{ .off = 0, .size = t.size, .kind = if (t.size <= 4) .int else .vector };
-            t.leaves = leaf;
-            return t;
+            const registers = if (l.m.cpu) |c| c.vectors or (l.m.arch == .x86 and l.m.features.avx) else l.m.arch != .x86_64 or l.m.features.avx;
+            return more_calls.vector(l, ty, t.size, t.alignment, is_result, registers, leaf[0..1]);
         }
+        // A struct around a vector is passed as that.
+        if (l.m.arch == .s390x and !is_result and t.size <= 16 and l.m.cpu.?.vectors) if (try l.onlyVector(ty, t.size)) |q| {
+            const x = try l.abiType(q, false);
+            if (x.vector != .none) return x;
+        };
         var list: base.List(cabi.Leaf) = try .init(&l.m.work, 128);
         // Large ones go through memory whatever is in them.
         if (t.size <= 64 and !(l.abi == .win_arm64 and l.u.target.msvc() and !try ms_member.isUniform(l, ty))) try l.leaves(&list, &t.unaligned, 0, ty, false);
@@ -1434,6 +1451,16 @@ pub const Lower = struct {
         };
         return t;
     }
+    /// The vector that is all of a class, also of one inside it.
+    fn onlyVector(l: *Lower, ty: Type, size: u64) Error!?Type {
+        if (try l.sizeOf(ty) != size) return null;
+        return switch (l.u.types.kind(ty)) {
+            .vector => ty.bare(),
+            .record => l.onlyVector(try l.onlyMember(ty) orelse return null, size),
+            .array => if (l.u.types.arrayLen(ty) == 1) l.onlyVector(l.u.types.node(ty).a.bare(), size) else null,
+            else => null,
+        };
+    }
     /// A class whose only member, or only base, is a float or such a class, of the same size.
     fn isSingle(l: *Lower, ty: Type, size: u64) Error!bool {
         const u = l.u;
@@ -1445,20 +1472,26 @@ pub const Lower = struct {
             .record => {},
             else => return false,
         }
+        if (try l.sizeOf(ty) != size) return false;
+        return l.isSingle(try l.onlyMember(ty) orelse return false, size);
+    }
+    /// The type of the only member or base of class `ty` that is not empty.
+    fn onlyMember(l: *Lower, ty: Type) Error!?Type {
+        const u = l.u;
         const c = u.classType(ty).?;
-        if (u.classOf(c).key == .@"union" or try l.sizeOf(ty) != size) return false;
+        if (u.classOf(c).key == .@"union") return null;
         var only: ?Type = null;
         for (u.basesOf(c)) |b| {
             if (try l.isEmpty(b.ty)) continue;
-            if (only != null) return false;
+            if (only != null) return null;
             only = b.ty;
         }
         for (u.fieldsOf(c)) |d| {
             if (!isMember(u, d) or try l.isEmpty(u.decl(d).ty)) continue;
-            if (only != null or u.fieldOf(d).is_bits) return false;
+            if (only != null or u.fieldOf(d).is_bits) return null;
             only = u.decl(d).ty;
         }
-        return l.isSingle((only orelse return false).bare(), size);
+        return if (only) |x| x.bare() else null;
     }
     fn hasUnion(l: *const Lower, ty: Type) bool {
         const u = l.u;
@@ -1560,7 +1593,7 @@ pub const Lower = struct {
         // Where only general registers are used it travels in those, or in memory.
         if (rep == .x87 and l.m.arch != .m68k and !l.m.o.general_only) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
-            .s390x, .sparc, .sparc64, .m68k, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => return l.fail("_Float16 as an argument or result is not supported on this processor"),
+            .sparc, .sparc64, .m68k, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => return l.fail("_Float16 as an argument or result is not supported on this processor"),
             else => {},
         };
         if (rep == .twin) {
@@ -1655,6 +1688,7 @@ pub const Lower = struct {
         for (u.paramsOf(d)) |x| try l.parameter(&s, x);
         try more_calls.moveVectorsPpc(l, l.vrs[0..l.nvrs], true);
         l.nvrs = 0;
+        try vector_calls.finish(l);
         if (u.target.msvc() and (l.g.what == .function or l.g.what == .thunk) and !variadic) try ms_gen.enterLast(l, &s, d);
         l.pops = s.pops();
         if (s.stack != 0 and l.hasArea()) {
@@ -1745,6 +1779,7 @@ pub const Lower = struct {
         const mark = l.m.work.pos;
         defer l.m.work.pos = mark;
         const t = try l.paramType(ty);
+        if (t.lane != 0 or t.vector == .split) return vector_calls.parameter(l, s, d, ty, &t);
         const pass = s.arg(t, true);
         const by_address = l.u.types.isRef(ty) or try l.byAddress(ty);
         const where: Local.Where = switch (pass.kind) {
@@ -1774,39 +1809,43 @@ pub const Lower = struct {
             .parts => blk: {
                 const slot = try l.newSlot(@max(16, t.size + 7), @max(8, t.alignment));
                 if (!by_address) _ = try l.marked(slot, ty);
-                for (pass.slice()) |part| {
-                    const x: Loc = @bitCast(part.loc);
-                    const word_ = l.word();
-                    if (more_calls.vrOf(l, part.loc)) |n| {
-                        l.vrs[l.nvrs] = .{ .from = at(try l.slotRef(slot), part.off), .n = n };
-                        l.nvrs += 1;
-                        continue;
-                    }
-                    if (x.kind == .stack and part.size > word_) {
-                        // The rest of an object that began in registers.
-                        var o: u32 = 0;
-                        while (o < part.size) : (o += word_) {
-                            const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = placeOf(s, Loc.stack(x.n + o)) });
-                            try l.store(l.ptr, at(try l.slotRef(slot), part.off + o), v, false);
-                        }
-                        continue;
-                    }
-                    const how = l.wordOf(part);
-                    const w = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
-                    // High byte first, a narrow one is at the end of its word on the stack, and the
-                    // processors load words.
-                    const narrow = l.isBig() and !l.widens() and x.kind == .stack and !part.image and w.size() < word_;
-                    var v = try l.add(.{ .op = .param, .ty = if (narrow) l.ptr else w, .aux = placeOf(s, part.loc) });
-                    if (narrow) v = try l.conv(.trunc, w, l.ptr, v);
-                    if (how == .low) v = try l.binc(.shl, w, v, 8 * (word_ - part.size));
-                    // A few bytes too many of an odd size stay inside the slot.
-                    v = try l.unboxed(part, v);
-                    try l.store(l.f.typeOf(v), at(try l.slotRef(slot), part.off), v, false);
-                }
+                try l.partsIn(s, &pass, slot, 0);
                 break :blk if (by_address) .{ .pointer = slot } else .{ .slot = slot };
             },
         };
         try l.setLocal(d, where);
+    }
+    /// The parts of a parameter to `base_` bytes behind the beginning of `slot`.
+    pub fn partsIn(l: *Lower, s: *const cabi.State, pass: *const cabi.Pass, slot: u32, base_: u32) Error!void {
+        for (pass.slice()) |part| {
+            const x: Loc = @bitCast(part.loc);
+            const word_ = l.word();
+            if (more_calls.vrOf(l, part.loc)) |n| {
+                l.vrs[l.nvrs] = .{ .from = at(try l.slotRef(slot), base_ + part.off), .n = n };
+                l.nvrs += 1;
+                continue;
+            }
+            if (x.kind == .stack and part.size > word_) {
+                // The rest of an object that began in registers.
+                var o: u32 = 0;
+                while (o < part.size) : (o += word_) {
+                    const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = placeOf(s, Loc.stack(x.n + o)) });
+                    try l.store(l.ptr, at(try l.slotRef(slot), base_ + part.off + o), v, false);
+                }
+                continue;
+            }
+            const how = l.wordOf(part);
+            const w = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
+            // High byte first, a narrow one is at the end of its word on the stack, and the
+            // processors load words.
+            const narrow = l.isBig() and !l.widens() and x.kind == .stack and !part.image and w.size() < word_;
+            var v = try l.add(.{ .op = .param, .ty = if (narrow) l.ptr else w, .aux = placeOf(s, part.loc) });
+            if (narrow) v = try l.conv(.trunc, w, l.ptr, v);
+            if (how == .low) v = try l.binc(.shl, w, v, 8 * (word_ - part.size));
+            // A few bytes too many of an odd size stay inside the slot.
+            v = try l.unboxed(part, v);
+            try l.store(l.f.typeOf(v), at(try l.slotRef(slot), base_ + part.off), v, false);
+        }
     }
 
     /// A copy has no arguments on the stack: what `call` would store there takes the place of the
@@ -1834,10 +1873,15 @@ pub const Lower = struct {
     fn bitsOnStack(l: *const Lower, ty: Ty) bool {
         return ty == .f32 and l.isBig() and l.abi.isRisc();
     }
-    /// High byte first: a _Float16 out of its float register is at the lower end of what that has.
+    /// High byte first: a _Float16 out of its float register is at the lower end of what that has, on
+    /// z/Architecture at the upper one.
     fn unboxed(l: *Lower, part: cabi.Part, v: V) Error!V {
         if (!l.isBig() or part.size != 2 or l.f.typeOf(v) != .f32) return v;
-        return l.conv(.trunc, .i16, .i32, try l.conv(.bitcast, .i32, .f32, v));
+        return l.halfOf(v);
+    }
+    fn halfOf(l: *Lower, v: V) Error!V {
+        const b = try l.conv(.bitcast, .i32, .f32, v);
+        return l.conv(.trunc, .i16, .i32, if (l.m.arch == .s390x) try l.binc(.shr, .i32, b, 16) else b);
     }
     /// The optimizer stores and loads every number on the stack as a whole word: its place is that of
     /// the word.
@@ -1873,7 +1917,9 @@ pub const Lower = struct {
     }
 
     /// Leaves the function. An object the caller made room for is there already.
-    pub fn returnValue(l: *Lower, x: Value) Error!void {
+    pub fn returnValue(l: *Lower, x0: Value) Error!void {
+        const lanes = l.result.t.lane != 0 and l.ret.kind == .parts and x0 == .at;
+        const x: Value = if (lanes) .{ .at = try vector_calls.lanes(l, &l.result.t, x0.at) } else x0;
         var parts: [cabi.max_parts][2]u32 = undefined;
         var np: u32 = 0;
         switch (l.ret.kind) {
@@ -1913,8 +1959,12 @@ pub const Lower = struct {
                 };
             } else {
                 np = l.ret.n;
+                if (l.thirdOf(&l.ret)) |part| {
+                    if (x == .at) _ = try l.blob("\tfldl (%rcx)\n", &.{.{ try l.addr(at(x.at, part.off)), Loc.gp(1) }}, .{});
+                    np = 2;
+                }
                 const ty: ?Type = if (l.u.types.kind(l.ret_ty) == .void) null else l.ret_ty;
-                for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), if (l.m.arch.isWasm()) Loc.gp(0) else part.loc };
+                for (l.ret.parts[0..np], 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), if (l.m.arch.isWasm()) Loc.gp(0) else part.loc };
                 // A pointer comes back in %d0 and in %a0: compilers do not agree on where to look.
                 if (l.m.arch == .m68k and np == 1 and ty != null) switch (l.u.types.kind(ty.?)) {
                     .pointer, .lref, .rref, .nullptr => {
@@ -1933,6 +1983,11 @@ pub const Lower = struct {
         l.cur = try l.newBlock();
     }
 
+    /// x86-64: a vector of three doubles comes back in xmm0, xmm1 and on the x87's stack.
+    fn thirdOf(l: *const Lower, r: *const cabi.Pass) ?cabi.Part {
+        if (l.m.arch != .x86_64 or r.kind != .parts or r.n != 3) return null;
+        return if (r.parts[2].loc == cabi.State.third_double) r.parts[2] else null;
+    }
     /// The bytes of `part` as one value. A narrow integer is extended: callers and callees of other
     /// compilers may rely on 32 good bits.
     pub fn partOf(l: *Lower, x: Value, ty_: ?Type, part: cabi.Part, size: u32, index: usize) Error!V {
@@ -1991,6 +2046,7 @@ pub const Lower = struct {
     /// A _Float16 in a float register: on RISC-V and LoongArch with ones above it.
     fn boxed(l: *Lower, half: V) Error!V {
         const b = try l.conv(.zext, .i32, .i16, half);
+        if (l.m.arch == .s390x) return l.conv(.bitcast, .f32, .i32, try l.binc(.shl, .i32, b, 16));
         const ones = switch (l.m.arch) {
             .riscv64, .riscv32, .loongarch64 => true,
             else => false,
@@ -2052,7 +2108,8 @@ pub const Lower = struct {
         var gp = o.gp;
         var sse = o.sse;
         // A result's register is written too. WebAssembly has none, and the number of a type there.
-        if (!l.m.arch.isWasm()) for (o.ret) |r| if (r.loc != none) {
+        const both = [2][]const Out{ &o.ret, o.more };
+        if (!l.m.arch.isWasm()) for (both) |list| for (list) |r| if (r.loc != none) {
             const x: Loc = @bitCast(r.loc);
             if (x.kind == .gp) {
                 gp |= @as(u32, 1) << @intCast(x.n);
@@ -2064,12 +2121,15 @@ pub const Lower = struct {
                 if (l.ptr == .i32 and r.ty.size() == 8) gp |= @as(u32, 1) << @intCast(if (l.m.arch == .x86) 2 else x.n + 1);
             } else sse |= floatBit(x);
         };
-        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), o.pop, none, none, n };
+        var more: [ir.Call.max_results - 2]u32 = @splat(none);
+        for (o.more, more[0..o.more.len]) |r, *m| m.* = r.loc;
+        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), o.pop, more[0], more[1], more[2], more[3], more[4], more[5], n };
         for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
         l.f.has_call = true;
         const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = target, .aux = sym, .info = info });
         var r: [2]V = .{ v, none };
         if (o.ret[1].loc != none) r[1] = try l.add(.{ .op = .callres, .ty = o.ret[1].ty, .a = v });
+        for (o.more, o.got, 1..) |x, *y, i| y.* = try l.add(.{ .op = .callres, .ty = x.ty, .a = v, .imm = @intCast(i) });
         if (guard) |x| {
             _ = try l.add(.{ .op = .invoke, .aux = x.action });
             const next = try l.newBlock();
@@ -2082,8 +2142,18 @@ pub const Lower = struct {
     }
 
     /// `vararg`: of a variadic function. `into`: where a result in memory goes; else a temporary.
-    pub fn call(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
-        if (l.m.arch.isWasm()) return wasm_calls.call(l, target, vararg, rep, rt, args, noreturn_, into);
+    pub fn call(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args_: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+        if (l.m.arch.isWasm()) return wasm_calls.call(l, target, vararg, rep, rt, args_, noreturn_, into);
+        if (rt.lane != 0) {
+            const image = try l.temp(rt.size, 16);
+            var lanes = rt;
+            lanes.lane = 0;
+            _ = try l.call(target, vararg, rep, lanes, args_, noreturn_, image);
+            const to = into orelse try l.temp(rt.whole, 16);
+            try vector_calls.narrow(l, &rt, image, to);
+            return .{ .at = to };
+        }
+        const args = try vector_calls.spread(l, args_);
         const throws = !l.nothrow and gen_unwind.on(l);
         l.nothrow = false;
         var scalable: sve_.Passing = .{ .next = l.sve.next };
@@ -2096,7 +2166,12 @@ pub const Lower = struct {
         const w = l.word();
         // Two registers for each part at most, and a word for each of the stack.
         var room: usize = 5;
-        for (args) |a| room += 2 * cabi.max_parts + a.t.size / w + 4;
+        for (args) |a| {
+            if (s.abi == .win64 and a.begins != null) return vector_calls.foreign(l);
+            // One number, an element of a vector perhaps, has two words at most.
+            const number = a.t.vector == .none and a.t.size <= 8 and l.m.arch != .avr;
+            room += if (number) 12 else 2 * cabi.max_parts + a.t.size / w + 4;
+        }
         var list: base.List([2]u32) = try .init(&l.m.work, room);
         var dst: Ref = undefined;
         const in_mem = r.kind == .pointer or r.kind == .x87 or (r.kind == .parts and !(rep == .int or rep == .flt or rep == .half or (rep == .wide and r.n == 2)));
@@ -2107,6 +2182,7 @@ pub const Lower = struct {
         var nvrs: usize = 0;
         for (args) |a0| {
             var a = a0;
+            if (a.begins) |t| s.begin(t.*);
             switch (try scalable.add(l, &s, &a)) {
                 .no => {},
                 .done => continue,
@@ -2196,18 +2272,29 @@ pub const Lower = struct {
         }
         // The callee stores its float registers, or not.
         if (l.m.arch == .powerpc and vararg) _ = try l.blob(if (s.sse != 0) "\tcrset 6\n" else "\tcrclr 6\n", &.{}, .{});
-        if (r.kind == .parts and l.m.arch.isPpc() and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
+        if (r.kind == .parts and (l.m.arch.isPpc() or l.m.arch == .s390x) and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
         if (r.kind == .parts and r.n > 2 and scalable.next.on) return l.fail("a call with scalable vectors that gives back more than two floats is not supported");
-        if (r.kind == .parts and r.n > 2) return l.callManyFloats(sym, tgt, &r, rt, list.slice(), o, dst);
-        if (r.kind == .parts) for (r.slice(), 0..) |part, i| {
+        // As results of the call: the elements of a vector, or 16 bytes of it in each register.
+        const many = l.m.arch == .x86_64 or l.m.arch == .x86 or (l.m.arch == .aarch64 and r.kind == .parts and @as(Loc, @bitCast(r.parts[0].loc)).kind == .gp);
+        if (r.kind == .parts and r.n > 2 and !many) return l.callManyFloats(sym, tgt, &r, rt, list.slice(), o, dst);
+        const third = l.thirdOf(&r);
+        const ret = r.parts[0..if (third != null) 2 else if (r.kind == .parts) r.n else 0];
+        var outs: [ir.Call.max_results]Out = @splat(.{});
+        for (ret, outs[0..ret.len]) |part, *out| {
             const loc: Loc = @bitCast(part.loc);
-            o.ret[i] = .{ .loc = part.loc, .ty = switch (rep) {
+            out.* = .{ .loc = part.loc, .ty = switch (rep) {
                 .int => |x| x.ty,
                 // The processor may have floats of its own though none are passed in their registers.
                 .flt => |x| if (loc.kind == .gp and l.abi.isRisc()) Ty.int(x.size()) else x,
                 else => if (l.wordOf(part) == .plain) partType(part.size, loc.kind == .sse) else l.ptr,
             } };
-        };
+        }
+        o.ret = outs[0..2].*;
+        var v: [ir.Call.max_results]V = @splat(none);
+        if (ret.len > 2) {
+            o.more = outs[2..ret.len];
+            o.got = v[2..ret.len];
+        }
         o.noreturn_ = noreturn_;
         if (sym != none and l.m.syms.at(sym).kind == .indirect) {
             tgt = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym });
@@ -2227,7 +2314,9 @@ pub const Lower = struct {
                 tgt = none;
             }
         }
-        var v = if (nvrs != 0) try more_calls.vectorsPpc(l, sym, tgt, list.slice(), o, vrs[0..nvrs]) else try l.rawCall(sym, tgt, list.slice(), o);
+        const two = if (nvrs != 0) try more_calls.vectorsPpc(l, sym, tgt, list.slice(), o, vrs[0..nvrs]) else try l.rawCall(sym, tgt, list.slice(), o);
+        v[0..2].* = two;
+        if (third) |part| _ = try l.blob("\tfstpl (%rcx)\n", &.{.{ try l.addr(at(dst, part.off)), Loc.gp(1) }}, .{});
         if (scalable.next.result != null) return .{ .at = dst };
         switch (r.kind) {
             .ignore, .stack => return .none,
@@ -2246,11 +2335,11 @@ pub const Lower = struct {
             .none => return .none,
             .int => return .{ .v = v[0] },
             .flt => |x| return .{ .v = if (l.f.typeOf(v[0]) == x) v[0] else try l.conv(.bitcast, x, l.f.typeOf(v[0]), v[0]) },
-            .half => return .{ .v = try l.conv(.trunc, .i16, .i32, if (l.f.typeOf(v[0]).isSse()) try l.conv(.bitcast, .i32, .f32, v[0]) else try l.resize(v[0], .{ .ty = l.f.typeOf(v[0]), .bits = 16, .signed = false }, .i32)) },
-            .wide => if (r.n == 2) return .{ .pair = if (l.isBig()) .{ v[1], v[0] } else v },
+            .half => return .{ .v = if (l.f.typeOf(v[0]).isSse()) try l.halfOf(v[0]) else try l.conv(.trunc, .i16, .i32, try l.resize(v[0], .{ .ty = l.f.typeOf(v[0]), .bits = 16, .signed = false }, .i32)) },
+            .wide => if (r.n == 2) return .{ .pair = if (l.isBig()) .{ v[1], v[0] } else .{ v[0], v[1] } },
             else => {},
         }
-        for (r.slice(), 0..) |part, i| {
+        for (ret, 0..) |part, i| {
             v[i] = try l.unboxed(part, v[i]);
             const ty = l.f.typeOf(v[i]);
             if (l.wordOf(part) == .low) v[i] = try l.binc(.shl, ty, v[i], 8 * (w - part.size));

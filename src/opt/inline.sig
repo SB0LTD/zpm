@@ -58,9 +58,11 @@ fn argument(f: *const Func, call: V, loc: u32) ?V {
     return null;
 }
 
+const most = ir.Call.max_results;
 /// The call, and the instructions that name its other results.
-fn resultsOf(f: *const Func, call: V) [4]V {
-    var out: [4]V = .{ call, none, none, none };
+fn resultsOf(f: *const Func, call: V) [most]V {
+    var out: [most]V = @splat(none);
+    out[0] = call;
     var v = f.insts[call].next;
     while (v != none and f.insts[v].op == .callres) : (v = f.insts[v].next) out[1 + @as(usize, @intCast(f.insts[v].imm))] = v;
     return out;
@@ -157,8 +159,8 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
 
     // The results travel through slots, like everything between blocks.
     const c = f.call(call).*;
-    var out: [4]u32 = @splat(none);
-    var want: [4]Ty = @splat(.void);
+    var out: [most]u32 = @splat(none);
+    var want: [most]Ty = @splat(.void);
     for (&out, &want, results, 0..) |*o, *ty, x, r| {
         if (x == none or c.place(r) == none) continue;
         ty.* = f.insts[x].ty;
@@ -195,7 +197,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
             .ret => {
                 const at = i.aux + es;
                 const pairs = f.extra[at];
-                for (0..4) |r| {
+                for (0..most) |r| {
                     if (out[r] == none) continue;
                     for (0..pairs) |k| {
                         if (f.extra[at + 2 + 2 * k] != c.place(r)) continue;
@@ -225,7 +227,8 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
 
     // The call and its other results become loads.
     f.unlink(call);
-    for ([_]usize{ 3, 2, 1, 0 }) |r| {
+    for (0..most) |back| {
+        const r = most - 1 - back;
         const v = results[r];
         if (v == none) continue;
         if (r != 0) f.unlink(v);

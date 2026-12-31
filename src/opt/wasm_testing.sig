@@ -1134,7 +1134,7 @@ fn landing(f: *ir.Func, slots: bool) ir.Error!void {
         fn call(g: *ir.Func, b: B, sym: u32, arg: V) ir.Error!V {
             const n: u32 = @intFromBool(arg != none);
             const info = try g.newExtra(ir.Call.words + 2 * n);
-            g.extra[info..][0..ir.Call.words].* = .{ 0, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, n };
+            g.extra[info..][0..ir.Call.words].* = .{ 0, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, none, none, none, none, n };
             if (n != 0) g.extra[info + ir.Call.words ..][0..2].* = .{ arg, ir.Loc.gp(0) };
             g.has_call = true;
             return g.append(b, .{ .op = .call, .ty = .i64, .aux = sym, .info = info });

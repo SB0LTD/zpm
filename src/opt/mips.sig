@@ -1483,8 +1483,9 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.out(.{ .op = .jalr, .d = lr, .a = t9 }) else try e.out(.{ .op = .call, .aux = i.aux });
                     if (e.gp and e.conf.gp == .lost and c.noreturn_ == 0) try e.access(try loadOp(word, true), as.gp, sp, e.gp_at);
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, full(e.conf, ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, full(e.conf, f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, full(e.conf, f.insts[other].ty));
                     }
                     try e.flush();
                 },

@@ -427,7 +427,7 @@ fn fresh(l: *Lower, v: *const Vector) lower.Error!Ref {
 }
 /// The bit of element `k` of a mask in its byte. As one number the first element is the lowest bit, or
 /// the highest where the high bytes come first.
-fn bitOf(l: *const Lower, k: u32) u32 {
+pub fn bitOf(l: *const Lower, k: u32) u32 {
     return if (l.isBig()) 7 - k % 8 else k % 8;
 }
 fn lane(l: *Lower, v: *const Vector, r: Ref, k: u32) lower.Error!Value {

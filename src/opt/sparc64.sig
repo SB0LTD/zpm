@@ -1625,8 +1625,9 @@ fn E(comptime Sink: type) type {
                         try e.held(.{ .op = .unimp, .imm = c.pop });
                     }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = try e.arrives(c.ret[0]) }, register(f, ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = try e.arrives(c.ret[1]) }, register(f, f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = try e.arrives(c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, register(f, f.insts[other].ty));
                     }
                     try e.flush();
                 },

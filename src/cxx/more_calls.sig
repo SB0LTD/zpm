@@ -25,11 +25,13 @@ pub fn nameIn(l: *Lower, sym: u32) Error![]const u8 {
     return l.m.syms.at(sym).text;
 }
 
-/// How a vector of type `ty` is passed on processors besides x86-64 and ARM64.
+/// How a vector of type `ty` is passed.
 pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool, registers: bool, leaf: *[1]cabi.Leaf) Error!cabi.Type {
     const x = l.u.types.node(ty).*;
     // Masks have bits, not elements with an address.
-    if (l.u.types.kind(x.a) != .bool) if (cabi.vector(l.abi, .{
+    const bits = l.u.types.kind(x.a) == .bool;
+    if (cabi.vector(l.abi, .{
+        .bits = bits,
         .size = size,
         .alignment = alignment,
         .count = std.math.cast(u32, x.b) orelse 0,
@@ -44,18 +46,19 @@ pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool
     return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
 }
 
-/// PowerPC: 16 bytes for vector register `n`.
+/// PowerPC and z/Architecture: 16 bytes for vector register `n`.
 pub const Vr = struct { from: Ref, n: u32 };
-/// PowerPC: which vector register `loc` is; null: another one.
+/// Which vector register `loc` is there; null: another one.
 pub fn vrOf(l: *const Lower, loc: u32) ?u32 {
     const x: Loc = @bitCast(loc);
-    return if (l.m.arch.isPpc() and x.kind == .sse and x.n >= cabi.first_vr) x.n - cabi.first_vr else null;
+    return if ((l.m.arch.isPpc() or l.m.arch == .s390x) and x.kind == .sse and x.n >= cabi.first_vr) x.n - cabi.first_vr else null;
 }
-/// PowerPC: the text of a call, and what it needs in `list`: first the vector registers get theirs from the
-/// memory r28 points at, behind which `room` bytes are for results.
+/// The text of a call, and what it needs in `list`: first the vector registers get theirs from the memory
+/// that r28 points at, or r8 on z/Architecture, behind which `room` bytes are for results.
 const Ppc = struct { text: []const u8, results: Ref, behind: u32 };
 fn jumpPpc(l: *Lower, list: *base.List([2]u32), o: *lower.Blob, sym: u32, tgt: V, vrs: []const Vr, room: u32) Error!Ppc {
     const behind: u32 = @intCast(16 * vrs.len);
+    if (l.m.arch == .s390x) return jumpZ(l, list, o, sym, tgt, vrs, room);
     // Another function gives r28 back; nothing else may be in it.
     o.gp |= 1 << 28;
     const t = try l.temp(behind + room, 16);
@@ -83,7 +86,28 @@ fn jumpPpc(l: *Lower, list: *base.List([2]u32), o: *lower.Blob, sym: u32, tgt: V
     return .{ .text = text, .results = lower.at(t, behind), .behind = behind };
 }
 
-/// PowerPC: up to eight floats, or elements of a vector, or vectors, in as many registers, stored right
+fn jumpZ(l: *Lower, list: *base.List([2]u32), o: *lower.Blob, sym: u32, tgt: V, vrs: []const Vr, room: u32) Error!Ppc {
+    const behind: u32 = @intCast(16 * vrs.len);
+    o.gp |= 1 << 8;
+    const t = try l.temp(behind + room, 16);
+    _ = try list.add(.{ try l.addr(t), Loc.gp(8) });
+    var text: []const u8 = "";
+    for (vrs, 0..) |x, k| {
+        const off: u32 = @intCast(16 * k);
+        try l.copy(lower.at(t, off), x.from, 16);
+        text = try l.format("{s}\tvl %v{d}, {d}(%r8)\n", .{ text, x.n, off });
+    }
+    if (sym != none and l.m.syms.at(sym).kind == .direct) {
+        text = try l.format("{s}\tbrasl %r14, {s}{s}\n", .{ text, try nameIn(l, sym), if (l.m.o.pic or l.m.o.pie) "@PLT" else "" });
+    } else {
+        const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
+        _ = try list.add(.{ p, Loc.gp(1) });
+        text = try l.format("{s}\tbasr %r14, %r1\n", .{text});
+    }
+    return .{ .text = text, .results = lower.at(t, behind), .behind = behind };
+}
+
+/// PowerPC and z/Architecture: up to eight floats, or elements of a vector, or vectors, in as many registers, stored right
 /// behind the call.
 pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const [2]u32, o0: lower.Blob, dst: Ref, vrs: []const Vr) Error!Value {
     var o = o0;
@@ -95,7 +119,9 @@ pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
         const off = jump.behind + part.off;
-        if (vrOf(l, part.loc)) |n| {
+        if (l.m.arch == .s390x) {
+            text = if (vrOf(l, part.loc)) |n| try l.format("{s}\tvst %v{d}, {d}(%r8)\n", .{ text, n, off }) else if (loc.kind == .gp and part.size >= 4) try l.format("{s}\t{s} %r{d}, {d}(%r8)\n", .{ text, if (part.size == 8) @as([]const u8, "stg") else "st", loc.n, off }) else return error.Unsupported;
+        } else if (vrOf(l, part.loc)) |n| {
             text = try l.format("{s}\tli 0, {d}\n\tstvx {d}, 28, 0\n", .{ text, off, n });
         } else if (loc.kind == .gp and part.size == 8) {
             text = if (l.word() == 8) try l.format("{s}\tstd {d}, {d}(28)\n", .{ text, loc.n, off }) else try l.format("{s}\tstw {d}, {d}(28)\n\tstw {d}, {d}(28)\n", .{ text, loc.n, off, loc.n + 1, off + 4 });
@@ -106,7 +132,7 @@ pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     try l.copy(dst, jump.results, size);
     return .{ .at = dst };
 }
-/// PowerPC: a call with vectors among its arguments, whose results `o` names.
+/// The same processors: a call with vectors among its arguments, whose results `o` names.
 pub fn vectorsPpc(l: *Lower, sym: u32, tgt: V, args: []const [2]u32, o0: lower.Blob, vrs: []const Vr) Error![2]V {
     var o = o0;
     var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
@@ -114,12 +140,16 @@ pub fn vectorsPpc(l: *Lower, sym: u32, tgt: V, args: []const [2]u32, o0: lower.B
     const jump = try jumpPpc(l, &list, &o, sym, tgt, vrs, 0);
     return l.blob(jump.text, list.slice(), o);
 }
-/// PowerPC: moves 16 bytes between memory and each of the vector registers. Nothing else uses those, so
+/// The same processors: moves 16 bytes between memory and each of the vector registers. Nothing else uses those, so
 /// arguments wait in them until all others are in their places.
 pub fn moveVectorsPpc(l: *Lower, vrs: []const Vr, store: bool) Error!void {
     for (vrs) |x| {
         const t = if (store) x.from else try l.temp(16, 16);
         if (!store) try l.copy(t, x.from, 16);
+        if (l.m.arch == .s390x) {
+            _ = try l.blob(try l.format("\t{s} %v{d}, 0(%r1)\n", .{ if (store) "vst" else "vl", x.n }), &.{.{ try l.addr(t), Loc.gp(1) }}, .{});
+            continue;
+        }
         _ = try l.blob(try l.format("\t{s} {d}, 0, 12\n", .{ if (store) "stvx" else "lvx", x.n }), &.{.{ try l.addr(t), Loc.gp(12) }}, .{});
     }
 }
