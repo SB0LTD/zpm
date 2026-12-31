@@ -541,15 +541,15 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     if (full) {
         if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
-            .mul32 = m.arch == .aarch64 or m.features.sse41,
-            .small = m.arch == .aarch64 or m.features.avx2,
+            .bytes = if (m.o.small or m.o.general_only or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
+            .mul32 = !m.o.general_only and (m.arch == .aarch64 or m.features.sse41),
+            .small = !m.o.general_only and (m.arch == .aarch64 or m.features.avx2),
             .tables = m.arch.isWasm() or (m.cpu == null and m.o.jump_tables),
-            .masks = m.cpu == null,
+            .masks = m.cpu == null and !m.o.general_only,
             .cmp64 = m.arch == .aarch64 or m.features.sse42,
             .unaligned = m.cpu == null and !m.o.strict_align,
             .widen = m.cpu == null,
-            .dot = m.arch == .x86_64,
+            .dot = m.arch == .x86_64 and !m.o.general_only,
             .off = m.o.off,
         });
     } else {
@@ -864,7 +864,7 @@ pub const Lower = struct {
     pub fn changed(l: *const Lower) cpu_.Clobbers {
         if (l.m.cpu) |c| return c.clobbers;
         const c = clobbers(l.abi);
-        return .{ .gp = c.gp, .sse = c.sse };
+        return .{ .gp = c.gp, .sse = if (l.m.o.general_only) 0 else c.sse };
     }
 
     // ---- instructions ----
@@ -1495,12 +1495,15 @@ pub const Lower = struct {
     }
     /// The 68881 has the same numbers, but not the same text: see opt/m68k_long.sig.
     pub fn needX87(l: *Lower) Error!void {
-        if (l.m.arch == .x86_64 or l.m.arch == .x86) return;
+        const x86 = l.m.arch == .x86_64 or l.m.arch == .x86;
+        if (x86 and l.m.o.general_only) return l.fail("arithmetic with a long double of 80 bits needs the registers of the x87, and the target or the options allow only general ones");
+        if (x86) return;
         return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
     }
     pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
-        if (rep == .x87 and l.m.arch != .m68k) try l.needX87();
+        // Where only general registers are used it travels in those, or in memory.
+        if (rep == .x87 and l.m.arch != .m68k and !l.m.o.general_only) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
             .s390x, .sparc, .sparc64, .m68k, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => return l.fail("_Float16 as an argument or result is not supported on this processor"),
             else => {},
@@ -1602,6 +1605,7 @@ pub const Lower = struct {
         if (l.how != .usual) {
             var x: cabi.State = .init(ms_member.abiFor(l.abi, l.how), variadic);
             x.avx = l.how.isForeign() and l.m.features.avx;
+            x.soft = l.m.o.soft;
             x.regparm = switch (l.how) {
                 .regparm1 => 1,
                 .regparm2 => 2,
@@ -1613,10 +1617,12 @@ pub const Lower = struct {
         if (l.m.arch != .loongarch64) {
             var x: cabi.State = .init(l.abi, variadic);
             x.avx = l.m.features.avx;
+            x.soft = l.m.o.soft;
             return x;
         }
         var s: cabi.State = .loongarch(l.abi);
         s.variadic = variadic;
+        s.soft = l.m.o.soft;
         return s;
     }
     /// The next parameter, an address, in a slot of its own.
@@ -2055,7 +2061,7 @@ pub const Lower = struct {
 
         // What it keeps is the matter of its own convention.
         const theirs = clobbers(s.abi);
-        const c: cpu_.Clobbers = if (l.m.cpu != null) l.changed() else .{ .gp = theirs.gp, .sse = theirs.sse };
+        const c: cpu_.Clobbers = if (l.m.cpu != null) l.changed() else .{ .gp = theirs.gp, .sse = if (l.m.o.general_only) 0 else theirs.sse };
         var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, s.abi.stackAlign()), .pop = s.pops() };
         if (s.stack != 0 and l.hasArea()) {
             for (list.slice()) |*x| x[1] = inArea(x[1]);
@@ -2212,7 +2218,9 @@ pub const Lower = struct {
             return l.callNamed(name, l.ptrRep(), xs, reps);
         };
         var args: [6]Arg = undefined;
-        for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
+        // A float of 128 bits is a struct of two integers to compiler_rt then, which nothing aligns to 16.
+        const loose = l.m.o.soft and l.m.arch == .x86;
+        for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = if (loose and r == .quad) try l.abiRep(.mem, 16) else try l.abiRep(r, 0) };
         l.nothrow = !gen_unwind.libraryThrows(name);
         return l.call(.{ .sym = try l.m.library(name) }, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
     }

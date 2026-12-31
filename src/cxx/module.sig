@@ -115,6 +115,10 @@ pub const Options = struct {
     common: bool = false,
     /// Only general registers are used.
     general_only: bool = false,
+    /// So it is in the whole program: floats and vectors are arguments as integers.
+    soft: bool = false,
+    /// Registers for floats only where the program computes with floats.
+    implicit_float: bool = true,
     /// RISC-V: the bytes of a register for floating point, 0 without any.
     float_registers: u32 = 0,
     /// ARM: one that keeps the registers of a function itself when an interrupt comes.
@@ -634,6 +638,12 @@ pub const Module = struct {
     pub fn blob(m: *Module, text: []const u8) Error!u32 {
         const at = try m.blobs.addAll(text);
         return m.syms.add(.{ .kind = .blob, .text = m.blobs.items[at..][0..text.len] });
+    }
+
+    /// Lines around an `asm` of the program where only general registers may be used: whoever looks for
+    /// others in the text (driver.sig of the compiler) leaves out what the program wrote itself.
+    pub fn marks(m: *const Module) [2][]const u8 {
+        return if (m.o.general_only) .{ "#APP\n", "#NO_APP\n" } else .{ "", "" };
     }
 
     /// A variable of a library, by its name in C: the symbol gives its address.
@@ -1212,7 +1222,8 @@ pub const Module = struct {
         while (text != none) {
             const x = m.u.tree(text).*;
             if (m.out == null) return m.fail(x.loc, "asm outside of functions needs an assembler, which is not supported here", none);
-            try m.print("\t.text\n{s}\n", .{m.u.strings.items[x.a..][0..x.b]});
+            const own = m.marks();
+            try m.print("\t.text\n{s}{s}\n{s}", .{ own[0], m.u.strings.items[x.a..][0..x.b], own[1] });
             text = x.c;
         }
         m.roots() catch |e| if (e != error.Invalid) return e else {

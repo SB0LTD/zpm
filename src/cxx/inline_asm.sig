@@ -304,7 +304,9 @@ pub fn locOf(l: *const Lower, name: []const u8) ?u32 {
 /// pointers, and not those the code generator uses between instructions.
 fn general(l: *const Lower) u32 {
     if (!hasOwn(l)) return more.general(l.m.arch);
-    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)) else 0x1ff8_ffff;
+    // Without vector registers there are two of x86-64 that it uses.
+    const second: u32 = if (l.m.o.general_only or !l.m.o.implicit_float) 1 << 11 else 0;
+    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10) | second) else 0x1ff8_ffff;
 }
 fn vectors(l: *const Lower) u32 {
     if (!hasOwn(l)) return more.vectors(l.m.arch);
@@ -623,7 +625,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     if (!hasOwn(l) and !more.isKnown(l.m.arch) and !x.flags.alt) return l.no(i, "asm with operands is not supported yet on this processor");
     const special = more.pointers(l.m.arch);
     if (x.flags.alt) {
-        _ = try l.blob(try l.format("{s}\n", .{template}), &.{}, .{});
+        const own = l.m.marks();
+        _ = try l.blob(try l.format("{s}{s}\n{s}", .{ own[0], template, own[1] }), &.{}, .{});
         return none;
     }
     const list = u.list(x.b);
@@ -936,7 +939,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         }
     }
     const text = try expanded(l, x.loc, template, ops[0..total]);
-    const r = try l.blob(try l.format("{s}{s}\n{s}{s}{s}", .{ pushes, text, ways, conditions, after }), args[0..n], o);
+    const own = l.m.marks();
+    const r = try l.blob(try l.format("{s}{s}{s}\n{s}{s}{s}{s}", .{ pushes, own[0], text, own[1], ways, conditions, after }), args[0..n], o);
 
     nret = @intFromBool(labels.len != 0);
     for (items[0..nout], kept[0..nout]) |*it, k| {

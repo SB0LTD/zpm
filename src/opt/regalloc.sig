@@ -36,6 +36,8 @@ const use_at = 0;
 pub const late = 1;
 pub const def_at = 2;
 const step = 4;
+/// The second such register, where no vector register may be used.
+pub const scratch_two = 11;
 
 pub const Seg = struct { start: u32, end: u32, next: u32 };
 const Tie = struct { with: V, reg: u8, weight: f32, next: u32 };
@@ -58,6 +60,8 @@ const Conf = struct {
     saved_sse: u32 = 0,
     bmi2: bool = false,
     avx: bool = false,
+    /// Only general registers may be used: `scratch_two` holds what is copied from memory to memory.
+    general: bool = false,
 };
 
 pub const Ra = struct {
@@ -439,6 +443,9 @@ pub fn For(comptime T: type) type {
                 @memset(reg, no_reg);
                 var used: u64 = 0;
                 if (try assign(f, s, conf, reg, slot, short, &used, &live)) {
+                    if (comptime T == X86) if (conf.general) {
+                        used |= (1 << scratch_gp) | (1 << scratch_two);
+                    };
                     // What a callee of another convention destroys, this function has destroyed too.
                     for (f.rpo[0..f.nr]) |b| {
                         var v = f.blocks[b].first;
@@ -489,6 +496,7 @@ pub fn For(comptime T: type) type {
             };
             for (r.busy[0..T.regs]) |*m| m.* = try s.fill(u64, n / 64 + 1, 0);
             for (T.fixed) |g| @memset(r.busy[g], ~@as(u64, 0));
+            if (comptime T == X86) if (conf.general) @memset(r.busy[scratch_two], ~@as(u64, 0));
 
             // Uses of each value.
             const Use = struct { v: V, k: u32 };

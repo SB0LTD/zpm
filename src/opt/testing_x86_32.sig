@@ -425,8 +425,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
             .mfence => {},
             .push => try c.push(try c.arg(i.b, .i32)),
             .pop => {
-                if (i.b != .reg) return error.Unsupported;
-                try c.set(i.b.reg, .i32, try c.pop());
+                const x = try c.pop();
+                // The address counts from where the stack pointer is now.
+                if (i.b == .mem) try c.m.store(c.addr(i.b.mem), .i32, .{ x, 0, 0, 0 }) else if (i.b == .reg) try c.set(i.b.reg, .i32, x) else return error.Unsupported;
             },
             .probe => {
                 const to = try c.reg(i.d, .i32);

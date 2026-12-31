@@ -428,6 +428,9 @@ pub const State = struct {
     regparm: u8 = 0,
     /// x86-64: the function has AVX, and vectors of 32 bytes have registers.
     avx: bool = false,
+    /// Floats and vectors travel in general registers, as the integers of their bytes: no other
+    /// ones may be used. The conventions without float registers (`lp64`, `aapcs`) are so anyway.
+    soft: bool = false,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
     word0: u32 = 10,
@@ -475,8 +478,10 @@ pub const State = struct {
 
     /// Where the result is. `pointer`: the caller passes the address of memory for it, at the
     /// part's location, and on x86-64 the callee gives that address back in rax.
-    pub fn ret(s: *State, t: Type) Pass {
-        if (t.size == 0) return .{ .kind = .ignore };
+    pub fn ret(s: *State, t0: Type) Pass {
+        if (t0.size == 0) return .{ .kind = .ignore };
+        var leaf: [1]Leaf = undefined;
+        const t = if (s.soft) integers(s.abi, t0, &leaf) else t0;
         switch (t.vector) {
             .none, .indirect => {},
             .split => return s.retSplit(t),
@@ -501,7 +506,7 @@ pub const State = struct {
                     const l = t.leaves[0];
                     if ((l.kind == .float and t.size <= 8) or (l.kind == .vector and t.size == 16)) return .one(.parts, t.size, Loc.sse(0));
                     // A 128-bit integer comes back in xmm0.
-                    if (l.kind == .int and t.size == 16) return .one(.parts, 16, Loc.sse(0));
+                    if (l.kind == .int and t.size == 16 and !s.soft) return .one(.parts, 16, Loc.sse(0));
                 }
                 if (winDirect(t)) return .one(.parts, t.size, Loc.gp(0));
                 s.gp = 1;
@@ -605,8 +610,16 @@ pub const State = struct {
     }
 
     /// `named`: a parameter of the prototype, not one behind `...`.
-    pub fn arg(s: *State, t: Type, named: bool) Pass {
-        if (t.size == 0) return .{ .kind = .ignore };
+    pub fn arg(s: *State, t0: Type, named: bool) Pass {
+        if (t0.size == 0) return .{ .kind = .ignore };
+        var leaf: [1]Leaf = undefined;
+        // On x86 of 32 bits only vectors would have registers, and what they are decides about the
+        // place on the stack.
+        const t = if (!s.soft) t0 else if (!s.abi.isX86()) integers(s.abi, t0, &leaf) else x: {
+            var x = t0;
+            if (x.vector == .simd) x.vector = .none;
+            break :x x;
+        };
         switch (t.vector) {
             .none => {},
             .indirect => {
@@ -1374,7 +1387,7 @@ pub const State = struct {
             }
         }
         if (!s.variadic) {
-            if (!t.aggregate and t.leaves[0].kind == .vector and t.size == 16 and s.sse < 3) {
+            if (!t.aggregate and t.leaves[0].kind == .vector and t.size == 16 and s.sse < 3 and !s.soft) {
                 s.sse += 1;
                 return .one(.parts, 16, Loc.sse(s.sse - 1));
             }
@@ -1440,6 +1453,22 @@ pub const State = struct {
         return .one(.stack, t.size, Loc.stack(s.take(t.size, alignment, round)));
     }
 };
+
+/// `t` where every byte is that of an integer.
+fn integers(abi: Abi, t0: Type, leaf: *[1]Leaf) Type {
+    var t = t0;
+    t.single = false;
+    if (t.vector == .split and abi != .sysv) {
+        leaf[0] = .{ .off = 0, .size = t.leaves[0].size, .kind = .int };
+    } else {
+        // Neither the third number of three nor one alone has a place of its own then.
+        if (t.vector != .indirect) t.vector = .none;
+        if (!t.aggregate) t.unaligned = false;
+        leaf[0] = .{ .off = 0, .size = t.size, .kind = .int };
+    }
+    t.leaves = leaf;
+    return t;
+}
 
 fn isFloat(t: Type) bool {
     return !t.aggregate and t.leaves.len != 0 and t.leaves[0].kind == .float;
@@ -1628,6 +1657,52 @@ test "System V" {
     try testing.expectEqual(Pass.Kind.x87, q.ret(f80_).kind);
 }
 
+test "floats in general registers" {
+    const long: Type = .{ .size = 16, .alignment = 16, .leaves = &.{.{ .off = 0, .size = 16, .kind = .float }} };
+    const four: Type = .{ .size = 16, .alignment = 16, .leaves = &.{.{ .off = 0, .size = 16, .kind = .vector }} };
+    const Case = struct { abi: Abi, first: [6]u32, back: u32 };
+    // A double, a struct of a double and an int, a number of 128 bits: where their words are.
+    for ([_]Case{
+        .{ .abi = .sysv, .first = .{ Loc.gp(7), Loc.gp(6), Loc.gp(2), Loc.gp(1), Loc.gp(8), none }, .back = Loc.gp(0) },
+        .{ .abi = .aapcs64, .first = .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(4), Loc.gp(5), none }, .back = Loc.gp(0) },
+        .{ .abi = .win64, .first = .{ Loc.gp(1), Loc.gp(2), Loc.gp(8), none, none, none }, .back = Loc.gp(0) },
+    }) |x| {
+        var s: State = .init(x.abi, false);
+        s.soft = true;
+        try testing.expectEqual(x.back, s.ret(f64_).parts[0].loc);
+        var n: usize = 0;
+        for ([_]Type{ f64_, mixed, long }) |t| for (s.arg(t, true).slice()) |part| {
+            try testing.expectEqual(x.first[n], part.loc);
+            n += 1;
+        };
+        try testing.expectEqual(none, x.first[n]);
+        try testing.expectEqual(0, s.sse);
+        for ([_]Type{ long, four }) |t| {
+            var q: State = .init(x.abi, false);
+            q.soft = true;
+            const p = q.ret(t);
+            if (x.abi == .win64) {
+                try testing.expectEqual(Pass.Kind.pointer, p.kind);
+                continue;
+            }
+            try testing.expectEqual(2, p.n);
+            for (p.slice()) |part| try testing.expectEqual(.gp, @as(Loc, @bitCast(part.loc)).kind);
+        }
+    }
+    var q: State = .init(.sysv, false);
+    q.soft = true;
+    try testing.expectEqual(2, q.ret(f80_).n);
+    try testing.expectEqual(Loc.gp(6), q.arg(f80_, true).parts[1].loc);
+    // x86 of 32 bits: eax, eax and edx, or memory.
+    var x: State = .init(.sysv32_cdecl, false);
+    x.soft = true;
+    try testing.expectEqual(Loc.gp(0), x.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.stack(0), x.arg(f64_, true).parts[0].loc);
+    try testing.expectEqual(Loc.stack(16), x.arg(four, true).parts[0].loc);
+    var y: State = .init(.sysv32_cdecl, false);
+    y.soft = true;
+    try testing.expectEqual(Pass.Kind.pointer, y.ret(f80_).kind);
+}
 test "Windows x64" {
     var s: State = .init(.win64, true);
     try testing.expectEqual(Loc.gp(1), s.ret(mixed).parts[0].loc);
