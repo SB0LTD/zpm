@@ -11,6 +11,7 @@ const opt = @import("opt");
 const base = @import("base.sig");
 const module = @import("module.sig");
 const inline_ = @import("inline.sig");
+const lower = @import("lower.sig");
 
 const ir = opt.ir;
 const format = opt.lto;
@@ -268,7 +269,7 @@ fn write(m: *Module) Error!void {
         const g = m.globals.at(@intCast(i));
         if (!isShared(m, g) or g.kept == none) continue;
         const k = m.inl.fns.at(g.kept);
-        if (k.kept.body.insts.len == 0 or k.blobs.len != 0 or k.kept.gp | k.kept.sse != 0) continue;
+        if (k.kept.body.insts.len == 0 or k.blobs.len != 0 or changesMore(m, &k.kept)) continue;
         share(m, &w, g, &k.kept) catch |e| switch (e) {
             // Something in it does not leave the file, or there is no more room.
             error.Unsupported, error.NoSpace => {},
@@ -298,6 +299,15 @@ fn isShared(m: *Module, g: *const Global) bool {
     return g.binding == .external and g.what == .function and m.u.funcOf(g.decl).target == none and inline_.leavesOut(m, g) == 0 and inline_.isEligible(m, g);
 }
 
+/// Whether `k` changes more registers than any call may here. Calls count as what they may change; where a
+/// copy ends up they are looked at again.
+fn changesMore(m: *const Module, k: *const whole.Kept) bool {
+    const own = lower.clobbers(m.abi);
+    const gp = if (m.cpu) |c| c.clobbers.gp else own.gp;
+    const sse = if (m.cpu) |c| c.clobbers.sse else own.sse;
+    return ((k.gp & ~gp) | (k.sse & ~sse)) != 0;
+}
+
 /// Copies of what has no name outside, for `share`.
 const Host = struct {
     m: *Module,
@@ -308,7 +318,7 @@ const Host = struct {
         const g = inline_.globalOf(m, sym) orelse return null;
         if (g.kept == none or (g.binding != .local and g.binding != .once)) return null;
         const x = m.inl.fns.at(g.kept);
-        if (x.kept.body.insts.len == 0 or x.blobs.len != 0 or x.kept.gp | x.kept.sse != 0) return null;
+        if (x.kept.body.insts.len == 0 or x.blobs.len != 0 or changesMore(m, &x.kept)) return null;
         if (x.kept.wish != .always and (!m.o.inlining or x.leaves_out != 0)) return null;
         if (m.x86_all.lacks(x.x86) != null) return null;
         return &x.kept;
