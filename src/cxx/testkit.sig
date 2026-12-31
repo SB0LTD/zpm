@@ -33,6 +33,7 @@ pub const small: pp.Caps = .{
     .diagnostics = 100,
     .param_names = 1000,
     .places = 2000,
+    .lines = 2000,
 };
 
 /// A preprocessor over files in memory; `main.cc` is the first.
