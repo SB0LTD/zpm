@@ -199,3 +199,16 @@ test "asm that is not possible" {
     try refused("int main() { int z; __asm__(\"testl %1, %1\" : \"=@ccq\"(z) : \"r\"(1)); return z; }", "no condition");
     try refused("int main() { float z; __asm__(\"testl %1, %1\" : \"=@ccz\"(z) : \"r\"(1)); return z != 0; }", "into an integer");
 }
+
+test "atomic arithmetic on 16 bytes" {
+    try runs(
+        \\typedef __int128 T; T n = 5;
+        \\int main() {
+        \\  const T high = (T)1 << 100;
+        \\  if (__atomic_fetch_add(&n, high, 5) != 5 || n != high + 5 || __atomic_sub_fetch(&n, high + 6, 0) != -1) return 1;
+        \\  if (__atomic_fetch_and(&n, high | 3, 5) != -1 || __atomic_or_fetch(&n, 4, 5) != (high | 7) || __sync_fetch_and_xor(&n, high) != (high | 7) || n != 7) return 2;
+        \\  if (__atomic_nand_fetch(&n, 5, 5) != ~(T)5 || __atomic_fetch_max(&n, high, 5) != ~(T)5 || n != high || __atomic_min_fetch(&n, -high, 5) != -high) return 3;
+        \\  return 0;
+        \\}
+    , &.{});
+}
