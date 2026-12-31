@@ -1007,7 +1007,13 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_frame_address, .__builtin_return_address => {
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
             if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
-            return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) }) };
+            const v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) });
+            if (b == .__builtin_frame_address or !l.m.o.signed_returns) return .{ .v = v };
+            // The signature is between bit 48 and the top, but for bit 55, which says what all of
+            // them were: programs have addresses of 48 bits.
+            const above: i64 = -1 << 48;
+            const top = try l.binc(.sar, .i64, try l.binc(.shl, .i64, v, 8), 63);
+            return .{ .v = try l.bin(.@"or", .i64, try l.binc(.@"and", .i64, v, ~above), try l.binc(.@"and", .i64, top, above)) };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
         .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),

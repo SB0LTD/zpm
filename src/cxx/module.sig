@@ -67,6 +67,8 @@ pub const Options = struct {
     omit_frame_pointer: bool = true,
     /// Large frames and `alloca` touch every page of the stack in turn.
     probe: bool = false,
+    /// Return addresses in memory are signed (ARM64): `__builtin_return_address` takes that off.
+    signed_returns: bool = false,
     unwind_tables: bool = true,
     /// Without `optimize`, variables stay where a debugger finds them.
     debug_lines: bool = false,
