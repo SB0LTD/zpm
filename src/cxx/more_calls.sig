@@ -67,6 +67,28 @@ pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     return .{ .at = dst };
 }
 
+/// MIPS of 32 bits without float registers: a complex number of two doubles in $2 to $5.
+pub fn wordsMips(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: lower.Blob, dst: Ref) Error!Value {
+    var o = o0;
+    var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
+    _ = try list.addAll(args);
+    _ = try list.add(.{ if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt, Loc.gp(2) });
+    // Another function gives $16 back; nothing else may be in it.
+    o.gp |= 1 << 16;
+    const t = try l.temp(size, 16);
+    _ = try list.add(.{ try l.addr(t), Loc.gp(16) });
+    // The assembler puts something behind the jump. The function wants its own address in $25.
+    var text: []const u8 = "\tmove $25, $2\n\tjalr $25\n";
+    for (r.slice()) |part| {
+        const loc: Loc = @bitCast(part.loc);
+        if (loc.kind != .gp or part.size != 4) return error.Unsupported;
+        text = try l.format("{s}\tsw ${d}, {d}($16)\n", .{ text, loc.n, part.off });
+    }
+    _ = try l.blob(text, list.slice(), o);
+    try l.copy(dst, t, size);
+    return .{ .at = dst };
+}
+
 /// SPARC: up to four words of a struct, and floats besides, or the elements of a vector.
 pub fn manySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: lower.Blob, dst: Ref) Error!Value {
     var o = o0;

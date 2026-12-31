@@ -82,6 +82,9 @@ pub const Conv = struct {
     stack: bool = false,
     /// Where registers have 32 bits: those for arguments, of which a number of 64 bits takes two.
     pairs: ?[6]u32 = null,
+    /// With `pairs`: bytes at the lower end of the stack that the caller leaves free for the first
+    /// arguments, although those are in registers (MIPS). The later ones of `pairs` are behind them.
+    room: u32 = 0,
     /// Such a number begins at an even one.
     even: bool = false,
     /// The processor computes with f32 itself, so only f64 is to go: where a function takes an f32
@@ -112,7 +115,7 @@ pub const Conv = struct {
                 at += words;
             } else ar[2 * k + 1] = if (c.wide != null and long) c.wide.?.arg else c.args[k];
         }
-        return if (c.stack) 4 * at else 0;
+        return if (c.stack) 4 * at else if (c.room != 0) std.mem.alignForward(u32, @max(c.room, 4 * at), 8) else 0;
     }
 };
 

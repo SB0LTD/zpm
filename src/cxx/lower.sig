@@ -2153,6 +2153,7 @@ pub const Lower = struct {
         if (l.m.arch.isArm()) return l.callManyArm(sym, tgt, r, rt, args, o0, dst);
         if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
+        if (l.m.arch.isMips()) return more_calls.wordsMips(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
