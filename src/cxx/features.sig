@@ -105,6 +105,9 @@ pub const Trait = enum(u8) {
     __has_trivial_destructor,
     __has_unique_object_representations,
     __has_virtual_destructor,
+    // traits_more.sig
+    __is_trivially_equality_comparable,
+    __builtin_is_implicit_lifetime,
     // Of two types, to bool.
     __is_assignable,
     __is_base_of,
@@ -116,6 +119,9 @@ pub const Trait = enum(u8) {
     __is_trivially_assignable,
     __reference_constructs_from_temporary,
     __reference_converts_from_temporary,
+    // traits_more.sig
+    __builtin_is_virtual_base_of,
+    __builtin_lt_synthesizes_from_spaceship,
     // Of a type and the arguments of its constructor, to bool.
     __is_constructible,
     __is_nothrow_constructible,
@@ -163,6 +169,8 @@ pub const Trait = enum(u8) {
             .__is_trivially_assignable,
             .__reference_constructs_from_temporary,
             .__reference_converts_from_temporary,
+            .__builtin_is_virtual_base_of,
+            .__builtin_lt_synthesizes_from_spaceship,
             .__array_extent,
             => 2,
             .__is_constructible, .__is_nothrow_constructible, .__is_trivially_constructible => null,
@@ -343,6 +351,9 @@ pub const Builtin = enum(u8) {
     __builtin_nansl,
     __builtin_signbit,
     __builtin_verbose_trap,
+    /// padding.sig, lifetime.sig
+    __builtin_clear_padding,
+    __builtin_is_within_lifetime,
     // WebAssembly
     __builtin_wasm_memory_size,
     __builtin_wasm_memory_grow,

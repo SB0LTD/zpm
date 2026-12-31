@@ -1549,3 +1549,68 @@ test "std::source_location that is not there" {
     try refused("namespace std { struct source_location { struct __impl { int line; }; }; } auto p = __builtin_source_location(); int main() { return 0; }", "other members");
     try refused(own_location ++ "template <auto> struct N {}; N<__builtin_source_location()> n; int main() { return 0; }", "template argument");
 }
+
+test "traits by which a library chooses faster code" {
+    try runs(
+        \\#if !__has_builtin(__is_trivially_equality_comparable) || !__has_builtin(__builtin_lt_synthesizes_from_spaceship) || !__has_builtin(__builtin_is_virtual_base_of) || !__has_builtin(__builtin_is_implicit_lifetime)
+        \\#error one is missing
+        \\#endif
+        \\namespace std { struct strong_ordering { signed char v; static const strong_ordering less, equal, greater, equivalent;
+        \\  friend constexpr bool operator==(strong_ordering, strong_ordering) = default;
+        \\  friend constexpr bool operator==(strong_ordering a, int) { return a.v == 0; } friend constexpr bool operator<(strong_ordering a, int) { return a.v < 0; }
+        \\  friend constexpr bool operator<(int, strong_ordering a) { return a.v > 0; } };
+        \\  inline constexpr strong_ordering strong_ordering::less{-1}, strong_ordering::equal{0}, strong_ordering::greater{1}, strong_ordering::equivalent{0}; }
+        \\enum E { e }; template <class T> constexpr bool bytes = __is_trivially_equality_comparable(T);
+        \\static_assert(bytes<int> && bytes<char> && bytes<void *> && bytes<const long> && !bytes<float> && !bytes<E> && !bytes<int &> && !bytes<int[2]> && !bytes<void>);
+        \\struct A { int a, b; bool operator==(const A &) const = default; }; struct B { int a, b; bool operator==(const B &x) const { return a == x.a; } }; struct C { int a, b; };
+        \\struct D { char a; int b; bool operator==(const D &) const = default; }; struct F { float a; bool operator==(const F &) const = default; };
+        \\struct G { A a; int c[2]; friend bool operator==(const G &, const G &) = default; }; struct H { B a; bool operator==(const H &) const = default; };
+        \\struct I : A { int c; bool operator==(const I &) const = default; }; struct J { E a; bool operator==(const J &) const = default; };
+        \\struct K { int a; auto operator<=>(const K &) const = default; };
+        \\static_assert(bytes<A> && !bytes<B> && !bytes<C> && !bytes<D> && !bytes<F> && bytes<G> && !bytes<H> && bytes<I> && !bytes<J> && bytes<K>);
+        \\struct L { int a; bool operator<(const L &) const; std::strong_ordering operator<=>(const L &) const; };
+        \\template <class T, class U = T> constexpr bool ordered = __builtin_lt_synthesizes_from_spaceship(const T &, const U &);
+        \\static_assert(ordered<K> && !ordered<L> && !ordered<A> && !ordered<int> && !ordered<K, int>);
+        \\struct V {}; struct W : virtual V {}; struct X : W {}; struct Y : V {};
+        \\static_assert(__builtin_is_virtual_base_of(V, W) && __builtin_is_virtual_base_of(V, X) && !__builtin_is_virtual_base_of(W, X) && !__builtin_is_virtual_base_of(V, Y) && !__builtin_is_virtual_base_of(V, V) && !__builtin_is_virtual_base_of(int, V));
+        \\struct M { ~M(); int a; }; struct N { N(int); ~N() = default; }; struct O { O(); O(const O &); };
+        \\template <class T> constexpr bool implicit = __builtin_is_implicit_lifetime(T);
+        \\static_assert(implicit<int> && implicit<M[2]> && implicit<A> && !implicit<M> && implicit<N> && !implicit<O> && !implicit<void> && !implicit<int &> && !implicit<int()>);
+        \\int main() { return 0; }
+    , &.{});
+}
+
+test "__builtin_clear_padding" {
+    try runs(
+        \\typedef unsigned char u8;
+        \\struct A { char a; int b; short c; }; struct B { unsigned a : 3; unsigned : 7; unsigned b : 9; char c; }; struct C { A a[2]; char d; }; union U { char a; short b[3]; int c; };
+        \\template <class T> int count(T &x) { const u8 *p = (const u8 *)&x; int n = 0; for (unsigned i = 0; i < sizeof(T); i++) for (int k = 0; k < 8; k++) n += p[i] >> k & 1; return n; }
+        \\template <class T> int left() { T x; __builtin_memset(&x, 255, sizeof x); __builtin_clear_padding(&x); return count(x); }
+        \\constexpr int fixed() { A a{1, 2, 3}; __builtin_clear_padding(&a); return a.b; } static_assert(fixed() == 2);
+        \\int main() {
+        \\  if (left<int>() != 32 || left<A>() != 8 + 32 + 16 || left<B>() != 3 + 9 + 8) return 1;
+        \\  if (left<C>() != 2 * 56 + 8 || left<U>() != 48 || left<A[3]>() != 3 * 56) return 2;
+        \\  A a; __builtin_memset(&a, 255, sizeof a); a.a = 5; a.b = 0x01020304; a.c = 7; __builtin_clear_padding(&a);
+        \\  if (a.a != 5 || a.b != 0x01020304 || a.c != 7 || ((u8 *)&a)[1] || ((u8 *)&a)[3] || ((u8 *)&a)[11]) return 3;
+        \\  B b; __builtin_memset(&b, 255, sizeof b); b.a = 5; b.b = 300; b.c = 9; __builtin_clear_padding(&b);
+        \\  return b.a == 5 && b.b == 300 && b.c == 9 ? 0 : 4;
+        \\}
+    , &.{});
+    try refused("const int x = 1; int main() { __builtin_clear_padding(&x); return 0; }", "const");
+    try refused("struct S { S(const S &); char a; int b; }; void f(S *p) { __builtin_clear_padding(p); } int main() { return 0; }", "copied as bytes");
+}
+
+test "__builtin_is_within_lifetime" {
+    try runs(
+        \\template <class T> consteval bool lives(const T *p) { return __builtin_is_within_lifetime(p); }
+        \\union U { char a; int b; }; struct S { int x; U u; }; constexpr int one = 1; constexpr S s{1, {2}};
+        \\consteval int f() {
+        \\  U u{.a = 1}; int n = lives(&u.a) && !lives(&u.b) && lives(&u); u.b = 3; n += lives(&u.b) && !lives(&u.a);
+        \\  int *p; { int k = 1; p = &k; n += lives(p); } n += !lives(p);
+        \\  int *q = new int(4); n += lives(q); delete q; return n + !lives(q);
+        \\}
+        \\static_assert(f() == 6 && lives(&one) && lives(&s.x) && lives(&s.u) && lives(&s.u.a) && !lives(&s.u.b));
+        \\int main() { return 0; }
+    , &.{});
+    try refused("static_assert(__builtin_is_within_lifetime((int *)nullptr)); int main() { return 0; }", "null pointer");
+}
