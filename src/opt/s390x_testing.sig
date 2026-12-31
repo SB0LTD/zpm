@@ -714,7 +714,9 @@ test "a large frame touches its pages" {
     };
     inline for (.{ 2000, 4096, 5000, 9000, 12288, 14000 }) |size| {
         for ([_]bool{ false, true }) |frame| {
-            try std.testing.expectEqual(77, try small(.{ .probe = true, .frame = frame }, &.{ .i32, .i32 }, &.{ 77, 5 }, .i32, F.far(size)));
+            // Above an i32 lies anything.
+            const got = try small(.{ .probe = true, .frame = frame }, &.{ .i32, .i32 }, &.{ 77, 5 }, .i32, F.far(size));
+            try std.testing.expectEqual(77, @as(u32, @truncate(got)));
         }
     }
 }
