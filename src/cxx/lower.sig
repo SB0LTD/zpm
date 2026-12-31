@@ -1197,14 +1197,14 @@ pub const Lower = struct {
         for (list.slice()) |y| if (y.off == x.off and y.size == x.size and y.kind == x.kind) return;
         _ = list.add(x) catch return error.Unsupported;
     }
-    /// The 68881 has the same numbers, but no text for them is here yet.
+    /// The 68881 has the same numbers, but not the same text: see opt/m68k_long.sig.
     pub fn needX87(l: *Lower) Error!void {
         if (l.m.arch == .x86_64 or l.m.arch == .x86) return;
         return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
     }
     pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
-        if (rep == .x87) try l.needX87();
+        if (rep == .x87 and l.m.arch != .m68k) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
             .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
             else => {},
@@ -1424,7 +1424,7 @@ pub const Lower = struct {
                     }
                 }
             },
-            .x87 => {
+            .x87 => if (l.m.arch == .m68k) try opt.m68k_long.give(l, x.at) else {
                 const r = try l.addr(x.at);
                 _ = try l.blob(if (l.ret.n == 2) "\tfldt 16(%rcx)\n\tfldt (%rcx)\n" else "\tfldt (%rcx)\n", &.{.{ r, Loc.gp(1) }}, .{});
             },
@@ -1658,7 +1658,7 @@ pub const Lower = struct {
                             _ = try list.add(.{ x[@intFromBool(big)], Loc.stack(off) });
                             _ = try list.add(.{ x[@intFromBool(!big)], Loc.stack(off + 8) });
                         },
-                        .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(l.abi, a.t) else 0),
+                        .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87 and l.m.arch != .m68k) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(l.abi, a.t) else 0),
                     }
                 },
             }
@@ -1701,7 +1701,7 @@ pub const Lower = struct {
                 else => .{ .at = dst },
             },
             .x87 => {
-                _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
+                if (l.m.arch == .m68k) try opt.m68k_long.take(l, dst) else _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
                 return .{ .at = dst };
             },
             .parts => {},

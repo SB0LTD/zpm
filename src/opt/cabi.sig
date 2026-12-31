@@ -741,6 +741,8 @@ pub const State = struct {
     /// In a data register what has the size of a number and its alignment, in fp0 a float, also one
     /// that is all of a struct; else a1 has the address, which comes back in d0 and a0.
     fn retM68k(t: Type) Pass {
+        // One of 80 bits fills fp0.
+        if (!t.aggregate and !t.complex and isX87(t)) return .{ .kind = .x87, .n = 1 };
         const l: Leaf = if (t.leaves.len != 0) t.leaves[0] else .{ .off = 0, .size = 0, .kind = .int };
         const float = l.kind == .float and l.off == 0 and l.size == t.size and t.leaves.len == 1 and !t.has_union;
         if (float and (t.size == 4 or t.size == 8) and t.alignment >= 2) return .one(.parts, t.size, Loc.sse(0));
@@ -1909,6 +1911,11 @@ test "68000 family" {
     try testing.expectEqual(Loc.sse(0), q.ret(f64_).parts[0].loc);
     try testing.expectEqual(Loc.gp(0), q.ret(int(8)).parts[0].loc);
     try testing.expectEqual(Pass.Kind.pointer, q.ret(bytes).kind);
+    // long double f(long double, int)
+    const long: Type = .{ .size = 12, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 10, .kind = .x87 }} };
+    try testing.expectEqual(Pass.Kind.x87, q.ret(long).kind);
+    try testing.expectEqual(Loc.stack(0), q.arg(long, true).parts[0].loc);
+    try testing.expectEqual(Loc.stack(12), q.arg(int(4), true).parts[0].loc);
 }
 
 test "WebAssembly" {

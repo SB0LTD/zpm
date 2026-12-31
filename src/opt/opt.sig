@@ -36,6 +36,7 @@ pub const avr = @import("avr.sig");
 pub const avr_asm = @import("avr_asm.sig");
 pub const m68k = @import("m68k.sig");
 pub const m68k_asm = @import("m68k_asm.sig");
+pub const m68k_long = @import("m68k_long.sig");
 pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
@@ -189,6 +190,7 @@ test {
     _ = avr.as;
     _ = @import("avr_testing.sig");
     _ = m68k;
+    _ = m68k_long;
     _ = m68k.as;
     _ = @import("m68k_testing.sig");
     _ = wasm;
