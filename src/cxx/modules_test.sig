@@ -165,14 +165,14 @@ test "names in object files" {
         \\import m;
         \\struct T { int f() { return 1; } };
         \\export int f(T, T*, n::S) { return 1; }
-        \\namespace n { int g(T) { return 1; } }
+        \\namespace n { int gg(T) { return 1; } }
         \\extern "C" int c() { return 1; }
         \\extern "C++" { int cc() { return 1; } }
         \\export template <class X> int h(X) { return 1; }
         \\int k = h(1);
     }, simple, header });
     const u = &program.u;
-    try symbol("g", "_ZN1nW1aW1b1gES1_1T");
+    try symbol("gg", "_ZN1nW1aW1b2ggES1_1T");
     try symbol("c", "c");
     try symbol("cc", "_Z2ccv");
     try symbol("h", "_ZW1aW1b1hIiEiT_");

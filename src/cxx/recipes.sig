@@ -10,6 +10,7 @@ const unit = @import("unit.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const lower = @import("lower.sig");
 const lex = @import("lex.sig");
+const sve = @import("sve.sig");
 
 const none = base.none;
 const Error = lower.Error;
@@ -79,6 +80,7 @@ pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref, size: u64) Error!bool {
 /// The call `i` of the function `f` with the recipe `recipe`. `into`: where an object goes.
 pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref) Error!Value {
     if (l.isBig()) return l.no(i, "a function that is vector instructions is not supported with the highest byte first");
+    if (l.m.arch == .aarch64 and recipe.len != 0 and recipe[0] == '~') return sve.call(l, i, f, recipe[1..], list, into);
     return switch (l.m.arch) {
         .aarch64 => if (hasVectors(l)) callOf(opt.arm64.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions, and the target or the options allow only general registers"),
         .arm, .thumb => if (l.m.cpu.?.vectors) callOf(opt.arm32.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs a processor with NEON"),

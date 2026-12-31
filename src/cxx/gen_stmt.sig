@@ -202,7 +202,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             } else {
                 const lo = number(u.tree(x.a), s.int);
                 const hi = if (x.b == none) lo else number(u.tree(x.b), s.int);
-                const empty = if (s.int.signed) lo > hi else @as(u64, @bitCast(lo)) > @as(u64, @bitCast(hi));
+                const empty = less(s.int.signed, hi, lo);
                 if (!empty) _ = try l.m.cases.add(.{ .lo = lo, .hi = hi, .block = b });
             }
             try l.stmt(x.c);
@@ -260,9 +260,14 @@ pub fn exit(l: *Lower, w: *const Inside) Error!void {
 }
 
 /// The value of a `case`, as the type of the switch has it.
-fn number(t: *const Tree, i: Int) i64 {
-    const v: i64 = @bitCast(@as(u64, @truncate(exprs.integerOf(t))));
-    return if (i.signed) ir.signExtend(v, i.bits) else ir.zeroExtend(v, i.bits);
+fn number(t: *const Tree, i: Int) i128 {
+    const free: u7 = @intCast(128 - i.bits);
+    const v = exprs.integerOf(t) << free;
+    return if (i.signed) @as(i128, @bitCast(v)) >> free else @bitCast(v >> free);
+}
+/// Whether `a` comes before `b`, as `number` gives them.
+fn less(signed: bool, a: i128, b: i128) bool {
+    return if (signed) a < b else @as(u128, @bitCast(a)) < @as(u128, @bitCast(b));
 }
 
 fn loopBody(l: *Lower, s: u32, break_: lower.Exit, continue_: lower.Exit) Error!void {
@@ -341,7 +346,7 @@ fn ifStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
 }
 
 fn before(signed: bool, a: Case, b: Case) bool {
-    return if (signed) a.lo < b.lo else @as(u64, @bitCast(a.lo)) < @as(u64, @bitCast(b.lo));
+    return less(signed, a.lo, b.lo);
 }
 
 fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
@@ -359,10 +364,13 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
     const v = try l.expr(e);
     try l.endFull(old);
     const rep = l.repOf(u.tree(e).ty);
-    if (rep != .int) return l.no(e, "a switch over this type is not supported yet");
+    const int = switch (rep) {
+        .int, .wide => |n| n,
+        else => return error.Unsupported,
+    };
     const from = l.cur;
     const end = try l.newBlock();
-    var s: Switch = .{ .int = rep.int, .first = l.m.cases.len, .depth = l.m.cleanups.len };
+    var s: Switch = .{ .int = int, .first = l.m.cases.len, .depth = l.m.cleanups.len };
     defer l.m.cases.len = s.first;
     const saved = .{ l.switch_, l.break_ };
     l.switch_ = &s;
@@ -375,43 +383,48 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
     l.break_ = saved[1];
     // Now all cases are known.
     const list = l.m.cases.from(s.first);
-    std.mem.sort(Case, list, rep.int.signed, before);
+    std.mem.sort(Case, list, int.signed, before);
     for (list, 0..) |c, k| {
         if (k == 0) continue;
-        const last = list[k - 1].hi;
-        const apart = if (rep.int.signed) last < c.lo else @as(u64, @bitCast(last)) < @as(u64, @bitCast(c.lo));
-        if (!apart) return l.no(i, "two cases of this switch have the same value");
+        if (!less(int.signed, list[k - 1].hi, c.lo)) return l.no(i, "two cases of this switch have the same value");
     }
     l.cur = from;
+    if (rep == .wide) {
+        try dispatchWide(l, v.pair, int, list, if (s.default == none) end else s.default);
+        l.cur = end;
+        return l.leave(outer);
+    }
     if (l.traces(.compare)) {
         // Of a range its ends.
         const values = try l.m.work.take(u64, 2 * list.len);
         for (list, 0..) |c, k| {
-            values[2 * k] = @bitCast(c.lo);
-            values[2 * k + 1] = @bitCast(c.hi);
+            values[2 * k] = @truncate(@as(u128, @bitCast(c.lo)));
+            values[2 * k + 1] = @truncate(@as(u128, @bitCast(c.hi)));
         }
         var n: usize = 0;
         for (values, 0..) |x_, k| if (k % 2 == 0 or x_ != values[k - 1]) {
             values[n] = x_;
             n += 1;
         };
-        try opt.coverage.chosen(l, rep.int, v.v, values[0..n]);
+        try opt.coverage.chosen(l, int, v.v, values[0..n]);
     }
-    try dispatch(l, v.v, rep.int, list, if (s.default == none) end else s.default);
+    try dispatch(l, v.v, int, list, if (s.default == none) end else s.default);
     l.cur = end;
     return l.leave(outer);
 }
 
-/// Finds the case by halves; `s` is sorted and has no overlaps.
-pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
-    if (s.len == 0) return l.branch(v, default, default, 0);
+/// The same as `dispatch` for a number in two registers.
+fn dispatchWide(l: *Lower, v: [2]V, i: Int, s: []const Case, default: B) Error!void {
+    if (s.len == 0) return l.branch(v[0], default, default, 0);
+    const rep: lower.Rep = .{ .wide = i };
     if (s.len <= 3) {
         for (s, 0..) |c, k| {
             const next = if (k + 1 == s.len) default else try l.newBlock();
-            const t = if (c.lo == c.hi) try l.cmp(.eq, i.ty, v, try l.con(i.ty, c.lo)) else blk: {
-                // One comparison for a range.
-                const d = try l.bin(.sub, i.ty, v, try l.con(i.ty, c.lo));
-                break :blk try l.cmp(.ule, i.ty, d, try l.con(i.ty, c.hi -% c.lo));
+            const lo = try wideNumber(l, c.lo);
+            const t = if (c.lo == c.hi) try l.compare(.equal_equal, rep, .{ .pair = v }, .{ .pair = lo }) else blk: {
+                const all: Int = .{ .ty = .i64, .bits = 128, .signed = false };
+                const d = try l.wideArith(.minus, all, v, lo);
+                break :blk try l.compare(.less_equal, .{ .wide = all }, .{ .pair = d }, .{ .pair = try wideNumber(l, c.hi -% c.lo) });
             };
             try l.branch(t, c.block, next, 0);
             l.cur = next;
@@ -421,7 +434,36 @@ pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void
     const mid = s.len / 2;
     const lo = try l.newBlock();
     const hi = try l.newBlock();
-    try l.branch(try l.cmp(if (i.signed) .slt else .ult, i.ty, v, try l.con(i.ty, s[mid].lo)), lo, hi, 0);
+    try l.branch(try l.compare(.less, rep, .{ .pair = v }, .{ .pair = try wideNumber(l, s[mid].lo) }), lo, hi, 0);
+    l.cur = lo;
+    try dispatchWide(l, v, i, s[0..mid], default);
+    l.cur = hi;
+    try dispatchWide(l, v, i, s[mid..], default);
+}
+fn wideNumber(l: *Lower, x: i128) Error![2]V {
+    return .{ try l.con(.i64, @truncate(x)), try l.con(.i64, @truncate(x >> 64)) };
+}
+
+/// Finds the case by halves; `s` is sorted and has no overlaps.
+pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
+    if (s.len == 0) return l.branch(v, default, default, 0);
+    if (s.len <= 3) {
+        for (s, 0..) |c, k| {
+            const next = if (k + 1 == s.len) default else try l.newBlock();
+            const t = if (c.lo == c.hi) try l.cmp(.eq, i.ty, v, try l.con(i.ty, @truncate(c.lo))) else blk: {
+                // One comparison for a range.
+                const d = try l.bin(.sub, i.ty, v, try l.con(i.ty, @truncate(c.lo)));
+                break :blk try l.cmp(.ule, i.ty, d, try l.con(i.ty, @truncate(c.hi -% c.lo)));
+            };
+            try l.branch(t, c.block, next, 0);
+            l.cur = next;
+        }
+        return;
+    }
+    const mid = s.len / 2;
+    const lo = try l.newBlock();
+    const hi = try l.newBlock();
+    try l.branch(try l.cmp(if (i.signed) .slt else .ult, i.ty, v, try l.con(i.ty, @truncate(s[mid].lo))), lo, hi, 0);
     l.cur = lo;
     try dispatch(l, v, i, s[0..mid], default);
     l.cur = hi;

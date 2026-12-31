@@ -99,6 +99,7 @@ pub fn rounding(l: *Lower, i: u32) Error!Value {
     // The nearest, to zero, up, down.
     const usual = 0b11_10_00_01;
     // For each number the processor has, two bits of the answer.
+    if (l.m.o.soft) return .{ .v = try l.con(t, 1) };
     const how: struct { V, i64 } = switch (l.m.arch) {
         .x86_64, .x86 => blk: {
             const place = try l.temp(8, 8);
@@ -126,7 +127,12 @@ pub fn rounding(l: *Lower, i: u32) Error!Value {
         // There is no other direction.
         .wasm32, .wasm64, .avr => return .{ .v = try l.con(t, 1) },
         .bpfel, .bpfeb => return l.no(i, "there are no floating point numbers on this processor"),
-        .sparc, .sparc64, .m68k => return l.no(i, "the direction of rounding is not supported on this processor"),
+        .sparc, .sparc64 => blk: {
+            const place = try l.temp(8, 8);
+            _ = try l.blob("\tst %fsr, [%o0]\n", &.{.{ try l.addr(place), Loc.gp(8) }}, .{});
+            break :blk .{ try l.binc(.shr, t, try l.load(t, place, false), 30), usual };
+        },
+        .m68k => .{ try l.binc(.@"and", t, try l.binc(.shr, t, try register(l, "\tfmove.l %fpcr, %d0\n", t, 0), 4), 3), 0b10_11_00_01 },
     };
     const r = try l.binc(.@"and", t, try l.bin(.shr, t, try l.con(t, how[1]), try l.binc(.shl, t, how[0], 1)), 3);
     return .{ .v = r };

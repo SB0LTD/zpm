@@ -85,7 +85,8 @@ fn token(p: *Preprocessor, first: Token, t: Table) Error!Token {
     var buf: [40]u8 = undefined;
     // For messages; no word of a program is spelled like this.
     const y = try p.symbols.intern(std.fmt.bufPrint(&buf, "{d} numbers (list {d})", .{ t.count, n }) catch unreachable);
-    p.symbols.list.at(y).macro = n;
+    // Not `macro`, which an imported module takes away for as long as it is read.
+    p.symbols.list.at(y).file = n;
     return .{ .kind = .table, .flags = first.flags, .sym = y, .loc = first.loc };
 }
 

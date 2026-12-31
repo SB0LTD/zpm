@@ -1445,7 +1445,7 @@ test "__fp16 and __bf16" {
     , &.{}, .aarch64);
     try refusedOn(.aarch64, "int main() { return sizeof(__SVInt8_t); }", "no size that is known");
     try refusedOn(.aarch64, "struct S { __SVBool_t x; }; int main() { return sizeof(S); }", "no size that is known");
-    try refusedOn(.aarch64, "__attribute__((aarch64_vector_pcs)) int f() { return 0; } int main() { return f(); }", "more registers than others");
+    try refusedOn(.aarch64, "__attribute__((aarch64_vector_pcs)) int f() { return 0; } int main() { return f(); }", "needs an assembler");
 }
 
 test "arithmetic with 16-bit floats" {
