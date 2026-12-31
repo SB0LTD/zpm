@@ -118,6 +118,8 @@ pub const Parser = struct {
     aside: bool = false,
     /// In the block of a `@finally`, which cannot be left in the middle.
     finally: bool = false,
+    /// What the list in braces that is read next makes, when that is known: number_table.sig.
+    list_type: Type = types.no_type,
     /// `>` ends what is being read: directly inside template arguments.
     greater_closes: bool = false,
     /// Reading a template's parameters, signature or argument pattern with nothing bound; how deep.

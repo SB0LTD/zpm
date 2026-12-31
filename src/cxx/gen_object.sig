@@ -34,6 +34,7 @@ const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more = @import("target_more.sig");
 const recipes = @import("recipes.sig");
+const number_table = @import("number_table.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -123,6 +124,7 @@ pub fn extend(l: *Lower, e: u32, bound: bool) Error!void {
             }
             for (u.list(x.b)) |v| try extend(l, v, false);
         },
+        .bytes => {},
         else => if (bound and x.category == .prvalue and l.isObject(x.ty)) try keep(l, e),
     }
 }
@@ -400,6 +402,19 @@ fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
             const loose = l.placed(to, @intCast(size));
             try l.copy(loose, l.placed(.{ .p = from }, @intCast(size)), n);
             return l.clear(at(loose, @intCast(n)), len * size - n);
+        },
+        .bytes => {
+            const whole = len * size;
+            const own = try l.sizeOf(number_table.elementOf(u, ty));
+            const given = @min(whole, x.b);
+            const loose = l.placed(to, @intCast(own));
+            if (given != 0) {
+                const from = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.numbers(e, given) });
+                try l.copy(loose, l.placed(.{ .p = from }, @intCast(own)), given);
+            }
+            if (given == whole) return;
+            const behind = at(loose, @intCast(given));
+            return if (x.c == none) l.clear(behind, whole - given) else repeat(l, x.c, behind, of, (whole - given) / size);
         },
         .braced => {
             const xs = u.list(x.b);
@@ -1108,7 +1123,9 @@ fn fillValues(l: *Lower, e: u32, to: Ref, ty: Type, n: V) Error!void {
     const count = u.types.arrayLen(x.ty);
     const y = elements(l, ty);
     var done: Made = .{ .mark = l.m.cleanups.len };
-    if (x.op == .string) {
+    // The elements behind all values are zero here, and not what a range gave.
+    const others = if (x.op == .bytes) none else x.c;
+    if (x.op == .string or x.op == .bytes) {
         try l.make(e, to, x.ty.bare());
     } else {
         done = try Made.start(l, to, ty);
@@ -1121,14 +1138,14 @@ fn fillValues(l: *Lower, e: u32, to: Ref, ty: Type, n: V) Error!void {
     if (constantOf(l, n)) |k| if (k == count) return;
     const rest = try l.addr(at(to, @intCast(count * size)));
     const left = try gen_expr.times(l, try l.binc(.sub, l.ptr, n, @intCast(count)), size);
-    if (x.c == none) {
+    if (others == none) {
         if (!hasMemberPointer(l, y.of)) {
             _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(l.intRep().int.ty, 0) }, .{ .v = left } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
             return;
         }
-    } else if (isNothing(l, x.c)) return;
+    } else if (isNothing(l, others)) return;
     const loop = try begin(l, rest, try l.bin(.add, l.ptr, rest, left), try l.sizeOf(y.of), false, y.of);
-    if (x.c == none) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(x.c, .{ .ref = .{ .p = loop.p }, .ty = y.of });
+    if (others == none) try clear(l, .{ .p = loop.p }, y.of, false) else try l.initialize(others, .{ .ref = .{ .p = loop.p }, .ty = y.of });
     return finish(l, &loop);
 }
 

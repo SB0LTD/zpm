@@ -24,6 +24,7 @@ const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
 const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
 const gnu = @import("gnu.sig");
 const objc = @import("objc.sig");
 
@@ -960,8 +961,9 @@ fn chooseConstructor(p: *Parser, class: u32, args: []const u32, how: Constructin
 }
 
 /// An object of class type made from arguments: a settled tree `construct`.
-pub fn construct(p: *Parser, ty: Type, args: []const u32, how: Constructing, where: u32) Error!u32 {
+pub fn construct(p: *Parser, ty: Type, written: []const u32, how: Constructing, where: u32) Error!u32 {
     const u = p.u;
+    const args = if (how.braces) try number_table.expanded(p, written) else written;
     const class = u.classType(ty).?;
     const c = u.classOf(class);
     if (!c.complete) try template.complete(p, class, where);
@@ -1027,7 +1029,9 @@ const Cursor = struct { items: []const u32, i: usize = 0 };
 
 /// [dcl.init.aggr]: a tree `construct` with braces: one tree for every base and member, none
 /// where nothing was given (zero, or the member's own initializer).
-pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
+pub fn aggregate(p: *Parser, ty: Type, written: []const u32, where: u32) Error!u32 {
+    if (p.u.types.kind(ty) == .array) if (try number_table.array(p, ty, written, where)) |e| return e;
+    const args = try number_table.expanded(p, written);
     if (p.u.options.c or (p.u.types.kind(ty) == .array and rules.needsRules(p, args))) return rules.aggregate(p, ty, args, where);
     if (rules.needsRules(p, args)) return p.failAt(where, "designators inside of designators are not supported in C++", none);
     var c: Cursor = .{ .items = args };
@@ -1154,7 +1158,7 @@ pub fn isCharacter(p: *const Parser, t: Type) bool {
 }
 
 /// [dcl.init.list]: in braces no value may be lost.
-fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
+pub fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
     const u = p.u;
     const t = &u.types;
     const x = u.tree(e);
@@ -1268,7 +1272,7 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     const t = &u.types;
     const x = u.tree(e).*;
     const r = t.deref(target);
-    const xs = u.list(x.b);
+    const xs = if (t.kind(r) == .array) u.list(x.b) else try number_table.expanded(p, u.list(x.b));
     if (t.isRef(target)) {
         if (t.kind(target) == .lref and !t.cvOf(r).is_const) return p.failAt(x.loc, "a list cannot be bound to this reference", none);
         return temporary(p, try listTo(p, e, r.bare()), target);
@@ -1277,8 +1281,8 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
         if (traits.initializerListOf(p, class)) |item| {
             const mark = u.stack.len;
             for (0..xs.len) |i| {
-                try refuseNarrowing(p, u.list(x.b)[i], item);
-                _ = try u.stack.add(try into(p, u.list(x.b)[i], item, .{}));
+                try refuseNarrowing(p, xs[i], item);
+                _ = try u.stack.add(try into(p, xs[i], item, .{}));
             }
             return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = r.bare(), .loc = x.loc, .flags = .{ .checked = true } });
         }

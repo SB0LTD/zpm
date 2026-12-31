@@ -21,6 +21,8 @@ pub const Kind = enum(u8) {
     macro_param,
     // From pragmas to the parser; `sym` is the pragma's text.
     pragma,
+    /// Many numbers with commas between them, in a list in braces: pp_tables.sig.
+    table,
 
     l_paren,
     r_paren,

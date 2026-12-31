@@ -24,6 +24,7 @@ const traits = @import("traits.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
 const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
 const convert_ = @import("convert.sig");
 const bindings = @import("bindings.sig");
 
@@ -531,9 +532,26 @@ pub const Runner = struct {
                 return r.outside(i, d.init);
             }
         }
+        if (a.base == .decl) if (try r.inLarge(i, a, ty)) |x| return x;
         const c = try r.find(i, try r.cellsOf(i, a, false), a, ty);
         if (!c.set) return r.fail(i, "a variable without a value is read");
         return c.value;
+    }
+    /// The value of type `ty` at `a`, in a variable that is too large for cells; null: the cells have it.
+    fn inLarge(r: *Runner, i: u32, a: Address, ty: Type) Error!?Value {
+        const u = r.p.u;
+        const d = u.decl(a.x).*;
+        if (d.kind != .variable or d.x != none or d.init == none or a.offset < 0 or a.bit != 0) return null;
+        if (!d.flags.constexpr and !r.isFixedVariable(a.x)) return null;
+        switch (u.tree(d.init).op) {
+            .bytes => {},
+            .braced, .construct => if ((try layout.sizeOf(u, d.ty, d.loc)).size <= number_table.large) return null,
+            else => return null,
+        }
+        return switch (try number_table.find(r.p, d.init, d.ty, @intCast(a.offset), ty) orelse return null) {
+            .value => |v| v,
+            .tree => |e| try r.outside(i, e),
+        };
     }
 
     /// The value of an expression that belongs to no function being run.
@@ -750,6 +768,14 @@ pub const Runner = struct {
             .string => for (0..len) |k| {
                 const v: Value = if (k * size < x.b) try r.load(e, .{ .address = .{ .base = .string, .x = e, .offset = @intCast(k * size) } }, of) else .{ .int = 0 };
                 try r.store(e, .{ .address = at.plus(k * size) }, of, v);
+            },
+            .bytes => {
+                const inner = number_table.elementOf(u, ty);
+                const width = (try layout.sizeOf(u, inner, x.loc)).size;
+                for (0..@intCast(len * size / width)) |k| {
+                    const v = number_table.valueAt(r.p, x, inner, width, k) orelse try r.eval(x.c);
+                    try r.store(e, .{ .address = at.plus(k * width) }, inner, v);
+                }
             },
             .braced => {
                 const xs = u.list(x.b);

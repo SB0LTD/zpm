@@ -74,6 +74,8 @@ pub const ubsan = @import("ubsan.sig");
 pub const mem_calls = @import("mem_calls.sig");
 
 test {
+    _ = @import("pp_tables.sig");
+    _ = @import("number_table.sig");
     _ = base;
     _ = lex;
     _ = literal;

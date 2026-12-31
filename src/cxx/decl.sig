@@ -2975,11 +2975,11 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
         .equal => {
             p.next();
             form = .copy;
-            e = if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.assignment(p);
+            e = if (p.at(.l_brace)) try exprs.listFor(p, u.decl(v).ty) else try exprs.assignment(p);
         },
         .l_brace => {
             form = .direct;
-            e = try exprs.bracedList(p);
+            e = try exprs.listFor(p, u.decl(v).ty);
         },
         .l_paren => {
             form = .direct;

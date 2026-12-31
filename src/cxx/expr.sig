@@ -31,6 +31,8 @@ const spell = @import("spell.sig");
 const ms_syntax = @import("ms_syntax.sig");
 const site_ = @import("site.sig");
 const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
+const pp_tables = @import("pp_tables.sig");
 const objc = @import("objc.sig");
 const objc_expr = @import("objc_expr.sig");
 const objc_decl = @import("objc_decl.sig");
@@ -89,12 +91,34 @@ pub fn bracedList(p: *Parser) Error!u32 {
     while (!p.at(.r_brace)) {
         if (p.at(.dot) or (p.at(.l_square) and try rules.atDesignator(p))) {
             _ = try u.stack.add(try rules.designator(p));
-        } else try p.element({}, listItem, listOpen);
+        } else if (p.at(.table)) {
+            try number_table.item(p);
+        } else {
+            const before = number_table.before(p);
+            try p.element({}, listItem, listOpen);
+            if (u.stack.len - mark > pp_tables.least and number_table.isPlain(p, p.list_type)) try number_table.fold(p, before);
+        }
         if (!p.eat(.comma)) break;
     }
     try p.expect(.r_brace);
     const l = try u.popList(mark);
     return p.over(.braced, where, u.list(l), .{ .op = .braced, .b = l });
+}
+
+/// The same for an object of type `ty`.
+pub fn listFor(p: *Parser, ty: Type) Error!u32 {
+    const saved = p.list_type;
+    p.list_type = ty;
+    defer p.list_type = saved;
+    return bracedList(p);
+}
+/// An element of a list, or what a designator names: one that is no list says nothing about the lists in it.
+pub fn elementValue(p: *Parser) Error!u32 {
+    if (p.at(.l_brace)) return bracedList(p);
+    const saved = p.list_type;
+    p.list_type = types.no_type;
+    defer p.list_type = saved;
+    return readAssignment(p);
 }
 
 /// Expressions up to `closer`, which is left; their trees are pushed on the stack.
@@ -110,7 +134,7 @@ pub fn expressionList(p: *Parser, closer: Kind) Error!void {
 }
 
 fn listItem(_: void, p: *Parser) Error!void {
-    const e = if (p.at(.l_brace)) try bracedList(p) else try readAssignment(p);
+    const e = try elementValue(p);
     _ = try p.u.stack.add(e);
 }
 fn listOpen(_: void, p: *Parser, from: u32) Error!void {
@@ -1220,11 +1244,15 @@ fn literalError(p: *Parser, e: literal.Error, where: u32) Error {
 }
 
 fn readNumber(p: *Parser) Error!u32 {
-    const u = p.u;
     const where = p.loc();
-    const text = u.text(p.token().sym);
-    var n = literal.number(text, u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
+    const text = p.u.text(p.token().sym);
     p.next();
+    return numberFrom(p, text, where);
+}
+/// The number that is spelled `text`.
+pub fn numberFrom(p: *Parser, text: []const u8, where: u32) Error!u32 {
+    const u = p.u;
+    var n = literal.number(text, u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
     if (u.options.c and !n.float) if (literal.bitPrecise(n.suffix)) |unsigned| {
         const bits = @max(1, 128 - @as(u32, @clz(n.int))) + @intFromBool(!unsigned);
         if (bits > 128) return p.failAt(where, "_BitInt of more than 128 bits is not supported", none);

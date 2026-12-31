@@ -1905,6 +1905,14 @@ pub const Asm = struct {
             left = left[n..];
         }
     }
+    /// The same for bytes that stay until the output is written: many of them are not copied.
+    pub fn kept(a: *Asm, b: []const u8) Error!void {
+        if (b.len < 1 << 16) return a.bytes(b);
+        if (b.len > std.math.maxInt(u32)) return error.NoSpace;
+        if (a.arch().isArm32()) try arm.mark(a);
+        // Full from the start: nobody writes into it.
+        _ = try a.addFrag(.{ .kind = .data, .chain = a.cur, .ptr = @constCast(b.ptr), .len = @intCast(b.len), .cap = @intCast(b.len) });
+    }
     pub fn int(a: *Asm, v: u64, size: u32) Error!void {
         var b: [8]u8 = undefined;
         if (a.arch().isBig()) {

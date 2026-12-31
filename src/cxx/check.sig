@@ -42,6 +42,7 @@ const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const warnings = @import("warnings.sig");
 const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
 const objc = @import("objc.sig");
 const objc_expr = @import("objc_expr.sig");
 const blocks = @import("blocks.sig");
@@ -2322,6 +2323,12 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
 /// only where the value is needed.
 fn keepConstant(p: *Parser, v: u32) Error!void {
     const log = p.u.log;
+    const d = p.u.decl(v).*;
+    // One of numbers needs no cells.
+    if (d.init != none) switch (p.u.types.kind(d.ty)) {
+        .array, .record => if (p.u.tree(d.init).op == .bytes or ((try layout.sizeOf(p.u, d.ty, d.loc)).size > number_table.large and try number_table.isData(p, d.init))) return,
+        else => {},
+    };
     const refused = log.refused;
     log.quiet += 1;
     const r = constant.object(p, v);

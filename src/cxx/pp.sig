@@ -18,6 +18,7 @@ const language = @import("language.sig");
 const gnu_names = @import("gnu_names.sig");
 const pragmas = @import("pragmas.sig");
 const pp_modules = @import("pp_modules.sig");
+const pp_tables = @import("pp_tables.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -88,6 +89,8 @@ pub const Options = struct {
     trigraphs: bool = false,
     /// `import` and `module` are directives, as from C++20 on.
     modules: ?pp_modules.Options = null,
+    /// Long lists of numbers become one token: for the parser of this package only.
+    tables: bool = false,
 };
 
 /// `#define`, or `#undef`, in front of the token `at` of `out`.
@@ -108,6 +111,7 @@ pub const Caps = struct {
     param_names: u32 = 100_000,
     places: u32 = 1_000_000,
     lines: u32 = 2_000_000,
+    tables: u32 = 100_000,
 };
 
 pub const Special = enum(u8) {
@@ -294,6 +298,8 @@ pub const Preprocessor = struct {
     /// The arguments of a macro are read.
     collecting: u32 = 0,
     modules: ?*pp_modules.State = null,
+    tables: List(pp_tables.Table),
+    nest: pp_tables.Nest = .{},
     line_marks: List(LineMark),
     /// They are in the order of their positions: `run` is done.
     lines_sorted: bool = false,
@@ -335,6 +341,7 @@ pub const Preprocessor = struct {
             .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
             .line_marks = try .init(a, caps.lines),
+            .tables = try .init(a, if (options.tables) caps.tables else 0),
             .y = .{
                 .va_args = try symbols.intern("__VA_ARGS__"),
                 .va_opt = try symbols.intern("__VA_OPT__"),
@@ -434,12 +441,14 @@ pub const Preprocessor = struct {
             .greater_greater => {
                 x.kind = .greater;
                 x.flags.glued = true;
+                if (p.options.tables) p.nest.see(.greater);
                 _ = try p.out.add(x);
                 x.flags = .{ .system = t.flags.system };
             },
             else => {},
         }
         x.flags.no_expand = false;
+        if (p.options.tables) p.nest.see(x.kind);
         _ = try p.out.add(x);
     }
 
@@ -613,6 +622,10 @@ pub const Preprocessor = struct {
                 if (try pp_modules.directive(p, t)) continue;
             };
             if (o.guard_state != 1) o.guard_state = 3;
+            if (p.options.tables) switch (t.kind) {
+                .number, .minus, .plus => if (p.contexts.len == 0 and p.collecting == 0) if (try pp_tables.take(p, t)) |x| return x,
+                else => {},
+            };
             return t;
         }
     }
@@ -1339,6 +1352,7 @@ pub const Preprocessor = struct {
         const bytes = e.part(p.loaded.at(f.file).src.?);
         if (bytes.len == 0) return p.emitArgs(e.if_empty);
         try p.emitArgs(e.prefix);
+        if (p.options.tables) if (try pp_tables.embed(p, hash, bytes)) return p.emitArgs(e.suffix);
         var names: [256]Sym = @splat(none);
         for (bytes, 0..) |b, k| {
             if (k != 0) try p.emit(.{ .kind = .comma, .loc = hash.loc });
