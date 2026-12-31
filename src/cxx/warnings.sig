@@ -485,10 +485,11 @@ const Walk = struct {
 
     // ---- variables ----
 
-    /// Whether these tokens have the word `[[maybe_unused]]` or `__attribute__((unused))`.
-    fn marked(w: *const Walk, tokens: []const pp.Token) bool {
+    /// Whether these tokens have the word `[[maybe_unused]]` or `__attribute__((unused))`. A variable
+    /// may have such a name itself.
+    fn marked(w: *const Walk, name: Sym, tokens: []const pp.Token) bool {
         const u = w.p.u;
-        for (tokens) |t| if (t.kind == .ident) for ([_][]const u8{ "maybe_unused", "unused", "__unused__", "used", "__used__", "cleanup", "__cleanup__" }) |x| {
+        for (tokens) |t| if (t.kind == .ident and t.sym != name) for ([_][]const u8{ "maybe_unused", "unused", "__unused__", "used", "__used__", "cleanup", "__cleanup__" }) |x| {
             if (std.mem.eql(u8, u.text(t.sym), x)) return true;
         };
         return false;
@@ -512,7 +513,7 @@ const Walk = struct {
             .semi, .l_brace, .r_brace => break,
             else => {},
         };
-        if (w.marked(u.tokens[from..w.start])) return;
+        if (w.marked(none, u.tokens[from..w.start])) return;
         for (u.paramsOf(w.f)) |d| {
             const x = u.decl(d).*;
             if (x.name == none or x.flags.pack or w.times(w.start, w.end, x.name) != 0) continue;
@@ -546,7 +547,7 @@ const Walk = struct {
                 .semi, .l_brace, .r_brace => break,
                 else => {},
             };
-            if (!w.marked(u.tokens[a..b])) w.say(.unused_variable, x.loc, "the variable '{s}' is not used", x.name);
+            if (!w.marked(x.name, u.tokens[a..b])) w.say(.unused_variable, x.loc, "the variable '{s}' is not used", x.name);
             return;
         }
     }
