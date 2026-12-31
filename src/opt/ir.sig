@@ -590,6 +590,27 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Null: what is atomic is a call of the library already.
+    atomic: ?Atomic = null,
+
+    /// The operations for 1, 2, 4 and 8 bytes. All of them are as strict as can be.
+    pub const Atomic = struct {
+        /// address, order
+        load: [4]u32,
+        /// address, value, order
+        store: [4]u32,
+        exchange: [4]u32,
+        fetch_add: [4]u32,
+        /// address, what is expected, the new value, order, order where it fails; what was there
+        compare_exchange_val: [4]u32,
+        /// order
+        thread_fence: u32,
+        /// Where numbers go, and where one comes back.
+        args: [5]u32,
+        ret: u32,
+        /// Numbers of 32 bits have copies of their sign above them in a register.
+        extends: bool,
+    };
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
