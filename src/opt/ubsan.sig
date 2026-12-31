@@ -370,6 +370,37 @@ pub fn overflow(l: anytype, op: Operation, signed: bool, a: Of(@TypeOf(l)).Opera
         inline else => |o| try report(l, c, bad, @tagName(o) ++ "_overflow", &.{ty}, &.{}, &.{ a, b }),
     }
 }
+/// Whether `r`, all 128 bits of `a op b`, is not the true result.
+pub fn wideWrong(l: anytype, op: Operation, signed: bool, a: [2]V, b: [2]V, r: [2]V) !V {
+    const t: Ty = .i64;
+    switch (op) {
+        .add, .sub => {
+            if (!signed) return if (op == .add) wideLess(l, r, a) else wideLess(l, a, b);
+            const x = try l.bin(.xor, t, a[1], r[1]);
+            const y = try l.bin(.xor, t, if (op == .add) r[1] else a[1], b[1]);
+            return l.cmpc(.slt, t, try l.bin(.@"and", t, x, y), 0);
+        },
+        .mul => {
+            const Rep = @FieldType(Of(@TypeOf(l)).Operand, "rep");
+            const wide: Rep = .{ .wide = .{ .ty = .i64, .bits = 128, .signed = signed } };
+            if (signed) {
+                const flag = try l.temp(8, 8);
+                _ = try l.callNamed("__muloti4", wide, &.{ .{ .pair = a }, .{ .pair = b }, .{ .v = try l.addr(flag) } }, &.{ wide, wide, l.ptrRep() });
+                return l.cmpc(.ne, .i32, try l.load(.i32, flag, false), 0);
+            }
+            // The product divided by one factor is the other one, or that factor is 0.
+            const zero = try l.cmpc(.eq, t, try l.bin(.@"or", t, b[0], b[1]), 0);
+            const by = [2]V{ try l.bin(.@"or", t, b[0], try l.conv(.zext, t, .i8, zero)), b[1] };
+            const q = (try l.callNamed("__udivti3", wide, &.{ .{ .pair = r }, .{ .pair = by } }, &.{ wide, wide })).pair;
+            const other = try l.bin(.@"or", t, try l.bin(.xor, t, q[0], a[0]), try l.bin(.xor, t, q[1], a[1]));
+            return l.bin(.@"and", .i8, try l.cmpc(.ne, t, other, 0), try l.binc(.xor, .i8, zero, 1));
+        },
+    }
+}
+fn wideLess(l: anytype, a: [2]V, b: [2]V) !V {
+    const t: Ty = .i64;
+    return l.sel(.i8, try l.cmp(.eq, t, a[1], b[1]), try l.cmp(.ult, t, a[0], b[0]), try l.cmp(.ult, t, a[1], b[1]));
+}
 /// Of `-x`; `rep` is its type, of up to 128 bits.
 pub fn negation(l: anytype, x: Of(@TypeOf(l)).Operand, ty: Of(@TypeOf(l)).SanType) !void {
     const bad = switch (x.rep) {
@@ -463,8 +494,9 @@ pub const Sign = union(enum) {
     /// 1 in 8 bits: below.
     value: V,
 };
-/// `r` is `base` plus an offset: it goes the right way, and neither from nor to nothing.
-pub fn offset(l: anytype, base: V, r: V, sign: Sign) !void {
+/// `r` is `base` plus an offset: it goes the right way, and neither from nor to nothing. `large`: the
+/// number of bytes itself did not fit, 0 or 1 in 8 bits, or none.
+pub fn offset(l: anytype, base: V, r: V, sign: Sign, large: V) !void {
     if (!on(l, .pointer_overflow) or isThere(l, base)) return;
     const p = l.ptr;
     const around = switch (sign) {
@@ -474,7 +506,9 @@ pub fn offset(l: anytype, base: V, r: V, sign: Sign) !void {
     };
     const nothing = try l.bin(.xor, .i8, try l.cmpc(.eq, p, base, 0), try l.cmpc(.eq, p, r, 0));
     const rep = l.ptrRep();
-    try report(l, .pointer_overflow, try l.bin(.@"or", .i8, around, nothing), "pointer_overflow", &.{}, &.{}, &.{ .{ .x = .{ .v = base }, .rep = rep }, .{ .x = .{ .v = r }, .rep = rep } });
+    var bad = try l.bin(.@"or", .i8, around, nothing);
+    if (large != ir.none) bad = try l.bin(.@"or", .i8, bad, large);
+    try report(l, .pointer_overflow, bad, "pointer_overflow", &.{}, &.{}, &.{ .{ .x = .{ .v = base }, .rep = rep }, .{ .x = .{ .v = r }, .rep = rep } });
 }
 
 /// The length `n` of an array, a number as wide as an address with a sign.
@@ -530,7 +564,7 @@ pub fn returned(l: anytype, v: V, at: Place) !void {
     try m.print("{s}:\n", .{said});
     try putPlace(m, if (l.ptr.size() == 8) ".quad" else if (l.ptr.size() == 4) ".long" else ".word", at, file);
     const Operand = Of(@TypeOf(l)).Operand;
-    const Value = @TypeOf(@as(Operand, undefined).x);
+    const Value = @FieldType(Operand, "x");
     const values = [2]Value{ .{ .v = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(said, false) }) }, .{ .v = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = place }) } };
     if (@hasField(Of(@TypeOf(l)), "nothrow")) l.nothrow = true;
     const stops = l.san.stop.has(c);

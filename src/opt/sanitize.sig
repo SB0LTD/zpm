@@ -66,6 +66,30 @@ pub fn run(f: *Func, s: *ir.Scratch, t: *const ir.Threads) Error!bool {
     return true;
 }
 
+/// The functions of the library, as a front end of C or C++ calls them: `library` of its module `m`
+/// gives the number of a symbol. `out`: how one with addresses for arguments is called.
+pub fn libraryOf(m: anytype, out: *const Outside) !ir.Threads {
+    var t: ir.Threads = .{
+        .read = undefined,
+        .write = undefined,
+        .read_range = try m.library("__tsan_read_range"),
+        .write_range = try m.library("__tsan_write_range"),
+        .entry = try m.library("__tsan_func_entry"),
+        .exit = try m.library("__tsan_func_exit"),
+        .args = out.args,
+        .gp_clobber = out.gp_clobber,
+        .sse_clobber = out.sse_clobber,
+        .stack = out.stack,
+    };
+    // Nothing is said about where an access lies: those that ask for no alignment always do.
+    const reads = [_][]const u8{ "__tsan_read1", "__tsan_unaligned_read2", "__tsan_unaligned_read4", "__tsan_unaligned_read8", "__tsan_unaligned_read16" };
+    const writes = [_][]const u8{ "__tsan_write1", "__tsan_unaligned_write2", "__tsan_unaligned_write4", "__tsan_unaligned_write8", "__tsan_unaligned_write16" };
+    for (reads, &t.read) |name, *x| x.* = try m.library(name);
+    for (writes, &t.write) |name, *x| x.* = try m.library(name);
+    return t;
+}
+const Outside = @import("coverage.sig").Outside;
+
 const Pass = struct {
     f: *Func,
     t: *const ir.Threads,

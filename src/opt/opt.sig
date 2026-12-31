@@ -14,6 +14,7 @@ pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
 pub const ubsan = @import("ubsan.sig");
+pub const coverage = @import("coverage.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
@@ -145,6 +146,7 @@ test {
     _ = simplify;
     _ = sanitize;
     _ = ubsan;
+    _ = coverage;
     _ = loops;
     _ = switches;
     _ = vector;
