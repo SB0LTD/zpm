@@ -11,6 +11,7 @@ const layout = @import("layout.sig");
 const constant = @import("constant.sig");
 const module = @import("module.sig");
 const wide = @import("wide.sig");
+const number_table = @import("number_table.sig");
 
 const none = base.none;
 const Error = @import("module.sig").Error;
@@ -19,7 +20,37 @@ const Type = types.Type;
 const Relocs = base.List(module.Reloc);
 
 /// Objects with more bytes than this are written here.
-pub const limit = 1 << 16;
+pub const limit = number_table.large;
+
+/// What an array of numbers begins with, without a copy of its bytes.
+pub const Whole = struct {
+    bytes: []const u8,
+    /// The others have this value, of `width` bytes; 0: they are zero.
+    width: u8 = 0,
+    fill: u64 = 0,
+};
+/// Of a variable with the initializer `e` and `size` bytes; null when it is another one, or one for `write`.
+pub fn numbers(m: *Module, e: u32, size: u64, loc: u32) Error!?Whole {
+    const u = m.u;
+    const x = u.tree(e).*;
+    if (x.op != .bytes or x.b > size) return null;
+    const bytes = u.strings.items[x.a..][0..x.b];
+    if (x.c == none) return .{ .bytes = bytes };
+    const of = number_table.elementOf(u, x.ty);
+    const n: usize = @intCast((try layout.sizeOf(u, of, loc)).size);
+    var one: [16]u8 = @splat(0);
+    var relocs: Relocs = .{ .items = &.{} };
+    try write(m, one[0..n], &relocs, x.c, of, 0, loc);
+    // The assembler takes no more than 4 bytes for a value.
+    var w: usize = 1;
+    while (w <= @min(n, 4)) : (w *= 2) {
+        if (!std.mem.eql(u8, one[0 .. n - w], one[w..n])) continue;
+        var v: u64 = 0;
+        for (0..w) |k| v = (v << 8) | one[if (m.arch.isBig()) k else w - 1 - k];
+        return .{ .bytes = bytes, .width = @intCast(w), .fill = v };
+    }
+    return null;
+}
 
 /// Writes the value of tree `e` for the object of type `ty` that begins at byte `at`. What is not constant
 /// is an error.
@@ -54,6 +85,18 @@ fn part(m: *Module, bytes: []u8, relocs: *Relocs, e: u32, whole: Type, at: u64, 
                         var k: usize = 0;
                         while (k + size <= n) : (k += @intCast(size)) std.mem.reverse(u8, to[k..][0..@intCast(size)]);
                     }
+                    return;
+                },
+                .bytes => {
+                    const all: usize = @intCast(len * size);
+                    const given: usize = @min(all, x.b);
+                    const to = bytes[@intCast(at)..][0..all];
+                    @memcpy(to[0..given], u.strings.items[x.a..][0..given]);
+                    if (x.c == none or given == all) return;
+                    const n: usize = @intCast(size);
+                    try part(m, bytes, relocs, x.c, of, at + given, where);
+                    var k = given + n;
+                    while (k < all) : (k += n) @memcpy(to[k..][0..n], to[given..][0..n]);
                     return;
                 },
                 .braced => {

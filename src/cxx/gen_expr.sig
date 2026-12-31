@@ -399,6 +399,7 @@ fn named(l: *Lower, i: u32, d: u32, ty: Type) Error!LVal {
                 // A constant of the function around a lambda, or one whose declaration was jumped over.
                 if (x.init == none or !(x.flags.constexpr or x.ty.is_const or u.types.isRef(x.ty))) return l.no(i, "a variable of another function is used here");
                 if (u.types.isRef(x.ty)) return l.place(x.init);
+                if (u.tree(x.init).op == .bytes and u.tree(x.init).c == none) return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.numbers(x.init, try l.sizeOf(x.ty)) }) }, .ty = ty };
                 if (l.isObject(x.ty)) return .{ .ref = try l.global(try l.m.objectOf(try constant.object(l.p, d))), .ty = ty };
                 return .{ .ref = try l.inMemory(ty.bare(), try l.expr(x.init)), .ty = ty };
             }

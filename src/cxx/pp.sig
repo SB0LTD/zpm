@@ -17,6 +17,8 @@ const diagnostic = @import("diagnostic.sig");
 const language = @import("language.sig");
 const gnu_names = @import("gnu_names.sig");
 const pragmas = @import("pragmas.sig");
+const pp_modules = @import("pp_modules.sig");
+const pp_tables = @import("pp_tables.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -85,6 +87,10 @@ pub const Options = struct {
     embed_dirs: []const Dir = &.{},
     /// `??=` is `#`, and so on.
     trigraphs: bool = false,
+    /// `import` and `module` are directives, as from C++20 on.
+    modules: ?pp_modules.Options = null,
+    /// Long lists of numbers become one token: for the parser of this package only.
+    tables: bool = false,
 };
 
 /// `#define`, or `#undef`, in front of the token `at` of `out`.
@@ -104,6 +110,8 @@ pub const Caps = struct {
     /// Only with `Options.keep`: names of macros' parameters, and literals that came from macros.
     param_names: u32 = 100_000,
     places: u32 = 1_000_000,
+    lines: u32 = 2_000_000,
+    tables: u32 = 100_000,
 };
 
 pub const Special = enum(u8) {
@@ -209,6 +217,9 @@ pub const File = struct {
     name: Sym,
 };
 
+/// From `loc` on, up to the end of its file, lines have other numbers, and the file another name.
+const LineMark = struct { loc: u32, delta: i32, name: Sym };
+
 /// A loaded path.
 const Loaded = struct {
     src: ?[]const u8,
@@ -228,6 +239,10 @@ const Open = struct {
     /// 0: nothing but blanks so far; 1: inside a guard that began the file; 2: after its #endif; 3: no guard.
     guard_state: u8 = 0,
     guard: Sym = none,
+    /// The unit whose text the file is, of `pp_modules`.
+    unit: u32 = none,
+    /// It was read by a preprocessor before: nothing in it is a macro.
+    finished: bool = false,
 };
 
 const Cond = struct {
@@ -280,6 +295,14 @@ pub const Preprocessor = struct {
     counter: u32 = 0,
     /// Inside a directive's line.
     in_directive: bool = false,
+    /// The arguments of a macro are read.
+    collecting: u32 = 0,
+    modules: ?*pp_modules.State = null,
+    tables: List(pp_tables.Table),
+    nest: pp_tables.Nest = .{},
+    line_marks: List(LineMark),
+    /// They are in the order of their positions: `run` is done.
+    lines_sorted: bool = false,
     /// `##` is carried out for an object-like macro: what is no token is only wrong where the macro is used.
     defining: bool = false,
     y: Names,
@@ -317,6 +340,8 @@ pub const Preprocessor = struct {
             .places = try .init(a, if (options.features.keep) caps.places else 1),
             .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
+            .line_marks = try .init(a, caps.lines),
+            .tables = try .init(a, if (options.tables) caps.tables else 0),
             .y = .{
                 .va_args = try symbols.intern("__VA_ARGS__"),
                 .va_opt = try symbols.intern("__VA_OPT__"),
@@ -333,6 +358,11 @@ pub const Preprocessor = struct {
             const name = try symbols.intern(s[0]);
             symbols.list.at(name).macro = try p.macros.add(.{ .name = name, .special = s[1] });
         }
+        if (options.modules) |x| {
+            const s = try a.take(pp_modules.State, 1);
+            s[0] = try .init(a, symbols, x, caps.macros);
+            p.modules = &s[0];
+        }
         return p;
     }
 
@@ -342,6 +372,8 @@ pub const Preprocessor = struct {
         const main_path = try p.symbols.intern(path);
         const main = try p.load(main_path) orelse return p.log.fail(0, "cannot read '{s}'", main_path);
         try p.enter(main_path, main, none, false, none);
+        defer p.sortLines();
+        if (p.modules != null) try pp_modules.start(p);
         if (p.options.predefined.len != 0) {
             const name = try p.symbols.intern("<built-in>");
             const l = try p.loaded.add(.{ .src = p.options.predefined });
@@ -362,12 +394,38 @@ pub const Preprocessor = struct {
                 if (next.kind == .eof) break;
                 continue;
             }
+            // Whatever was not wanted, the end is.
+            if (t.kind == .eof) p.mute = 0;
             try p.emit(t);
             if (t.kind == .eof) break;
         }
     }
 
-    fn emit(p: *Preprocessor, t: Token) Error!void {
+    fn sortLines(p: *Preprocessor) void {
+        const Order = struct {
+            fn less(_: void, x: LineMark, y: LineMark) bool {
+                return x.loc < y.loc;
+            }
+        };
+        std.mem.sortUnstable(LineMark, p.line_marks.slice(), {}, Order.less);
+        p.lines_sorted = true;
+    }
+    pub const Lines = struct { delta: i32, name: Sym };
+    /// What `#line` and its like say of `loc`, which is in `f`.
+    pub fn linesAt(p: *const Preprocessor, f: *const File, loc: u32) Lines {
+        if (!p.lines_sorted) return .{ .delta = f.line_delta, .name = f.name };
+        var lo: u32 = 0;
+        var hi: u32 = p.line_marks.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (p.line_marks.at(mid).loc <= loc) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0 or p.line_marks.at(lo - 1).loc < f.base) return .{ .delta = 0, .name = f.path };
+        const x = p.line_marks.at(lo - 1);
+        return .{ .delta = x.delta, .name = x.name };
+    }
+
+    pub fn emit(p: *Preprocessor, t: Token) Error!void {
         if (p.mute != 0) return;
         var x = t;
         if (p.owes_line and p.options.assembly) {
@@ -383,19 +441,21 @@ pub const Preprocessor = struct {
             .greater_greater => {
                 x.kind = .greater;
                 x.flags.glued = true;
+                if (p.options.tables) p.nest.see(.greater);
                 _ = try p.out.add(x);
                 x.flags = .{ .system = t.flags.system };
             },
             else => {},
         }
         x.flags.no_expand = false;
+        if (p.options.tables) p.nest.see(x.kind);
         _ = try p.out.add(x);
     }
 
     // ---- files ----
 
     /// The file at `path` in `loaded`, or null.
-    fn load(p: *Preprocessor, path: Sym) Error!?u32 {
+    pub fn load(p: *Preprocessor, path: Sym) Error!?u32 {
         const e = p.symbols.list.at(path);
         if (e.file == none) {
             const src = p.reader.read(p.reader.ctx, p.symbols.text(path));
@@ -404,7 +464,7 @@ pub const Preprocessor = struct {
         return if (p.loaded.at(e.file).src == null) null else e.file;
     }
 
-    fn enter(p: *Preprocessor, path: Sym, file: u32, from: u32, system: bool, dir: u32) Error!void {
+    pub fn enter(p: *Preprocessor, path: Sym, file: u32, from: u32, system: bool, dir: u32) Error!void {
         const l = p.loaded.at(file);
         if (p.options.trigraphs and !l.plain) {
             l.plain = true;
@@ -438,9 +498,10 @@ pub const Preprocessor = struct {
         const before = f.src[0..at];
         const line = std.mem.count(u8, before, "\n") + 1;
         const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
-        const shown = @as(i64, @intCast(line)) + f.line_delta;
+        const lines = p.linesAt(f, loc);
+        const shown = @as(i64, @intCast(line)) + lines.delta;
         return .{
-            .path = p.symbols.text(f.name),
+            .path = p.symbols.text(lines.name),
             .line = if (shown > 0) @intCast(shown) else 0,
             .column = @intCast(at - start + 1),
             .from = f.from,
@@ -468,10 +529,10 @@ pub const Preprocessor = struct {
         return if (lo == 0) null else p.files.at(lo - 1);
     }
 
-    fn top(p: *Preprocessor) *Open {
+    pub fn top(p: *Preprocessor) *Open {
         return &p.open[p.nopen - 1];
     }
-    fn topFile(p: *Preprocessor) *File {
+    pub fn topFile(p: *Preprocessor) *File {
         return p.files.at(p.top().file);
     }
     fn here(p: *Preprocessor) u32 {
@@ -481,7 +542,7 @@ pub const Preprocessor = struct {
     // ---- tokens before expansion ----
 
     /// The next token of the innermost file, as it is.
-    fn lexed(p: *Preprocessor) Error!Token {
+    pub fn lexed(p: *Preprocessor) Error!Token {
         const o = p.top();
         const r = o.lexer.next();
         const f = p.files.at(o.file);
@@ -524,7 +585,7 @@ pub const Preprocessor = struct {
     /// The next token of the files outside directives; carries out the directives on the way.
     fn fileToken(p: *Preprocessor) Error!Token {
         while (true) {
-            const t = try p.lexed();
+            var t = try p.lexed();
             if (p.in_directive) return t;
             const o = p.top();
             // Also in front of a directive and of the end of a file.
@@ -547,12 +608,24 @@ pub const Preprocessor = struct {
                 }
                 if (o.guard_state == 2) p.loaded.at(p.symbols.list.at(p.topFile().path).file).guard = o.guard;
                 if (p.nopen == 1) return t;
+                const n = o.unit;
+                if (n != none) try pp_modules.leave(p, t.loc);
                 p.nopen -= 1;
                 if (p.nopen < p.mute) p.mute = 0;
+                if (p.modules) |s| if (p.nopen == 1) try pp_modules.begin(p, s);
+                if (n != none) try pp_modules.left(p, n);
                 continue;
             }
             if (!p.live()) continue;
+            if (o.finished) t.flags.no_expand = true;
+            if (p.modules) |s| if (t.kind == .ident and t.flags.bol and p.collecting == 0 and (t.sym == s.y.import or t.sym == s.y.module or t.sym == s.y.@"export")) {
+                if (try pp_modules.directive(p, t)) continue;
+            };
             if (o.guard_state != 1) o.guard_state = 3;
+            if (p.options.tables) switch (t.kind) {
+                .number, .minus, .plus => if (p.contexts.len == 0 and p.collecting == 0) if (try pp_tables.take(p, t)) |x| return x,
+                else => {},
+            };
             return t;
         }
     }
@@ -767,6 +840,8 @@ pub const Preprocessor = struct {
     fn substitute(p: *Preprocessor, m: u32, name: Token) Error!u32 {
         const mac = p.macros.at(m).*;
         var argv: [max_args]Arg = undefined;
+        p.collecting += 1;
+        defer p.collecting -= 1;
         var n = try p.collect(name, mac.params, mac.variadic, &argv);
         if (mac.params == 0) {
             if (n != 1 or argv[0].start != argv[0].end) return p.log.fail(name.loc, "macro '{s}' takes no arguments", name.sym);
@@ -1277,6 +1352,7 @@ pub const Preprocessor = struct {
         const bytes = e.part(p.loaded.at(f.file).src.?);
         if (bytes.len == 0) return p.emitArgs(e.if_empty);
         try p.emitArgs(e.prefix);
+        if (p.options.tables) if (try pp_tables.embed(p, hash, bytes)) return p.emitArgs(e.suffix);
         var names: [256]Sym = @splat(none);
         for (bytes, 0..) |b, k| {
             if (k != 0) try p.emit(.{ .kind = .comma, .loc = hash.loc });
@@ -1305,7 +1381,7 @@ pub const Preprocessor = struct {
         return p.symbols.intern(p.text_buf[0..n]);
     }
 
-    fn search(p: *Preprocessor, name: Sym, quoted: bool, next: bool) Error!?Found {
+    pub fn search(p: *Preprocessor, name: Sym, quoted: bool, next: bool) Error!?Found {
         const text = p.symbols.text(name);
         if (text.len == 0) return null;
         const from = p.topFile().*;
@@ -1319,7 +1395,8 @@ pub const Preprocessor = struct {
         if (next and from.dir != none) {
             i = @max(i, from.dir + 1);
         } else if (quoted) {
-            const own = p.symbols.text(from.path);
+            // A module file is not where its text comes from.
+            const own = p.symbols.text(if (p.top().finished) from.name else from.path);
             const slash = std.mem.lastIndexOfAny(u8, own, "/\\");
             const path = try p.joinPath(if (slash) |k| own[0 .. k + 1] else "", name);
             if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = from.dir, .system = from.system };
@@ -1634,6 +1711,7 @@ pub const Preprocessor = struct {
             const s = p.symbols.text(ts[1].sym);
             f.name = try p.symbols.intern(s[1 .. s.len - 1]);
         }
+        _ = try p.line_marks.add(.{ .loc = p.here(), .delta = f.line_delta, .name = f.name });
     }
 
     fn macroName(p: *Preprocessor) Error!Sym {
@@ -1826,6 +1904,7 @@ pub const Preprocessor = struct {
             // Optimize hints, loop, unroll, ivdep, assume_nonnull ...
             return null;
         }
+        if (eql(u8, first, "sig")) return if (try pp_modules.pragma(p, text)) try p.pragmaToken(text, at) else null;
         if (eql(u8, first, "STDC")) {
             if (eql(u8, wordOf(&l), "FP_CONTRACT") and !eql(u8, wordOf(&l), "ON")) p.no_contract = true;
             return null;

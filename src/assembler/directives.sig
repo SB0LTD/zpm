@@ -602,7 +602,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
                     b = b[0..@intCast(n)];
                 }
             }
-            try a.bytes(b);
+            try a.kept(b);
         },
 
         .@"align" => try alignment_(a, l, a.macho() or !(a.arch().isX86() or a.arch() == .s390x or a.arch().isSparc() or a.arch() == .m68k), 1),

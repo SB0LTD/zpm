@@ -45,6 +45,7 @@ const vectors = @import("vectors.sig");
 const twin = @import("twin.sig");
 const wide = @import("wide.sig");
 const static_data = @import("static_data.sig");
+const number_table = @import("number_table.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const ubsan = @import("ubsan.sig");
@@ -119,6 +120,8 @@ pub const Options = struct {
     general_only: bool = false,
     /// So it is in the whole program: floats and vectors are arguments as integers.
     soft: bool = false,
+    /// The processor computes with floats and has no instruction for a square root: the C library does it.
+    no_fsqrt: bool = false,
     /// Registers for floats only where the program computes with floats.
     implicit_float: bool = true,
     /// RISC-V: the bytes of a register for floating point, 0 without any.
@@ -300,6 +303,11 @@ pub const Object = struct {
     bytes: []const u8 = &.{},
     /// Addresses of `Module.wordSize` bytes, in the order of their places.
     relocs: []const Reloc = &.{},
+    /// What is behind `bytes`, up to `size`, has this value of `width` bytes again and again; 0: it is zero.
+    width: u8 = 0,
+    fill: u64 = 0,
+    /// The bytes stay where they are until the text is assembled.
+    stays: bool = false,
     /// So many of the bytes stand in front of its name.
     front: u32 = 0,
     /// Of `init`: it is only there when this one is, which every file may have.
@@ -324,6 +332,9 @@ pub const Object = struct {
 /// How a variable begins.
 /// `tree`: a large object of C, whose initializer static_data.sig writes.
 pub const Start = union(enum) { zero, object: u32, value: constant_.Value, tree, dynamic };
+
+/// So many bytes, or more, are not written as text where `Config.blocks` is there.
+const least_block = 1 << 16;
 
 /// Keys of 64 bits to numbers.
 pub const Table = struct {
@@ -404,6 +415,8 @@ pub const Config = struct {
     out: ?*std.Io.Writer = null,
     /// For one function or variable at a time; its size limits theirs. 64 MB is plenty.
     mem: []align(16) u8,
+    /// Bytes of large objects: the text has `.incbin "<n>"` for number n of this list. Null: they are text too.
+    blocks: ?*base.List([]const u8) = null,
     /// Only for the name of the function that starts the file.
     path: []const u8 = "",
     /// What a debugger wants to know is written too.
@@ -440,6 +453,9 @@ pub const Module = struct {
     o: Options,
     out: ?*std.Io.Writer,
     mem: []align(16) u8,
+    /// For objects that are too large for `mem`.
+    arena: *base.Arena,
+    large: ?*base.List([]const u8) = null,
     path: []const u8,
     debug: ?debug_.Debug = null,
     sites: ?ubsan.Sites = null,
@@ -536,6 +552,8 @@ pub const Module = struct {
             .o = c.o,
             .out = c.out,
             .mem = c.mem,
+            .arena = a,
+            .large = c.blocks,
             .path = c.path,
             .sites = c.sites,
             .debug = if (c.debug) |x| try .init(a, x, k) else null,
@@ -1295,7 +1313,7 @@ pub const Module = struct {
         if (m.failed or m.u.log.errors != 0) return error.Invalid;
         try lto_.end(m);
         for (m.pool.slice()) |*c| {
-            try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
+            try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes, .stays = true });
         }
         const zeros: [8]u8 = @splat(0);
         const size = m.wordSize();
@@ -1446,6 +1464,7 @@ pub const Module = struct {
         const x = u.tree(e).*;
         return switch (x.op) {
             .int => x.value == 0 and x.a == 0 and x.b == 0,
+            .bytes => m.isZero(x.c) and std.mem.allEqual(u8, u.strings.items[x.a..][0..x.b], 0),
             .braced => blk: {
                 if (u.types.kind(x.ty) != .array and !vectors.isWide(&u.types, x.ty)) break :blk false;
                 if (!m.isZero(x.c)) break :blk false;
@@ -1487,7 +1506,8 @@ pub const Module = struct {
         if (is_object and x.x != none) return .{ .object = x.x };
         // What makes a constant too large, or is not constant, is code.
         const size = if (is_object) (try layout.sizeOf(u, x.ty, x.loc)).size else 0;
-        if (u.options.c and size > static_data.limit) return .tree;
+        if (size > static_data.limit and (u.options.c or try number_table.isData(m.p, x.init))) return .tree;
+        if (is_object and u.tree(x.init).op == .bytes) return .tree;
         if (size > 1 << 20) return .dynamic;
         const mark = .{ u.objects.len, u.constants.len };
         u.log.quiet += 1;
@@ -1599,11 +1619,23 @@ pub const Module = struct {
             if (from == .zero and (g.section != null or m.inKernel()) and m.isFixed(g)) x.kind = .rodata;
             return backend.object(m, &x);
         }
-        var s: base.Arena = .{ .mem = m.mem };
+        if (from == .tree and behind == .zero) if (try static_data.numbers(m, u.decl(g.decl).init, x.size, loc)) |w| {
+            x.bytes = w.bytes;
+            x.width = w.width;
+            x.fill = w.fill;
+            x.stays = true;
+            x.kind = if (m.isFixed(g)) .rodata else .data;
+            return backend.object(m, &x);
+        };
+        var small: base.Arena = .{ .mem = m.mem };
+        x.stays = x.size > m.mem.len / 4 or (m.large != null and x.size >= least_block);
+        const s = if (x.stays) m.arena else &small;
         const bytes = try s.fill(u8, @intCast(x.size), 0);
         // Every word may be an address.
         const more: u64 = if (behind == .object) u.objects.at(behind.object).n else 0;
-        var relocs: base.List(Reloc) = try .init(&s, @intCast(more + x.size / m.wordSize() + 2 + (if (from == .object) u.objects.at(from.object).n else 0)));
+        const most = more + x.size / m.wordSize() + 2 + (if (from == .object) u.objects.at(from.object).n else 0);
+        // A table of numbers has none.
+        var relocs: base.List(Reloc) = try .init(s, @intCast(@min(most, (s.mem.len - s.pos) / 2 / @sizeOf(Reloc))));
         switch (from) {
             .value => |v| {
                 try m.writeCell(bytes, &relocs, &.{ .value = v, .at = 0, .bits = @intCast(x.size * 8), .ty = g.ty.bare(), .set = true }, loc);
@@ -1842,6 +1874,28 @@ pub const Module = struct {
         try m.constants.put(key, s);
         return s;
     }
+    /// The symbol of the first `size` bytes of the array of numbers `e`, a tree `bytes` without a tail of its own.
+    pub fn numbers(m: *Module, e: u32, size: u64) Error!u32 {
+        const u = m.u;
+        const x = u.tree(e).*;
+        const key = (@as(u64, 1) << 63) | (@as(u64, e) << 1) | @intFromBool(size > x.b);
+        if (m.constants.get(key)) |s| return s;
+        const alignment = (try layout.sizeOf(u, number_table.elementOf(u, x.ty), x.loc)).alignment;
+        var bytes: []const u8 = u.strings.items[x.a..][0..@intCast(@min(size, x.b))];
+        if (size > x.b) {
+            // With the zeros behind them.
+            if (size > std.math.maxInt(u32)) return error.NoSpace;
+            const to = u.strings.items[try u.strings.grow(@intCast(size))..][0..@intCast(size)];
+            @memcpy(to[0..x.b], u.strings.items[x.a..][0..x.b]);
+            @memset(to[x.b..], 0);
+            bytes = to;
+        }
+        const link = try m.localLabel("C");
+        _ = try m.pool.add(.{ .link = link, .bytes = bytes, .alignment = alignment });
+        const s = try m.symNamed(link, false);
+        try m.constants.put(key, s);
+        return s;
+    }
     /// The label of a word with the address of `link`. It is written at the end of the file.
     pub fn wordFor(m: *Module, link: []const u8) Error![]const u8 {
         const y = try m.u.symbols.intern(link);
@@ -1997,7 +2051,7 @@ pub const Module = struct {
             return m.writeData(x);
         }
         const name = try m.quoted(x.link);
-        const zero = x.bytes.len == 0;
+        const zero = x.bytes.len == 0 and x.width == 0;
         if (x.thread_local and m.arch.isBpf()) return m.fail(if (x.g) |g| (if (g.decl != none) m.u.decl(g.decl).loc else 0) else 0, "thread-local variables are not supported on this processor", none);
         if (x.thread_local and m.format == .macho) {
             // The name is that of a descriptor.
@@ -2045,7 +2099,7 @@ pub const Module = struct {
     }
     /// Whether the linker makes `x`, once for all files that have it: a variable of C without a value.
     fn isCommon(m: *const Module, x: *const Object, g: *const Global) bool {
-        if (g.what != .variable or g.binding != .external or x.thread_local or g.section != null or x.bytes.len != 0) return false;
+        if (g.what != .variable or g.binding != .external or x.thread_local or g.section != null or x.bytes.len != 0 or x.width != 0) return false;
         if (!m.u.options.c or m.format == .macho or m.arch.isWasm() or m.u.decl(g.decl).init != none) return false;
         const own_word = if (m.u.linkageOf(g.decl)) |k| k.common else null;
         return own_word orelse m.o.common;
@@ -2092,8 +2146,11 @@ pub const Module = struct {
         return m.print("\t{s} {s}\n", .{ m.wordName(), name });
     }
     fn writeData(m: *Module, x: *const Object) Error!void {
-        if (x.bytes.len == 0) return m.print("\t.zero {d}\n", .{x.size});
-        return m.writeRange(x, 0, x.bytes.len);
+        try m.writeRange(x, 0, x.bytes.len);
+        const others = x.size -| x.bytes.len;
+        if (others == 0) return;
+        if (x.width == 0) return m.print("\t.zero {d}\n", .{others});
+        return m.print("\t.fill {d}, {d}, 0x{x}\n", .{ others / x.width, x.width, x.fill });
     }
     /// Visual C++: the linker sorts these by what is behind the `$`, and the library calls all.
     fn startSection(m: *Module, x: *const Object) Error!void {
@@ -2115,7 +2172,7 @@ pub const Module = struct {
         for (x.relocs) |r| {
             const to: usize = @intCast(r.at);
             if (to < from or to >= end) continue;
-            try m.writeBytes(x.bytes[at..to]);
+            try m.writePart(x, at, to);
             const name = try m.quoted(r.link);
             if (r.short) {
                 try m.print("\t.long {s}{s}\n", .{ name, if (m.wordSize() == 8) "@IMGREL" else "" });
@@ -2129,7 +2186,14 @@ pub const Module = struct {
             } else if (r.add == 0) try m.print("\t{s} {s}\n", .{ word, name }) else if (r.add > 0) try m.print("\t{s} {s}+{d}\n", .{ word, name, r.add }) else try m.print("\t{s} {s}-{d}\n", .{ word, name, @abs(r.add) });
             at = to + m.wordSize();
         }
-        try m.writeBytes(x.bytes[at..end]);
+        return m.writePart(x, at, end);
+    }
+    fn writePart(m: *Module, x: *const Object, from: usize, end: usize) Error!void {
+        if (x.stays and end - from >= least_block) if (m.large) |l| if (l.len < l.items.len) {
+            const n = try l.add(x.bytes[from..end]);
+            return m.print("\t.incbin \"<{d}>\"\n", .{n});
+        };
+        return m.writeBytes(x.bytes[from..end]);
     }
     pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
         var i: usize = 0;

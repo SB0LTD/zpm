@@ -365,7 +365,7 @@ fn trivialTree(p: *Parser, e: u32) bool {
             return f.op == .member and u.decl(f.b).kind == .function and u.funcOf(f.b).trivial;
         },
         .cast, .materialize, .paren => return trivialTree(p, x.a),
-        .assign, .nothing, .int, .real, .null_ptr, .braced => return true,
+        .assign, .nothing, .int, .real, .null_ptr, .braced, .bytes => return true,
         else => return false,
     }
 }

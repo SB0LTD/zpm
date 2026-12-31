@@ -618,6 +618,11 @@ pub const Op = enum(u8) {
     /// `b`: list. Of an array: its elements; `c`: what makes each of those not given, none: zero. `sub` 1:
     /// some have the same tree, which is evaluated once.
     braced,
+    /// An array of numbers: the `b` bytes from `a` on of `strings`, as they are in memory, are its first
+    /// elements; `c`: what each of the others is, none: zero. number_table.sig.
+    bytes,
+    /// Only in lists in braces: `a`: a list of numbers in `Preprocessor.tables`.
+    table,
     /// `.name = value`: `a`: name, `b`: value.
     designated,
     /// `b`: list of arguments placed before the type; `a`: initializer; `ty`: pointer to the type; `c`: array size.
@@ -762,7 +767,7 @@ pub const Caps = struct {
     reals: u32 = 50_000,
     objects: u32 = 200_000,
     constants: u32 = 1_000_000,
-    stack: u32 = 100_000,
+    stack: u32 = 4_000_000,
     records: u32 = 100_000,
     objc: objc_.Caps = .{},
 
@@ -779,7 +784,7 @@ pub const Caps = struct {
         .instances = 1000,
         .trees = 40_000,
         .extra = 80_000,
-        .strings = 40_000,
+        .strings = 300_000,
         .reals = 500,
         .objects = 1000,
         .constants = 20_000,

@@ -131,7 +131,7 @@ pub fn designator(p: *Parser) Error!u32 {
     } else {
         // Old programs of GNU C leave the `=` out.
         _ = p.eat(.equal);
-        x.b = if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.readAssignment(p);
+        x.b = try exprs.elementValue(p);
     }
     if (x.sub == by_index and x.a != x.c) {
         // The value stands in several elements. `aggregate` sees to it that it is computed once, but not for
@@ -154,7 +154,7 @@ fn isComputed(p: *const Parser, e: u32) bool {
 fn indexOf(p: *Parser) Error!u32 {
     const where = p.loc();
     const n = try constant.unsigned(p, try exprs.constantExpression(p));
-    if (n >= 1 << 24) return p.failAt(where, "this index is too large", none);
+    if (n >= 1 << 31) return p.failAt(where, "this index is too large", none);
     return @intCast(n);
 }
 
@@ -255,7 +255,7 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
     const is_array = t.kind(ty) == .array;
     const class = if (is_array) none else (try convert.needClass(p, ty, where)).?;
     const open = is_array and t.node(ty).flags.unknown;
-    const len: u64 = if (open) 1 << 24 else if (is_array) t.arrayLen(ty) else u.classOf(class).nfields;
+    const len: u64 = if (open) 1 << 31 else if (is_array) t.arrayLen(ty) else u.classOf(class).nfields;
     // One tree for every element or field, as it was written; none where nothing was.
     if (!is_array) for (0..len) |_| {
         _ = try u.stack.add(none);
@@ -504,7 +504,7 @@ pub const Storage = enum { automatic, static, thread };
 /// with `static`.
 pub fn compoundLiteral(p: *Parser, ty: Type, where: u32, storage: Storage) Error!u32 {
     const u = p.u;
-    const l = try exprs.bracedList(p);
+    const l = try exprs.listFor(p, ty);
     if (p.isDependentTree(l) or u.types.isDependent(ty)) return p.failAt(where, "a compound literal that depends on a template parameter is not supported", none);
     var x: unit.Decl = .{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty };
     const k = u.scope(p.scope).kind;

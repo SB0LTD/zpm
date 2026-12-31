@@ -190,7 +190,8 @@ const Machine = struct {
     pub fn object(m: *Machine, _: *module.Module, x: *const module.Object) module.Error!void {
         const at = try m.room(@max(1, x.size), x.alignment);
         const to = m.mem[@intCast(at - mem_base)..][0..@intCast(x.size)];
-        if (x.bytes.len == 0) @memset(to, 0) else @memcpy(to, x.bytes);
+        @memcpy(to[0..x.bytes.len], x.bytes);
+        for (to[x.bytes.len..], 0..) |*b, k| b.* = if (x.width == 0) 0 else @truncate(x.fill >> @intCast(8 * (k % x.width)));
         for (x.relocs) |r| _ = try m.fixes.add(.{ .at = at + r.at, .link = r.link, .add = r.add });
         if (x.kind == .init) {
             _ = try m.starts.add(at);
@@ -1128,7 +1129,7 @@ const Outcome = struct {
     /// Reads the program and makes its code. False: it has errors.
     fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
         x.arena = .{ .mem = &testkit.memory };
-        var options: pp.Options = .{};
+        var options: pp.Options = .{ .tables = true };
         options.features = language;
         options.features.x86 = s.t.arch == .x86_64;
         const o = &options.features;
