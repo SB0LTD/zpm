@@ -1088,6 +1088,17 @@ pub fn isInstance(u: *const Unit, d: u32) bool {
     }
 }
 
+/// The body of `f` is read when somebody needs it, but means what is declared now. Those of
+/// templates know that from their template.
+pub fn keepView(p: *const Parser, f: u32) void {
+    const u = p.u;
+    const x = u.funcOf(f);
+    // In C a name of a file is one thing only.
+    if (u.options.c or x.sees != none or u.decl(f).from != none) return;
+    if (u.memberOf(f)) |c| if (isInstance(u, c)) return;
+    x.sees = @min(p.limit, u.decls.len - 1);
+}
+
 /// What waited for the end of the outermost class.
 fn readLate(p: *Parser, from: u32) Error!void {
     const u = p.u;
@@ -1103,6 +1114,7 @@ fn readLate(p: *Parser, from: u32) Error!void {
         const f = u.funcOf(l.decl);
         const c = u.memberOf(l.decl);
         const system = u.tokens[f.body_tokens.start].flags.system;
+        if (system) keepView(p, l.decl);
         if (system or p.depth != 0 or (c != null and isInstance(u, c.?)) or p.u.log.quiet != 0) continue;
         try stmts.functionBody(p, l.decl);
     }

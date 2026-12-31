@@ -246,7 +246,7 @@ pub const Func = struct {
     slot_through: u32 = none,
     slot_offset: u32 = 0,
     /// Of an explicit specialization: declarations up to here are seen by its body, not only those in
-    /// front of the class template. Otherwise none.
+    /// front of the class template. Of a function of a system's header: none behind it. Otherwise none.
     sees: u32 = none,
     /// Of a coroutine: its record in `Unit.coroutines`.
     co: u32 = none,
