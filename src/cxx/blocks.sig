@@ -19,6 +19,7 @@ const decls = @import("decl.sig");
 const classes = @import("class.sig");
 const lambdas = @import("lambda.sig");
 const check = @import("check.sig");
+const objc = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -172,6 +173,8 @@ pub const Kept = enum {
     plain,
     byref,
     block,
+    /// An object of Objective-C, which the copy retains.
+    object,
     /// A C++ object with a constructor or destructor of its own.
     class,
 
@@ -180,6 +183,7 @@ pub const Kept = enum {
         return switch (k) {
             .byref => 8,
             .block => 7,
+            .object => 3,
             .plain, .class => 0,
         };
     }
@@ -189,6 +193,7 @@ pub fn keptAs(u: *const Unit, f: u32) Kept {
     const x = u.decl(f);
     if (x.a < lambdas.this_mark and isByref(u, x.a)) return .byref;
     if (functionOf(u, x.ty) != null) return .block;
+    if (objc.pointee(u, x.ty) != null) return .object;
     const c = u.classType(u.types.cvOf(x.ty)) orelse return .plain;
     const k = u.classOf(c);
     return if (k.trivial_copy and k.trivial_destructor) .plain else .class;

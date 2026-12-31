@@ -388,6 +388,40 @@ test "Objective-C++" {
     , &.{ 8, 7, 2, 7, 3, 4, 1, 5, 7 });
 }
 
+test "blocks keep their objects" {
+    const src = shapes ++
+        \\#ifdef __cplusplus
+        \\extern "C" {
+        \\#endif
+        \\void *_NSConcreteStackBlock[32], *_NSConcreteGlobalBlock[32];
+        \\void _Block_object_assign(void *to, const void *from, const int how) { note(how); *(const void **)to = from; }
+        \\void _Block_object_dispose(const void *from, const int how) { note(-how); }
+        \\#ifdef __cplusplus
+        \\}
+        \\#endif
+        \\struct D { unsigned long reserved, size; void (*copy)(void *, void *); void (*dispose)(void *); };
+        \\struct B { void *isa; int flags, count; void *invoke; struct D *d; };
+        \\int main(void) {
+        \\  Point *p = [[Point alloc] initWithX:3 y:4];
+        \\  Class k = [p class];
+        \\  int n = 2;
+        \\  int (^f)(void) = ^{ return [p sum] * n; };
+        \\  int (^g)(void) = ^{ return f() + (k == [p class]); };
+        \\  note(g());
+        \\  struct B *b = (struct B *)(void *)g;
+        \\  note(b->flags >> 25 & 1);
+        \\  char room[128] __attribute__((aligned(16)));
+        \\  memmove(room, b, b->d->size);
+        \\  b->d->copy(room, b);
+        \\  b->d->dispose(room);
+        \\  return 0;
+        \\}
+    ;
+    const notes = [_]i32{ 15, 1, 7, 3, 3, -7, -3, -3 };
+    try runs(c, src, &notes);
+    try runs(cxx, src, &notes);
+}
+
 test "generics, instancetype and Class" {
     try runs(c,
         \\@interface Bag<__covariant T> : Root { T it; }
