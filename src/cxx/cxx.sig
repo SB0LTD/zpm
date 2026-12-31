@@ -65,6 +65,7 @@ test {
     _ = @import("ms_attr.sig");
     _ = @import("ms_mangle.sig");
     _ = @import("ms_layout.sig");
+    _ = @import("ms_vtable.sig");
     _ = @import("ms_test.sig");
     _ = @import("asm_more.sig");
     _ = @import("more_calls.sig");

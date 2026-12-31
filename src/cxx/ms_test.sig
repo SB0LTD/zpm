@@ -285,3 +285,95 @@ test "strings, tables and type information" {
     try Case.is(&x, &buf, "hierarchy", .{a}, "??_R3A@@8");
     try Case.is(&x, &buf, "virtualCall", .{ a, 8, .cdecl }, "??_9A@@$B7AA");
 }
+
+test "places in classes" {
+    try good(x64,
+        \\struct E {}; struct E2 {};
+        \\struct A : E { int i; }; static_assert(sizeof(A) == 4);
+        \\struct C : E, E2 { int i; }; static_assert(sizeof(C) == 8);
+        \\struct __declspec(empty_bases) D : E, E2 { int i; }; static_assert(sizeof(D) == 4);
+        \\struct P { virtual void f(); int i; }; static_assert(sizeof(P) == 16 && __builtin_offsetof(P, i) == 8);
+        \\struct Q : P { int j; }; static_assert(sizeof(Q) == 24 && __builtin_offsetof(Q, j) == 16);
+        \\struct N { int n; }; struct M : N, P { int m; }; static_assert(sizeof(M) == 32 && __builtin_offsetof(M, m) == 20);
+        \\struct V { int v; };
+        \\struct L : virtual V { int l; }; static_assert(sizeof(L) == 24);
+        \\struct R : virtual V { int r; };
+        \\struct LR : L, R { int d; }; static_assert(sizeof(LR) == 48);
+        \\struct B { virtual void f(); int b; };
+        \\struct X : virtual B { X(); virtual void f(); int x; }; static_assert(sizeof(X) == 40);
+        \\struct Y : virtual B { virtual void f(); int x; }; static_assert(sizeof(Y) == 32);
+        \\struct T { char a : 3; int b : 4; }; static_assert(sizeof(T) == 8);
+        \\struct T2 { int a : 4; int b : 5; unsigned c : 20; }; static_assert(sizeof(T2) == 4);
+        \\#pragma pack(push, 1)
+        \\struct K { char c; double d; }; static_assert(sizeof(K) == 9);
+        \\struct alignas(4) K4 { char c; double d; }; static_assert(sizeof(K4) == 12);
+        \\#pragma pack(pop)
+        \\struct W { K k; int i; }; static_assert(sizeof(W) == 16);
+        \\static_assert(sizeof(long) == 4 && sizeof(wchar_t) == 2 && sizeof(long double) == 8);
+        \\enum Big { big = 0xffffffff }; static_assert(big == -1 && sizeof(Big) == 4);
+    );
+    try good(x64,
+        \\struct S { int i; }; struct S2 { int j; virtual void f(); }; struct Mu : S, S2 {}; struct Vi : virtual S {}; struct Un;
+        \\static_assert(sizeof(int S::*) == 4 && sizeof(void (S::*)()) == 8);
+        \\static_assert(sizeof(int Mu::*) == 4 && sizeof(void (Mu::*)()) == 16);
+        \\static_assert(sizeof(int Vi::*) == 8 && sizeof(void (Vi::*)()) == 16);
+        \\static_assert(sizeof(int Un::*) == 12 && sizeof(void (Un::*)()) == 24);
+    );
+    try good(x86,
+        \\struct P { virtual void f(); double d; }; static_assert(sizeof(P) == 16);
+        \\struct V { int v; }; struct L : virtual V { int l; }; static_assert(sizeof(L) == 12);
+        \\struct E {}; static_assert(sizeof(E) == 1);
+        \\struct Un; static_assert(sizeof(int V::*) == 4 && sizeof(void (V::*)()) == 4 && sizeof(void (L::*)()) == 12 && sizeof(void (Un::*)()) == 16);
+    );
+}
+
+const ms_vtable = @import("ms_vtable.sig");
+
+/// The functions in table number `n` of class `name` by their names there.
+fn table(src: []const u8, name: []const u8, n: usize, path: []const u8, wants: []const []const u8) !void {
+    errdefer failed(src);
+    var x: Program = undefined;
+    try x.read(x64, src);
+    if (x.bench.log.errors != 0) {
+        x.print();
+        return error.TestUnexpectedResult;
+    }
+    var mem: [32 << 10]u8 align(16) = undefined;
+    var a: base.Arena = .{ .mem = &mem };
+    const d = x.u.named(0, try x.bench.symbols.intern(name));
+    const ps = try ms_vtable.pointers(&x.u, &a, d, .vftable);
+    const ms = @import("ms_mangle.sig");
+    var buf: [512]u8 = undefined;
+    var m: ms.Mangler = .init(&x.u, &buf);
+    try std.testing.expectEqualStrings(path, try m.table(.vftable, d, ps[n].path));
+    const slots = try ms_vtable.functions(&x.u, &a, d, &ps[n]);
+    try std.testing.expectEqual(wants.len, slots.len);
+    for (slots, wants) |*s, want| {
+        const v: mangle.Variant = if (x.u.funcOf(s.f).role == .destructor) .vector_deleting else .plain;
+        var w: ms.Mangler = .init(&x.u, &buf);
+        try std.testing.expectEqualStrings(want, if (s.isDirect()) try w.symbol(s.f, v) else try w.thunk(s.f, v, s.this, if (s.covariant) s.as else base.none));
+    }
+}
+
+test "tables of virtual functions" {
+    const two =
+        \\struct A { virtual ~A(); virtual void f(int); virtual void g(); virtual void f(); int a; };
+        \\struct B { virtual void h(); virtual ~B(); int b; };
+        \\struct C : A, B { void h() override; void f() override; virtual void n(); };
+    ;
+    try table(two, "A", 0, "??_7A@@6B@", &.{ "??_EA@@UEAAPEAXI@Z", "?f@A@@UEAAXXZ", "?f@A@@UEAAXH@Z", "?g@A@@UEAAXXZ" });
+    try table(two, "C", 0, "??_7C@@6BA@@@", &.{ "??_EC@@UEAAPEAXI@Z", "?f@C@@UEAAXXZ", "?f@A@@UEAAXH@Z", "?g@A@@UEAAXXZ", "?n@C@@UEAAXXZ" });
+    // `h` takes the part that is a B; the destructor is moved.
+    try table(two, "C", 1, "??_7C@@6BB@@@", &.{ "?h@C@@UEAAXXZ", "??_EC@@WBA@EAAPEAXI@Z" });
+    const cov =
+        \\struct X { int x; }; struct Y { int y; }; struct Z : X, Y {};
+        \\struct P { virtual Y *get(); }; struct Q : P { Z *get() override; };
+    ;
+    try table(cov, "Q", 0, "??_7Q@@6B@", &.{ "?get@Q@@QEAAPEAUY@@XZ", "?get@Q@@UEAAPEAUZ@@XZ" });
+    const vir =
+        \\struct V { virtual void f(); int v; }; struct D : virtual V { void f() override; int d; };
+        \\struct E : virtual V { E(); void f() override; int e; };
+    ;
+    try table(vir, "D", 0, "??_7D@@6B@", &.{"?f@D@@UEAAXXZ"});
+    try table(vir, "E", 0, "??_7E@@6B@", &.{"?f@E@@$4PPPPPPPM@A@EAAXXZ"});
+}
