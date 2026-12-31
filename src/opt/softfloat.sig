@@ -86,7 +86,12 @@ pub const Conv = struct {
     even: bool = false,
     /// The processor computes with f32 itself, so only f64 is to go: where a function takes an f32
     /// and gives one back.
-    single: ?struct { arg: u32, ret: u32 } = null,
+    single: ?struct {
+        arg: u32,
+        ret: u32,
+        /// It makes them from integers of 64 bits, and those from them.
+        long: bool = true,
+    } = null,
     /// The float registers that a function may change then.
     sse_clobber: u32 = 0,
 
@@ -236,9 +241,13 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
             f.args(v)[1] = own.arg;
             return;
         }
-        // Where registers have 32 bits, a number of 64 is nothing it could take either; the other way
-        // has a function in `ir.Halves`.
-        if (i.op == .fptrunc or (i.op == .sitofp and i.ty == .f32 and i.from == .i64 and conv.pairs != null)) {
+        if (i.op == .fptosi and i.ty == .i64 and i.from == .f32 and !own.long) {
+            const x = if (isVector(own.arg)) i.a else try f.before(v, .{ .op = .bitcast, .ty = .i32, .from = .f32, .a = i.a });
+            try call(f, v, conv, try libs.symbol(.__fixsfdi), .i64, &.{x});
+            f.args(v)[1] = own.arg;
+            return;
+        }
+        if (i.op == .fptrunc or (i.op == .sitofp and i.ty == .f32 and i.from == .i64 and !own.long)) {
             const direct = isVector(own.ret);
             const c = if (direct) v else try f.before(v, .{});
             try call(f, c, conv, try libs.symbol(if (i.op == .fptrunc) .__truncdfsf2 else .__floatdisf), if (direct) .f32 else .i32, &.{i.a});
@@ -400,8 +409,10 @@ test "a processor with registers for f32 alone" {
         const long = try f.append(b, .{ .op = .fpext, .ty = .f64, .from = .f32, .a = square });
         const sum = try f.append(b, .{ .op = .fadd, .ty = .f64, .a = long, .b = y });
         const short = try f.append(b, .{ .op = .fptrunc, .ty = .f32, .from = .f64, .a = sum });
+        const whole = try f.append(b, .{ .op = .fptosi, .ty = .i64, .from = .f32, .a = short });
+        const back = try f.append(b, .{ .op = .sitofp, .ty = .f32, .from = .i64, .a = whole });
         const at = try f.newExtra(3);
-        f.extra[at..][0..3].* = .{ 1, short, Loc.sse(10) };
+        f.extra[at..][0..3].* = .{ 1, back, Loc.sse(10) };
         _ = try f.append(b, .{ .op = .ret, .aux = at });
         try @import("cfg.sig").analyze(&f, &s);
         try run(&f, .{
@@ -409,7 +420,7 @@ test "a processor with registers for f32 alone" {
             .ret = Loc.gp(10),
             .gp_clobber = 0xf003_fce2,
             .sse_clobber = 0xffff_ffff,
-            .single = .{ .arg = own, .ret = own },
+            .single = .{ .arg = own, .ret = own, .long = false },
         }, Libs{});
         try testing.expectEqual(ir.Op.fmul, f.insts[square].op);
         try testing.expectEqual(Ty.f32, f.insts[square].ty);
@@ -424,5 +435,10 @@ test "a processor with registers for f32 alone" {
         try testing.expectEqual(Loc.gp(10), f.args(c)[1]);
         try testing.expectEqual(Ty.f32, f.insts[short].ty);
         try testing.expectEqual(@as(u32, 0xffff_ffff), f.call(c).sse_clobber);
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__fixsfdi)), f.insts[whole].aux);
+        try testing.expectEqual(own, f.args(whole)[1]);
+        const d = if (isVector(own)) back else f.insts[back].a;
+        try testing.expectEqual(@as(u32, @backingInt(Lib.__floatdisf)), f.insts[d].aux);
+        try testing.expectEqual(Loc.gp(10), f.args(d)[1]);
     }
 }
