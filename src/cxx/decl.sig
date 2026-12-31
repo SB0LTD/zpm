@@ -2649,8 +2649,8 @@ fn condition(p: *Parser) Error!u32 {
 /// Functions that differ in them only are not the same.
 fn sameConditions(p: *const Parser, f: u32, a: *const Attributes) bool {
     const old = p.u.list(p.u.funcOf(f).conditions);
-    // One that says nothing again means the one that was there.
-    if (a.conditions_n == 0) return true;
+    // Where there is only one of a name, it need not be said again.
+    if (a.conditions_n == 0 and p.u.decl(f).flags.c_linkage) return true;
     if (old.len != 3 * @as(usize, a.conditions_n)) return false;
     for (a.conditions[0..a.conditions_n], 0..) |r, i| {
         if (!template.sameTokens(p, r, .{ .start = old[3 * i + 1], .end = old[3 * i + 2] })) return false;

@@ -231,8 +231,8 @@ test "C: several functions of one name, and conditions on their arguments" {
     ;
     try runs(kinds ++
         \\#define when(c) __attribute__((enable_if(c, "no")))
-        \\static int over size(int n) { return 0; }
         \\static int over size(int n) when(n > 0) { return 1; }
+        \\static int over size(int n) { return 0; }
         \\static int over size(int n) when(n > 0) when(n < 10) { return 2; }
         \\int main(void) {
         \\  int n = 5; char c = 0; char *s = 0; double _Complex z = 1;
