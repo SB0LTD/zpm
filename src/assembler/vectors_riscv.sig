@@ -1217,7 +1217,7 @@ pub const rv32 =
     \\7325303a csrr a0, pmpcfg3
     \\2f35c728 amocas.d a0, a2, (a4)
     \\3385c5ea aes32dsi a0, a1, a2, 3
-    \\139505014185 sext.h a0, a1
+    \\1395050113550541 sext.h a0, a1
     \\feb8 cm.push {ra, s0-s11}, -112
 ;
 

@@ -196,6 +196,17 @@ pub fn format(name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The part of the 48 bits `op` that is the number of an instruction of the format `name`: the operands
+/// take the place of the other bits.
+pub fn code(name: []const u8, op: u64) u64 {
+    const upper = 0xff << 40;
+    if (name[0] == 'v') return op & (upper | 0xff);
+    for ([_][]const u8{ "ris", "rrs", "rse", "rxe", "rxf", "rie", "siy" }) |f| if (eql(u8, f, name)) return op & (upper | 0xff);
+    for ([_][]const u8{ "sil", "sse" }) |f| if (eql(u8, f, name)) return op & (0xffff << 32);
+    if (eql(u8, name, "ssf")) return op & (upper | (0xf << 32));
+    return op & upper;
+}
+
 test "the table is sorted" {
     for (table.rows[1..], table.rows[0 .. table.rows.len - 1]) |*r, *before| try std.testing.expect(std.mem.lessThan(u8, before.name, r.name));
     for (&table.rows) |*r| try std.testing.expect(find(r.name).? == r);
