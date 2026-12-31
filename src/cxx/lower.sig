@@ -476,9 +476,9 @@ pub const Lower = struct {
     site: ?Type = null,
     /// The sum being made is used as an address at once; the element named next is only named.
     used: bool = false,
+    edge: bool = false,
     /// It calls setjmp: values must be in memory when that returns again.
     twice: bool = false,
-    edge: bool = false,
     /// `no_sanitize("coverage")`
     no_coverage: bool = false,
     co: gen_coroutine.State = .{},
