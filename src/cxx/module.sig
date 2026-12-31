@@ -1073,7 +1073,8 @@ pub const Module = struct {
     /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
     pub fn wrapperOf(m: *Module, d: u32) Error!?*Global {
         const x = m.u.decl(d).*;
-        if (!x.flags.thread_local or m.isOfFunction(d) or m.u.target.msvc()) return null;
+        // A variable of C begins with a value that is known.
+        if (m.u.options.c or !x.flags.thread_local or m.isOfFunction(d) or m.u.target.msvc()) return null;
         const v = try m.variableOf(d);
         if (v.defined) {
             if (!try m.isLively(d)) return null;
