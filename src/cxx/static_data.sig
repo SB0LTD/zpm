@@ -1,0 +1,101 @@
+//! @zpm/cxx: the values of a large static object of C, written from its tree straight into its bytes.
+//!
+//! constant.sig keeps a cell for every number of an object, which is too much for tables of megabytes. What
+//! C allows there needs no cells: each value stands alone. An object that is made another way, a copy or
+//! a vector, still gets some, but only for itself.
+
+const std = @import("std");
+const base = @import("base.sig");
+const types = @import("types.sig");
+const layout = @import("layout.sig");
+const constant = @import("constant.sig");
+const module = @import("module.sig");
+const wide = @import("wide.sig");
+
+const none = base.none;
+const Error = base.Error;
+const Module = module.Module;
+const Type = types.Type;
+const Relocs = base.List(module.Reloc);
+
+/// Objects with more bytes than this are written here.
+pub const limit = 1 << 16;
+
+/// Writes the value of tree `e` for the object of type `ty` that begins at byte `at`. What is not constant
+/// is an error.
+pub fn write(m: *Module, bytes: []u8, relocs: *Relocs, e: u32, ty: Type, at: u64, loc: u32) Error!void {
+    const folding = m.p.folding;
+    m.p.folding = true;
+    defer m.p.folding = folding;
+    return part(m, bytes, relocs, e, ty, at, loc);
+}
+
+fn part(m: *Module, bytes: []u8, relocs: *Relocs, e: u32, whole: Type, at: u64, loc: u32) Error!void {
+    if (e == none) return;
+    const u = m.u;
+    const ty = wide.valueType(&u.types, whole);
+    var i = e;
+    while (u.tree(i).op == .paren) i = u.tree(i).a;
+    const x = u.tree(i).*;
+    const where = if (x.loc != 0) x.loc else loc;
+    switch (u.types.kind(ty)) {
+        .array => {
+            const of = u.types.node(ty).a;
+            const len = u.types.arrayLen(ty);
+            const size = (try layout.sizeOf(u, of, where)).size;
+            switch (x.op) {
+                .string => {
+                    const n = @min(x.b, len * size);
+                    const from = u.strings.items[x.a..][0..@intCast(n)];
+                    const to = bytes[@intCast(at)..][0..@intCast(n)];
+                    @memcpy(to, from);
+                    // The units of a string are kept with the low byte first.
+                    if (size > 1 and m.arch.isBig()) {
+                        var k: usize = 0;
+                        while (k + size <= n) : (k += @intCast(size)) std.mem.reverse(u8, to[k..][0..@intCast(size)]);
+                    }
+                    return;
+                },
+                .braced => {
+                    const xs = u.list(x.b);
+                    if (x.c == none) {
+                        for (xs[0..@intCast(@min(xs.len, len))], 0..) |v, k| try part(m, bytes, relocs, v, of, at + k * size, where);
+                        return;
+                    }
+                    for (0..@intCast(len)) |k| try part(m, bytes, relocs, if (k < xs.len) xs[k] else x.c, of, at + k * size, where);
+                    return;
+                },
+                else => {},
+            }
+        },
+        .record => if (x.op == .construct and x.a == none) {
+            const class = u.classType(ty).?;
+            const xs = u.list(x.b);
+            // C has no bases: a value for each member, or none.
+            for (u.fieldsOf(class), 0..) |d, k| {
+                if (k >= xs.len or xs[k] == none) continue;
+                const f = u.fieldOf(d).*;
+                if (!f.is_bits) {
+                    try part(m, bytes, relocs, xs[k], u.decl(d).ty, at + f.offset, where);
+                    continue;
+                }
+                const v = try constant.value(m.p, xs[k]);
+                if (v != .int) return m.fail(where, "an address does not fit a bit-field", none);
+                try m.writeCell(bytes, relocs, &.{ .value = v, .at = (at + f.offset) * 8 + f.bit, .bits = f.bits, .ty = u.decl(d).ty.bare(), .set = true, .is_bits = true }, where);
+            }
+            return;
+        },
+        .vector, .complex => {},
+        else => {
+            const v = try constant.value(m.p, i);
+            const size = (try layout.sizeOf(u, ty, where)).size;
+            return m.writeCell(bytes, relocs, &.{ .value = v, .at = at * 8, .bits = @intCast(size * 8), .ty = ty.bare(), .set = true }, where);
+        },
+    }
+    const o = u.objects.at(try constant.objectMade(m.p, i)).*;
+    for (0..o.n) |k| {
+        var c = u.constants.at(o.first + @as(u32, @intCast(k))).*;
+        c.at += at * 8;
+        if (c.set and c.value != .nothing) try m.writeCell(bytes, relocs, &c, where);
+    }
+}

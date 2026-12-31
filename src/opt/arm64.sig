@@ -11,6 +11,7 @@ const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const variables = @import("variables.sig");
 const placement = @import("placement.sig");
+const overalign = @import("overalign.sig");
 const softfloat = @import("softfloat.sig");
 pub const as = @import("arm64_asm.sig");
 pub const vector = @import("arm64_vector.sig");
@@ -73,6 +74,7 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
         if (softfloat.hasFloats(f)) return error.Unsupported;
         try softfloat.countBits(f);
     }
+    if (conf.dynamic) try overalign.run(f, 16);
     try select(f, s);
     const r = try ra.For(Target).run(f, s, conf);
     try run(f, s, conf, &r, sink);

@@ -543,20 +543,21 @@ fn either(l: *Lower, ty: Type, v: Value, x: f128) lower.Error!V {
 fn signaling(l: *Lower, ty: Type) lower.Error!Value {
     var b: [16]u8 = @splat(0);
     l.m.realBytes(&b, ty, std.math.inf(f128));
+    const old = l.m.oldNans();
     switch (l.repOf(ty)) {
         .flt => |t| {
             if (t == .f32) {
-                b[2] |= 0x20;
+                b[2] |= if (old) 0x40 else 0x20;
                 return .{ .v = try l.floatCon(t, std.mem.readInt(u32, b[0..4], .little)) };
             }
-            b[6] |= 0x04;
+            b[6] |= if (old) 0x08 else 0x04;
             return .{ .v = try l.floatCon(t, std.mem.readInt(u64, b[0..8], .little)) };
         },
         .x87 => b[7] |= 0x20,
         .quad => if (l.u.target.twoDoubles()) {
             b[14] |= 0x04;
         } else {
-            b[13] |= 0x40;
+            b[13] |= if (old) 0x80 else 0x40;
         },
         else => return error.Unsupported,
     }
