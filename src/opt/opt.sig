@@ -11,6 +11,7 @@ pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const whole = @import("whole.sig");
+pub const lto = @import("lto.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
@@ -142,6 +143,7 @@ test {
     _ = cfg;
     _ = inliner;
     _ = whole;
+    _ = lto;
     _ = mem2reg;
     _ = simplify;
     _ = sanitize;
