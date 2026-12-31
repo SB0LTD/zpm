@@ -266,7 +266,13 @@ const Machine = struct {
 
     fn call(m: *Machine, to: u64, args: []const Held) Failure![4]Held {
         if (to >= library_base and to < library_base + 16 * std.enums.values(Library).len) return m.library(@fromBackingInt(@as(u8, @intCast((to - library_base) / 16))), args);
-        if (to < code_base or ((to - code_base) / 16) >= m.functions.len or ((to - code_base) % 16) != 0) return error.NoFunction;
+        if (to < code_base or ((to - code_base) / 16) >= m.functions.len or ((to - code_base) % 16) != 0) {
+            const name = for (m.data.slice()) |x| {
+                if (x.at == to) break x.link;
+            } else "nothing";
+            std.debug.print("a call of 0x{x}, where {s} is and no function\n", .{ to, name });
+            return error.NoFunction;
+        }
         if (m.depth == 400) return error.TooLong;
         m.depth += 1;
         defer m.depth -= 1;
@@ -1092,6 +1098,13 @@ const Outcome = struct {
         var options: pp.Options = .{};
         options.features = language;
         options.features.x86 = s.t.arch == .x86_64;
+        const o = &options.features;
+        // Their programs need the macros of the language and the target: `__block`, `__APPLE__`.
+        if (o.c or o.objc or o.blocks) {
+            var w: std.Io.Writer = .fixed(try x.arena.take(u8, 1 << 15));
+            try target.predefined(s.t, o.*, &w);
+            options.predefined = w.buffered();
+        }
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
@@ -1140,6 +1153,10 @@ pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
     language = o;
     defer language = .{};
     return runs(src, notes);
+}
+/// How many warnings there were about the program that was compiled last.
+pub fn warned() usize {
+    return outcome.bench.log.list.len;
 }
 pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
     language = o;
@@ -1256,7 +1273,10 @@ pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void
         if (whole.len == 0 or !optimize) continue;
         const f = for (x.machine.functions.slice()) |*y| {
             if (std.mem.eql(u8, y.link, whole)) break &y.f;
-        } else return error.NoFunction;
+        } else {
+            std.debug.print("no function '{s}' was made\n", .{whole});
+            return error.NoFunction;
+        };
         var found = false;
         for (0..f.nb) |b| {
             var v = f.blocks[b].first;
