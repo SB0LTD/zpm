@@ -56,6 +56,10 @@ pub const Config = struct {
     pop: u32 = 0,
     /// Nothing is put around the body, which then may not need a frame.
     naked: bool = false,
+    /// The function, its landing pads, and what follows its calls if they may return again
+    /// (`twice`) begin with `endbr`.
+    landing: bool = false,
+    twice: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
     /// Receives the operation there is no code for when the function is refused because of one.
@@ -891,6 +895,7 @@ fn E(comptime Sink: type) type {
         }
 
         fn enter(e: *Self) !void {
+            if (e.conf.landing) try e.out(.{ .op = .endbr });
             try e.out(.{ .op = .push, .b = .{ .reg = as.ebp } });
             try e.out(.{ .op = .mov, .d = as.ebp, .b = .{ .reg = as.esp } });
             for (0..8) |g| if ((e.frame.saved_gp >> @intCast(g)) & 1 != 0) try e.out(.{ .op = .push, .b = .{ .reg = @intCast(g) } });
@@ -1349,6 +1354,7 @@ fn E(comptime Sink: type) type {
                 try e.flush();
                 try e.out(.{ .op = .call, .b = if (fast) mem(wait) else .{ .reg = t } });
             }
+            if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .endbr });
             // The callee took its arguments off; this frame keeps the room.
             if (c.pop != 0) try e.grow(-@as(i32, @intCast(c.pop)));
             k = 0;
@@ -1427,10 +1433,12 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (conf.naked and (frame.size != 0 or frame.realign != 0 or frame.saved_gp != 0)) return error.Unsupported;
     f.slots_at = .{ .reg = as.esp };
     f.frame_at = if (conf.naked) .{} else .{ .reg = as.ebp };
+    const pads: []const bool = if (conf.landing) try emit.landingPads(f, s) else &.{};
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;
         try sink.label(b);
+        if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {

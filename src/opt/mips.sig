@@ -80,6 +80,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     fn word(c: Config) Ty {
         return if (c.wide) .i64 else .i32;
@@ -963,6 +965,7 @@ fn E(comptime Sink: type) type {
                 try e.addImm(false, fp, sp, e.top);
                 try e.frame(.{ .cfa = .{ .reg = fp, .off = above } });
                 if (e.size != 0) try e.addImm(false, sp, sp, -e.size);
+                try e.touch();
                 if (e.realign != 0) {
                     try e.imm(.addiu, t1, 0, -@as(i64, e.realign));
                     try e.three(.@"and", sp, sp, t1);
@@ -971,12 +974,23 @@ fn E(comptime Sink: type) type {
                 // No saved register is read before the stack pointer is back.
                 try e.addImm(false, sp, sp, -e.size);
                 try e.frame(.{ .cfa = .{ .reg = sp, .off = e.top + e.size + above } });
+                try e.touch();
             }
             if (e.gp) {
                 // $t9 is still as it came.
                 try e.out(.{ .op = .gp });
                 if (e.conf.gp == .lost) try e.access(try storeOp(word), as.gp, sp, e.gp_at);
             }
+        }
+        /// The pages of the slots, from above.
+        fn touch(e: *Self) !void {
+            const whole = e.size & ~@as(i64, 4095);
+            if (!e.conf.probe or whole == 0) return;
+            try e.addImm(false, t0, sp, whole);
+            if (whole != e.size) try e.access(.sb, 0, t0, 0);
+            try e.imm(e.pick(false, .addiu, .daddiu), t0, t0, -4096);
+            try e.access(.sb, 0, t0, 0);
+            try e.out(.{ .op = .bne, .a = t0, .b = sp, .imm = -2 });
         }
         /// `last`: the jump behind it.
         fn leave(e: *Self, last: M) !void {

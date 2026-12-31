@@ -157,7 +157,7 @@ fn offsetOk(s: *const Section, r: *const Reloc, bytes: usize) Error!usize {
 fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     const wide = target.arch.is64();
     const rela = switch (target.arch) {
-        .x86, .arm, .thumb => false,
+        .x86, .arm, .thumb, .bpfel, .bpfeb => false,
         else => true,
     };
     const machine: u16 = switch (target.arch) {
@@ -176,6 +176,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .sparc => if (out.flags & 0x100 != 0) 18 else 2,
         .avr => 83,
         .m68k => 4,
+        .bpfel, .bpfeb => 247,
         .wasm32, .wasm64 => return error.Unsupported,
     };
     const word: usize = if (wide) 8 else 4;
@@ -348,7 +349,11 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
                     try w.int(u32, symbol);
                     try w.int(u32, @byteSwap(r.kind));
                 } else try w.int(u64, (@as(u64, symbol) << 32) | r.kind);
-                try w.int(i64, r.addend);
+                if (rela) try w.int(i64, r.addend) else {
+                    // BPF. It stands in the instruction, or where the address will be.
+                    const place = offsets[i] + at;
+                    try @import("bpf.sig").putAddend(r.kind, w.buf[place..][0..@intCast(s.size - r.offset)], r.addend, target.arch.isBig());
+                }
             } else {
                 if (symbol >= (1 << 24) or r.kind > 255) return error.Unsupported;
                 try w.int(u32, try w.small(at));
@@ -431,7 +436,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     });
     for (out.sections, 0..) |*s, i| {
         if (s.reloc_count == 0) continue;
-        const size: u64 = if (wide) 24 else if (rela) 12 else 8;
+        const size: u64 = if (wide) (if (rela) 24 else 16) else if (rela) 12 else 8;
         try elfSection(w, wide, .{
             .name = name_offsets[i] - @as(u32, @intCast(prefix.len)),
             .kind = if (rela) 4 else 9,

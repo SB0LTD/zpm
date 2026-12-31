@@ -10,6 +10,7 @@ const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const avr = @import("avr.sig");
+const bpf = @import("bpf.sig");
 const m68k = @import("m68k.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
@@ -109,6 +110,7 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .sparc64, .sparc => sparc64.dwarf(w),
         .avr => avr.dwarf(w),
         .m68k => m68k.dwarf(w),
+        .bpfel, .bpfeb => bpf.dwarf(w),
         .wasm32, .wasm64 => null,
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
@@ -138,6 +140,8 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .sparc64, .sparc => 15,
                 .avr => 36,
                 .m68k => m68k.return_column,
+                // No register has it: the machine keeps it.
+                .bpfel, .bpfeb => 11,
                 .wasm32, .wasm64 => unreachable,
             },
             .simple = simple,
@@ -346,7 +350,8 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .avr => try a.bytes(&.{ 0x0c, 32, 3, 0x80 | 36, 2 }),
                 // The return address is on top of the stack: CFA = %sp + 4.
                 .m68k => try a.bytes(&.{ 0x0c, 15, 4, 0x80 | m68k.return_column, 1 }),
-                // Has no frames in memory to describe.
+                // Have no frames in memory to describe; here the CFA is r10.
+                .bpfel, .bpfeb => try a.bytes(&.{ 0x0c, 10, 0 }),
                 .wasm32, .wasm64 => {},
             };
             try a.alignTo(ptr, 0, 1, 0);

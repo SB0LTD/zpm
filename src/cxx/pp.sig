@@ -13,6 +13,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const literal = @import("literal.sig");
 const features = @import("features.sig");
+const diagnostic = @import("diagnostic.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -73,6 +74,8 @@ pub const Caps = struct {
     files: u32 = 20_000,
     conditionals: u32 = 512,
     out: u32 = 4_000_000,
+    /// `#pragma GCC diagnostic`
+    diagnostics: u32 = 20_000,
 };
 
 const Special = enum(u8) {
@@ -215,6 +218,8 @@ pub const Preprocessor = struct {
     libs: List(Sym),
     /// Somewhere a pragma forbids `a * b + c` in one step; it holds for the whole file here.
     no_contract: bool = false,
+    /// Which warnings are on, and where that changes. For `Unit.warnings`.
+    warnings: diagnostic.State,
     text_buf: []u8,
     counter: u32 = 0,
     /// Inside a directive's line.
@@ -247,6 +252,7 @@ pub const Preprocessor = struct {
             .out = try .init(a, caps.out),
             .saved = try .init(a, 256),
             .libs = try .init(a, 64),
+            .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
             .y = .{
                 .va_args = try symbols.intern("__VA_ARGS__"),
@@ -1253,7 +1259,13 @@ pub const Preprocessor = struct {
             if (eql(u8, second, "poison")) return p.log.fail(at.loc, "#pragma {s} poison is not supported", try p.symbols.intern(first));
             if (eql(u8, second, "error")) return p.log.fail(at.loc, "#pragma {s}", try p.symbols.intern(text));
             if (eql(u8, second, "visibility") or eql(u8, second, "attribute")) return try p.pragmaToken(text, at);
-            // diagnostic, optimize hints, loop, unroll, ivdep, assume_nonnull ...
+            if (eql(u8, second, "diagnostic")) {
+                const what = wordOf(&l);
+                const s = l.next();
+                try p.warnings.pragma(what, if (s.kind == .string_lit and s.end - s.start > 2) text[s.start + 1 .. s.end - 1] else "", p.out.len);
+                return null;
+            }
+            // Optimize hints, loop, unroll, ivdep, assume_nonnull ...
             return null;
         }
         if (eql(u8, first, "STDC")) {

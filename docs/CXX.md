@@ -59,6 +59,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `types.sig` | types, each stored once, so equal types have equal numbers |
 | `unit.sig` | declarations, scopes, trees and the table of template instances |
 | `layout.sig` | sizes, offsets, bases, vtable pointers (Itanium ABI) |
+| `access.sig` | private and protected members where a `requires` or `decltype` can ask |
 | `mangle.sig` | names in object files (Itanium ABI) |
 | `lookup.sig` | names in scopes, classes, by using-directives and by arguments |
 | `parser.sig` | place in the tokens, going back, names, template argument lists, packs |
@@ -93,6 +94,9 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
 | `inline.sig`, `lto.sig` | which functions are copied to their callers; those of other files with `-flto` (`module.Module.lto.config`) |
+| `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
+| `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
+| `result.sig` | variables made in the place of the result; results when a destructor throws |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -107,7 +111,7 @@ Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.ini
 no raw strings, literal suffixes of the program, `<=>`, `->*`, `::`, alternative words. To change that means
 most of its 6600 lines. `pp.sig` and `lex.sig` are 2100, and give the parser a plain array of tokens, which
 going back and templates need. Macros, `__has_*`, `_Pragma`, `push_macro`, `#pragma pack` and
-`system_header` are there; diagnostics pragmas are skipped.
+`system_header` are there; `#pragma GCC diagnostic` changes the warnings from its place on.
 
 **Going back.** Where C++ is ambiguous the parser reads one way with messages off, looks at what it got, and
 returns to a saved place (`Parser.mark`, `back`). What can be a declaration is one, what can be a function
@@ -172,21 +176,18 @@ promise and the result, and calls the body, `void body(void *frame)`. The body i
 where it goes on. The first two words of the frame (go on, destroy) and the place of the promise are those of other
 compilers, so handles can be shared with their objects. Destroying goes on with the body, which sees a flag and leaves
 all blocks. The body is compiled first: only then its frame has a size. Going on with another coroutine
-(`await_suspend` that returns a handle) is a jump on x86, ARM, RISC-V and LoongArch; elsewhere it is a call, and a long
-chain needs stack. All variables are in the frame, also those that no stop separates, and the memory is always taken:
-both could be better. Refused: more alignment than `new` gives, `alloca`, and a function
+(`await_suspend` that returns a handle) is a jump; only on WebAssembly it is a call, and a long
+chain needs stack. Numbers and pointers whose address nobody takes and that are not read after a stop stay out of the
+frame; all other variables are there, and the memory is always taken: that could be better. Refused: more alignment than `new` gives, `alloca`, and a function
 in which only a branch that `if constexpr` leaves out has one of the three words.
 
 ## What is an error, and what is not right yet
 
-Errors that say "not supported": modules, an assignment or a conversion function whose object is a parameter, class
-template arguments found through an alias template that fixes some of the arguments of its class, constant variables as
-arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
-arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
-that depends on a template parameter, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`, operands
-of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
-function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
-arithmetic on `_Float16`. In constants: `_Atomic` classes.
+Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
+template arguments found through an alias template that fixes some of the arguments of its class, objects with an unnamed union or with addresses of parts as template
+arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on
+x86-64, AArch64 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64 and the constraint `f`, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
+function template, thunks of variadic functions, lists for classes with virtual bases. In constants: `_Atomic` classes.
 
 **`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
 object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside
@@ -201,31 +202,53 @@ since C++26; where such a base is in a variable is known in every standard.
 **Computed goto**: `&&x` is a number, and all `goto *` of a function meet in one switch over the labels whose address is
 taken. It is refused where it could leave a block with objects that are destroyed.
 
+**Vectors** (`elements.sig`): those of `ext_vector_type` have elements with names (`.x`, `.xyz`, `.rgba`, `.s01`, `.lo`,
+`.hi`, `.even`, `.odd`). `__builtin_elementwise_` functions work on numbers and vectors, `__builtin_reduce_max` and `_min`
+on floating point too, where one that is no number loses; `__builtin_ordered_reduce_fadd` and
+`__builtin_reduce_assoc_fadd` add from the first element to the last.
+
+**`_Float16`** is computed with as `float` and rounded after every step (`FLT_EVAL_METHOD` 0 for it), with conversions of
+16 bits that need neither the processor nor a library.
+
+**`(int[]){1, 2}`** lives until the end of the whole expression as in Clang's C++, outside of functions as long as the program.
+
 Differences without an error at the place:
 
-- Access (`private`, `protected`) is not checked.
-- Two conversion function templates that fit alike are not ordered: the call is ambiguous.
-- `a != b` of two enumerations takes the operator of the language when the program has only `==` for them.
+- Access (`private`, `protected`) is only looked at by the traits (`__is_constructible`, `__is_assignable`,
+  `__is_convertible`, `__is_destructible` and those like them) and where a program can ask (`access.sig`): a `requires` or
+  `decltype` that names a data member of an object, calls a member function or makes an object. A class with friends is open
+  for everybody there, and so are members of bases, types, names after `::` and conversion functions. A program that names a
+  private member where it may not is compiled without a word.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
 - A constructor whose parameters need members of the class other than aliases gives no deduction guide.
-- Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
-- `decltype((x))` in a lambda that copies `x` lacks a const.
-- `__PRETTY_FUNCTION__` is only the name.
-- Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
-- Two empty classes of one type can get the same address when one is in a virtual base.
-- An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.
+- Signatures of redeclared templates are not seen to be the same when a dependent type in them has a name of more than 16 KB,
+  or an expression that has no name (a lambda).
+- `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
+  what they stand for, and lambdas and unnamed classes do not say where they stand.
+- Friend class templates only say that their class has friends; a friend with a qualified name does not see the class's parameters.
 - The type of a handler is not checked against those before it, which may take everything.
-- Operands of an overloaded `=` are not evaluated from right to left.
-- A returned variable is moved, not made in its last place.
-- The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
-  of the class later in the file still counts.
+- In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
+- A returned variable is made in the place of the result (`result.sig`) when its class is returned in memory and every
+  `return` in the rest of its block names it; a parameter never is. Constants always move or copy it.
+- The key function of a class can be one that becomes inline outside of it, as with Clang and GCC: then every file with
+  that function has the vtable. On ARM, WebAssembly and Apple's ARM64 it is the next function.
 - Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
   memory. CodeView is not written.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
+
+**Warnings**: `features.Options.warnings.flag("-Wall")` takes the flags one by one, and `Unit.warnings` must point to
+`Preprocessor.warnings`; without that there are none. On without a flag: `return-type`, `switch`, `format`,
+`format-security`, `division-by-zero`, `unused-value`, `unused-comparison`, `parentheses` (assignments as conditions, comparisons
+next to `&`), `delete-abstract-non-virtual-dtor`. `-Wall` adds the brackets around `&&` and `&`,
+`delete-non-virtual-dtor`, `unused-variable`, `uninitialized`, `self-assign`, `reorder`; `-Wextra` adds `sign-compare` and
+`unused-parameter`; `-Wshadow` stands alone. Other names are not known: `flag` says so. They look at functions that are no text of
+system headers, and are silent when not sure: `uninitialized` finds only a value that is read before anything else happens to
+the variable, not one that is missing on some ways; `return-type` says nothing where there are labels or `asm`; `unused-variable`
+is about numbers and pointers; `format` knows the `printf` family by its names, not the attribute, and not `scanf`.
 
 ## What is left
 
@@ -234,7 +257,7 @@ Lines are estimates.
 | Work | Lines |
 |---|---|
 | The refusals above | 1000 |
-| Coroutines: smaller frames, their variables in debug information, symmetric transfer elsewhere | 600 |
+| Coroutines: no memory where the caller could give it, their variables in debug information | 600 |
 | The tests of libc++ | 3000 changed |
 | Later: Microsoft ABI | 5000 |
 

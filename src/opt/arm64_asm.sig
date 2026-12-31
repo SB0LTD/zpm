@@ -11,6 +11,19 @@ pub const vec = 32;
 pub const zr = 31;
 pub const sp = 31;
 
+/// Numbers of `.hint`.
+pub const Hint = struct {
+    /// The return address (x30), signed with the stack pointer; also a target of indirect calls.
+    pub const paciasp = 25;
+    pub const pacibsp = 27;
+    /// Undoes them; a changed address becomes one that faults.
+    pub const autiasp = 29;
+    pub const autibsp = 31;
+    /// A target of indirect calls, or of indirect jumps.
+    pub const bti_c = 34;
+    pub const bti_j = 36;
+};
+
 pub const Op = enum(u8) {
     // ty: .i64 for the 64-bit form, otherwise 32 bits
     movz, // imm << shift
@@ -89,6 +102,8 @@ pub const Op = enum(u8) {
     br,
     adr, // d <- the address of this instruction, plus imm
     brk,
+    /// Nothing on processors that do not know number imm (`Hint`).
+    hint,
     /// d <- the address of symbol aux, plus imm. The caller of this library writes it.
     sym,
     // vector registers; ty is the shape
@@ -392,6 +407,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .blr => 0xd63f0000 | a,
         .ret => 0xd65f03c0,
         .brk => 0xd4200000 | field(imm & 0xffff, 5),
+        .hint => 0xd503201f | field(imm & 0x7f, 5),
         .sym => error.Unsupported,
         .fmov => if (v) 0x4ea01c00 | a | field(m.a & 31, 16) | d else 0x1e204000 | dbl | a | d,
         .fmov_imm => 0x1e201000 | dbl | field(imm & 0xff, 13) | d,
@@ -502,6 +518,12 @@ test "words" {
         .{ .{ .op = .fcmge, .ty = .v2f64, .d = 32, .a = 33, .b = 34 }, 0x6e62e420 },
         .{ .{ .op = .br, .a = 16 }, 0xd61f0200 },
         .{ .{ .op = .tail }, 0x14000000 },
+        .{ .{ .op = .hint, .imm = Hint.bti_c }, 0xd503245f },
+        .{ .{ .op = .hint, .imm = Hint.bti_j }, 0xd503249f },
+        .{ .{ .op = .hint, .imm = Hint.paciasp }, 0xd503233f },
+        .{ .{ .op = .hint, .imm = Hint.pacibsp }, 0xd503237f },
+        .{ .{ .op = .hint, .imm = Hint.autiasp }, 0xd50323bf },
+        .{ .{ .op = .hint, .imm = Hint.autibsp }, 0xd50323ff },
         .{ .{ .op = .adr, .d = 16, .imm = 12 }, 0x10000070 },
     };
     for (t) |x| try std.testing.expectEqual(x[1], try encode(x[0], 0));

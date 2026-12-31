@@ -69,6 +69,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     fn has(c: Config, x: as.Ext) bool {
         return switch (x) {
@@ -1139,21 +1141,42 @@ fn E(comptime Sink: type) type {
             try e.link(true);
             if (e.size == 0) return;
             const x32 = e.conf.ppc32;
+            const down: as.Op = if (x32) .stwu else .stdu;
+            const probe = e.conf.probe and e.size >= 4096;
+            const rest = e.size & 4095;
+            if (!e.far and probe) {
+                // Every page gets the address of the caller's frame, as the stack pointer's place
+                // has it at every moment.
+                try e.copy(t2, sp);
+                try e.frame(.{ .cfa = .{ .reg = t2, .off = 0 } });
+                for (0..@intCast(e.size >> 12)) |_| try e.out(.{ .op = down, .b = t2, .a = sp, .imm = -4096 });
+                if (rest != 0) try e.out(.{ .op = down, .b = t2, .a = sp, .imm = -rest });
+                try e.frame(.{ .cfa = .{ .reg = sp, .off = e.size } });
+                return e.saves(true, sp, e.size);
+            }
             if (!e.far) {
-                try e.out(.{ .op = if (x32) .stwu else .stdu, .b = sp, .a = sp, .imm = -e.size });
+                try e.out(.{ .op = down, .b = sp, .a = sp, .imm = -e.size });
                 try e.frame(.{ .cfa = .{ .reg = sp, .off = e.size } });
                 return e.saves(true, sp, e.size);
             }
             try e.copy(t2, sp);
             try e.frame(.{ .cfa = .{ .reg = t2, .off = 0 } });
+            if (probe) {
+                try e.movImm(t0, rest - e.size);
+                try e.three(.add, t0, sp, t0);
+                try e.out(.{ .op = down, .b = t2, .a = sp, .imm = -4096 });
+                try e.out(.{ .op = if (x32) .cmplw else .cmpld, .a = sp, .b = t0 });
+                try e.skip(as.eq, false, -2);
+            }
+            const size = if (probe) rest else e.size;
             if (e.realign != 0) {
                 // What lies above the multiple as well.
                 const n: u32 = @ctz(e.realign);
                 try e.imm(.rlwinm, t0, sp, as.mask32(0, 32 - n, 31));
-                try e.movImm(t1, -e.size);
+                try e.movImm(t1, -size);
                 try e.three(.subf, t0, t0, t1);
-            } else try e.movImm(t0, -e.size);
-            try e.out(.{ .op = if (x32) .stwux else .stdux, .b = sp, .a = sp, .c = t0 });
+            } else try e.movImm(t0, -size);
+            try e.out(.{ .op = if (x32) .stwux else .stdux, .b = t2, .a = sp, .c = t0 });
             try e.saves(true, t2, 0);
             try e.copy(fp, t2);
             try e.frame(.{ .cfa = .{ .reg = fp, .off = 0 } });

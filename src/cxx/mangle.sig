@@ -671,7 +671,8 @@ pub const Mangler = struct {
                 // One of another kind of vector has the same name.
                 if (n.flags.by_expr) {
                     try m.put("Dv_");
-                    try m.expression(n.b);
+                    // Of `vector_size` the size as it is written; decl.sig divided it.
+                    try m.expression(if (n.flags.unsigned) n.b else u.tree(n.b).a);
                     try m.put("_");
                 } else try m.print("Dv{d}_", .{n.b});
                 try m.typeName(n.a);
@@ -1093,6 +1094,7 @@ pub const Mangler = struct {
                 return m.expression(e.b);
             },
             .index => {
+                if (e.b == none) return m.refuse("this expression in a signature is not supported");
                 try m.put("ix");
                 try m.expression(e.a);
                 return m.expression(e.b);
@@ -1245,8 +1247,8 @@ fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bo
         log.quiet -= 1;
         log.refused, log.refused_text, log.refused_loc, log.refused_arg = refused;
     }
-    var x: [4096]u8 = undefined;
-    var y: [4096]u8 = undefined;
+    var x: [16384]u8 = undefined;
+    var y: [16384]u8 = undefined;
     var m: Mangler = .init(u, &x);
     m.outer = outer_a;
     a.put(&m) catch return false;
