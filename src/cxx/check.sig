@@ -37,6 +37,7 @@ const warnings = @import("warnings.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 const elements = @import("elements.sig");
+const access = @import("access.sig");
 const lambdas = @import("lambda.sig");
 
 const none = base.none;
@@ -439,6 +440,7 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
     if (p.unevaluated == 0) try decls.needInitializer(p, x.b);
     const d = u.decl(x.b);
     if (d.kind == .enumerator) return name(p, &.{ .op = .name, .a = x.b, .loc = x.loc });
+    try access.check(p, x.b, u.classType(if (x.flags.arrow) t.pointee(u.tree(x.a).ty) else u.tree(x.a).ty) orelse none, x.loc);
     y.ty = t.deref(d.ty);
     y.category = .lvalue;
     if (d.kind != .field) return y;
@@ -956,6 +958,7 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
         if (y.op == .call) y.flags.alt = true;
         return y;
     }
+    if (try elements.assign(p, x, k)) |e| return e;
     if (t.kind(left.ty) == .record) return p.failAt(x.loc, "the class has no assignment for this", none);
     try mustChange(p, x.a);
     y.ty = left.ty;
@@ -1151,6 +1154,7 @@ fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, f: u32, arg
         _ = try u.stack.addAll(args);
         return callFunction(p, f, u.stack.from(mark), where);
     }
+    try access.check(p, f, u.classType(if (arrow) t.pointee(u.tree(object).ty) else u.tree(object).ty) orelse none, where);
     try needResult(p, f, where);
     const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
     want(p, f);

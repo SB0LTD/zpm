@@ -82,10 +82,82 @@ pub fn named(p: *Parser, e: u32, arrow: bool, where: u32) Error!u32 {
     defer p.scope = saved;
     p.scope = try u.newScope(.block, saved, none);
     const d = try keep(p, v, where);
+    const e2 = try p.make(try comparisons.withVariables(p, &.{d}, try pick(p, d, at[0..count], where), where));
+    // For `v.xy = w`: four bits for each.
+    var all: u64 = 0;
+    for (at[0..count], 0..) |k, i| {
+        if (k > 15) return e2;
+        all |= @as(u64, k) << @intCast(4 * i);
+    }
+    u.tree(e2).value = all;
+    u.tree(e2).sub = 1;
+    return e2;
+}
+
+/// The vector of the elements `at` of the variable `d`.
+fn pick(p: *Parser, d: u32, at: []const u32, where: u32) Error!u32 {
+    const t = &p.u.types;
     const own = try check.nameOf(p, d, where);
+    const of = t.node(t.deref(p.u.decl(d).ty)).a;
     var items: [16]u32 = undefined;
-    for (at[0..count], items[0..count]) |k, *o| o.* = try element(p, own, k, where);
-    return p.make(try together(p, &.{d}, items[0..count], try t.vector(n.a, @intCast(count), true), where));
+    for (at, items[0..at.len]) |k, *o| o.* = try element(p, own, k, where);
+    const ty = try t.vector(of, @intCast(at.len), true);
+    return p.make(vectors.whole(try vectors.fromList(p, ty, items[0..at.len], where), ty, where));
+}
+
+/// `v.xy = w` and `v.xy += w`: null when the left side is something else. The value is that of the
+/// elements afterwards; it is no variable, as they need not be neighbours.
+pub fn assign(p: *Parser, x: *const Tree, k: Kind) Error!?Tree {
+    const u = p.u;
+    const t = &u.types;
+    const where = x.loc;
+    var i = x.a;
+    while (u.tree(i).op == .paren) i = u.tree(i).a;
+    const left = u.tree(i).*;
+    if (left.op != .statement_expr or left.sub != 1) return null;
+    // The hidden variable of `named`, which holds the value of the vector.
+    const own = u.list(u.tree(u.list(left.b)[0]).b)[0];
+    const read = u.tree(u.decl(own).init).*;
+    if (read.op != .cast) return p.failAt(where, "this is no variable that can be changed", none);
+    const v = read.a;
+    try check.mustChange(p, v);
+    const count = t.node(left.ty).b;
+    var at: [16]u32 = undefined;
+    var seen: u32 = 0;
+    for (at[0..count], 0..) |*o, n| {
+        o.* = @intCast((left.value >> @intCast(4 * n)) & 15);
+        const bit = @as(u32, 1) << @intCast(o.*);
+        if (seen & bit != 0) return p.failAt(where, "an element is named twice: it cannot be assigned to", none);
+        seen |= bit;
+    }
+    const saved = p.scope;
+    defer p.scope = saved;
+    p.scope = try u.newScope(.block, saved, none);
+    var ds: [2]u32 = undefined;
+    // What stands on the right is computed first, but where the vector is does not depend on it.
+    const whole_ty = try t.lref(u.tree(v).ty);
+    var value: u32 = none;
+    var place: u32 = none;
+    if (vectors.plainOf(k)) |plain| {
+        place = try comparisons.hidden(p, whole_ty, v, where);
+        const both = try comparisons.infix(p, plain, try pick(p, place, at[0..count], where), x.b, where);
+        value = try comparisons.hidden(p, left.ty.bare(), try check.convert(p, both, left.ty.bare()), where);
+        ds = .{ place, value };
+    } else {
+        value = try comparisons.hidden(p, left.ty.bare(), try check.convert(p, x.b, left.ty.bare()), where);
+        place = try comparisons.hidden(p, whole_ty, v, where);
+        ds = .{ value, place };
+    }
+    const from = try check.nameOf(p, value, where);
+    const to = try check.nameOf(p, place, where);
+    var e: u32 = none;
+    for (at[0..count], 0..) |q, n| {
+        const one_ = try p.make(.{ .op = .assign, .sub = @backingInt(Kind.equal), .a = try element(p, to, q, where), .b = try element(p, from, @intCast(n), where), .loc = where });
+        try check.settle(p, one_);
+        e = if (e == none) one_ else try comparisons.infix(p, .comma, e, one_, where);
+    }
+    e = try comparisons.infix(p, .comma, e, try pick(p, place, at[0..count], where), where);
+    return try comparisons.withVariables(p, &ds, e, where);
 }
 
 /// A hidden variable with the value of `e`.

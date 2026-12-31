@@ -183,11 +183,9 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 
 Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
 template arguments found through an alias template that fixes some of the arguments of its class, objects with an unnamed union or with addresses of parts as template
-arguments, assignment to several elements of a vector at
-once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto` elsewhere than on
+arguments, the `__builtin_ia32_` functions, `asm goto` elsewhere than on
 x86-64, AArch64 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64 and the constraint `f`, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
-function template, thunks of variadic functions, lists for classes with virtual bases,
-`long double` that becomes `_Float16`. In constants: `_Atomic` classes.
+function template, thunks of variadic functions, lists for classes with virtual bases. In constants: `_Atomic` classes.
 
 **`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
 object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside
@@ -215,9 +213,10 @@ on floating point too, where one that is no number loses; `__builtin_ordered_red
 Differences without an error at the place:
 
 - Access (`private`, `protected`) is only looked at by the traits (`__is_constructible`, `__is_assignable`,
-  `__is_convertible`, `__is_destructible` and those like them), for the function of the class itself. Elsewhere it is not checked:
-  a `requires` or `decltype` that fails with Clang because a member is private succeeds here, and a class whose base has a private
-  copy constructor can be copied.
+  `__is_convertible`, `__is_destructible` and those like them) and where a program can ask (`access.sig`): a `requires` or
+  `decltype` that names a data member of an object, calls a member function or makes an object. A class with friends is open
+  for everybody there, and so are members of bases, types, names after `::` and conversion functions. A program that names a
+  private member where it may not is compiled without a word.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
@@ -225,7 +224,7 @@ Differences without an error at the place:
 - Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
 - `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
   what they stand for, and lambdas and unnamed classes do not say where they stand.
-- Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
+- Friend class templates only say that their class has friends; a friend with a qualified name does not see the class's parameters.
 - The type of a handler is not checked against those before it, which may take everything.
 - In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
 - A returned variable is made in the place of the result (`result.sig`) when its class is returned in memory and every

@@ -5,6 +5,7 @@ const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
 const runsAs = run_test.runsAs;
+const compiles = run_test.compiles;
 
 test "operators of enumerations that only have one of a pair" {
     try runs(
@@ -54,9 +55,16 @@ test "elements of vectors by their names" {
         \\  if (r.x != 5 || r.y != 3 || r.z != 7 || r.w != 9 || lo.x != 9 || lo.y != 7 || odd.x != 7 || odd.y != 5) return 2;
         \\  if (made().xy.y != 2 || made().z != 3 || calls != 2 || sizeof(v.xy) != 8) return 3;
         \\  i2 n = {3, 4}; int &e = n.y; e = 8;
-        \\  return n.x + n.s1 == 11 ? 0 : 4;
+        \\  if (n.x + n.s1 != 11) return 4;
+        \\  v = f4{1, 2, 3, 4};
+        \\  v.xy = v.yx; if (v.x != 2 || v.y != 1 || v.z != 3) return 5;
+        \\  (++calls, p)->wz += v.xy; if (v.w != 6 || v.z != 4 || calls != 3) return 6;
+        \\  auto s = (v.hi = v.lo); if (v.z != 2 || v.w != 1 || s.x != 2 || s.y != 1) return 7;
+        \\  v.odd = f4{9, 9, 9, 9}.lo; return v.y == 9 && v.w == 9 && v.x == 2 ? 0 : 8;
         \\}
     , &.{});
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { i2 a = {1, 2}; a.xx = a; return 0; }", "named twice");
+    try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { const i2 a = {1, 2}; a.xy = a; return 0; }", "const");
     try refused("typedef int i2 __attribute__((ext_vector_type(2))); int main() { i2 a = {1, 2}; return a.z; }", "no element 'z'");
     try refused("typedef int i2 __attribute__((vector_size(8))); int main() { i2 a = {1, 2}; return a.x; }", "no members");
 }
@@ -195,6 +203,11 @@ test "numbers of 16 bits" {
     , &.{});
 }
 
+test "a long double that becomes a number of 16 bits" {
+    // The machine of these tests has no numbers of 128 bits.
+    try compiles("_Float16 f(long double x) { return (_Float16)x; } int main() { return 0; }", .riscv64, .lp64d, 10);
+}
+
 test "asm that is not possible" {
     try refused("int main() { int z; __asm__(\"testl %1, %1\" : \"=@ccq\"(z) : \"r\"(1)); return z; }", "no condition");
     try refused("int main() { float z; __asm__(\"testl %1, %1\" : \"=@ccz\"(z) : \"r\"(1)); return z != 0; }", "into an integer");
@@ -239,6 +252,20 @@ test "traits look at access" {
         \\static_assert(__is_constructible(B) && !__is_constructible(B, int) && !__is_convertible(int, B) && __is_constructible(B, B) && !__is_convertible(B, long));
         \\static_assert(!__is_assignable(P &, P) && __is_assignable(Q &, P) && __is_constructible(R, R) && !__is_constructible(R, int) && !__is_constructible(S<int>) && __is_constructible(S<int>, int));
         \\int main() { return 0; }
+    , &.{});
+}
+
+test "a requires looks at access" {
+    try runs(
+        \\class A { int n; void f(); A(int); protected: int p; public: A(); int open; void g(); template <class T> static constexpr bool own = requires(T t) { t.n; t.f(); T(1); }; };
+        \\class F { int n; friend int main(); }; struct D : A { template <class T> static constexpr bool up = requires(T t) { t.p; }; };
+        \\template <class T> concept has_n = requires(T t) { t.n; }; template <class T> concept has_f = requires(T *t) { t->f(); };
+        \\template <class T> auto sized(T t, int) -> decltype(t.n, 1) { return 1; } template <class T> int sized(T, long) { return 2; }
+        \\struct N { int n; void f(); };
+        \\static_assert(!has_n<A> && !has_f<A> && has_n<N> && has_f<N> && has_n<F> && A::own<A> && D::up<D>);
+        \\template <class T> concept has_p = requires(T t) { t.p; }; template <class T> concept others = requires(T t) { t.open; t.g(); T(); }; static_assert(!has_p<A> && others<A>);
+        \\template <class T> concept from_int = requires { T(1); }; static_assert(!from_int<A> && from_int<int>);
+        \\int main() { return sized(A(), 0) == 2 && sized(N(), 0) == 1 ? 0 : 1; }
     , &.{});
 }
 

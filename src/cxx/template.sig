@@ -238,7 +238,9 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         else => {},
     }
     if (p.at(.kw_friend) and (p.peek(1) == .kw_class or p.peek(1) == .kw_struct or p.peek(1) == .kw_union)) {
-        // Access is not checked, so this says nothing; a class first declared here cannot be used before it is declared again.
+        // Whom a class with friends keeps out is not checked (access.sig), so this says nothing more; a class first
+        // declared here cannot be used before it is declared again.
+        if (p.class != none) p.u.classOf(p.class).has_friends = true;
         while (!p.at(.semi)) {
             if (p.at(.eof)) return p.fail("';' is expected here");
             p.next();
@@ -708,6 +710,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const in_class = u.scope(outer).kind == .class;
     const s = try decls.specifiers(p, in_class);
     if (s.typedef) return p.fail("a typedef cannot be a template");
+    if (s.flags.friend and p.class != none) u.classOf(p.class).has_friends = true;
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     const d = try decls.declarator(p, ty, .named);
     const scope = if (s.flags.friend and d.name.scope == none) u.namespaceAround(outer) else if (d.name.scope != none) d.name.scope else outer;

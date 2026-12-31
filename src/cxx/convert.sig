@@ -3,9 +3,10 @@
 //! `sequence` says how an expression would become a type and how good that is, without changing
 //! anything; `apply` does it. `resolve` picks the function of a call and converts the arguments.
 //!
-//! Not looked at: access (private, protected). Conversion function templates are not candidates.
+//! Access is only looked at when somebody asks quietly (access.sig). Conversion function templates are not candidates.
 
 const std = @import("std");
+const access = @import("access.sig");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
@@ -961,6 +962,7 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how:
     return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);
 }
 fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool) Error!u32 {
+    try access.check(p, f, none, where);
     check.want(p, f);
     return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = zeroed } });
 }

@@ -168,6 +168,27 @@ fn doubleToHalf(l: *Lower, x: V) Error!V {
     return l.conv(.trunc, .i16, .i32, try l.bin(.@"or", .i32, r, sign));
 }
 
+/// A long double as a double whose last bit says that something was cut off: rounding that to a half gives the
+/// same as rounding the long double at once.
+fn oddDouble(l: *Lower, x: Value, from: Rep) Error!V {
+    const f: Rep = .{ .flt = .f64 };
+    const d = (try l.convert(x, from, f)).v;
+    const back = try l.convert(.{ .v = d }, f, from);
+    const memory = try l.temp(8, 8);
+    try l.store(.f64, memory, d, false);
+    const bits = try l.load(.i64, memory, false);
+    // An even one that is not exact gives way to its neighbour on the side of `x`.
+    const inexact = try compare(l, .bang_equal, from, back, x);
+    const even = try l.cmpc(.eq, .i64, try l.binc(.@"and", .i64, bits, 1), 0);
+    const less = try compare(l, .less, from, back, x);
+    const negative = try l.cmpc(.slt, .i64, bits, 0);
+    // Farther from zero, which is one up in the bits.
+    const up = try l.bin(.xor, .i8, less, negative);
+    const next = try l.sel(.i64, up, try l.binc(.add, .i64, bits, 1), try l.binc(.add, .i64, bits, -1));
+    try l.store(.i64, memory, try l.sel(.i64, try l.bin(.@"and", .i8, inexact, even), next, bits), false);
+    return l.load(.f64, memory, false);
+}
+
 // ---- from any to any ----
 
 pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
@@ -197,7 +218,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
         },
         .half => switch (from) {
             .half => return x,
-            .x87, .quad => return l.fail("a long double that becomes a _Float16 is not supported yet"),
+            .x87, .quad => return .{ .v = try doubleToHalf(l, try oddDouble(l, x, from)) },
             // Integers that a double does not hold are infinite here.
             else => return .{ .v = try doubleToHalf(l, (try l.convert(x, from, .{ .flt = .f64 })).v) },
         },

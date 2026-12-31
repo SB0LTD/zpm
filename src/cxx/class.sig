@@ -336,6 +336,7 @@ fn member(p: *Parser, m: *Members) Error!void {
     }
     if (try template.abbreviated(p, m.access)) return;
     var s = try decls.specifiers(p, true);
+    if (s.flags.friend) u.classOf(p.class).has_friends = true;
     if (p.at(.semi)) {
         p.next();
         // `friend X;`

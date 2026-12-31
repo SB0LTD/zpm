@@ -280,6 +280,8 @@ pub const Class = struct {
     abstract: bool = false,
     has_user_constructor: bool = false,
     has_default_init: bool = false,
+    /// Says `friend` somewhere.
+    has_friends: bool = false,
     /// Has `operator<=> = default`.
     ordered: bool = false,
     aggregate: bool = false,
