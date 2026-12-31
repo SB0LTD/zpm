@@ -1307,7 +1307,7 @@ test "arithmetic with 16-bit floats" {
         \\static u16 bits(_Float16 x) { u16 r; __builtin_memcpy(&r, &x, 2); return r; }
         \\static _Float16 of(u16 x) { _Float16 r; __builtin_memcpy(&r, &x, 2); return r; }
         \\int main() {
-        \\  volatile float one = 1, third = 3, big = 65520, tiny = 2.98023223876953125e-8f; volatile double d = 1.00048828125000001;
+        \\  volatile float one = 1, third = 3, big = 65520, tiny = 2.98023223876953125e-8f; volatile double d = 1.0004882812500003;
         \\  _Float16 a = one, b = third;
         \\  if (bits(a) != 0x3c00 || bits(a / b) != 0x3555 || bits(-a) != 0xbc00) return 1;
         \\  // Halfway goes to the even one; the double lies above the middle and rounds up only once.
