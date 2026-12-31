@@ -422,6 +422,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     l.san = ubsan.options(m, &asked);
     l.no_coverage = asked.no_coverage;
     f.ptr = l.ptr;
+    f.apart = false;
     f.big = m.arch.isBig();
     var halves: ir.Halves = .{};
     if (l.ptr == .i32 and !l.hasEights()) {

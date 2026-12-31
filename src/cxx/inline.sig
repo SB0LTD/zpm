@@ -289,11 +289,7 @@ const Host = struct {
     pub fn took(h: *Host, k: *const whole.Kept) void {
         h.l.touched_gp |= k.gp;
         h.l.touched_sse |= k.sse;
-        // A debugger wants to know the function, whose variables the copies do not name. There is
-        // room for every global in the queue.
-        const m = h.l.m;
-        if (lto_.isForeign(m, k)) return;
-        if (m.debug != null) m.need(m.globals.at(k.id)) catch {};
+        // It is not made for a debugger's sake: the code is the same with debug information and without.
     }
 };
 

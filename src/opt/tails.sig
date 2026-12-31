@@ -1,8 +1,8 @@
 //! Blocks that do the same and go on to the same place become one: ways out that clean up, errors.
 //!
 //! Only whole blocks, of the same loop. What they compute may differ in name only: used by later
-//! blocks through a phi at most, which then gets the same from both. A call keeps its place in the
-//! source, so two calls from different lines stay two.
+//! blocks through a phi at most, which then gets the same from both. With `Func.apart` a call keeps
+//! its place in the source, so two calls from different lines stay two.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -124,13 +124,13 @@ fn isSame(f: *const Func, a: B, b: B, far: []const bool, twin: []V) bool {
         if (@as(u8, @bitCast(i.flags)) != @as(u8, @bitCast(j.flags))) return false;
         switch (i.op) {
             .call => {
-                if (f.placeOf(i.loc) != f.placeOf(j.loc) or i.aux != j.aux) return false;
+                if (!samePlace(f, i.loc, j.loc) or i.aux != j.aux) return false;
                 const n = ir.Call.words;
                 if (!std.mem.eql(u32, f.extra[i.info..][0..n], f.extra[j.info..][0..n])) return false;
                 if (!samePlaces(f.args(va), f.args(vb))) return false;
             },
             .ret => if (!samePlaces(f.rets(va), f.rets(vb))) return false,
-            .trap => if (f.placeOf(i.loc) != f.placeOf(j.loc) or i.aux != j.aux) return false,
+            .trap => if (!samePlace(f, i.loc, j.loc) or i.aux != j.aux) return false,
             else => if (i.aux != j.aux or i.info != j.info) return false,
         }
         var k: u32 = 0;
@@ -159,6 +159,10 @@ fn isSame(f: *const Func, a: B, b: B, far: []const bool, twin: []V) bool {
     }
     return true;
 }
+/// Whether instructions of these places may be one.
+fn samePlace(f: *const Func, x: u32, y: u32) bool {
+    return !f.apart or f.placeOf(x) == f.placeOf(y);
+}
 fn meant(f: *const Func, b: B, v: V, twin: []const V) V {
     return if (v != none and f.insts[v].block == b) twin[v] else v;
 }
@@ -168,6 +172,32 @@ fn samePlaces(x: []const u32, y: []const u32) bool {
     var k: usize = 1;
     while (k < x.len) : (k += 2) if (x[k] != y[k]) return false;
     return true;
+}
+
+test "traps of different lines" {
+    const t = @import("testing.sig");
+    const mem = try std.testing.allocator.alignedAlloc(u8, .@"16", 1 << 20);
+    defer std.testing.allocator.free(mem);
+    for ([_]bool{ true, false }) |apart| for (1..3) |lines| {
+        var s: Scratch = .{ .mem = mem };
+        var f: Func = try .init(&s, .{ .insts = 100, .blocks = 10, .extra = 200, .slots = 4 });
+        f.apart = apart;
+        const top = try f.newBlock();
+        const ways = [2]B{ try f.newBlock(), try f.newBlock() };
+        const glob = try f.append(top, .{ .op = .param, .ty = .i64, .aux = t.params[0].loc });
+        const c = try f.append(top, .{ .op = .icmp, .ty = .i64, .cc = .ugt, .a = glob, .imm = 5 });
+        _ = try f.append(top, .{ .op = .cbr, .a = c });
+        f.blocks[top].succ = ways;
+        for (ways, 0..) |b, k| {
+            const loc: u32 = @intCast(k % lines + 1);
+            const y = try f.append(b, .{ .op = .load, .ty = .i64, .a = glob, .imm = 8, .loc = loc });
+            const n = try f.append(b, .{ .op = .mul, .ty = .i64, .a = y, .imm = 7, .loc = loc });
+            _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = glob, .imm = 16, .c = n, .loc = loc });
+            _ = try f.append(b, .{ .op = .trap, .loc = loc });
+        }
+        try @import("cfg.sig").analyze(&f, &s);
+        try std.testing.expectEqual(!apart or lines == 1, try run(&f, &s));
+    };
 }
 
 test "two ways that do the same become one" {
