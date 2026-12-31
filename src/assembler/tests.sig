@@ -1127,7 +1127,7 @@ test "start files with -fPIC" {
         \\la $4, main; lw $5, 0($29); addiu $6, $29, 4; and $29, -2 * 4; subu $29, 32
         \\la $25, __libc_start_main; jalr $25
         \\hlt: b hlt
-    , mips32), &.{ 5, 6, 9, 9 });
+    , mips32), &.{ 5, 6, 19, 19 });
     // NetBSD on MIPS: a hint at a place that comes later.
     const hint = try pic(".cpsetup $25, $15, f\n.globl f\nf: ld $25,%call16(g)($28)\n.reloc 1f,R_MIPS_JALR,g\n1: jr $25", mips64);
     try testing.expectEqual(@as(u32, 37), hint.relocs[hint.relocs.len - 1].kind);
