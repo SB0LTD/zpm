@@ -255,6 +255,8 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         if (try pickByType(p, e, to)) |_| return .{ .rank = .exact, .to = to, .binds = if (t.kind(to) == .lref) .lref else if (t.kind(to) == .rref) .rref else .no };
         // `if (weak_function)`
         if (t.kind(to) == .bool and isOneFunction(p, e)) return .{ .rank = .conversion, .to = to };
+        // In C it may also become a `void *` or a pointer to another function.
+        if (u.options.c and isOneFunction(p, e)) return sequence(p, try check.single(p, e), to, how);
         return .{};
     }
     if (readsAtomic(p, &x, to)) return sequence(p, try rvalue(p, e), to, how);
@@ -840,8 +842,9 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
 }
 
 /// [expr.call]: what passes through `...`.
-pub fn promotedArgument(p: *Parser, e: u32) Error!u32 {
+pub fn promotedArgument(p: *Parser, given: u32) Error!u32 {
     const t = &p.u.types;
+    const e = if (isOneFunction(p, given)) try check.single(p, given) else given;
     const x = p.u.tree(e);
     if (x.op == .braced or t.kind(x.ty) == .overloaded) return p.failAt(x.loc, "this cannot be passed through '...'", none);
     if (t.kind(x.ty) == .record) {
@@ -1304,7 +1307,10 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     const x = u.tree(e).*;
     if (t.kind(x.ty) == .overloaded) {
         if (t.kind(target) == .bool and isOneFunction(p, e)) return implicit(p, try rvalue(p, try check.single(p, e)), target.bare());
-        const d = try pickByType(p, e, target) orelse return p.failAt(x.loc, "it is not clear which function is meant", none);
+        const d = try pickByType(p, e, target) orelse {
+            if (u.options.c and isOneFunction(p, e)) return apply(p, try check.single(p, e), c, target);
+            return p.failAt(x.loc, "it is not clear which function is meant", none);
+        };
         if (u.memberOf(d) != null) {
             var o = &x;
             while (o.op == .paren or o.op == .unary) o = u.tree(o.a);

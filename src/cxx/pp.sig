@@ -467,6 +467,14 @@ pub const Preprocessor = struct {
             const t = try p.lexed();
             if (p.in_directive) return t;
             const o = p.top();
+            // Also in front of a directive and of the end of a file.
+            const comment = o.lexer.comment;
+            if (p.options.comments and comment[1] != 0 and p.live()) try p.emit(.{
+                .kind = .other,
+                .flags = .{ .bol = t.flags.bol, .space = true },
+                .sym = try p.symbols.intern(o.lexer.src[comment[0]..comment[1]]),
+                .loc = p.files.at(o.file).base + comment[0],
+            });
             if (t.kind == .hash and t.flags.bol) {
                 try p.directive(t);
                 continue;
@@ -484,15 +492,6 @@ pub const Preprocessor = struct {
                 continue;
             }
             if (!p.live()) continue;
-            if (p.options.comments and o.lexer.comment[1] != 0) {
-                const c = o.lexer.comment;
-                try p.emit(.{
-                    .kind = .other,
-                    .flags = .{ .bol = t.flags.bol, .space = true },
-                    .sym = try p.symbols.intern(o.lexer.src[c[0]..c[1]]),
-                    .loc = p.files.at(o.file).base + c[0],
-                });
-            }
             if (o.guard_state != 1) o.guard_state = 3;
             return t;
         }

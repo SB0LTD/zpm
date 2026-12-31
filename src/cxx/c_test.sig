@@ -40,6 +40,22 @@ test "C: names, pointers and numbers" {
     try refused("struct S { int a; } s; int main(void) { int x = s; return x; }", "cannot be converted");
 }
 
+test "C: functions as pointers of other types" {
+    try runs(
+        \\typedef long (*other)(void *);
+        \\static long step(unsigned i, void *p) { return i + *(int *)p; }
+        \\static long by(void *f, int x) { return ((long (*)(unsigned, void *))f)(2, &x); }
+        \\static void *last(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); void *p = __builtin_va_arg(l, void *); __builtin_va_end(l); return p; }
+        \\static void *kept = (void *)step;
+        \\int main(void) {
+        \\  void *p = step, *q = (step), *r = &step;
+        \\  other o = (other)step;
+        \\  if (by(step, 5) != 7 || by(&step, 1) != 3 || p != q || q != r || p != kept) return 1;
+        \\  return last(1, step) != p || (void *)o != p;
+        \\}
+    , &.{});
+}
+
 test "C: small enumerations, attributes for systems" {
     const src =
         \\enum __attribute__((packed)) a { a0, a1 = 200 };
