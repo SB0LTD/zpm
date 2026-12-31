@@ -95,6 +95,13 @@ pub const Target = struct {
     v8plus: bool = false,
     /// BPF: the kernel's processor, or a version of Solana's, which is the number in the header.
     bpf: enum { kernel, sbpf0, sbpf1, sbpf2, sbpf3 } = .kernel,
+    /// ARM, ARM64 and RISC-V whose data has the most significant byte first. Instructions of ARM64 and
+    /// RISC-V stay as they are; those of ARM turn too, until a linker makes a program of them (BE8).
+    big: bool = false,
+
+    pub fn isBig(t: Target) bool {
+        return t.big or t.arch.isBig();
+    }
 };
 
 pub const Diag = struct {
