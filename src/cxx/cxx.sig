@@ -104,6 +104,7 @@ test {
     _ = @import("wasm_calls.sig");
     _ = @import("recipes.sig");
     _ = @import("special.sig");
+    _ = @import("sve.sig");
     _ = cpu;
     _ = pp;
     _ = types;

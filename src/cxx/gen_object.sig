@@ -34,6 +34,7 @@ const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more = @import("target_more.sig");
 const recipes = @import("recipes.sig");
+const sve = @import("sve.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -147,6 +148,7 @@ pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     // Nobody else knows it yet: also an atomic object is only written.
     to.ty = l.u.types.unatomic(p.ty).bare();
     if (l.u.types.kind(to.ty) == .void) return l.discard(e);
+    if (sve.of(&l.u.types, to.ty)) |s| return sve.make(l, s, e, to.ref);
     _ = try l.set(to, try l.expr(e));
 }
 

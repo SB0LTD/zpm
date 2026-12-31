@@ -16,6 +16,7 @@ const unit = @import("unit.sig");
 const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
 const layout = @import("layout.sig");
+const sve = @import("sve.sig");
 const target_more = @import("target_more.sig");
 const features = @import("features.sig");
 const parser = @import("parser.sig");
@@ -2264,7 +2265,12 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (t.kind(ty) == .array and t.node(ty).flags.unknown) return p.failAt(where, "the length of '{s}' is not known", u.decl(v).name);
         const made = try defaultObject(p, ty, where);
         if (made == none and (constexpr or (t.cvOf(ty).is_const and !u.options.c))) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
-        if (made == none) _ = try layout.sizeOf(u, ty, where);
+        // Of a variable on the stack nobody has to know it.
+        const local = !u.decl(v).flags.static and !u.decl(v).flags.thread_local and switch (u.scope(u.decl(v).scope).kind) {
+            .block, .function, .params => true,
+            else => false,
+        };
+        if (made == none and !(local and sve.of(t, ty) != null)) _ = try layout.sizeOf(u, ty, where);
         u.decl(v).init = made;
         if (constexpr and made != none) try keepConstant(p, v);
         return;

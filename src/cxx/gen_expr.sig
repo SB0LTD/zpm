@@ -39,6 +39,7 @@ const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
 const bindings = @import("bindings.sig");
 const recipes = @import("recipes.sig");
+const sve = @import("sve.sig");
 const ubsan = @import("ubsan.sig");
 const registers = @import("registers.sig");
 const state = @import("state_builtins.sig");
@@ -565,6 +566,12 @@ fn atomicAssign(l: *Lower, i: u32, x: *const Tree) Error!Value {
 fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const k: Kind = @fromBackingInt(x.sub);
     if (k == .equal) if (objc.ownership(l.u, l.u.tree(x.a).ty)) |o| return gen_arc.assign(l, x, o);
+    if (k == .equal) if (sve.of(&l.u.types, l.u.tree(x.a).ty)) |s| if (l.u.tree(x.a).op == .name and sve.isRecipe(l.u, x.b)) {
+        // It reads its arguments before it writes.
+        const to = try l.place(x.a);
+        try sve.make(l, s, x.b, to.ref);
+        return to;
+    };
     const v = try l.expr(x.b);
     const p = try l.place(x.a);
     if (l.isObject(p.ty)) return l.no(i, "an object is assigned by a function");
@@ -819,6 +826,10 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         // The variable may change before the value is used.
         if (v == .at) {
             const own = try l.tempFor(from);
+            if (sve.of(t, from)) |s| {
+                try sve.copy(l, s, own, v.at);
+                return .{ .at = own };
+            }
             const size = try l.sizeOf(from);
             if (!try recipes.copy(l, from, own, v.at, size)) try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), size);
             v = .{ .at = own };
@@ -929,6 +940,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
         if (l.u.target.msvc()) try gen_unwind.keepPlace(l, try l.slotRef(slot), ty, .complete, 0) else try l.later(slot, ty, false);
         return passed(l, ty, try l.slotRef(slot));
     }
+    if (sve.of(&l.u.types, ty)) |s| return .{ .x = try sve.argument(l, s, e), .ty = ty, .t = try l.abiRep(.none, 0) };
     if (gen_arc.lends(l, e)) |k| return .{ .x = .{ .v = try gen_arc.lend(l, k) }, .ty = ty, .t = try l.abiType(ty, false) };
     return .{ .x = try l.expr(e), .ty = ty, .t = try l.abiType(ty, false) };
 }
@@ -1106,6 +1118,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     const r = try l.resultFor(u.types.node(fty).a, self != null);
     l.nothrow = try gen_unwind.isQuiet(l, f, fty);
     try l.convention(fty, self != null);
+    try sve.announce(l, fty, if (f != none and target == .sym) try l.m.functionOf(f, .plain) else null);
     return ms_member.call(l, target, u.types.node(fty).flags.variadic, &r, args, noreturn_, into);
 }
 
