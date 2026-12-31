@@ -394,6 +394,8 @@ pub const State = struct {
     returned: u32 = 0,
     /// Windows, x86 of 32 bits: vectors that had registers.
     vectors: u32 = 0,
+    /// x86 of 32 bits: the words of integers that eax, edx and ecx still have room for.
+    regparm: u8 = 0,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
     word0: u32 = 10,
@@ -1272,6 +1274,17 @@ pub const State = struct {
         for (t.leaves) |l| {
             if (l.size == 16 and (l.kind == .vector or l.kind == .float)) wide = true;
         }
+        if (s.regparm != 0 and t.size != 0 and !t.complex and !(t.leaves.len != 0 and t.leaves[0].size == t.size and t.leaves[0].kind != .int) and (t.aggregate or t.leaves[0].kind == .int)) {
+            const n = (t.size + 3) / 4;
+            if (n > s.regparm) {
+                // What does not fit leaves nothing for those behind it.
+                s.regparm = 0;
+            } else {
+                var p: Pass = .{ .kind = .parts };
+                for (0..n) |i| p.add(@intCast(4 * i), @min(4, t.size - 4 * @as(u32, @intCast(i))), s.word32());
+                return p;
+            }
+        }
         if (!s.variadic) {
             if (!t.aggregate and t.leaves[0].kind == .vector and t.size == 16 and s.sse < 3) {
                 s.sse += 1;
@@ -1289,6 +1302,12 @@ pub const State = struct {
             }
         }
         return s.onStack(t, if (wide) 16 else 4, 4);
+    }
+    /// `regparm`: eax, then edx, then ecx.
+    fn word32(s: *State) u32 {
+        s.regparm -= 1;
+        s.gp += 1;
+        return Loc.gp(([_]u32{ 0, 2, 1 })[s.gp - 1]);
     }
     fn retX86(s: *State, t: Type) Pass {
         const x = s.abi.x86().?;
@@ -1314,6 +1333,7 @@ pub const State = struct {
             s.gp = 1;
             return .one(.pointer, 4, Loc.gp(1));
         }
+        if (s.regparm != 0) return .one(.pointer, 4, s.word32());
         s.hidden = true;
         s.stack = 4;
         return .one(.pointer, 4, Loc.stack(0));
@@ -1703,6 +1723,18 @@ test "x86 of 32 bits" {
     try testing.expectEqual(Loc.stack(0), f.arg(int(4), true).parts[0].loc);
     try testing.expectEqual(@as(u32, 4), f.pops());
     try testing.expectEqual(Abi.msvc32_stdcall, Abi.msvc32_cdecl.with(.stdcall));
+
+    // regparm(3): one word, then two, and nothing for the next.
+    var g: State = .init(.sysv32_cdecl, false);
+    g.regparm = 3;
+    const word: Type = .{ .size = 4, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 4, .kind = .int }} };
+    const pair: Type = .{ .size = 8, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 8, .kind = .int }} };
+    try testing.expectEqual(Loc.gp(0), g.arg(word, true).parts[0].loc);
+    const two = g.arg(pair, true);
+    try testing.expectEqual(2, two.n);
+    try testing.expectEqual(Loc.gp(2), two.parts[0].loc);
+    try testing.expectEqual(Loc.gp(1), two.parts[1].loc);
+    try testing.expectEqual(Pass.Kind.stack, g.arg(word, true).kind);
 }
 
 /// struct { float x, y; }
