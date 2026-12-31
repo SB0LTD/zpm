@@ -1193,7 +1193,7 @@ pub const Runner = struct {
 
     pub fn round(r: *const Runner, ty: Type, x: f128) f128 {
         return switch (r.p.u.types.kind(ty)) {
-            .float16 => @floatCast(@as(f16, @floatCast(x))),
+            .fp16, .float16 => @floatCast(@as(f16, @floatCast(x))),
             .float => @floatCast(@as(f32, @floatCast(x))),
             .double => @floatCast(@as(f64, @floatCast(x))),
             .ldouble => switch (r.p.u.target.longDoubleBits()) {

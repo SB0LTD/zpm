@@ -79,13 +79,16 @@ pub fn promoted(p: *const Parser, t: Type) Error!Type {
             const bits = u.types.intBits(t);
             return .basic(if (bits < 32 or u.types.isSigned(t)) .int else .uint);
         },
+        .fp16 => return .basic(.float),
         else => return t.bare(),
     }
 }
 
 /// The usual arithmetic conversions.
-pub fn commonType(p: *Parser, a: Type, b: Type) Error!Type {
+pub fn commonType(p: *Parser, a_: Type, b_: Type) Error!Type {
     const t = &p.u.types;
+    const a = if (t.kind(a_) == .fp16) Type.basic(.float) else a_;
+    const b = if (t.kind(b_) == .fp16) Type.basic(.float) else b_;
     if (t.isFloat(a) or t.isFloat(b)) {
         if (!t.isFloat(a)) return b.bare();
         if (!t.isFloat(b)) return a.bare();

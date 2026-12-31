@@ -5,6 +5,7 @@ const runs = run_test.runs;
 const refused = run_test.refused;
 const runsAs = run_test.runsAs;
 const compiles = run_test.compiles;
+const runsOn = run_test.runsOn;
 
 test "packs in the template arguments of a called function" {
     try runs(
@@ -1299,4 +1300,68 @@ test "captured arrays and packs, throwing by moving, literals of C" {
         \\int main() { int a[3] = {1, 2, 3}; auto f = [a](int i) { return a[i]; }; auto [x, y, z] = a; a[1] = 9; int got = 0; try { Box<int> b(7); throw b; } catch (Box<int> &e) { got = e.v; }
         \\  P p = (P){4, 5}; int s = 0; for (int v : a) s += v; return f(1) == 2 && y == 2 && z == 3 && x == 1 && got == 7 && sum(1, 2, 3) == 9 && p.b == 5 && s == 13 ? 0 : 1; }
     , &.{});
+}
+
+/// The way `arm_neon.h` says what its functions are.
+const neon =
+    \\typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t;
+    \\typedef __attribute__((neon_vector_type(8))) int8_t int8x8_t; typedef __attribute__((neon_vector_type(16))) uint8_t uint8x16_t;
+    \\typedef __attribute__((neon_vector_type(8))) uint8_t uint8x8_t; typedef __attribute__((neon_vector_type(8))) int16_t int16x8_t;
+    \\typedef __attribute__((neon_vector_type(4))) int32_t int32x4_t; typedef __attribute__((neon_vector_type(4))) float float32x4_t;
+    \\typedef __attribute__((neon_polyvector_type(8))) uint8_t poly8x8_t; typedef __attribute__((neon_vector_type(4))) __fp16 float16x4_t;
+    \\typedef struct uint8x8x2_t { uint8x8_t val[2]; } uint8x8x2_t;
+    \\extern int32x4_t vaddq_s32(int32x4_t, int32x4_t) __asm__("sig:add.4s 0 1");
+    \\extern int32x4_t vdupq_n_s32(int32_t) __asm__("sig:dupr.4s 0");
+    \\extern int32x4_t vld1q_s32(int32_t const *) __asm__("sig:ldr.q 0 #0");
+    \\extern void vst1q_s32(int32_t *, int32x4_t) __asm__("sig:str.q 1 0 #0");
+    \\extern int32x4_t vshlq_n_s32(int32x4_t, int) __asm__("sig:shl.4s 0 1");
+    \\extern int32_t vgetq_lane_s32(int32x4_t, int) __asm__("sig:umov.4s 0 1");
+    \\extern int32_t vaddvq_s32(int32x4_t) __asm__("sig:addv.4s 0");
+    \\extern int16x8_t vmull_s8(int8x8_t, int8x8_t) __asm__("sig:smull.8b 0 1");
+    \\extern int8x8_t vdup_n_s8(int8_t) __asm__("sig:dupr.8b 0");
+    \\extern uint8x8_t vdup_n_u8(uint8_t) __asm__("sig:dupr.8b 0");
+    \\extern int16_t vgetq_lane_s16(int16x8_t, int) __asm__("sig:smov.8h 0 1");
+    \\extern uint8_t vget_lane_u8(uint8x8_t, int) __asm__("sig:umov.8b 0 1");
+    \\extern uint8x8x2_t vzip_u8(uint8x8_t, uint8x8_t) __asm__("sig:zip1.8b 0 1;zip2.8b 0 1;-> a b");
+    \\extern poly8x8_t vreinterpret_p8_u8(uint8x8_t) __asm__("sig:-> 0");
+    \\
+;
+
+test "functions that are machine instructions" {
+    try runsOn(neon ++
+        \\template <int N> int32x4_t shifted(int32x4_t v) { return vshlq_n_s32(v, N); }
+        \\int which(uint8x8_t) { return 1; } int which(poly8x8_t) { return 2; } int which(int8x8_t) { return 3; }
+        \\struct four { int32x4_t v; explicit four(int x) : v(vdupq_n_s32(x)) {} four operator+(four o) const { four r(0); r.v = vaddq_s32(v, o.v); return r; } };
+        \\constexpr int two = 2;
+        \\int main() {
+        \\  int a[4] = {1, 2, 3, 4}, b[4];
+        \\  int32x4_t s = vdupq_n_s32(0);
+        \\  for (int i = 0; i < 5; i++) s = vaddq_s32(s, vld1q_s32(a));
+        \\  vst1q_s32(b, shifted<two>(s));
+        \\  if (b[0] != 20 || b[1] != 40 || b[2] != 60 || b[3] != 80) return 1;
+        \\  if (vaddvq_s32((four(3) + four(4)).v) != 28) return 2;
+        \\  if (vgetq_lane_s16(vmull_s8(vdup_n_s8(-100), vdup_n_s8(100)), 7) != -10000) return 3;
+        \\  uint8x8x2_t z = vzip_u8(vdup_n_u8(200), vdup_n_u8(9)), y; y = z;
+        \\  if (vget_lane_u8(y.val[0], 0) != 200 || vget_lane_u8(y.val[1], 7) != 9) return 4;
+        \\  if (which(z.val[0]) != 1 || which(vreinterpret_p8_u8(z.val[0])) != 2 || which(vdup_n_s8(1)) != 3) return 5;
+        \\  int32x4_t v = {1, -2, 3, 4}, w = v; w[1] = 5; v = (v + w) * w - (v & w);
+        \\  if (v[0] != 1 || v[1] != 11 || v[2] != 15 || v[3] != 28) return 6;
+        \\  int32x4_t m = v > w; if (m[0] != 0 || m[1] != -1 || (v != v)[2] != 0 || (v <= w)[0] != -1) return 7;
+        \\  return 0;
+        \\}
+    , &.{}, .aarch64);
+    try refused(neon ++ "int main() { return vgetq_lane_s32(vdupq_n_s32(1), 0); }", "not supported yet on this processor");
+}
+
+test "__fp16 and __bf16" {
+    try runs(
+        \\int which(__fp16) { return 1; } int which(float) { return 2; } int which(double) { return 3; }
+        \\int main() {
+        \\  __fp16 a = 1.5f, b = 2; a += b; a++;
+        \\  __bf16 c, d; c = d; (void)c;
+        \\  return a == 4.5f && which(a) == 1 && which(a + b) == 2 && which(-a) == 2 && sizeof(__fp16) == 2 && sizeof(c) == 2 ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("__bf16 f(__bf16 a) { return a + a; } int main() { return 0; }", "");
+    try refused("typedef __attribute__((neon_vector_type(3))) int v; int main() { return 0; }", "NEON");
 }

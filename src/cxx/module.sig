@@ -47,6 +47,7 @@ const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const recipes = @import("recipes.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -603,6 +604,7 @@ pub const Module = struct {
         if (m.known.get(key)) |g| return m.globals.at(g);
         const x = m.u.decl(d).*;
         if (m.u.funcOf(d).deleted) return m.fail(x.loc, "the deleted function '{s}' is needed", x.name);
+        if (recipes.of(m.u, d) != null) return m.fail(x.loc, "'{s}' has no address: it is no function but instructions", x.name);
         const alias = m.aliasOf(d);
         const has = alias != null or try m.hasBody(d);
         const binding = try m.bindingOf(d);
@@ -1231,7 +1233,7 @@ pub const Module = struct {
     /// The bytes of a floating point number of type `ty`; at least 16.
     pub fn realBytes(m: *const Module, to: []u8, ty: Type, v: f128) void {
         const bits: u32 = switch (m.u.types.kind(ty)) {
-            .float16 => 16,
+            .bf16, .fp16, .float16 => 16,
             .float => 32,
             .double => 64,
             .ldouble => m.u.target.longDoubleBits(),

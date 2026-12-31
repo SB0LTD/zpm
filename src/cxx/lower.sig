@@ -37,6 +37,7 @@ const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const recipes = @import("recipes.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -62,7 +63,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16: only moved around.
+    /// _Float16, __fp16 and __bf16: only moved around.
     half,
     mem,
 
@@ -817,7 +818,7 @@ pub const Lower = struct {
             .nullptr, .pointer, .lref, .rref, .func => l.ptrRep(),
             .member_ptr => if (t.kind(t.node(ty).a) == .func) .mem else .{ .int = l.ptrDiff() },
             .enum_ => l.repOf(l.m.valueType(ty)),
-            .float16 => .half,
+            .bf16, .fp16, .float16 => .half,
             .float => .{ .flt = .f32 },
             .double => .{ .flt = .f64 },
             .ldouble => switch (l.u.target.longDoubleBits()) {
@@ -868,6 +869,7 @@ pub const Lower = struct {
     }
     pub fn write(l: *Lower, ty: Type, r: Ref, x: Value) Error!void {
         const rep = l.repOf(ty);
+        if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at)) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));
         return l.writeRep(rep, r, x, ty.is_volatile, if (rep.isMem()) try l.sizeOf(ty) else 0);
     }

@@ -19,6 +19,7 @@ const convert_ = @import("convert.sig");
 const checks = @import("check.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const recipes = @import("recipes.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -200,6 +201,7 @@ pub fn unary(p: *Parser, x: *const Tree, k: Kind, v: u32) Error!Tree {
     y.a = v;
     y.ty = ty.bare();
     if (t.kind(ty) == .complex) return y;
+    if (t.kind(of) == .bf16) return p.failAt(x.loc, "vectors of __bf16 have no operators", none);
     if (k == .bang) {
         y.ty = try maskOf(p, ty);
     } else if (k == .tilde) {
@@ -251,6 +253,7 @@ fn operand(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
 fn suits(p: *Parser, ty: Type, k: Kind, where: u32) Error!void {
     const t = &p.u.types;
     const of = t.node(ty).a;
+    if (t.kind(of) == .bf16) return p.failAt(where, "vectors of __bf16 have no operators", none);
     switch (k) {
         .percent, .amp, .pipe, .caret, .less_less, .greater_greater => if (t.isFloat(of)) return p.failAt(where, "this operator needs integers", none),
         .plus, .minus, .star, .slash, .equal_equal, .bang_equal, .less, .less_equal, .greater, .greater_equal => {},
@@ -608,6 +611,7 @@ pub fn binaryCode(l: *Lower, k: Kind, ta: Type, a: Value, tb: Type, b: Value, re
     const v = try vectorOf(l, ta);
     const m = try vectorOf(l, result);
     const rep = l.repOf(v.of);
+    if (!v.bits) if (try recipes.binary(l, k, rep, v.n, try l.sizeOf(v.ty), a.at, b.at)) |y| return y;
     const r = try fresh(l, &m);
     for (0..v.n) |j| {
         const i: u32 = @intCast(j);
@@ -672,7 +676,8 @@ pub fn stepCode(l: *Lower, p: LVal, up: bool) lower.Error!Value {
     const ty = t.unatomic(p.ty).bare();
     const of = t.node(ty).a;
     const old = try l.tempFor(ty);
-    try l.copy(old, (try l.get(p)).at, try l.sizeOf(ty));
+    const now = (try l.get(p)).at;
+    if (!try recipes.copy(l, ty, old, now)) try l.copy(old, now, try l.sizeOf(ty));
     const one = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, l.repOf(of));
     const k: Kind = if (up) .plus else .minus;
     if (t.kind(ty) == .complex) {

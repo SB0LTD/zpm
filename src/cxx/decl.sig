@@ -45,9 +45,9 @@ pub const Attributes = struct {
     alignment: u32 = 0,
     abi_tag: Sym = none,
     asm_name: Sym = none,
-    /// Of `vector_size` the bytes, of `ext_vector_type` the elements, or the tree that says how many
+    /// Of `vector_size` the bytes, of `ext_vector_type` and those of NEON the elements, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
-    vector: enum { none, bytes, elements, dependent } = .none,
+    vector: enum { none, bytes, elements, dependent, neon, polynomial } = .none,
     vector_n: u32 = 0,
     /// Of `mode`: the name of the machine's type.
     mode: Sym = none,
@@ -237,6 +237,13 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         }
         return p.expect(.r_paren);
     }
+    if (open and (eql(u8, n, "neon_vector_type") or eql(u8, n, "neon_polyvector_type"))) {
+        if (!a.takes_vector or a.vector != .none) return p.failAt(where, "the attribute '{s}' is not supported here", word);
+        p.next();
+        a.vector_n = @intCast(@min(try constant.unsigned(p, try exprs.constantExpression(p)), 1 << 16));
+        a.vector = if (eql(u8, n, "neon_vector_type")) .neon else .polynomial;
+        return p.expect(.r_paren);
+    }
     if (open and eql(u8, n, "mode")) {
         if (!a.takes_vector) return p.failAt(where, "the attribute '{s}' is not supported here", word);
         p.next();
@@ -410,12 +417,23 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
     a.vector = .none;
     const n = a.vector_n;
     var r: Type = undefined;
+    if (how == .neon or how == .polynomial) {
+        const z = t.scalarSize(ty);
+        const good = z != null and !t.isDependent(ty) and switch (t.kind(ty)) {
+            .schar, .uchar, .short, .ushort, .int, .uint, .long, .ulong, .llong, .ullong => how == .neon or !t.isSigned(ty) or t.scalarSize(ty).?.size == 8 or p.u.target.arch != .aarch64,
+            .fp16, .float16, .bf16, .float, .double => how == .neon,
+            else => false,
+        };
+        if (!good or (z.?.size * n != 8 and z.?.size * n != 16)) return p.failAt(where, "there are no vectors of NEON of this type and length", none);
+        r = try t.neonVector(ty, n, if (how == .neon) .vector else .polynomial);
+        return t.withCv(r, ty.is_const, ty.is_volatile);
+    }
     if (t.isDependent(ty) or how == .dependent) {
         if (how == .bytes) return p.failAt(where, "vector_size of a type that depends on a template parameter is not supported yet", none);
         r = if (how == .dependent) try t.vectorByExpr(ty, n, p.isOpen(n)) else try t.vector(ty, n, true);
     } else {
         const k = t.kind(ty);
-        const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16;
+        const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16 or k == .fp16 or k == .bf16;
         if (!possible) return p.failAt(where, "there are no vectors of this type", none);
         const size = t.scalarSize(ty).?.size;
         if (how == .bytes and n % size != 0) return p.failAt(where, "vector_size must be a multiple of the size of an element", none);
@@ -470,7 +488,7 @@ const Basic = struct {
 /// Whether a token can only begin a type or a declaration.
 fn isSpecifier(k: Kind) bool {
     return switch (k) {
-        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___attribute__, .kw_alignas => true,
+        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___fp16, .kw___bf16, .kw___attribute__, .kw_alignas => true,
         else => false,
     };
 }
@@ -572,7 +590,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             .kw_short => b.short = true,
             .kw_long => b.long += 1,
             .kw___complex__ => b.complex = true,
-            .kw_void, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_wchar_t, .kw_int, .kw_float, .kw_double, .kw___int128, .kw___float128, .kw__Float16 => {
+            .kw_void, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_wchar_t, .kw_int, .kw_float, .kw_double, .kw___int128, .kw___float128, .kw__Float16, .kw___fp16, .kw___bf16 => {
                 if (b.kind != null or s.ty != types.no_type) return p.fail("two types in one declaration");
                 if (k == .kw___int128 and !p.u.target.hasInt128()) return p.fail("__int128 is not supported on this processor");
                 b.kind = switch (k) {
@@ -588,6 +606,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     .kw_double => .double,
                     .kw___int128 => .int128,
                     .kw___float128 => .float128,
+                    .kw___fp16 => .fp16,
+                    .kw___bf16 => .bf16,
                     else => .float16,
                 };
             },

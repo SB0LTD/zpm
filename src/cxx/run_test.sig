@@ -645,6 +645,7 @@ const Machine = struct {
                     .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                     .mask => r = kit.maskOf(i.cc, i.ty, a, y),
                     .blend => r = kit.blend(a, y, c),
+                    .machine => r[0..2].* = try kit.vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* }),
                     // mem2reg.sig reads an element of a vector like this.
                     .extract => r[0] = kit.lane(a, i.from.elem(), @intCast(i.imm)),
                     .splat => for (0..i.ty.lanes()) |k| kit.put(&r, i.ty.elem(), @intCast(k), a[0]),
@@ -990,7 +991,7 @@ pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
 /// `arch`: only there.
-fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
+pub fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
     for (settings) |s| {
         if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });

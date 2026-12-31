@@ -475,6 +475,8 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "capability",
         "exclude_from_explicit_instantiation",
         "ext_vector_type",
+        "neon_polyvector_type",
+        "neon_vector_type",
         "internal_linkage",
         "lifetimebound",
         "no_specializations",

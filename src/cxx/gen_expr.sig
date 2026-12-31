@@ -30,6 +30,7 @@ const vectors = @import("vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const bindings = @import("bindings.sig");
+const recipes = @import("recipes.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -694,7 +695,7 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         // The variable may change before the value is used.
         if (v == .at) {
             const own = try l.tempFor(from);
-            try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), try l.sizeOf(from));
+            if (!try recipes.copy(l, from, own, v.at)) try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), try l.sizeOf(from));
             v = .{ .at = own };
         }
         return convertTo(l, i, v, from, x.ty, kind);
@@ -874,6 +875,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
         if (try immediate(l, i, f, into)) |v| return v;
+        if (recipes.of(u, f)) |r| return recipes.call(l, i, f, r, x.b, into);
     } else if (c.op == .member and u.decl(c.b).kind == .function) {
         f = c.b;
         if (try immediate(l, i, f, into)) |v| return v;

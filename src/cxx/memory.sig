@@ -495,7 +495,7 @@ const Bits = struct {
     fn realBits(b: *const Bits, r: *Runner, i: u32, ty: Type) Error!u32 {
         const u = r.p.u;
         const n: u32 = switch (u.types.kind(ty)) {
-            .float16 => 16,
+            .fp16, .float16 => 16,
             .float => 32,
             .double => 64,
             .ldouble => u.target.longDoubleBits(),
