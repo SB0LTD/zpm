@@ -461,6 +461,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     f.ptr = l.ptr;
     f.apart = false;
     f.big = m.arch.isBig();
+    f.strict = m.o.strict_align;
     var halves: ir.Halves = .{};
     // A division takes as long as an addition there, and a multiplication for it more instructions.
     f.cheap_div = m.arch.isBpf();
