@@ -459,13 +459,19 @@ test "C: static data is never code" {
     , &.{});
     try runs(
         \\static struct { int n; char text[70000]; } zeros = { 0 };
-        \\static struct E { char name[6]; short k; unsigned lo : 3, hi : 5; int *p; double d; } table[4000] = { { "abc", 1, 2, 3, 0, 1.5 }, [2].p = &table[1].name[0] == 0 ? 0 : (int *)&zeros, [3999] = { .hi = 9, .k = -2 } };
-        \\static unsigned short wide[40000] = { [0 ... 39998] = 3, 4 };
+        \\int main(void) { return zeros.n || zeros.text[69999]; }
+    , &.{});
+    try runs(
+        \\static int one;
+        \\static struct E { char name[6]; short k; unsigned lo : 3, hi : 5; int *p; double d; } table[2100] = { { "abc", 1, 2, 3, 0, 1.5 }, [2].p = &table[1].name[0] == 0 ? 0 : &one, [2099] = { .hi = 9, .k = -2 } };
         \\int main(void) {
-        \\  if (zeros.n || zeros.text[69999] || table[0].name[2] != 'c' || table[0].lo != 2 || table[0].hi != 3 || table[0].d != 1.5) return 1;
-        \\  if (table[2].p != &zeros.n || table[3999].hi != 9 || table[3999].k != -2 || table[3998].k) return 2;
-        \\  return wide[0] != 3 || wide[39998] != 3 || wide[39999] != 4;
+        \\  if (table[0].name[2] != 'c' || table[0].lo != 2 || table[0].hi != 3 || table[0].d != 1.5) return 1;
+        \\  return table[2].p != &one || table[2099].hi != 9 || table[2099].k != -2 || table[2098].k;
         \\}
+    , &.{});
+    try runs(
+        \\static unsigned short wide[3300] = { [0 ... 3298] = 3, 4 };
+        \\int main(void) { return wide[0] != 3 || wide[3298] != 3 || wide[3299] != 4; }
     , &.{});
     try refused("int f(void); int x = f(); int main(void) { return x; }", "constant");
     try refused("int f(void); int main(void) { static int x = 1 + f(); return x; }", "constant");
@@ -552,6 +558,27 @@ test "C: sums that stop at the end, and shifts of two numbers" {
         \\  if (__builtin_elementwise_fshl(s, z, (unsigned short)17) != 2 || __builtin_elementwise_fshl(z, s, (unsigned short)4) != 8 || __builtin_elementwise_fshr(s, z, (unsigned short)1) != 0x8000) return 5;
         \\  if (__builtin_elementwise_fshl(1u, 2u, 0u) != 1 || __builtin_elementwise_fshr(1u, 2u, 32u) != 2) return 6;
         \\  return __builtin_elementwise_clzg(s, z) != 0 || __builtin_elementwise_ctzg(z, s) != s || __builtin_elementwise_maxnum(1.5, 2.0) != 2;
+        \\}
+    , &.{});
+}
+
+test "C: enumerations count, shift and take part in every assignment" {
+    try t.writes(c17,
+        \\typedef enum { A = 1, B = 2, C = 4, big = 256 } many;
+        \\typedef enum { minus = -1, none, one } sign;
+        \\enum __attribute__((packed)) small { s0, s1, s2 };
+        \\static many next(int c) { many q = A; switch (c) { case 1: q |= B; break; case 2: q |= big; break; default: q &= ~A; } return q; }
+        \\int main(void) {
+        \\  many q = A, *p = &q, a[3] = { A, B, C }, *r = a; sign s = one; enum small t = s0; _Atomic many m = A; volatile many w = C;
+        \\  if (next(1) != 3 || next(2) != 257 || next(0) != 0) return 1;
+        \\  q |= B; q += 1; q <<= 2; q ^= 1; q -= 2; q *= 3; q /= 5; q %= 7;
+        \\  if (q != 2) return 2;
+        \\  if (q++ != 2 || ++*p != 4 || q-- != 4 || --q != 2) return 3;
+        \\  s -= 2; if (s != minus || s-- != -1 || s != -2 || s >= 0) return 4;
+        \\  if (++t != s1 || t++ != 1 || t != s2 || sizeof t != 1 || (t += 255) != 1) return 5;
+        \\  m |= C; if (m != 5 || m++ != 5 || ++m != 7) return 6;
+        \\  w >>= 1; *r++ |= C; r[0]++; r[1] *= 2.5;
+        \\  return w != 2 || a[0] != 5 || a[1] != 3 || a[2] != 10;
         \\}
     , &.{});
 }

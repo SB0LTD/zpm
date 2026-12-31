@@ -511,6 +511,8 @@ pub const State = struct {
                 p.add(8, 8, Loc.gp(4));
                 return p;
             },
+            // Only structures come back in memory.
+            .sparcv8 => if (t0.complex and t0.leaves[0].kind == .float) return s.row(t, 0, 4, 8, 0, false),
             else => {},
         };
         switch (t.vector) {
@@ -1803,6 +1805,36 @@ test "floats in general registers" {
     try testing.expectEqual(Loc.gp(4), w.ret(long).parts[1].loc);
     try testing.expectEqual(Loc.gp(4), w.arg(f64_, true).parts[0].loc);
     try testing.expectEqual(Loc.gp(6), w.arg(long, true).parts[0].loc);
+    // PowerPC: r3 and r4 or r5 and r6, as a number of 64 bits. SPARC: %o0 on, also in the middle.
+    var p32: State = .init(.ppc32, false);
+    p32.soft = true;
+    try testing.expectEqual(Loc.gp(3), p32.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(3), p32.arg(int(4), true).parts[0].loc);
+    try testing.expectEqual(Loc.gp(5), p32.arg(f64_, true).parts[0].loc);
+    try testing.expectEqual(0, p32.sse);
+    var p64: State = .init(.elfv2, false);
+    p64.soft = true;
+    try testing.expectEqual(Loc.gp(3), p64.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(4), p64.ret(two).parts[1].loc);
+    try testing.expectEqual(Loc.gp(3), p64.arg(f64_, true).parts[0].loc);
+    var v8: State = .init(.sparcv8, false);
+    v8.soft = true;
+    try testing.expectEqual(Loc.gp(8), v8.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(11), v8.ret(two).parts[3].loc);
+    try testing.expectEqual(Loc.gp(8), v8.arg(int(4), true).parts[0].loc);
+    try testing.expectEqual(Loc.gp(9), v8.arg(f64_, true).parts[0].loc);
+    var v9: State = .init(.sparcv9, false);
+    v9.soft = true;
+    try testing.expectEqual(Loc.gp(9), v9.ret(long).parts[1].loc);
+    try testing.expectEqual(Loc.gp(8), v9.arg(f64_, true).parts[0].loc);
+    var z: State = .init(.s390x, false);
+    z.soft = true;
+    try testing.expectEqual(Loc.gp(2), z.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(2), z.arg(f64_, true).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.pointer, z.ret(long).kind);
+    var k68: State = .init(.m68k, false);
+    k68.soft = true;
+    try testing.expectEqual(Loc.gp(0), k68.ret(f64_).parts[0].loc);
     var q: State = .init(.sysv, false);
     q.soft = true;
     try testing.expectEqual(2, q.ret(f80_).n);

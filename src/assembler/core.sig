@@ -227,6 +227,8 @@ pub const Mod = enum(u8) {
     p_tlsld,
     p_local,
     p_notoc,
+    p_pcrel,
+    p_got_pcrel,
     p_dtpmod,
     p_tocbase,
     // AVR, `avr.operators`; n: of the negative
@@ -357,6 +359,7 @@ pub const Fix = enum(u8) {
     a_bl26,
     a_b19,
     a_b14,
+    a_b9,
     a_ldr19,
     a_tlsdesc_call,
     // RISC-V
@@ -368,6 +371,8 @@ pub const Fix = enum(u8) {
     r_lo12s,
     r_pcrel_hi20,
     r_tprel_add,
+    r_short_branch,
+    r_short_jump,
     // s390x: distances in halves, displacements, numbers
     z_pc16dbl,
     z_pc32dbl,
@@ -377,6 +382,8 @@ pub const Fix = enum(u8) {
     z_imm32,
     // MIPS; aux of m_16: the number has no sign
     m_pc16,
+    m_pc19,
+    m_pc21,
     m_pc26,
     m_26,
     m_16,
@@ -404,6 +411,8 @@ pub const Fix = enum(u8) {
     t_b11,
     t_b8,
     t_cbz,
+    // the loops of ARMv8.1-M; aux 1: back
+    t_loop,
     t_ldr12,
     t_ldr8,
     t_ldrd8,
@@ -420,6 +429,8 @@ pub const Fix = enum(u8) {
     p_d16,
     p_ds16,
     p_r16,
+    // the 34 bits of an instruction with a prefix, relative to it
+    p_r34,
     p_mark,
     // SPARC; aux: the relocation, which says what field it is
     v_abs,
@@ -448,14 +459,14 @@ pub const Fix = enum(u8) {
         return switch (f) {
             .p8, .p16, .p32, .p64 => true,
             .x_rip32, .x_rip32_relax, .x_rip32_rex_relax, .x_call32, .x_jmp32, .x_rel8, .x_rel16 => true,
-            .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
-            .r_branch, .r_jal, .r_call, .r_pcrel_hi20 => true,
+            .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_b9, .a_ldr19 => true,
+            .r_branch, .r_jal, .r_call, .r_pcrel_hi20, .r_short_branch, .r_short_jump => true,
             .z_pc16dbl, .z_pc32dbl => true,
-            .m_pc16, .m_pc26 => true,
+            .m_pc16, .m_pc19, .m_pc21, .m_pc26 => true,
             .l_b16, .l_b21, .l_b26, .l_call36 => true,
             .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
-            .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
-            .p_b24, .p_b14, .p_r16 => true,
+            .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_loop, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
+            .p_b24, .p_b14, .p_r16, .p_r34 => true,
             .v_pc => true,
             .b_7, .b_13 => true,
             .f_jump, .f_jal, .f_call => true,
@@ -466,9 +477,9 @@ pub const Fix = enum(u8) {
         return switch (f) {
             .d8, .p8, .x_abs8, .x_rel8 => 1,
             .d16, .p16, .secidx, .x_abs16, .x_rel16, .z_pc16dbl, .z_disp12, .z_imm16, .p_d16, .p_ds16, .p_r16 => 2,
-            .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8 => 2,
+            .t_b11, .t_b8, .t_cbz, .t_ldr8, .t_adr8, .r_short_branch, .r_short_jump => 2,
             .b_7, .b_13, .b_16, .b_6, .b_adiw, .b_port5, .b_port6, .b_ldi => 2,
-            .d64, .p64, .x_abs64, .r_call, .l_call36, .f_jump, .f_jal, .f_call => 8,
+            .d64, .p64, .x_abs64, .r_call, .l_call36, .f_jump, .f_jal, .f_call, .p_r34 => 8,
             .f_lddw => 16,
             .w_leb => 5,
             .w_leb64 => 10,
@@ -894,6 +905,7 @@ pub const Asm = struct {
 
     fn statement(a: *Asm, s: *Source, stmt: []const u8) Error!void {
         var l: Lex = .{ .s = stmt };
+        a.x86_prefix = .{};
         while (true) {
             if (l.done()) return;
             const start = l.i;
@@ -911,7 +923,10 @@ pub const Asm = struct {
             if (c == '{') {
                 // Intel's {vex}, {evex}, ...
                 const e = std.mem.indexOfScalarPos(u8, stmt, l.i, '}') orelse return a.fail("missing '}}'", .{});
-                if (active) return a.unsupported("the prefix '{s}' is not supported", .{stmt[l.i .. e + 1]});
+                if (active) {
+                    if (!a.arch().isX86()) return a.fail("not a statement: '{s}'", .{std.mem.trim(u8, stmt[start..], " \t\r")});
+                    try x86.pseudoPrefix(a, stmt[l.i .. e + 1]);
+                }
                 l.i = e + 1;
                 continue;
             }

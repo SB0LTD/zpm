@@ -382,8 +382,8 @@ fn makeShared(l: *Lower, e: u32, xs: []const u32, to: Ref, of: Type, size: u64) 
             while (i < end) : (i += 1) try l.copy(at(to, @intCast(i * size)), first, size);
             continue;
         }
-        const start = try l.addr(at(to, @intCast(i * size)));
-        const x = try begin(l, start, try l.binc(.add, l.ptr, start, @intCast((end - i) * size)), size, false, null);
+        const rest = try l.addr(at(to, @intCast(i * size)));
+        const x = try begin(l, rest, try l.binc(.add, l.ptr, rest, @intCast((end - i) * size)), size, false, null);
         try l.copy(.{ .p = x.p, .loose = to.loose }, first, size);
         try finish(l, &x);
         i = end;

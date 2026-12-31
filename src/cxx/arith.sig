@@ -8,6 +8,7 @@ const lex = @import("lex.sig");
 const lower = @import("lower.sig");
 const ubsan = @import("ubsan.sig");
 const half16 = @import("half.sig");
+const long_soft = @import("long_soft.sig");
 const twin = @import("twin.sig");
 const ir = opt.ir;
 const V = ir.V;
@@ -41,7 +42,7 @@ pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
             const v = try l.conv(.fptosi, wide, t, x.v);
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
-        .x87 => return l.wrap(if (l.m.arch == .m68k) try m68k_long.toInt(l, x.at, to.ty, to.signed, try l.temp(8, 8)) else try l.x87ToInt(x.at, to), to, null),
+        .x87 => return l.wrap(if (long_soft.on(l)) try long_soft.toInt(l, x, to) else if (l.m.arch == .m68k) try m68k_long.toInt(l, x.at, to.ty, to.signed, try l.temp(8, 8)) else try l.x87ToInt(x.at, to), to, null),
         .quad => {
             const name = if (to.ty.size() == 8) (if (to.signed) "__fixtfdi" else "__fixunstfdi") else if (to.signed or to.ty.size() < 4) "__fixtfsi" else "__fixunstfsi";
             const r: Rep = if (to.ty.size() == 8) i64_rep else i32_rep;
@@ -142,6 +143,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .wide => |i| return l.callNamed(if (t == .f32) (if (i.signed) "__floattisf" else "__floatuntisf") else if (i.signed) "__floattidf" else "__floatuntidf", to, &.{x}, &.{from}),
             .flt => |s| return .{ .v = if (s == t) x.v else try l.conv(if (t == .f64) .fpext else .fptrunc, t, s, x.v) },
             .x87 => {
+                if (long_soft.on(l)) return long_soft.toFloat(l, x, t);
                 if (l.m.arch == .m68k) return .{ .v = try m68k_long.toFloat(l, t, x.at, try l.temp(8, 8)) };
                 const d = try l.temp(8, 8);
                 try l.x87(if (t == .f32) "\tfldt (%rcx)\n\tfstps (%rax)\n" else "\tfldt (%rcx)\n\tfstpl (%rax)\n", d, x.at, null);
@@ -154,6 +156,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
         },
         .half => return .{ .v = try half16.narrow(l, x, from) },
         .x87 => {
+            if (long_soft.on(l)) if (try long_soft.from(l, x, from)) |r| return r;
             if (l.m.arch == .m68k) {
                 if (from == .x87) return x;
                 const d = try l.temp(12, 4);
@@ -269,6 +272,7 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
         }, t, a.v, b.v) },
         .wide => |i| return .{ .pair = try l.wideArith(op, i, a.pair, b.pair) },
         .x87 => {
+            if (long_soft.on(l)) return long_soft.arith(l, op, a, b);
             if (l.m.arch == .m68k) {
                 const d = try l.temp(12, 4);
                 try m68k_long.arith(l, switch (op) {
@@ -461,6 +465,7 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             return l.sel(.i8, same, try l.cmp(low, .i64, a.pair[0], b.pair[0]), try l.cmp(cc, .i64, a.pair[1], b.pair[1]));
         },
         .x87 => {
+            if (long_soft.on(l)) return long_soft.compare(l, cc, a, b);
             if (l.m.arch == .m68k) return m68k_long.compare(l, cc, a.at, b.at);
             try l.needX87();
             // Unordered sets carry: only "above" and "above or equal" are safe.

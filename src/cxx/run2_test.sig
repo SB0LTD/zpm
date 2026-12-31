@@ -3,6 +3,7 @@
 const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
+const refusedOn = run_test.refusedOn;
 const runsAs = run_test.runsAs;
 const compiles = run_test.compiles;
 const runsOn = run_test.runsOn;
@@ -83,6 +84,28 @@ test "constants where a number is needed" {
         \\static_assert(sizeof(wide) == 8 && wide(-1) < 0 && sizeof(word) == 8 && word(-1) > 0);
         \\int main() { return sizeof heap == 512 && alignof(S) == 8 && sizeof(S::more) == 4 && sizeof(__uint128_t) == 16 && __int128_t(-1) < 0 ? 0 : 1; }
     , &.{});
+}
+
+test "the modes of numbers, complex numbers and vectors" {
+    // Floats of 80 bits are there on x86 alone.
+    try runsOn(
+        \\typedef _Complex float c128 __attribute__((__mode__(__TC__))); typedef _Complex double c80 __attribute__((mode(XC)));
+        \\typedef _Complex float c32 __attribute__((mode(SC))), c64 __attribute__((mode(DC))); typedef float f128 __attribute__((mode(TF)));
+        \\typedef double f80 __attribute__((mode(XF))); typedef float f16 __attribute__((mode(HF)));
+        \\typedef int v4si __attribute__((mode(V4SI))); typedef float v2df __attribute__((__mode__(__V2DF__))); typedef unsigned v16qi __attribute__((mode(V16QI)));
+        \\typedef unsigned wide __attribute__((mode(TI)));
+        \\static_assert(sizeof(c128) == 32 && sizeof(c80) == 32 && sizeof(c32) == 8 && sizeof(c64) == 16 && sizeof(f128) == 16 && sizeof(f80) == 16 && sizeof(f16) == 2);
+        \\static_assert(sizeof(v4si) == 16 && sizeof(v2df) == 16 && sizeof(v16qi) == 16 && sizeof(wide) == 16 && wide(-1) > 0);
+        \\template <class A, class B> struct same { static const bool value = false; }; template <class A> struct same<A, A> { static const bool value = true; };
+        \\static_assert(same<c128, _Complex __float128>::value && same<c80, _Complex long double>::value && same<f80, long double>::value);
+        \\static_assert(f80(1.25L) * 4 == 5);
+        \\int main() {
+        \\  v4si a = {1, 2, 3, 4}; v2df b = {1.5, 2.5}; v16qi c = {}; c = ~c; c64 z = 3.0;
+        \\  return a[3] == 4 && b[1] == 2.5 && c[7] == 255 && __real__ z == 3 && __imag__ z == 0 ? 0 : 1; }
+    , &.{}, .x86_64);
+    try refused("typedef float t __attribute__((mode(TC)));", "does not fit");
+    try refused("typedef float t __attribute__((mode(V3SF)));", "not supported");
+    try refused("typedef float t __attribute__((mode(SD)));", "not supported");
 }
 
 test "members whose default constructor is a template" {
@@ -1409,6 +1432,20 @@ test "__fp16 and __bf16" {
     , &.{});
     try refused("__bf16 f(__bf16 a) { return a + a; } int main() { return 0; }", "");
     try refused("typedef __attribute__((neon_vector_type(3))) int v; int main() { return 0; }", "NEON");
+    // As glibc declares them.
+    try runsOn(
+        \\typedef __attribute__((__neon_vector_type__(4))) float __f32x4_t;
+        \\typedef __SVFloat32_t __sv_f32_t; typedef __SVFloat64_t __sv_f64_t; typedef __SVBool_t __sv_bool_t; typedef __clang_svint8x2_t two;
+        \\#define __vpcs __attribute__ ((__aarch64_vector_pcs__))
+        \\extern "C" { __vpcs __f32x4_t _ZGVnN4v_cosf(__f32x4_t); __sv_f32_t _ZGVsMxv_cosf(__sv_f32_t, __sv_bool_t); __sv_f64_t _ZGVsMxvv_pow(__sv_f64_t, __sv_f64_t, __sv_bool_t); }
+        \\template <class T, class U> constexpr bool same = false; template <class T> constexpr bool same<T, T> = true;
+        \\static_assert(same<decltype(_ZGVsMxv_cosf), __SVFloat32_t(__SVFloat32_t, __SVBool_t)> && !same<__sv_f32_t, __sv_f64_t>);
+        \\void f(__sv_f32_t *, two); __attribute__((aarch64_sve_pcs)) void g();
+        \\int main() { __sv_f32_t *p = nullptr; int (*q)(int) __attribute__((aarch64_vector_pcs)) = nullptr; return p || q; }
+    , &.{}, .aarch64);
+    try refusedOn(.aarch64, "int main() { return sizeof(__SVInt8_t); }", "no size that is known");
+    try refusedOn(.aarch64, "struct S { __SVBool_t x; }; int main() { return sizeof(S); }", "no size that is known");
+    try refusedOn(.aarch64, "__attribute__((aarch64_vector_pcs)) int f() { return 0; } int main() { return f(); }", "more registers than others");
 }
 
 test "arithmetic with 16-bit floats" {

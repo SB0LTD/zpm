@@ -461,6 +461,8 @@ pub fn abiFor(abi: opt.cabi.Abi, how: types.Convention) opt.cabi.Abi {
         .aapcs => .aapcs,
         // `newState` says how many registers.
         .regparm1, .regparm2, .regparm3 => abi.with(.cdecl),
+        // The same places for arguments.
+        .vector_pcs, .sve_pcs => abi,
     };
 }
 /// `__vectorcall` is like the usual way on x86-64 as long as no float or vector is behind the first

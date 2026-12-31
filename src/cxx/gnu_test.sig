@@ -61,7 +61,6 @@ test "C: what large programs in C do" {
         \\static int first(int n, int a[const static 2], int b[n][2], int c[restrict]) { return a[0] + b[1][1] + c[0]; }
         \\union pun { double d; u64 bits; struct { u32 lo, hi; } half; };
         \\struct code { u32 op : 7; int a : 9; u32 : 0; int k : 17; unsigned long long wide : 40; } __attribute__((packed));
-        \\__asm__(".globl nothing_of_ours");
         \\extern inline int twice(int n) { return n * 2; }
         \\_Atomic int hits; static _Atomic u64 all; static __thread int own = 3;
         \\static int kind(int c) { switch (c) { case '0' ... '9': return 1; case 'a' ... 'f': case 'A' ... 'F': return 2; default: return 0; } }

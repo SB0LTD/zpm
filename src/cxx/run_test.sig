@@ -868,9 +868,18 @@ const Asm = struct {
 
     fn run(m: *Machine, text: []const u8, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
         var x: Asm = .{ .m = m };
+        // What has no register is at the stack pointer.
+        const high = m.high;
+        defer m.high = high;
+        m.high = std.mem.alignBackward(u64, m.high - info.stack_size, 16);
+        if (!m.arm) x.gp[4] = mem_base + m.high;
         for (args) |h| {
             const loc: Loc = @bitCast(h.loc);
-            if (loc.kind == .gp) x.gp[loc.n] = h.v[0] else x.v[loc.n] = h.v;
+            switch (loc.kind) {
+                .gp => x.gp[loc.n] = h.v[0],
+                .stack => try m.store(mem_base + m.high + loc.n, .i64, h.v),
+                else => x.v[loc.n] = h.v,
+            }
         }
         var lines = std.mem.tokenizeAny(u8, text, "\n;");
         // The label that is jumped to: forwards.
@@ -898,6 +907,8 @@ const Asm = struct {
             std.debug.print("a jump to nowhere, or something is left on the x87 stack: {s}\n", .{text});
             return error.Unsupported;
         }
+        // The text may use the frame pointer if it gives that its value back.
+        if (!m.arm and x.gp[5] == 0xdead_beef_dead_beef) x.wrote_gp &= ~@as(u32, 1 << 5);
         if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
             std.debug.print("a register is written that the code does not name: {s}\n", .{text});
             return error.BadRegister;
@@ -1024,8 +1035,12 @@ const Asm = struct {
         if (s[0] == '$' or s[0] == '#') return .{ .imm = @bitCast(std.fmt.parseInt(i64, s[1..], 0) catch return error.Unsupported) };
         if (x.m.arm) {
             if (s[0] != '[') return .{ .reg = reg(true, s) orelse return error.Unsupported };
-            const r = reg(true, s[1 .. s.len - 1]) orelse return error.Unsupported;
-            return .{ .mem = x.gp[r.n] };
+            // `[x3]` or `[x3, #32]`
+            const inside = s[1 .. s.len - 1];
+            const comma = std.mem.indexOf(u8, inside, ", #") orelse inside.len;
+            const r = reg(true, inside[0..comma]) orelse return error.Unsupported;
+            const off: i64 = if (comma == inside.len) 0 else std.fmt.parseInt(i64, inside[comma + 3 ..], 0) catch return error.Unsupported;
+            return .{ .mem = x.gp[r.n] +% @as(u64, @bitCast(off)) };
         }
         if (s[0] == '%') return .{ .reg = reg(false, s[1..]) orelse return error.Unsupported };
         const open = std.mem.indexOf(u8, s, "(%") orelse return error.Unsupported;
@@ -1373,6 +1388,9 @@ pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
 /// The program is right, but this part of it has no code yet.
 pub fn refused(src: []const u8, part: []const u8) !void {
     return refusedAt(src, part, settings[0]);
+}
+pub fn refusedOn(arch: target.Target.Arch, src: []const u8, part: []const u8) !void {
+    return refusedAt(src, part, .{ .t = .{ .arch = arch }, .optimize = false });
 }
 fn refusedAt(src: []const u8, part: []const u8, s: Setting) !void {
     errdefer std.debug.print("the source:\n{s}\n", .{src});
@@ -2352,18 +2370,32 @@ test "asm that chooses, and registers with a meaning of their own" {
         \\  return r != 18;
         \\}
     , &.{}, .x86_64);
+    // The frame pointer for something else: it gets its value back, on whatever way the text ends.
+    try runsOn(
+        \\long long all(long long a) {
+        \\  register long long p asm("rbp") = a; long long r, q;
+        \\  asm("movq %%rdi, %%rax; addq %%rsi, %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
+        \\    : "=a"(r) : "D"(1ll), "S"(2ll), "d"(3ll), "c"(4ll), "b"(5ll), "r"(p) : "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  asm("addq $7, %0" : "+r"(p));
+        \\  asm("movq $3, %%rbp; movq %%rbp, %0" : "=r"(q) : : "rbp");
+        \\  return 100 * r + 10 * q + p; }
+        \\int main() { long long k = 6; k = all(k); return k != 2100 + 30 + 13; }
+    , &.{}, .x86_64);
     try refused("int main() { register long long s asm(\"rsp\") = 1; asm(\"\" : : \"r\"(s)); return 0; }", "nothing can be put there");
 }
 
 test "inline assembly that is wrong or not supported" {
     try refused("int main() { int x; __asm__(\"\" : \"=f\"(x)); return x; }", "constraint");
-    try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");
     try refused("int main() { __asm__(\"nop\" : : : \"r77\"); return 0; }", "not known");
     try refused("int n; int main() { __asm__(\"nop\" : : \"i\"(n)); return 0; }", "must be a constant");
     try refused("int main() { int x; __asm__(\"movl %7, %0\" : \"=r\"(x)); return x; }", "asm: ");
     try refused("int main() { const int x = 1; __asm__(\"nop\" : \"=r\"(x)); return x; }", "const");
     try refused("int main() { int x = 1; __asm__(\"nop\" : \"r\"(x)); return x; }", "begins with");
     try refused("int main() { long v[3] = {}; __asm__(\"nop\" : : \"a\"(1), \"a\"(2)); return 0; }", "one register");
+    try refused("int main() { __int128 x = 0; __asm__(\"\" : : \"k\"(x)); return 0; }", "values of 1, 2, 4 or 8 bytes");
+    try refused("int main() { register int x asm(\"k1\") = 1; __asm__(\"\" : : \"r\"(x)); return 0; }", "a variable in this register");
+    try refused("int main() { register int x asm(\"k0\") = 1; __asm__(\"\" : : \"Yk\"(x)); return 0; }", "a variable in this register");
+    try refused("typedef int v __attribute__((vector_size(32))); int main() { register v x asm(\"ymm3\") = {}; __asm__(\"\" : : \"x\"(x) : \"xmm3\"); return 0; }", "more operands than registers");
     try refused("register long x asm(\"r12\"); int main() { return x; }", "outside of functions");
 }
 

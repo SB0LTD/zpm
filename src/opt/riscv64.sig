@@ -881,7 +881,8 @@ fn halfOf(bits64: i64) ?u32 {
 }
 /// Where register `g` is saved, below what has been saved down to `off`.
 fn below(conf: Config, off: i64, g: u8) i64 {
-    const n: i64 = if (g < vec) conf.word().size() else if (conf.d) 8 else 4;
+    // The tables for unwinding count in words, also where floats have only half of one.
+    const n: i64 = if (g < vec or !conf.d) conf.word().size() else 8;
     return std.mem.alignBackward(i64, off - n, n);
 }
 fn loadOp(ty: Ty, signed: bool) Error!as.Op {

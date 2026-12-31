@@ -70,7 +70,14 @@ test {
     _ = @import("arm_simd.sig");
     _ = arm_attributes;
     _ = @import("riscv.sig");
+    _ = @import("riscv_more.sig");
     _ = @import("s390x.sig");
+    _ = @import("s390x_more.sig");
+    _ = @import("loongarch_more.sig");
+    _ = @import("powerpc_more.sig");
+    _ = @import("mips_more.sig");
+    _ = @import("arm_more.sig");
+    _ = @import("arm64_sve.sig");
     _ = @import("mips.sig");
     _ = @import("loongarch.sig");
     _ = @import("powerpc.sig");
@@ -87,4 +94,5 @@ test {
     _ = inline_asm;
     _ = constraints;
     _ = @import("tests.sig");
+    _ = @import("vectors_test.sig");
 }

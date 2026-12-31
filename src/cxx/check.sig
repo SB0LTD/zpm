@@ -300,7 +300,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             try mustChange(p, x.a);
             const ty = t.unatomic(u.tree(x.a).ty);
             const of = if (vectors.isWide(t, ty) and t.kind(u.tree(x.a).ty) != .atomic) t.node(ty).a else ty;
-            if (!t.isArithmetic(of) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if (!t.isArithmetic(of) and t.kind(ty) != .pointer and !(u.options.c and t.kind(ty) == .enum_)) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (vla.isPointer(t, ty)) return vla.stepped(p, if (x.sub == @backingInt(Kind.plus_plus)) .plus else .minus, x.a, none, true, x.loc);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.ty = ty.bare();
@@ -615,7 +615,7 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const ty = t.unatomic(u.tree(a).ty);
             const of = if (vectors.isWide(t, ty) and !is_atomic) t.node(ty).a else ty;
             const no_bool = t.kind(of) == .bool and !(u.options.c and k == .plus_plus);
-            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or no_bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer and !(u.options.c and t.kind(ty) == .enum_)) or no_bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (vla.isPointer(t, ty)) return vla.stepped(p, if (k == .plus_plus) .plus else .minus, a, none, false, x.loc);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
@@ -1053,7 +1053,8 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
         y.c = lt.raw();
         return y;
     }
-    if (!t.isArithmetic(lt)) return p.failAt(x.loc, "this operator needs a number", none);
+    // In C an enumeration is a number like any other.
+    if (!t.isArithmetic(lt) and !(u.options.c and t.kind(lt) == .enum_)) return p.failAt(x.loc, "this operator needs a number", none);
     if (!t.isArithmetic(tb) and (t.kind(tb) != .enum_ or isScoped(p, tb))) return p.failAt(x.loc, "this operator needs a number", none);
     const shift = k == .less_less_equal or k == .greater_greater_equal;
     const whole = shift or switch (k) {

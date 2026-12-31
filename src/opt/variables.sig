@@ -604,8 +604,11 @@ pub const Cursor = struct {
 };
 /// Whether a sink has `point(number, less)`.
 pub fn knowsPoints(comptime S: type) bool {
+    return knows(S, "point");
+}
+pub fn knows(comptime S: type, comptime name: []const u8) bool {
     return @hasDecl(switch (@typeInfo(S)) {
         .pointer => |p| p.child,
         else => S,
-    }, "point");
+    }, name);
 }

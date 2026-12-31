@@ -283,8 +283,9 @@ fn handle(l: anytype, x: Of(@TypeOf(l)).Operand) !V {
             try l.store(.i64, if (l.isBig()) r else q, x.x.pair[1], false);
             return l.addr(r);
         },
-        .x87, .quad, .mem => return l.addr(x.x.at),
         .none => return l.con(p, 0),
+        // Every other kind lies in memory.
+        else => return l.addr(x.x.at),
     }
 }
 
@@ -406,7 +407,7 @@ pub fn negation(l: anytype, x: Of(@TypeOf(l)).Operand, ty: Of(@TypeOf(l)).SanTyp
     const bad = switch (x.rep) {
         .int => |i| blk: {
             if (overflowCheck(l, i.signed) == null) return;
-            break :blk if (i.signed) try l.cmpc(.eq, i.ty, x.x.v, least(i.bits)) else try l.cmpc(.ne, i.ty, x.x.v, 0);
+            break :blk if (i.signed) try l.cmp(.eq, i.ty, x.x.v, try l.con(i.ty, least(i.bits))) else try l.cmpc(.ne, i.ty, x.x.v, 0);
         },
         .wide => |i| blk: {
             if (overflowCheck(l, i.signed) == null) return;

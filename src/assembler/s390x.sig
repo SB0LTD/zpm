@@ -1,11 +1,13 @@
 //! Instructions of z/Architecture (s390x): the general and floating-point ones of a problem
-//! program up to the z15, and the control instructions that are plain in form. No vectors.
+//! program up to the z15, and the control instructions that are plain in form. The vectors and what
+//! is rarer are in s390x_more.sig.
 //!
 //! `table` lists them by the shape of their operands, each as name:opcode, where the opcode is
 //! the bytes or half bytes that say which it is, in the order in which they stand.
 
 const std = @import("std");
 const types = @import("types.sig");
+const beyond = @import("s390x_more.sig");
 const core = @import("core.sig");
 
 const Asm = core.Asm;
@@ -97,12 +99,12 @@ const table = [_]struct { F, []const u8 }{
         "cfdbra:b399 cfebra:b398 cfxbra:b39a cgdbra:b3a9 cgebra:b3a8 cgxbra:b3aa ledbra:b344 ldxbra:b345 lexbra:b346" },
     .{ .rrd, "madbr:b31e maebr:b30e msdbr:b31f msebr:b30f" },
     .{ .ri, "lhi:a78 lghi:a79 ahi:a7a aghi:a7b mhi:a7c mghi:a7d chi:a7e cghi:a7f" },
-    .{ .ri_u, "iihh:a50 iihl:a51 iilh:a52 iill:a53 nihh:a54 nihl:a55 nilh:a56 nill:a57 oihh:a58 oihl:a59 oilh:a5a oill:a5b llihh:a5c llihl:a5d llilh:a5e llill:a5f " ++
+    .{ .ri_u, "iihh:a50 iihl:a51 iilh:a52 iill:a53 nihh:a54 nihl:a55 nilh:a56 nill:a57 llghi:a5f oihh:a58 oihl:a59 oilh:a5a oill:a5b llihh:a5c llihl:a5d llilh:a5e llill:a5f " ++
         "tmlh:a70 tmll:a71 tmhh:a72 tmhl:a73 tmh:a70 tml:a71" },
     .{ .ri_b, "bras:a75 brct:a76 brctg:a77 jas:a75 jct:a76 jctg:a77" },
     .{ .ri_c, "brc:a74" },
     .{ .ril, "lgfi:c01 msgfi:c20 msfi:c21 agfi:c28 afi:c29 cgfi:c2c cfi:c2d aih:cc8 alsih:cca alsihn:ccb cih:ccd" },
-    .{ .ril_u, "xihf:c06 xilf:c07 iihf:c08 iilf:c09 nihf:c0a nilf:c0b oihf:c0c oilf:c0d llihf:c0e llilf:c0f slgfi:c24 slfi:c25 algfi:c2a alfi:c2b clgfi:c2e clfi:c2f clih:ccf" },
+    .{ .ril_u, "xihf:c06 xilf:c07 iihf:c08 iilf:c09 nihf:c0a nilf:c0b oihf:c0c oilf:c0d llihf:c0e llilf:c0f slgfi:c24 slfi:c25 algfi:c2a alfi:c2b clgfi:c2e lfi:c09 llgfi:c0f clfi:c2f clih:ccf" },
     .{ .ril_b, "larl:c00 brasl:c05 jasl:c05 lgrl:c48 lgfrl:c4c llgfrl:c4e lrl:c4d lhrl:c45 lghrl:c44 llhrl:c42 llghrl:c46 stgrl:c4b strl:c4f sthrl:c47 exrl:c60 " ++
         "cgrl:c68 cgfrl:c6c crl:c6d chrl:c65 cghrl:c64 clgrl:c6a clgfrl:c6e clrl:c6f clhrl:c67 clghrl:c66 brcth:cc6" },
     .{ .ril_c, "brcl:c04 pfdrl:c62" },
@@ -178,7 +180,7 @@ fn find(w: []const u8) ?Found {
     return null;
 }
 
-fn small(w: []const u8, last: u32) ?u32 {
+pub fn small(w: []const u8, last: u32) ?u32 {
     if (w.len == 0 or w.len > 2 or (w.len == 2 and w[0] == '0')) return null;
     const n = std.fmt.parseInt(u32, w, 10) catch return null;
     return if (n <= last) n else null;
@@ -194,6 +196,10 @@ pub fn register(w: []const u8) ?u32 {
 const float_dwarf = [16]u8{ 16, 20, 17, 21, 18, 22, 19, 23, 24, 28, 25, 29, 26, 30, 27, 31 };
 /// The number DWARF has for it.
 pub fn dwarf(w: []const u8) ?u32 {
+    if (w.len > 1 and w[0] == 'v') {
+        const n = beyond.number(w) orelse return null;
+        return if (n < 16) float_dwarf[n] else beyond.dwarf(n);
+    }
     const n = register(w) orelse return null;
     return switch (w[0]) {
         'r' => n,
@@ -203,26 +209,26 @@ pub fn dwarf(w: []const u8) ?u32 {
     };
 }
 
-const Inst = struct {
+pub const Inst = struct {
     a: *Asm,
     l: *Lex,
     first: bool = true,
 
-    fn comma(i: *Inst) Error!void {
+    pub fn comma(i: *Inst) Error!void {
         if (i.first) {
             i.first = false;
             return;
         }
         if (!i.l.eat(',')) return i.a.fail("an operand is missing", .{});
     }
-    fn more(i: *Inst) bool {
+    pub fn more(i: *Inst) bool {
         return if (i.first) !i.l.done() else i.l.peek() == ',';
     }
-    fn reg(i: *Inst) Error!u64 {
+    pub fn reg(i: *Inst) Error!u64 {
         try i.comma();
         return i.bareReg();
     }
-    fn bareReg(i: *Inst) Error!u64 {
+    pub fn bareReg(i: *Inst) Error!u64 {
         if (i.l.eat('%')) {
             const w = i.l.word();
             return register(w) orelse return i.a.fail("not a register: '%{s}'", .{w});
@@ -231,26 +237,24 @@ const Inst = struct {
         if (v < 0 or v > 15) return i.a.fail("there is no register {d}", .{v});
         return @intCast(v);
     }
-    fn number(i: *Inst, min: i64, max: i64) Error!u64 {
+    pub fn number(i: *Inst, min: i64, max: i64) Error!u64 {
         try i.comma();
         const v = try i.a.absolute(i.l);
         if (v < min or v > max) return i.a.fail("{d} is not between {d} and {d}", .{ v, min, max });
         return @bitCast(v);
     }
-    fn mask(i: *Inst) Error!u64 {
+    pub fn mask(i: *Inst) Error!u64 {
         return i.number(0, 15);
     }
-    fn maybe(i: *Inst, max: i64) Error!u64 {
+    pub fn maybe(i: *Inst, max: i64) Error!u64 {
         return if (i.more()) i.number(0, max) else 0;
     }
 
-    const Address = struct { e: u32, x: u64 = 0, b: u64 = 0, len: ?i64 = null };
-    /// d(x,b), d(b), d; `length`: d(l,b) with a number for l.
-    fn address(i: *Inst, index: bool, length: bool) Error!Address {
-        try i.comma();
-        const a = i.a;
+    /// `two`: both registers are there.
+    pub const Address = struct { e: u32, x: u64 = 0, b: u64 = 0, len: ?i64 = null, two: bool = false };
+    /// What stands in front of the registers of an address.
+    pub fn displacement(i: *Inst) Error!u32 {
         const l = i.l;
-        var r: Address = .{ .e = undefined };
         // (%r2) alone
         const bare = l.peek() == '(' and blk: {
             const save = l.i;
@@ -259,7 +263,15 @@ const Inst = struct {
             l.i = save;
             break :blk c == '%';
         };
-        r.e = if (bare) try a.constant(0) else try a.expr(l);
+        return if (bare) i.a.constant(0) else i.a.expr(l);
+    }
+    /// d(x,b), d(b), d; `length`: d(l,b) with a number for l.
+    pub fn address(i: *Inst, index: bool, length: bool) Error!Address {
+        try i.comma();
+        const a = i.a;
+        const l = i.l;
+        var r: Address = .{ .e = undefined };
+        r.e = try i.displacement();
         if (!l.eat('(')) {
             if (length) return a.fail("a length is missing", .{});
             return r;
@@ -274,6 +286,7 @@ const Inst = struct {
             if (l.eat(',')) {
                 if (!index) return a.fail("this instruction has no index register", .{});
                 r.x = r.b;
+                r.two = true;
                 r.b = try i.bareReg();
             }
         }
@@ -281,11 +294,11 @@ const Inst = struct {
         return r;
     }
     /// `len` bytes, the last one at the bottom of `w`.
-    fn emit(i: *Inst, w: u64, len: u32) Error!void {
+    pub fn emit(i: *Inst, w: u64, len: u32) Error!void {
         try i.a.int(w, len);
     }
     /// Twelve bits or twenty at the place `at` of the instruction that was just written.
-    fn distance(i: *Inst, e: u32, long: bool) Error!u64 {
+    pub fn distance(i: *Inst, e: u32, long: bool) Error!u64 {
         const v = try i.a.eval(e);
         if (!v.isConst()) return 0;
         if (long) {
@@ -294,7 +307,7 @@ const Inst = struct {
         return @as(u64, @bitCast(v.off)) & 0xf_ffff;
     }
     /// What the linker has to do there; `back`: how far before the end of the instruction.
-    fn far(i: *Inst, e: u32, long: bool, back: u32) Error!void {
+    pub fn far(i: *Inst, e: u32, long: bool, back: u32) Error!void {
         if ((try i.a.eval(e)).isConst()) return;
         try i.a.fixup(if (long) .z_disp20 else .z_disp12, back, e, 0, 0);
     }
@@ -343,7 +356,7 @@ const Inst = struct {
 };
 
 /// Two pieces of a distance of 20 bits where `rxy` and the like have them.
-fn split(d: u64) u64 {
+pub fn split(d: u64) u64 {
     return ((d & 0xfff) << 16) | (((d >> 12) & 0xff) << 8);
 }
 
@@ -359,6 +372,25 @@ pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
             try one(&i, r, null);
             return finish(&i, name);
         }
+    }
+    if (beyond.find(w)) |r| {
+        try beyond.instruction(&i, r);
+        return finish(&i, name);
+    }
+    // jnop, jgnop, jlnop: to nowhere. jlu is jg.
+    if (w[0] == 'j' and std.mem.endsWith(u8, w, "nop")) {
+        if (w.len == 4) {
+            try i.label(0xa704_0000, 4, false, 2);
+            return finish(&i, name);
+        }
+        if (w.len == 5 and (w[1] == 'g' or w[1] == 'l')) {
+            try i.label(0xc004_0000_0000, 6, true, 4);
+            return finish(&i, name);
+        }
+    }
+    if (eql(u8, w, "jlu")) {
+        try i.label(0xc0f4_0000_0000, 6, true, 4);
+        return finish(&i, name);
     }
     // j, jne, jg, jgne, jlne; bne 0(%r2)
     if (w[0] == 'j') {
@@ -384,13 +416,21 @@ pub fn instruction(a: *Asm, name: []const u8, l: *Lex) Error!void {
     while (n > 0) : (n -= 1) {
         const m = condition(w[w.len - n ..]) orelse continue;
         const r = find(w[0 .. w.len - n]) orelse continue;
+        // Two numbers that are compared are never unordered, which the lowest bit stands for.
+        var compares = false;
         switch (r.f) {
-            .rie_a, .rie_a_u, .rie_b, .rie_c, .rie_c_u, .rie_g, .rsy_m => {},
+            .rie_a, .rie_a_u, .rie_b, .rie_c, .rie_c_u => compares = true,
+            .rie_g => {},
+            .rsy_m => compares = w[0] == 'c',
             .rrf_a => if (!std.mem.startsWith(u8, w, "sel")) continue,
-            .rrf_c => if (w[0] == 't' or w[0] == 'p' or w[1] == 'u') continue,
+            .rrf_c => {
+                if (w[0] == 't' or w[0] == 'p' or w[1] == 'u') continue;
+                compares = w[0] == 'c';
+            },
             else => continue,
         }
-        try one(&i, r, m);
+        if (compares and (m == 1 or m == 14)) continue;
+        try one(&i, r, if (compares) m & 14 else m);
         return finish(&i, name);
     }
     return a.unsupported("unknown instruction '{s}'", .{name});
@@ -666,6 +706,7 @@ fn insn(i: *Inst, f: []const u8, op: u64) Error!void {
         const y = try i.address(false, false);
         return i.emit(op | (y.b << 12) | try i.distance(y.e, false), 4);
     }
+    if (beyond.format(f)) |form| return beyond.run(i, form, beyond.code(f, op << @as(u6, if (op >> 32 != 0) 0 else 16)));
     return i.a.unsupported("the format '{s}' of .insn is not supported", .{f});
 }
 

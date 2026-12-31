@@ -632,17 +632,30 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     const t = &p.u.types;
     var n = p.u.text(mode);
     if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
-    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF, XF, TF, KF, IF, SC, DC, XC, TC, KC, IC };
+    // V4SF: so many of the mode behind the number.
+    var count: u32 = 0;
+    if (n.len > 3 and n[0] == 'V' and std.ascii.isDigit(n[1])) {
+        const end = std.mem.indexOfNonePos(u8, n, 1, "0123456789") orelse n.len;
+        count = std.fmt.parseInt(u16, n[1..end], 10) catch 0;
+        n = n[end..];
+        if (count == 0 or !std.math.isPowerOfTwo(count) or n.len != 2) n = "";
+    }
+    // In front of `mode(SC)` and the like is `_Complex float`, or any other complex type.
+    const complex = n.len == 2 and n[1] == 'C' and count == 0;
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, BF, HF, SF, DF, XF, TF, KF, IF, HC, SC, DC, XC, TC, KC, IC };
     const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
-    const complex = switch (m) {
-        .SC, .DC, .XC, .TC, .KC, .IC => true,
-        else => false,
+    if (count != 0) switch (m) {
+        .QI, .HI, .SI, .DI, .TI, .BF, .HF, .SF, .DF => {},
+        else => return p.failAt(where, "the mode '{s}' is not supported", mode),
     };
-    const real = switch (m) {
-        .SF, .DF, .XF, .TF, .KF, .IF => true,
-        else => false,
-    };
-    if (t.isDependent(ty) or !(if (complex) t.kind(ty) == .complex and t.isFloat(t.node(ty).a) else if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    const real = @backingInt(m) >= @backingInt(Machine.BF) and !complex;
+    if (t.isDependent(ty)) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    // The elements of a vector may be asked for with any number.
+    const good = if (complex) t.kind(ty) == .complex and t.isFloat(t.node(ty).a) else if (count != 0) t.isInteger(ty) or t.isFloat(ty) else if (real) t.isFloat(ty) else t.isInteger(ty);
+    if (!good) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    const bits = p.u.target.longDoubleBits();
+    if ((m == .XF or m == .XC) and bits != 80) return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode);
+    if (m == .TI and !p.u.target.hasInt128()) return p.failAt(where, "the mode '{s}' is not supported on this processor", mode);
     const long = p.u.target.longSize() == 8;
     const k: types.Kind = switch (m) {
         .QI, .byte => .schar,
@@ -652,14 +665,20 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         // As wide as a pointer.
         .word, .pointer, .unwind_word => if (p.u.target.word() < 8) .int else if (long) .long else .llong,
         .TI => .int128,
+        .BF => .bf16,
+        .HF, .HC => .float16,
         .SF, .SC => .float,
         .DF, .DC => .double,
-        .XF, .XC => if (p.u.target.longDoubleBits() == 80) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
+        .XF, .XC => .ldouble,
+        // long double where that is one.
+        .TF, .TC => if (bits == 128) .ldouble else .float128,
         // IBM's, which only is a type here where `long double` is that.
         .IF, .IC => if (p.u.target.twoDoubles()) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
-        .TF, .TC, .KF, .KC => if (p.u.target.longDoubleBits() == 128 and !(p.u.target.twoDoubles() and n[0] == 'K')) .ldouble else .float128,
+        .KF, .KC => if (bits == 128 and !p.u.target.twoDoubles()) .ldouble else .float128,
     };
-    const r: Type = if (complex) try t.complex(.basic(k)) else if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    var r: Type = if (real or complex or t.isSigned(ty) or t.isFloat(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    if (complex) r = try t.complex(r);
+    if (count != 0) r = try t.vector(r, count, false);
     return t.withCv(r, ty.is_const, ty.is_volatile);
 }
 
@@ -1835,6 +1854,7 @@ pub fn translationUnit(p: *Parser) Error!void {
     if (p.u.options.c) p.c_linkage = true;
     try variadic.declare(p);
     if (p.u.options.objc) try objc.declare(p.u);
+    try @import("special.sig").declare(p.u);
     // Clang knows these two without a header.
     if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
         const name = p.u.symbols.find(text) orelse continue;
@@ -2195,7 +2215,7 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
     try kept.item(p, .{ .kind = .alias, .a = own, .loc = where, .scope = p.scope });
     // Memory behind a pointer is read as its type says.
     if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
-        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .powerpc64, .powerpc64le => {},
+        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .loongarch64, .powerpc64, .powerpc64le => {},
         else => return p.failAt(where, "a type with a smaller alignment is not supported for this processor", none),
     };
     // typedef struct { } S; gives the class its name for linkage.
@@ -3017,6 +3037,8 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
     if (u.mods != null) try modules.defines(u, v);
+    // With a value it is the definition: `extern` only says that other files may see it.
+    if (form != .none and !inBlock(p)) d.flags.@"extern" = false;
     if (registers.isRegister(u, v)) return p.failAt(where, "a register of the whole file is given no value here", none);
     if (u.options.c and !inBlock(p)) {
         // `int x;` defines it only when nothing else in the file does: `outside` says so.

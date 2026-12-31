@@ -144,6 +144,10 @@ fn others(p: *Parser, a: *Attributes, n: []const u8) Error!bool {
         a.convention = .aapcs;
         return true;
     }
+    if (p.u.target.arch == .aarch64 and (eql(u8, n, "aarch64_vector_pcs") or eql(u8, n, "aarch64_sve_pcs"))) {
+        a.convention = if (n[8] == 'v') .vector_pcs else .sve_pcs;
+        return true;
+    }
     for ([_][]const u8{ "aarch64_vector_pcs", "aarch64_sve_pcs", "preserve_most", "preserve_all", "preserve_none", "swiftcall", "swiftasynccall", "regcall", "pascal" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "this way to call a function is not supported", none);
     }
