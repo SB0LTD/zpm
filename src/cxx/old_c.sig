@@ -197,6 +197,7 @@ pub fn declarations(p: *Parser, d: *decls.Declarator) Error!void {
             p.lengths = around[1];
         }
         while (true) {
+            p.written = s.written;
             const x = try decls.declarator(p, s.ty, .named);
             var a = s.attributes;
             try decls.attributes(p, &a);
@@ -204,6 +205,7 @@ pub fn declarations(p: *Parser, d: *decls.Declarator) Error!void {
             const i = parameterNamed(u, part.params, x.name.sym);
             if (i == none) return p.failAt(x.loc, "'{s}' is no parameter of this function", x.name.sym);
             if (t.kind(own) == .void) return p.failAt(x.loc, "a parameter cannot be void", none);
+            @import("kept.sig").declared(p, i, x.written);
             u.decl(i).ty = switch (t.kind(own)) {
                 .array => try t.pointer(t.node(own).a),
                 .func => try t.pointer(own),

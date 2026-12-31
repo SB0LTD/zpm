@@ -17,6 +17,7 @@ pub const pp_text = @import("pp_text.sig");
 pub const types = @import("types.sig");
 pub const unit = @import("unit.sig");
 pub const layout = @import("layout.sig");
+pub const kept = @import("kept.sig");
 pub const access = @import("access.sig");
 pub const mangle = @import("mangle.sig");
 pub const lookup = @import("lookup.sig");
@@ -174,5 +175,6 @@ test {
     _ = @import("run_test.sig");
     _ = @import("run2_test.sig");
     _ = @import("gaps_test.sig");
+    _ = @import("kept_test.sig");
     _ = @import("x86_vectors_test.sig");
 }

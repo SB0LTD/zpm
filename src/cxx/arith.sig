@@ -495,6 +495,8 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
             return .{ .pair = try l.wideArith(.minus, i, .{ z, z }, x.pair) };
         },
         .x87, .quad => {
+            // Says that there is no arithmetic with two of `double`: both have a sign.
+            if (rep == .quad) _ = try l.abiRep(rep, 0);
             const d = try l.temp(16, 16);
             try l.copy(d, x.at, if (rep == .x87 and l.ptr == .i32) 12 else 16);
             const top: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;

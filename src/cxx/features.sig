@@ -49,6 +49,9 @@ pub const Options = struct {
     /// Objects are counted by the compiler (-fobjc-arc); `weak`: `__weak` without that.
     arc: bool = false,
     weak: bool = false,
+    /// What was written is kept beside what it means, for a reader that translates the source:
+    /// see kept.sig. Only for C, and nothing is made of its functions.
+    keep: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.

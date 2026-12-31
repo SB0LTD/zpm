@@ -24,6 +24,7 @@ pub fn definition(p: *const Preprocessor, m: u32, name_only: bool, w: *W) W.Erro
     l.bol = false;
     l.directive = true;
     l.assembly = p.options.assembly;
+    l.loose = p.options.loose;
     var in_params = x.func;
     var begins = true;
     while (true) {
@@ -108,7 +109,74 @@ pub fn assembly(p: *const Preprocessor, w: *W) W.Error!void {
     try w.writeByte('\n');
 }
 
-fn testText(comptime what: enum { macros, assembly, events }, source: []const u8, o: pp_.Options, w: *W) !void {
+/// Text that is no C (`Options.loose`): lines and blanks as they stand in the source, and
+/// `#line 12 "file"` where another file or another part of one begins.
+pub fn kept(p: *const Preprocessor, w: *W) W.Error!void {
+    var file: ?*const pp_.File = null;
+    // Behind what was written last, in `file`.
+    var end: usize = 0;
+    var direct = false;
+    // The text ends with a comment that goes on to the end of its line.
+    var open = false;
+    for (p.out.slice()) |t| {
+        if (t.kind == .eof) break;
+        const f: *const pp_.File = p.fileAt(t.loc) orelse continue;
+        const start: usize = @min(t.loc - f.base, f.src.len);
+        const breaks: usize = if (f == file and start >= end) std.mem.count(u8, f.src[end..start], "\n") else 0;
+        const lost = f != file or t.kind == .pragma or breaks > 100 or (open and breaks == 0);
+        if (lost or breaks != 0) {
+            if (lost) {
+                const at = p.where(t.loc);
+                if (file != null) try w.writeByte('\n');
+                // There is no line 0.
+                try w.print("#line {d} \"", .{@max(at.line, 1)});
+                for (at.path) |c| {
+                    if (c == '\\' or c == '"') try w.writeByte('\\');
+                    try w.writeByte(c);
+                }
+                try w.writeAll("\"\n");
+            } else for (0..breaks) |_| try w.writeByte('\n');
+            const first = if (std.mem.lastIndexOfScalar(u8, f.src[0..start], '\n')) |i| i + 1 else 0;
+            if (t.kind != .pragma and blank(f.src[first..start])) try w.writeAll(f.src[first..start]);
+        } else if (direct and start > end and blank(f.src[end..start])) {
+            try w.writeAll(f.src[end..start]);
+        } else if (t.flags.space) try w.writeByte(' ');
+        if (t.kind == .pragma) {
+            // What follows says again where it is.
+            try w.print("#pragma {s}\n", .{p.symbols.text(t.sym)});
+            file = null;
+            open = false;
+            continue;
+        }
+        var text = if (t.sym == none) t.kind.punct() else p.symbols.text(t.sym);
+        // It stands there, and not what a macro made at its name.
+        direct = std.mem.startsWith(u8, f.src[start..], text);
+        end = if (direct) start + text.len else if (f == file) @max(start, end) else start;
+        file = f;
+        open = t.kind == .other and text.len > 1 and text[0] == '/' and std.mem.startsWith(u8, lastComment(text), "//");
+        // What goes to the end of its line has half of that end.
+        if (std.mem.endsWith(u8, text, "\r")) text = text[0 .. text.len - 1];
+        try w.writeAll(text);
+    }
+    try w.writeByte('\n');
+}
+/// `text`: comments, and blanks between them.
+fn lastComment(text: []const u8) []const u8 {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '/')) |k| {
+        const rest = text[k..];
+        const line = std.mem.startsWith(u8, rest, "//");
+        const n = std.mem.indexOf(u8, rest[2..], if (line) "\n" else "*/") orelse return rest;
+        i = k + 2 + n + @as(usize, if (line) 1 else 2);
+    }
+    return "";
+}
+fn blank(s: []const u8) bool {
+    for (s) |c| if (!(c == ' ' or c == '\t' or c == 0x0b or c == 0x0c)) return false;
+    return true;
+}
+
+fn testText(comptime what: enum { macros, assembly, events, kept }, source: []const u8, o: pp_.Options, w: *W) !void {
     var a: base.Arena = .{ .mem = &testkit.memory };
     var b: testkit.Bench = undefined;
     try b.setup(&a, &.{ .{ "main.cc", source }, .{ "more.h", "#define MORE 7\nint gone;\n" } }, o);
@@ -118,11 +186,35 @@ fn testText(comptime what: enum { macros, assembly, events }, source: []const u8
     switch (what) {
         .macros => try macros(p, w),
         .assembly => try assembly(p, w),
+        .kept => try kept(p, w),
         .events => {
             var next: u32 = 0;
             try std.testing.expect(try events(p, &next, p.out.len, true, w));
         },
     }
+}
+
+test "text that is no C" {
+    var buf: [1000]u8 = undefined;
+    var w: W = .fixed(&buf);
+    try testText(.kept, "#define ID 100\n#define TWO(a, b) a  b\n#include \"more.h\"\nID  ICON \"a\"\"b\" // x\r\n#pragma code_page(65001)\n#pragma once\n  S { \"one  ID\r\n  two   //  three\" }\nTWO(1, // no\n 2)\nend", .{ .loose = true, .comments = true }, &w);
+    try std.testing.expectEqualStrings(
+        \\#line 2 "more.h"
+        \\int gone;
+        \\#line 4 "main.cc"
+        \\100 ICON "a""b"
+        \\#line 5 "main.cc"
+        \\#pragma code_page(65001)
+        \\#line 7 "main.cc"
+        \\  S { "one  ID
+        \\  two   //  three" }
+        \\// no
+        \\#line 9 "main.cc"
+        \\1 2
+        \\
+        \\end
+        \\
+    , w.buffered());
 }
 
 test "macros as text" {

@@ -7,6 +7,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const features = @import("features.sig");
 const literal = @import("literal.sig");
 const lookup = @import("lookup.sig");
@@ -257,19 +258,20 @@ fn readCast(p: *Parser) Error!u32 {
         return e;
     };
     vla.end(p, &lengths, read != null and p.at(.r_paren));
+    const shape = p.written;
     if (read) |t| if (p.eat(.r_paren)) {
         p.greater_closes = m.half;
         if (p.at(.l_brace)) {
             if (p.u.types.isModified(t)) return p.failAt(where, "a compound literal whose length is not constant is not supported", none);
             // A compound literal of C: there, and for the arrays of Objective-C++, an object of the block; here the
             // same as `T{...}`.
-            if (p.u.options.c or (p.u.options.objc and p.u.types.kind(t) == .array and !p.u.types.isDependent(t))) return readPostfix(p, try rules.compoundLiteral(p, t, where));
+            if (p.u.options.c or (p.u.options.objc and p.u.types.kind(t) == .array and !p.u.types.isDependent(t))) return readPostfix(p, kept.said(p, try rules.compoundLiteral(p, t, where), shape));
             if (p.u.types.kind(t) == .array and p.function == none and p.class == none and p.unevaluated == 0 and p.unbound == 0 and !p.u.types.isDependent(t)) return readPostfix(p, try elements.fileArray(p, t, where));
             return readPostfix(p, try construct(p, t, where));
         }
         if (beginsOperand(p)) {
             const e = try readCast(p);
-            return vla.finish(p, &lengths, try p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t }), where);
+            return vla.finish(p, &lengths, kept.said(p, try p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t }), shape), where);
         }
         p.nlengths = lengths.n;
     };
@@ -324,7 +326,7 @@ fn readUnary(p: *Parser) Error!u32 {
                 return e;
             };
             vla.end(p, &lengths, read != null);
-            if (read) |t| return vla.finish(p, &lengths, try p.over(.sizeof_type, where, &.{}, .{ .op = .sizeof_type, .a = t.raw(), .flags = dependence(p, t) }), where);
+            if (read) |t| return vla.finish(p, &lengths, kept.said(p, try p.over(.sizeof_type, where, &.{}, .{ .op = .sizeof_type, .a = t.raw(), .flags = dependence(p, t) }), p.written), where);
             const e = try readUnary(p);
             return p.over(.sizeof_value, where, &.{e}, .{ .op = .sizeof_value, .a = e });
         },
@@ -341,7 +343,7 @@ fn readUnary(p: *Parser) Error!u32 {
                 return integer(p, where, try gnu.alignmentOf(p, e), p.u.types.sizeType());
             };
             if (word != none) if (try gnu.aliasAlignment(p, word)) |n| return integer(p, where, n, p.u.types.sizeType());
-            return p.over(.alignof_type, where, &.{}, .{ .op = .alignof_type, .a = t.raw(), .flags = dependence(p, t) });
+            return kept.said(p, try p.over(.alignof_type, where, &.{}, .{ .op = .alignof_type, .a = t.raw(), .flags = dependence(p, t) }), p.written);
         },
         .kw_noexcept => {
             p.next();
@@ -789,7 +791,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.comma);
             const t = try decls.typeId(p);
             try p.expect(.r_paren);
-            return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.lanes), .a = e, .ty = t });
+            return kept.said(p, try p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.lanes), .a = e, .ty = t }), p.written);
         },
         .kw___builtin_va_arg => {
             p.next();
@@ -801,7 +803,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             vla.end(p, &lengths, true);
             const t = try read;
             try p.expect(.r_paren);
-            return vla.finish(p, &lengths, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), where);
+            return vla.finish(p, &lengths, kept.said(p, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), p.written), where);
         },
         .kw___builtin_offsetof => return builtins.offsetOf(p),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {

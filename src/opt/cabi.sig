@@ -1669,9 +1669,9 @@ test "floats in general registers" {
     const Case = struct { abi: Abi, first: [6]u32, back: u32 };
     // A double, a struct of a double and an int, a number of 128 bits: where their words are.
     for ([_]Case{
-        .{ .abi = .sysv, .first = .{ Loc.gp(7), Loc.gp(6), Loc.gp(2), Loc.gp(1), Loc.gp(8), none }, .back = Loc.gp(0) },
-        .{ .abi = .aapcs64, .first = .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(4), Loc.gp(5), none }, .back = Loc.gp(0) },
-        .{ .abi = .win64, .first = .{ Loc.gp(1), Loc.gp(2), Loc.gp(8), none, none, none }, .back = Loc.gp(0) },
+        .{ .abi = .sysv, .first = .{ Loc.gp(7), Loc.gp(6), Loc.gp(2), Loc.gp(1), Loc.gp(8), ir.none }, .back = Loc.gp(0) },
+        .{ .abi = .aapcs64, .first = .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(4), Loc.gp(5), ir.none }, .back = Loc.gp(0) },
+        .{ .abi = .win64, .first = .{ Loc.gp(1), Loc.gp(2), Loc.gp(8), ir.none, ir.none, ir.none }, .back = Loc.gp(0) },
     }) |x| {
         var s: State = .init(x.abi, false);
         s.soft = true;
@@ -1681,7 +1681,7 @@ test "floats in general registers" {
             try testing.expectEqual(x.first[n], part.loc);
             n += 1;
         };
-        try testing.expectEqual(none, x.first[n]);
+        try testing.expectEqual(ir.none, x.first[n]);
         try testing.expectEqual(0, s.sse);
         for ([_]Type{ long, four }) |t| {
             var q: State = .init(x.abi, false);
