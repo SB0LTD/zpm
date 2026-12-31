@@ -12,6 +12,9 @@ through. `http` sends the same load to an address that speaks as OpenAI's does
   --turns N        requests of each, every one with all that was said before (1)
   --prompt N       words of the first message of each (200)
   --more N         words that each later turn adds (50)
+  --asks FILE      in place of made-up words: a JSON list of questions; each
+                   conversation takes the next one, and the ones after it for
+                   its later turns
   --shared N       words that all conversations begin with (0)
   --answer N       tokens of an answer, at most (128)
   --every S        seconds between the starts of two conversations (0)
@@ -207,7 +210,10 @@ def talk(other, o, chat, shared, first, done, asked):
     messages = []
     for turn in range(o.turns):
         text = ((shared + " ") if turn == 0 and shared else "") + some(r, o.more if turn else o.prompt)
-        messages.append({"role": "user", "content": text + "\nGo on with a long story made of such words."})
+        text += "\nGo on with a long story made of such words."
+        if o.asks:
+            text = o.asks[(chat + turn * o.chats) % len(o.asks)]
+        messages.append({"role": "user", "content": text})
         asked[chat, turn] = [dict(m) for m in messages]
         a = other.ask(messages, chat)
         done[chat, turn] = a
@@ -241,11 +247,14 @@ def main():
     p.add_argument("way", choices=("engine", "http"))
     p.add_argument("address", nargs="?")
     for name, kind, usual in (("chats", int, 8), ("turns", int, 1), ("prompt", int, 200), ("more", int, 50), ("shared", int, 0), ("answer", int, 128),
-                              ("every", float, 0), ("temperature", float, 0), ("accounts", int, 1), ("seed", int, 1), ("name", str, ""), ("key-from", str, "")):
+                              ("every", float, 0), ("temperature", float, 0), ("accounts", int, 1), ("seed", int, 1), ("name", str, ""), ("asks", str, ""), ("key-from", str, "")):
         p.add_argument("--" + name, type=kind, default=usual)
     p.add_argument("--alone", action="store_true")
     p.add_argument("--ignore-eos", action="store_true")
     o = p.parse_args(line)
+    if o.asks:
+        with open(o.asks, encoding="utf8") as f:
+            o.asks = json.load(f)
     if o.way == "engine" and not command:
         p.error("the engine and its arguments come after --")
     if o.way == "http" and not o.address:
