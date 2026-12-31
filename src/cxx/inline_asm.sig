@@ -77,6 +77,7 @@ pub fn global(p: *Parser) Error!void {
     try p.expect(.semi);
     if (u.last_asm == none) u.first_asm = e else u.tree(u.last_asm).c = e;
     u.last_asm = e;
+    try @import("kept.sig").item(p, .{ .kind = .file_asm, .a = e, .loc = u.tree(e).loc, .scope = p.scope });
 }
 
 /// An `asm` statement.

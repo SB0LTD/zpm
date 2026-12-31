@@ -95,9 +95,12 @@ pub const Caps = struct {
     out: u32 = 4_000_000,
     /// `#pragma GCC diagnostic`
     diagnostics: u32 = 20_000,
+    /// Only with `Options.keep`: names of macros' parameters, and literals that came from macros.
+    param_names: u32 = 100_000,
+    places: u32 = 1_000_000,
 };
 
-const Special = enum(u8) {
+pub const Special = enum(u8) {
     no,
     file,
     file_name,
@@ -150,7 +153,7 @@ const special_names = [_]struct { []const u8, Special }{
     .{ "__building_module", .building_module },
 };
 
-const Macro = struct {
+pub const Macro = struct {
     name: Sym,
     body: u32 = 0,
     body_len: u32 = 0,
@@ -162,7 +165,14 @@ const Macro = struct {
     off: bool = false,
     special: Special = .no,
     loc: u32 = 0,
+    /// Where the names of its parameters begin in `param_names`, with `Options.keep`.
+    names: u32 = 0,
 };
+
+/// A literal that stood in a macro's replacement: `sym` is its text, `loc` where the outermost
+/// macro is used. Its token has the position `first_place` plus its number.
+pub const Place = struct { loc: u32, macro: u32, sym: Sym };
+pub const first_place: u32 = 1 << 31;
 
 const Context = struct {
     /// A range of `work`; `pos` is next.
@@ -245,6 +255,8 @@ pub const Preprocessor = struct {
     owes_line: bool = false,
     /// Visual C++: options for the linker, from `#pragma comment(lib, ...)` and the like.
     for_linker: List(Sym),
+    param_names: List(Sym),
+    places: List(Place),
     /// Somewhere a pragma forbids `a * b + c` in one step; it holds for the whole file here.
     no_contract: bool = false,
     /// Which warnings are on, and where that changes. For `Unit.warnings`.
@@ -284,6 +296,8 @@ pub const Preprocessor = struct {
             .saved = try .init(a, 256),
             .events = try .init(a, if (options.events) 2 * caps.macros else 0),
             .for_linker = try .init(a, 512),
+            .param_names = try .init(a, if (options.features.keep) caps.param_names else 1),
+            .places = try .init(a, if (options.features.keep) caps.places else 1),
             .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
             .y = .{
@@ -375,7 +389,8 @@ pub const Preprocessor = struct {
         const src = p.loaded.at(file).src.?;
         const at = if (from == none) 0 else from;
         if (p.nopen == p.open.len) return p.log.fail(at, "#include is nested too deeply in '{s}'", path);
-        if (src.len >= none - 1 - p.next_base) return error.NoSpace;
+        const most = if (p.options.features.keep) first_place else none;
+        if (src.len >= most - 1 - p.next_base) return error.NoSpace;
         const f = try p.files.add(.{ .path = path, .src = src, .base = p.next_base, .from = from, .system = system, .dir = dir, .name = path });
         p.next_base += @intCast(src.len + 1);
         p.open[p.nopen] = .{ .file = f, .lexer = .init(src), .conds = p.conds.len };
@@ -387,7 +402,8 @@ pub const Preprocessor = struct {
     pub const Where = struct { path: []const u8, line: u32, column: u32, from: u32 };
 
     /// The file, line and column (from 1) of a position.
-    pub fn where(p: *const Preprocessor, loc: u32) Where {
+    pub fn where(p: *const Preprocessor, at_loc: u32) Where {
+        const loc = p.realLoc(at_loc);
         const f = p.fileAt(loc) orelse return .{ .path = "", .line = 0, .column = 0, .from = none };
         const at = @min(loc - f.base, f.src.len);
         const before = f.src[0..at];
@@ -402,7 +418,18 @@ pub const Preprocessor = struct {
         };
     }
 
-    pub fn fileAt(p: *const Preprocessor, loc: u32) ?*File {
+    /// `loc` in a file, also for a literal of a macro.
+    pub fn realLoc(p: *const Preprocessor, loc: u32) u32 {
+        return if (p.placeAt(loc)) |x| x.loc else loc;
+    }
+    /// The literal of a macro that `loc` stands for.
+    pub fn placeAt(p: *const Preprocessor, loc: u32) ?Place {
+        if (loc < first_place or loc - first_place >= p.places.len) return null;
+        return p.places.at(loc - first_place).*;
+    }
+
+    pub fn fileAt(p: *const Preprocessor, at_loc: u32) ?*File {
+        const loc = p.realLoc(at_loc);
         var lo: u32 = 0;
         var hi: u32 = p.files.len;
         while (lo < hi) {
@@ -576,7 +603,7 @@ pub const Preprocessor = struct {
             if (!mac.func) {
                 const start = p.work.len;
                 _ = try p.work.addAll(p.bodies.items[mac.body..][0..mac.body_len]);
-                p.settle(start, t);
+                try p.settle(start, t, m);
                 try p.push(start, m, false);
                 continue;
             }
@@ -584,16 +611,19 @@ pub const Preprocessor = struct {
             const args_at = p.args.len;
             defer p.args.len = args_at;
             const start = try p.substitute(m, t);
-            p.settle(start, t);
+            try p.settle(start, t, m);
             try p.push(start, m, false);
         }
     }
 
     /// Gives the replacement from `start` the position and spacing of the macro's name.
-    fn settle(p: *Preprocessor, start: u32, name: Token) void {
+    fn settle(p: *Preprocessor, start: u32, name: Token, macro: u32) Error!void {
         const ts = p.work.from(start);
         for (ts) |*t| {
-            t.loc = name.loc;
+            t.loc = if (p.options.features.keep and (t.kind == .number or t.kind == .char_lit or t.kind == .string_lit))
+                try p.keepPlace(t.*, name.loc, macro)
+            else
+                name.loc;
             t.flags.bol = false;
             t.flags.system = name.flags.system;
         }
@@ -601,6 +631,20 @@ pub const Preprocessor = struct {
             ts[0].flags.space = name.flags.space;
             ts[0].flags.bol = name.flags.bol;
         } else if (name.flags.bol and !p.inArgument()) p.owes_line = true;
+    }
+
+    /// The position of a literal in the replacement of `macro`. One of an argument has its own already.
+    fn keepPlace(p: *Preprocessor, t: Token, use: u32, macro: u32) Error!u32 {
+        const m = p.macros.at(macro);
+        if (t.loc >= first_place) return t.loc;
+        // What `#` and `##` made has none.
+        if (t.loc != 0) {
+            const body = p.bodies.items[m.body..][0..m.body_len];
+            var own = false;
+            for (body) |x| own = own or x.loc == t.loc;
+            if (!own) return t.loc;
+        }
+        return first_place + try p.places.add(.{ .loc = p.realLoc(use), .macro = macro, .sym = t.sym });
     }
 
     const Arg = struct { start: u32, end: u32, ex_start: u32 = 0, ex_end: u32 = 0 };
@@ -1374,6 +1418,7 @@ pub const Preprocessor = struct {
             t = try p.lexed();
         }
         errdefer p.bodies.len = m.body;
+        if (p.options.features.keep) m.names = try p.param_names.addAll(params[0..m.params]);
         var hash = false;
         while (t.kind != .newline and t.kind != .eof) : (t = try p.lexed()) {
             t.flags.bol = false;
@@ -1428,6 +1473,20 @@ pub const Preprocessor = struct {
     fn defined(p: *Preprocessor, m: u32) Error!void {
         const x = p.macros.at(m);
         if (p.options.events) _ = try p.events.add(.{ .at = p.out.len, .macro = m, .name = x.name, .loc = x.loc });
+    }
+
+    /// The macro that is defined at the end under the name of `m`, one of `macros`.
+    pub fn current(p: *const Preprocessor, name: Sym) ?*const Macro {
+        const m = p.symbols.list.at(name).macro;
+        return if (m == none) null else p.macros.at(m);
+    }
+    /// What it is replaced with.
+    pub fn bodyOf(p: *const Preprocessor, m: *const Macro) []const Token {
+        return p.bodies.items[m.body..][0..m.body_len];
+    }
+    /// With `Options.keep`. The last is `__VA_ARGS__` or its own name for that if `variadic`.
+    pub fn paramNames(p: *const Preprocessor, m: *const Macro) []const Sym {
+        return p.param_names.items[m.names..][0..m.params];
     }
 
     /// An object-like macro with `##`: joined once, here.

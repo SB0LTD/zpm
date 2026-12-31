@@ -14,6 +14,7 @@ const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
 const records_ = @import("records.sig");
 const objc_ = @import("objc.sig");
+const kept_ = @import("kept.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -820,6 +821,8 @@ pub const Unit = struct {
     /// The classes that stand for all blocks of a type.
     block_types: List(u32),
     objc: objc_.State,
+    /// What the source says beside what it means, with `Options.keep`.
+    kept: kept_.State,
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -924,6 +927,7 @@ pub const Unit = struct {
             .record_table = try a.fill(u32, if (options.blocks or options.objc) std.math.ceilPowerOfTwo(u32, 2 * caps.records) catch return error.NoSpace else 1, none),
             .block_types = try .init(a, if (options.blocks) 20_000 else 0),
             .objc = try .init(a, options.objc, caps.objc),
+            .kept = try .init(a, options.keep, caps.decls, caps.trees),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,

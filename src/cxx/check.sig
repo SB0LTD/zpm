@@ -13,6 +13,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
 const layout = @import("layout.sig");
 const target_more = @import("target_more.sig");
@@ -211,6 +212,7 @@ pub fn settle(p: *Parser, i: u32) Error!void {
     try settleKids(p, &x);
     // The children are ready; a new tree with the same place replaces this one.
     var y = try typed(p, &x);
+    if (u.options.keep) try kept.settled(p, i, &x, &y);
     // Comparisons, `!`, `&&` and `||` give an int in C.
     if (u.options.c and (y.op == .binary or y.op == .unary) and y.category == .prvalue and u.types.kind(y.ty) == .bool) y = try rules.truthAsInt(p, y);
     u.tree(i).* = y;

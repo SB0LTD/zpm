@@ -76,7 +76,7 @@ pub const Name = struct {
 pub const no_limit = lookup.no_limit;
 
 /// Where to come back to.
-pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending: u32 };
+pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending: u32, written: u32 };
 
 /// The tokens between `#pragma clang attribute push` and `pop`, and the text of `target("...")` for
 /// the functions declared there. Templates are read again at the same place.
@@ -110,6 +110,8 @@ pub const Parser = struct {
     limit: u32 = lookup.no_limit,
     /// What the declarator being read says about its variable behind a `*` or `^`.
     marks: decls.Marks = .{},
+    /// kept.sig: the shape of the type that was read last, or none.
+    written: u32 = none,
     /// `__strong` stands in the type that is being read.
     strong_said: bool = false,
     /// Bodies of functions are put aside in `late`: in an @implementation.
@@ -312,13 +314,14 @@ pub const Parser = struct {
     }
 
     pub fn mark(p: *const Parser) Mark {
-        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes, .pending = p.pending.len };
+        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes, .pending = p.pending.len, .written = p.written };
     }
     pub fn back(p: *Parser, m: Mark) void {
         p.pos = m.pos;
         p.u.stack.len = m.stack;
         p.scope = m.scope;
         p.greater_closes = m.half;
+        p.written = m.written;
         p.pending.len = @min(p.pending.len, m.pending);
     }
 
