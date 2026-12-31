@@ -86,7 +86,8 @@ test "constants where a number is needed" {
 }
 
 test "the modes of numbers, complex numbers and vectors" {
-    try runs(
+    // Floats of 80 bits are there on x86 alone.
+    try runsOn(
         \\typedef _Complex float c128 __attribute__((__mode__(__TC__))); typedef _Complex double c80 __attribute__((mode(XC)));
         \\typedef _Complex float c32 __attribute__((mode(SC))), c64 __attribute__((mode(DC))); typedef float f128 __attribute__((mode(TF)));
         \\typedef double f80 __attribute__((mode(XF))); typedef float f16 __attribute__((mode(HF)));
@@ -96,10 +97,11 @@ test "the modes of numbers, complex numbers and vectors" {
         \\static_assert(sizeof(v4si) == 16 && sizeof(v2df) == 16 && sizeof(v16qi) == 16 && sizeof(wide) == 16 && wide(-1) > 0);
         \\template <class A, class B> struct same { static const bool value = false; }; template <class A> struct same<A, A> { static const bool value = true; };
         \\static_assert(same<c128, _Complex __float128>::value && same<c80, _Complex long double>::value && same<f80, long double>::value);
+        \\static_assert(f80(1.25L) * 4 == 5);
         \\int main() {
-        \\  v4si a = {1, 2, 3, 4}; v2df b = {1.5, 2.5}; v16qi c = {}; c = ~c; c64 z = 3.0; f80 x = 1.25L;
-        \\  return a[3] == 4 && b[1] == 2.5 && c[7] == 255 && __real__ z == 3 && __imag__ z == 0 && x * 4 == 5 ? 0 : 1; }
-    , &.{});
+        \\  v4si a = {1, 2, 3, 4}; v2df b = {1.5, 2.5}; v16qi c = {}; c = ~c; c64 z = 3.0;
+        \\  return a[3] == 4 && b[1] == 2.5 && c[7] == 255 && __real__ z == 3 && __imag__ z == 0 ? 0 : 1; }
+    , &.{}, .x86_64);
     try refused("typedef float t __attribute__((mode(TC)));", "does not fit");
     try refused("typedef float t __attribute__((mode(V3SF)));", "not supported");
     try refused("typedef float t __attribute__((mode(SD)));", "not supported");
