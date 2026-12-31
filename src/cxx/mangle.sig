@@ -111,15 +111,15 @@ pub const Mangler = struct {
     pub fn symbol(m: *Mangler, d: u32, v: Variant) Error![]const u8 {
         const x = m.u.decl(d);
         m.loc = x.loc;
+        if (x.asm_name != none) {
+            try m.put(m.u.text(x.asm_name));
+            return m.out[0..m.len];
+        }
         if (m.u.target.msvc()) {
             var w: ms.Mangler = .init(m.u, m.out);
             const s = try w.symbol(d, v);
             m.len = s.len;
             return s;
-        }
-        if (x.asm_name != none) {
-            try m.put(m.u.text(x.asm_name));
-            return m.out[0..m.len];
         }
         if (m.isPlain(d)) {
             try m.put(m.u.text(x.name));
