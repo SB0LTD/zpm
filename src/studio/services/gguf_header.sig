@@ -33,6 +33,8 @@ pub const Header = struct {
     blocks: u64 = 0,
     experts: u64 = 0,
     chat_template: bool = false,
+    /// It gives one vector for a text instead of writing on.
+    vectors: bool = false,
     /// 1-based; 1 of 1 for a file that is not split.
     part: u32 = 1,
     parts: u32 = 1,
@@ -92,6 +94,7 @@ pub const Reader = struct {
                 context.offer(key, ".context_length", v);
                 blocks.offer(key, ".block_count", v);
                 experts.offer(key, ".expert_count", v);
+                if (std.mem.endsWith(u8, key, ".pooling_type") and v != 0) h.vectors = true;
             } else try self.skip(kind, 0);
         }
         // The architecture may be named after the values that belong to it.

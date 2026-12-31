@@ -229,6 +229,34 @@ test "inventory: every layout" {
     try testing.expectError(error.Cancelled, scanner.scan(&roots, &rows, &arena, &cancel));
 }
 
+test "inventory: what can not write by itself, whatever its architecture" {
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    const tensors = "\x3a\x00\x00\x00\x00\x00\x00\x00{\"t\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}     abcd";
+    inline for (.{
+        .{ "whole", "{\"architectures\":[\"Qwen3ForCausalLM\"],\"model_type\":\"qwen3\"}" },
+        .{ "sees", "{\"architectures\":[\"Qwen3_5ForConditionalGeneration\"],\"model_type\":\"qwen3\"}" },
+        .{ "unnamed", "{\"architectures\":[],\"model_type\":\"qwen3\"}" },
+        .{ "body", "{\"architectures\":[\"Qwen3Model\"],\"model_type\":\"qwen3\"}" },
+        .{ "music\\planner", "{\"architectures\":[\"Qwen3ForCausalLM\"],\"model_type\":\"qwen3\"}" },
+        .{ "music\\vae", "{}" },
+    }) |x| {
+        try temp.write("m\\" ++ x[0] ++ "\\config.json", x[1]);
+        try temp.write("m\\" ++ x[0] ++ "\\model.safetensors", tensors);
+    }
+    var path: [sys.path_max]u8 = undefined;
+    var roots = [_]inventory.Root{.{ .path = temp.sub(&path, "m"), .source = .own }};
+    var arena: text.Arena = .{ .buf = &arena_buf };
+    const got = try scanner.scan(&roots, &rows, &arena, null);
+    try testing.expectEqual(@as(usize, 6), got.len);
+    for (got) |*m| {
+        const name = sys.baseName(m.path);
+        const mute = text.eqlFold(name, "body") or text.eqlFold(name, "planner") or text.eqlFold(name, "vae");
+        try testing.expectEqual(mute, m.mute);
+    }
+}
+
 test "inventory: the folder of one downloaded model, named by the user" {
     var temp: support.Temp = .{};
     try temp.init();

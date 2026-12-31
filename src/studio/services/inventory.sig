@@ -62,6 +62,10 @@ pub const Model = struct {
     parts: u32 = 1,
     parts_present: u32 = 0,
     chat_template: bool = false,
+    /// It can not write a text by itself, whatever its architecture: it lacks
+    /// the part that chooses words, or is one piece of a model for music or
+    /// pictures.
+    mute: bool = false,
     modified_ms: i64 = 0,
 };
 
@@ -169,6 +173,7 @@ pub const Scanner = struct {
                 },
             }
             self.pairProjectors(first);
+            self.findPieces(first);
             for (rows[first..self.n]) |*m| root.models += @intFromBool(m.role == .model);
         }
         return rows[0..self.n];
@@ -341,6 +346,7 @@ pub const Scanner = struct {
         m.context = h.context;
         m.blocks = h.blocks;
         m.chat_template = h.chat_template;
+        m.mute = h.vectors;
         if (m.quant.len == 0) if (h.file_type) |t| {
             m.quant = try self.arena.add(gguf_name.fileTypeLabel(t));
         };
@@ -367,6 +373,19 @@ pub const Scanner = struct {
                     m.projector = p.path;
                 }
             }
+        }
+    }
+
+    /// A folder "vae" says that the folders beside it make one model for
+    /// music or pictures together: what reads its descriptions is an ordinary
+    /// language model by its file, but nobody can talk with it.
+    fn findPieces(self: *Scanner, first: usize) void {
+        const rows = self.rows[first..self.n];
+        for (rows) |*vae| {
+            if (vae.format != .safetensors or !text.eqlFold(sys.baseName(vae.path), "vae")) continue;
+            for (rows) |*m| if (m.format == .safetensors and text.eqlFold(sys.dirName(m.path), sys.dirName(vae.path))) {
+                m.mute = true;
+            };
         }
     }
 
@@ -477,6 +496,11 @@ pub const Scanner = struct {
                 m.state = .damaged;
                 return;
             };
+            // "Qwen3Model" is the body of a model, "Qwen3ForCausalLM" all of it.
+            if (v.kind == .begin_array and depth == 0 and is(u8, key, "architectures")) {
+                const names = config[from..end];
+                m.mute = std.mem.find(u8, names, "\"") != null and std.mem.find(u8, names, "LM") == null and std.mem.find(u8, names, "ConditionalGeneration") == null;
+            }
             if (v.kind == .begin_object and depth == 0) {
                 const inner = config[from..end];
                 if (is(u8, key, "text_config")) try self.readConfig(m, inner, 1);
