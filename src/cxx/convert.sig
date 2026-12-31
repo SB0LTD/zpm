@@ -826,7 +826,10 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
         if (f == none) return p.failAt(where, "this call has too few arguments", none);
         for (args.len..n) |i| {
             const x = u.paramsOf(f)[i];
-            try defaultArgument(p, f, x, where);
+            if (try defaultArgument(p, f, x, where)) |e| {
+                _ = try u.stack.add(e);
+                continue;
+            }
             _ = try u.stack.add(try p.make(.{ .op = .default_arg, .a = x, .ty = u.types.deref(u.decl(x).ty), .category = if (u.types.kind(u.decl(x).ty) == .lref) .lvalue else if (u.types.kind(u.decl(x).ty) == .rref) .xvalue else .prvalue, .loc = where, .flags = .{ .checked = true } }));
         }
     } else if (args.len > n and !u.types.node(ty).flags.variadic) return p.failAt(where, "this call has too many arguments", none);
@@ -854,16 +857,20 @@ fn variadic(p: *Parser, e: u32) Error!u32 {
     return into(p, e, target, .{});
 }
 
-/// Reads the default argument of parameter `x`, once.
-pub fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!void {
+/// Reads the default argument of parameter `x`, once: null. What it is for this call only when it
+/// says where the call is: site.sig.
+fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!?u32 {
     const u = p.u;
     const d = u.decl(x);
-    if (d.init != none) return;
+    if (d.init != none) return null;
     if (d.init_tokens.empty()) return p.failAt(where, "this call has too few arguments", none);
     const range = d.init_tokens;
     const scope = if (d.b != none) d.b else d.scope;
-    const saved = .{ p.class, p.this_type, p.function, p.pack };
+    const saved = .{ p.class, p.this_type, p.function, p.pack, p.site };
+    const uses = u.site_uses;
+    if (p.site.loc == none) p.site = .{ .loc = where, .function = p.function };
     defer {
+        p.site = saved[4];
         p.class = saved[0];
         p.this_type = saved[1];
         p.function = saved[2];
@@ -877,7 +884,10 @@ pub fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!void {
     u.log.quiet = 0;
     defer u.log.quiet = quiet;
     const e = try decls.elsewhere(p, range, scope, u32, readDefault);
-    u.decl(x).init = try into(p, e, u.decl(x).ty, .{});
+    const made = try into(p, e, u.decl(x).ty, .{});
+    if (u.site_uses != uses) return made;
+    u.decl(x).init = made;
+    return null;
 }
 fn readDefault(p: *Parser) Error!u32 {
     return if (p.at(.l_brace)) exprs.bracedList(p) else exprs.assignment(p);

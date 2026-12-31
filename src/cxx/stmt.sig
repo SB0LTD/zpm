@@ -66,6 +66,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     if (x.sees != none) p.limit = x.sees;
     p.depth += 1;
     p.function = f;
+    p.site = .{};
     p.deduced = none;
     p.detached = none;
     p.open_classes = 0;

@@ -124,6 +124,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         if (!n.qualified and n.sym != none and ofInstance(p) and try overBody(p)) {
             c.later = .{ .start = start, .end = p.pos };
             c.pack = p.packing;
+            c.vtordisp = p.vtordisp;
             return d;
         }
         // Defined outside of the class template it is in: its header's names count inside.
@@ -211,6 +212,7 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.novtable = a.novtable;
     c.empty_bases = a.empty_bases;
     c.pack = p.packing;
+    c.vtordisp = p.vtordisp;
     try decls.setLinkage(p, d, &a);
     const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda, p.access, p.who };
     defer {

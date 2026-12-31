@@ -563,6 +563,7 @@ pub fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, w
     x.decl = u.decls.len;
     x.seen_until = u.decls.len;
     x.packing = p.packing;
+    x.vtordisp = p.vtordisp;
     x.lexical = lexical;
     const i = try u.templates.add(x);
     const d: unit.Decl = .{ .kind = .template, .name = name, .loc = where, .scope = scope, .x = i, .flags = .{ .access = access } };
@@ -1625,6 +1626,7 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
         else => .class,
     };
     p.packing = y.packing;
+    p.vtordisp = y.vtordisp;
     var s: decls.Spec = .{};
     _ = try classes.classSpecifier(p, &s);
     u.instances.at(i).state = .made;
@@ -1648,6 +1650,7 @@ fn defineLater(p: *Parser, c: u32, where: u32) Error!void {
     const waits = saved.open_classes != 0 and u.classOf(u.memberOf(c).?).being_defined;
     p.open_classes = @intFromBool(waits);
     p.packing = k.pack;
+    p.vtordisp = k.vtordisp;
     p.pos = start;
     p.making = c;
     var s: decls.Spec = .{};

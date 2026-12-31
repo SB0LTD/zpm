@@ -235,13 +235,14 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             _ = try completeClass(p, b, where);
             return lookup.derives(u, y, x);
         },
-        .__is_convertible, .__is_nothrow_convertible => {
+        .__is_literal_type => return isLiteral(p, a, where),
+        .__is_convertible, .__is_convertible_to, .__is_nothrow_convertible => {
             if (t.kind(b) == .void) return k == .void;
             if (k == .void or t.kind(b) == .func or t.kind(b) == .array) return false;
             const e = try valueOf(p, a, where);
             const made = try quietly(p, e, b, .{}) orelse return false;
             if (!isOpen(p, made)) return false;
-            return trait == .__is_convertible or try noThrowTree(p, made);
+            return trait != .__is_nothrow_convertible or try noThrowTree(p, made);
         },
         .__is_assignable, .__is_nothrow_assignable, .__is_trivially_assignable => {
             if (k == .void or t.kind(b) == .void) return false;
@@ -262,6 +263,35 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
         },
         else => return p.failAt(where, "this trait is not supported yet", none),
     }
+}
+
+/// [basic.types.general]/10: constants of it are possible.
+fn isLiteral(p: *Parser, ty: Type, where: u32) Error!bool {
+    const u = p.u;
+    const t = &u.types;
+    if (t.isRef(ty) or t.kind(ty) == .void) return true;
+    const c = try completeClass(p, ty, where) orelse return t.kind(ty) != .func;
+    const k = u.classOf(c).*;
+    const d = try classes.special(p, c, .destructor);
+    if (d == none or !(u.funcOf(d).trivial or u.decl(d).flags.constexpr)) return false;
+    var makes = k.aggregate or k.lambda or k.key == .@"union";
+    var f = u.named(u.decl(c).inner, try decls.constructorName(p));
+    while (f != none and !makes) : (f = u.decl(f).next) {
+        const g = if (u.decl(f).kind == .template) u.templateOf(f).pattern else f;
+        if (g == none or u.decl(g).kind != .function or !u.decl(g).flags.constexpr) continue;
+        const ps = u.types.params_of(u.decl(g).ty);
+        // Not one that copies or moves.
+        makes = ps.len != 1 or u.classType(u.types.deref(ps[0])) != c;
+    }
+    if (!makes) return false;
+    for (0..k.nbases) |i| if (!try isLiteral(p, u.decl(u.basesOf(c)[i].class).ty, where)) return false;
+    var one = k.nfields == 0;
+    for (0..k.nfields) |i| {
+        const fine = try isLiteral(p, u.decl(u.fieldsOf(c)[i]).ty, where);
+        one = one or fine;
+        if (!fine and k.key != .@"union") return false;
+    }
+    return one;
 }
 
 /// How many bits of a `ty` say what its value is, when all its bits do; otherwise null.

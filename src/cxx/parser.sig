@@ -19,6 +19,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const access = @import("access.sig");
+const site_ = @import("site.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
@@ -120,6 +121,10 @@ pub const Parser = struct {
     unevaluated: u32 = 0,
     /// The lambda whose body is being read, or none.
     lambda: u32 = none,
+    /// Default arguments are being read for this call: site.sig.
+    site: site_.Site = .{},
+    /// #pragma vtordisp: ms_layout.sig.
+    vtordisp: unit.Vtordisp = .{},
     /// #pragma pack: the alignment now, and those pushed.
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,

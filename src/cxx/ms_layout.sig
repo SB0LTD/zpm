@@ -461,10 +461,46 @@ fn introduces(u: *Unit, d: u32) bool {
     return false;
 }
 
+/// `text` is what follows `#pragma vtordisp`: `(push, 2)`, `(pop)`, `(off)`, `()`. False: something else.
+pub fn pragma(x: *unit.Vtordisp, text: []const u8) bool {
+    // A comment can follow.
+    var words = std.mem.tokenizeAny(u8, std.mem.sliceTo(text, ')'), "(, \t");
+    var any = false;
+    while (words.next()) |w| {
+        any = true;
+        if (std.mem.eql(u8, w, "push")) {
+            if (x.depth == 32) return false;
+            x.pushed = x.pushed << 2 | @backingInt(x.now);
+            x.depth += 1;
+        } else if (std.mem.eql(u8, w, "pop")) {
+            if (x.depth == 0) return false;
+            x.now = @fromBackingInt(@as(u2, @truncate(x.pushed)));
+            x.pushed >>= 2;
+            x.depth -= 1;
+        } else if (std.mem.eql(u8, w, "0") or std.mem.eql(u8, w, "off")) {
+            x.now = .never;
+        } else if (std.mem.eql(u8, w, "1") or std.mem.eql(u8, w, "on")) {
+            x.now = .needed;
+        } else if (std.mem.eql(u8, w, "2")) {
+            x.now = .always;
+        } else return false;
+    }
+    if (!any) x.now = .needed;
+    return true;
+}
+
 /// The virtual bases, a bit each, that have a vtordisp: those of a class that has a constructor or
 /// destructor of its own and overrides their functions, and those that have it in a base.
 fn displaced(u: *Unit, class: u32, vs: []const u32) u64 {
     var all: u64 = 0;
+    const mode = u.classOf(class).vtordisp.now;
+    if (mode == .always) {
+        // All that have functions of their own to call.
+        for (vs, 0..) |v, n| if (hasExtendable(u.classOf(v))) {
+            all |= @as(u64, 1) << @intCast(n);
+        };
+        return all;
+    }
     for (u.basesOf(class)) |b| {
         const k = u.classOf(b.class);
         for (0..k.nvbases) |i| if ((k.vtordisps >> @intCast(i)) & 1 != 0) {
@@ -474,7 +510,7 @@ fn displaced(u: *Unit, class: u32, vs: []const u32) u64 {
             };
         };
     }
-    if (!declares(u, class)) return all;
+    if (mode == .never or !declares(u, class)) return all;
     for (vs, 0..) |v, n| if ((all >> @intCast(n)) & 1 == 0) {
         var f = u.scope(u.decl(class).inner).first;
         while (f != none) : (f = u.decl(f).sibling) {

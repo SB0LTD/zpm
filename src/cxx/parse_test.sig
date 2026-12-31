@@ -25,6 +25,7 @@ const Program = struct {
         try x.bench.p.run("main.cc");
         try std.testing.expectEqual(0, x.bench.log.errors);
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, .{}, options.features, x.bench.p.out.slice(), .small);
+        x.u.lines = &x.bench.p;
         var p: parser.Parser = try .init(&x.arena, &x.u);
         try decls.translationUnit(&p);
     }
@@ -727,4 +728,28 @@ test "a function of a system's header does not see what comes behind it" {
         \\inline int f() { return late(1); }
         \\int late(int); int run() { return f(); }
     , "late");
+}
+
+test "where a call stands" {
+    try good(
+        \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+        \\struct at { unsigned line; const char *file, *function;
+        \\  static consteval at here(unsigned l = __builtin_LINE(), const char *f = __builtin_FILE(), const char *g = __builtin_FUNCTION()) { return {l, f, g}; } };
+        \\constexpr at log(int, at a = at::here()) { return a; }
+        \\static_assert(log(1).line == 5 && __builtin_LINE() == 5);
+        \\static_assert(log(1).line == 6 && at::here().line == 6 && same(log(1).file, "main.cc") && same(log(1).function, ""));
+        \\constexpr bool inside() { return same(log(2).function, "inside") &&
+        \\  log(2).line == 8 && log(3).line == 8; }
+        \\static_assert(inside());
+        \\template <class T> constexpr unsigned made(T x) { return log(x).line; }
+        \\static_assert(made(1) == 10 && made('a') == 10);
+    );
+}
+
+test "traits of Visual C++'s library" {
+    try good(
+        \\struct B {}; struct D : B {}; struct N { N(); ~N(); }; struct L { constexpr L(int) {} }; struct U { U(int); };
+        \\static_assert(__is_convertible_to(D *, B *) && !__is_convertible_to(B *, D *) && __is_convertible_to(void, void));
+        \\static_assert(__is_literal_type(int) && __is_literal_type(B) && __is_literal_type(L[2]) && !__is_literal_type(N) && !__is_literal_type(U));
+    );
 }
