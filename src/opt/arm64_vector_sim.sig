@@ -384,7 +384,7 @@ pub fn run(i: i64, n: u32, x: [3]R) Error!R {
                     put(&r, w, k, cut(if (starts(name[1..], "add")) a + b else a - b));
                     continue;
                 }
-                const at = @intFromBool(row.sig == .long_into2);
+                const at: usize = @intFromBool(row.sig == .long_into2);
                 const a = get(arg[at], bits, upper + k);
                 if (row.sig == .long1) {
                     if (eql(u8, name, "fcvtl")) {

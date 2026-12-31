@@ -49,7 +49,7 @@ test "built-in functions of the headers" {
         \\template <class T> T twice(T a) { return a + a; }
         \\int main() {
         \\  m128 a = {1, 2, 3, 4}; m128d d = {1, 2}; v4si i = __extension__(v4si){1, 2};
-        \\  a = __builtin_ia32_sqrtps(a); a = twice(a);
+        \\  a = __builtin_ia32_rsqrtps(a); a = twice(a);
         \\  a = __builtin_ia32_cmpps(a, a, 1);
         \\  i = __builtin_ia32_cvttps2dq(a);
         \\  i = __builtin_elementwise_max(i, twice(i));

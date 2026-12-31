@@ -99,6 +99,45 @@ const elements = [_]Element{
     .{ .name = "f64x2", .kind = .d, .splat = .f64x2_splat, .replace = .f64x2_replace_lane, .lanes = 2 },
 };
 
+/// The bits of a constant, also of one that a front end still converts: `wasm_f32x4_const_splat(0)`.
+fn constant(f: *const ir.Func, v: V) ?u64 {
+    const i = &f.insts[v];
+    if (i.op == .iconst) return @bitCast(i.imm);
+    if (i.a == ir.none) return null;
+    switch (i.op) {
+        .trunc, .zext, .sext, .sitofp, .fptrunc, .fpext => {},
+        else => return null,
+    }
+    const x = constant(f, i.a) orelse return null;
+    const from = f.typeOf(i.a);
+    switch (i.op) {
+        .trunc => return x,
+        .zext, .sext => {
+            if (!from.isInt()) return null;
+            const n = ir.signExtend(@bitCast(x), from.bits());
+            if (i.op == .sext or from.bits() == 64) return @bitCast(n);
+            return @as(u64, @bitCast(n)) & ((@as(u64, 1) << @intCast(from.bits())) - 1);
+        },
+        .sitofp => {
+            if (!from.isInt()) return null;
+            const n = ir.signExtend(@bitCast(x), from.bits());
+            return switch (i.ty) {
+                .f32 => @as(u32, @bitCast(@as(f32, @floatFromInt(n)))),
+                .f64 => @bitCast(@as(f64, @floatFromInt(n))),
+                else => null,
+            };
+        },
+        .fptrunc => {
+            if (from != .f64 or i.ty != .f32) return null;
+            return @as(u32, @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(x))))));
+        },
+        else => {
+            if (from != .f32 or i.ty != .f64) return null;
+            return @bitCast(@as(f64, @as(f32, @bitCast(@as(u32, @truncate(x))))));
+        },
+    }
+}
+
 /// `e`: a `machine.For` of this file.
 pub fn special(e: anytype, ctx: anytype, name: []const u8, it: anytype) !?V {
     if (std.mem.startsWith(u8, name, "make.")) {
@@ -110,9 +149,8 @@ pub fn special(e: anytype, ctx: anytype, name: []const u8, it: anytype) !?V {
         var all: ?u128 = 0;
         for (xs[0..t.lanes], 0..) |*x, k| {
             x.* = try e.value(it.next() orelse return error.Unsupported);
-            const i = &e.f.insts[x.*];
-            const whole: u128 = @as(u64, @bitCast(i.imm));
-            all = if (all == null or i.op != .iconst) null else (all.? | ((whole & ((@as(u128, 1) << bits) - 1)) << @intCast(k * bits)));
+            const whole = constant(e.f, x.*);
+            all = if (all == null or whole == null) null else (all.? | ((@as(u128, whole.?) & ((@as(u128, 1) << bits) - 1)) << @intCast(k * bits)));
         }
         if (it.next() != null) return error.Unsupported;
         if (all) |x| {
