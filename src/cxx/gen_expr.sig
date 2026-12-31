@@ -23,6 +23,7 @@ const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ms_gen = @import("ms_gen.sig");
 const ms_member = @import("ms_member.sig");
+const ms_intrinsics = @import("ms_intrinsics.sig");
 const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -903,6 +904,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var noreturn_ = false;
     if (f != none) {
         fty = u.decl(f).ty;
+        if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return v;
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
         if (u.memberOf(f) == null and returnsTwice(u.text(u.decl(f).name))) return l.no(i, "setjmp is not supported yet");
         if (self != null and u.target.msvc() and u.funcOf(f).virtual) {

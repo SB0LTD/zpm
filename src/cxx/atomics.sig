@@ -398,13 +398,13 @@ fn fromBits(l: *Lower, v: Type, word: Ty, bits: V, into: ?Ref) lower.Error!Value
 
 // The operations.
 
-fn loadBits(l: *Lower, word: Ty, p: V) lower.Error!V {
+pub fn loadBits(l: *Lower, word: Ty, p: V) lower.Error!V {
     const v = try l.add(.{ .op = .load, .ty = word, .a = p, .flags = .{ .@"volatile" = true, .ordered = true } });
     // The compiler moves nothing across it.
     _ = try l.add(.{ .op = .fence });
     return v;
 }
-fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
+pub fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
     if (strict and (l.m.arch == .x86_64 or l.m.arch == .x86)) {
         _ = try exchange(l, word, p, v);
         return;
@@ -412,11 +412,11 @@ fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
     _ = try l.add(.{ .op = .fence });
     _ = try l.add(.{ .op = .store, .ty = word, .a = p, .c = v, .flags = .{ .@"volatile" = true, .ordered = true } });
 }
-fn exchange(l: *Lower, word: Ty, p: V, v: V) lower.Error!V {
+pub fn exchange(l: *Lower, word: Ty, p: V, v: V) lower.Error!V {
     return l.add(.{ .op = .swap, .ty = word, .a = p, .c = v, .flags = .{ .ordered = true } });
 }
 /// Gives what was there.
-fn swapIf(l: *Lower, word: Ty, p: V, want: V, new: V) lower.Error!V {
+pub fn swapIf(l: *Lower, word: Ty, p: V, want: V, new: V) lower.Error!V {
     return l.add(.{ .op = .cas, .ty = word, .a = p, .b = new, .c = want, .flags = .{ .ordered = true } });
 }
 
