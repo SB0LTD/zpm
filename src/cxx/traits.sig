@@ -20,6 +20,7 @@ const check = @import("check.sig");
 const access = @import("access.sig");
 const constraints = @import("constraints.sig");
 const written_ = @import("written.sig");
+const more_traits = @import("traits_more.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -141,7 +142,7 @@ fn elementOf(p: *const Parser, ty: Type) Type {
 }
 
 /// The class of a type, which must be complete for the answer to mean something.
-fn completeClass(p: *Parser, ty: Type, where: u32) Error!?u32 {
+pub fn completeClass(p: *Parser, ty: Type, where: u32) Error!?u32 {
     const c = p.u.classType(elementOf(p, ty)) orelse return null;
     try template.complete(p, c, where);
     return c;
@@ -200,7 +201,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
         },
         .__has_unique_object_representations => {
             _ = try completeClass(p, a, where);
-            return try uniqueBits(p, a, where) != null;
+            return try uniqueBits(p, a, where, true) != null;
         },
         .__reference_constructs_from_temporary, .__reference_converts_from_temporary => {
             if (!t.isRef(a) or t.kind(b) == .void) return false;
@@ -261,7 +262,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             if (trait == .__is_nothrow_constructible) return noThrowTree(p, made);
             return trivialTree(p, made);
         },
-        else => return p.failAt(where, "this trait is not supported yet", none),
+        else => return more_traits.holds(p, trait, as, where),
     }
 }
 
@@ -295,22 +296,23 @@ fn isLiteral(p: *Parser, ty: Type, where: u32) Error!bool {
 }
 
 /// How many bits of a `ty` say what its value is, when all its bits do; otherwise null.
-fn uniqueBits(p: *Parser, ty: Type, where: u32) Error!?u64 {
+/// `copied`: only of what can be copied as bytes.
+pub fn uniqueBits(p: *Parser, ty: Type, where: u32, copied: bool) Error!?u64 {
     const u = p.u;
     const t = &u.types;
     const size = 8 * (layout.sizeOf(u, ty, where) catch |e| return if (e == error.NoSpace) e else null).size;
     switch (t.kind(ty)) {
-        .array => return if (try uniqueBits(p, t.node(ty).a, where) == null) null else size,
+        .array => return if (try uniqueBits(p, t.node(ty).a, where, copied) == null) null else size,
         .pointer, .member_ptr => return size,
         .enum_ => return size,
         .record => {
             const c = u.classType(ty).?;
             const x = u.classOf(c).*;
-            if (!x.trivial_copy or x.polymorphic or x.nvbases != 0) return null;
+            if ((copied and !x.trivial_copy) or x.polymorphic or x.nvbases != 0) return null;
             var sum: u64 = 0;
             for (0..x.nbases) |i| {
                 const of = u.basesOf(c)[i].class;
-                if (!u.classOf(of).empty) sum += try uniqueBits(p, u.decl(of).ty, where) orelse return null;
+                if (!u.classOf(of).empty) sum += try uniqueBits(p, u.decl(of).ty, where, copied) orelse return null;
             }
             for (0..x.nfields) |i| {
                 const f = u.fieldsOf(c)[i];
@@ -318,7 +320,7 @@ fn uniqueBits(p: *Parser, ty: Type, where: u32) Error!?u64 {
                 if (t.isRef(fty)) return null;
                 const field = u.fieldOf(f);
                 if (field.is_bits and u.decl(f).name == none) return null;
-                const n: u64 = if (field.is_bits) field.bits else try uniqueBits(p, fty, where) orelse return null;
+                const n: u64 = if (field.is_bits) field.bits else try uniqueBits(p, fty, where, copied) orelse return null;
                 if (x.key == .@"union") {
                     if (n != size) return null;
                 } else sum += n;
@@ -371,7 +373,7 @@ fn trivialTree(p: *Parser, e: u32) bool {
 }
 
 /// An expression with the type and category of `declval<T>()`.
-fn valueOf(p: *Parser, ty: Type, where: u32) Error!u32 {
+pub fn valueOf(p: *Parser, ty: Type, where: u32) Error!u32 {
     const t = &p.u.types;
     return p.make(.{
         .op = .nothing,
@@ -397,7 +399,7 @@ fn quietly(p: *Parser, e: u32, to: Type, how: convert.How) Error!?u32 {
     };
 }
 
-fn settles(p: *Parser, e: u32) Error!bool {
+pub fn settles(p: *Parser, e: u32) Error!bool {
     const u = p.u;
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
@@ -442,7 +444,7 @@ fn constructs(p: *Parser, ty: Type, args: []const types.Arg, where: u32) Error!?
 
 /// Whether everybody may call what `e` calls to make, convert or assign an object. The traits ask as
 /// somebody who has nothing to do with the classes, [meta.unary.prop]: friends do not matter.
-fn isOpen(p: *const Parser, e: u32) bool {
+pub fn isOpen(p: *const Parser, e: u32) bool {
     const u = p.u;
     if (e == none) return true;
     const x = u.tree(e).*;

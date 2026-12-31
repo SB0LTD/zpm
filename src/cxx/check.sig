@@ -52,6 +52,7 @@ const coroutines = @import("coroutine.sig");
 const elements = @import("elements.sig");
 const access = @import("access.sig");
 const lambdas = @import("lambda.sig");
+const site_ = @import("site.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -2544,7 +2545,7 @@ pub fn memberInitializers(p: *Parser, f: u32, end: u32) Error!u32 {
         const e = try writtenFor(p, mark, written, d) orelse blk: {
             // One member of a union at most.
             if (k.key == .@"union" and (given or u.decl(d).init_tokens.empty())) break :blk none;
-            break :blk try fieldDefault(p, d, where);
+            break :blk try fieldDefault(p, d, .{ .loc = where, .function = p.function });
         };
         if (e != none) given = true;
         try pushInit(p, d, e);
@@ -2689,7 +2690,7 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
         const outer = unnamedField(u, own) orelse return p.failAt(where, "this member has no place in the class", none);
         const mark = u.stack.len;
         for (0..u.classOf(own).nfields) |i| _ = try u.stack.add(if (u.fieldsOf(own)[i] == target) e else none);
-        e = try p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = u.decl(outer).ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
+        e = try p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = u.decl(outer).ty.bare(), .loc = where, .value = site_.written(p, where), .flags = .{ .braces = true, .checked = true } });
         target = outer;
         // Another member of the same unnamed one may have been before.
         var i = c.mark;
@@ -2700,8 +2701,11 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
 }
 
 /// What a member is without a word in the constructor: its own initializer, or the default of its class.
-pub fn fieldDefault(p: *Parser, d: u32, where: u32) Error!u32 {
+/// `site`: where the constructor or the list is that says nothing. An initializer that asks for that
+/// is read every time.
+pub fn fieldDefault(p: *Parser, d: u32, site: site_.Site) Error!u32 {
     const u = p.u;
+    const where = site.loc;
     const x = u.decl(d).*;
     if (x.init_tokens.empty()) {
         if (u.types.isRef(x.ty)) return p.failAt(where, "the reference '{s}' is not initialized", x.name);
@@ -2709,16 +2713,19 @@ pub fn fieldDefault(p: *Parser, d: u32, where: u32) Error!u32 {
         return defaultObject(p, x.ty, where);
     }
     if (x.init != none) return x.init;
-    const saved = .{ p.this_type, p.class };
+    const saved = .{ p.this_type, p.class, p.site };
     defer {
         p.this_type = saved[0];
         p.class = saved[1];
+        p.site = saved[2];
     }
+    p.site = site;
+    const uses = u.site_uses;
     p.class = u.memberOf(d).?;
     p.this_type = try u.types.pointer(u.decl(p.class).ty);
     const e = try decls.elsewhere(p, x.init_tokens, x.scope, u32, readFieldDefault);
     const r = if (u.types.kind(x.ty) == .array) try fromExpression(p, e, x.ty, x.loc) else try convert(p, e, x.ty);
-    u.decl(d).init = r;
+    if (u.site_uses == uses) u.decl(d).init = r;
     return r;
 }
 fn readFieldDefault(p: *Parser) Error!u32 {

@@ -188,6 +188,8 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
     };
     if (args.len != n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     switch (b) {
+        .__builtin_clear_padding => return padding.check(p, x, args),
+        .__builtin_is_within_lifetime => return lifetime.check(p, x, args),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
             if (!u.target.arch.isWasm()) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
             if (try constant.unsigned(p, args[0]) != 0) return p.failAt(x.loc, "there is only the memory 0", none);
@@ -277,6 +279,8 @@ pub fn value(r: *Runner, i: u32, t: *const Tree, b: Builtin) base.Error!constant
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryValue(r, i, t, args),
+        .__builtin_clear_padding => return padding.value(r, i, args),
+        .__builtin_is_within_lifetime => return lifetime.value(r, i, args),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow, .__builtin_wasm_throw => return r.fail(i, "this built-in function is no constant"),
         .__builtin_nans, .__builtin_nansf, .__builtin_nansl => return r.fail(i, "a signaling NaN is no constant"),
         .__builtin_verbose_trap => return r.fail(i, "the end of what is allowed is reached in this constant"),
@@ -393,6 +397,8 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryCode(l, x, args),
+        .__builtin_clear_padding => return padding.code(l, i, args),
+        .__builtin_is_within_lifetime => return l.no(i, "__builtin_is_within_lifetime is only for constants"),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
             const grows = b == .__builtin_wasm_memory_grow;
             var list: [1][2]u32 = undefined;
