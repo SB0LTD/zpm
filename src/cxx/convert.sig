@@ -1111,8 +1111,8 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     const bytes = t.kind(a) == .schar or t.kind(a) == .uchar or t.kind(a) == .char;
     if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
     // In C the zero at the end may be left out.
-    const zero = @intFromBool(!u.options.c);
-    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + zero) return p.failAt(where, "the string does not fit the array", none);
+    const nul = @intFromBool(!u.options.c);
+    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + nul) return p.failAt(where, "the string does not fit the array", none);
     return e;
 }
 

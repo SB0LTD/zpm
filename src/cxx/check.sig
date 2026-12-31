@@ -1360,8 +1360,8 @@ pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u3
         .__builtin_bswap16 => Of.make(.basic(.ushort), &.{.basic(.ushort)}),
         .__builtin_bswap32 => Of.make(.basic(.uint), &.{.basic(.uint)}),
         .__builtin_bswap64 => blk: {
-            const wide = if (t.intBits(size) == 64) size else Type.basic(.ullong);
-            break :blk Of.make(wide, &.{wide});
+            const w64 = if (t.intBits(size) == 64) size else Type.basic(.ullong);
+            break :blk Of.make(w64, &.{w64});
         },
         .__builtin_clz, .__builtin_ctz, .__builtin_popcount, .__builtin_parity => Of.make(int, &.{.basic(.uint)}),
         .__builtin_clzl, .__builtin_ctzl, .__builtin_popcountl, .__builtin_parityl => Of.make(int, &.{.basic(.ulong)}),

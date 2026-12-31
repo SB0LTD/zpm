@@ -45,7 +45,7 @@ pub fn said(u: *unit.Unit, ty: Type) Error!Type {
 pub fn compatible(p: *const Parser, a: Type, b: Type) bool {
     const t = &p.u.types;
     if (a.is_const != b.is_const or a.is_volatile != b.is_volatile) return false;
-    return fit(p, a, b) or t.kind(a) == .enum_ and check.valueType(p, a).sameBare(b) or t.kind(b) == .enum_ and check.valueType(p, b).sameBare(a);
+    return fit(p, a, b) or (t.kind(a) == .enum_ and check.valueType(p, a).sameBare(b)) or (t.kind(b) == .enum_ and check.valueType(p, b).sameBare(a));
 }
 fn fit(p: *const Parser, a: Type, b: Type) bool {
     const t = &p.u.types;

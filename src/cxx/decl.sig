@@ -1866,7 +1866,7 @@ pub fn pragma(p: *Parser) Error!void {
     var pops = false;
     var name: Sym = none;
     while (it.next()) |w| {
-        if (std.mem.eql(u8, w, "push")) pushes = true else if (std.mem.eql(u8, w, "pop")) pops = true else if (pushes or pops and !std.ascii.isDigit(w[0])) {
+        if (std.mem.eql(u8, w, "push")) pushes = true else if (std.mem.eql(u8, w, "pop")) pops = true else if (pushes or (pops and !std.ascii.isDigit(w[0]))) {
             if (std.ascii.isDigit(w[0])) n = std.fmt.parseInt(u32, w, 0) catch return p.unsupported("this #pragma pack is not supported") else name = try p.u.symbols.intern(w);
         } else n = std.fmt.parseInt(u32, w, 0) catch return p.unsupported("this #pragma pack is not supported");
     }
@@ -2680,9 +2680,9 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         const x = u.decl(old);
         const grows = u.types.kind(x.ty) == .array and u.types.kind(d.ty) == .array and u.types.node(x.ty).flags.unknown and u.types.node(x.ty).a == u.types.node(d.ty).a;
         const again = if (s.flags.constexpr and u.types.kind(d.ty) != .auto) try u.types.withCv(d.ty, true, false) else d.ty;
-        const fits = u.options.c and old_c.compatible(p, x.ty, again);
-        if (x.ty != again and !fits and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
-        if (grows) x.ty = d.ty else if (fits) x.ty = old_c.fuller(p, x.ty, again);
+        const same = u.options.c and old_c.compatible(p, x.ty, again);
+        if (x.ty != again and !same and !grows and !(u.types.kind(d.ty) == .array and u.types.node(d.ty).flags.unknown) and u.types.kind(d.ty) != .auto) return p.failAt(d.loc, "'{s}' was declared with another type", n.sym);
+        if (grows) x.ty = d.ty else if (same) x.ty = old_c.fuller(p, x.ty, again);
         x.loc = d.loc;
         // The definition of a static member, or of what `extern` announced.
         if (!s.flags.@"extern") x.flags.@"extern" = false;
