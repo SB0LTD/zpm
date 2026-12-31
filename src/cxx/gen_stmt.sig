@@ -26,6 +26,7 @@ const none = base.none;
 const Tree = unit.Tree;
 const Lower = lower.Lower;
 const Error = lower.Error;
+const Ref = lower.Ref;
 const Int = lower.Int;
 const Value = lower.Value;
 const Case = lower.Case;
