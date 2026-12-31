@@ -41,6 +41,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decoder_test as common
 
 arch = "muse-glimmer"
+# Rounding as an engine for many users does it, for `served`.
+whole_rows = False
 
 
 def some_rows(g, name, a, b):
@@ -72,6 +74,12 @@ def scores(g, ids, trained=None, coarse=False, adapter=None, kept="f16", halves=
         rows = g.tensors[name][0][1]
         rough = coarse and not plain
         x = brain(x) if rough else x
+        if rough and whole_rows and g.tensors[name][1] == 12:
+            # Such an engine takes these matrices, whose blocks have one scale,
+            # with whole numbers from -127 to 127, 256 of a row at one scale.
+            y = x.reshape(len(x), -1, 256)
+            by = np.abs(y).max(-1, keepdims=True) / 127
+            x = (np.round(y / np.where(by == 0, 1, by)) * by).reshape(x.shape)
         out = np.empty((len(x), rows))
         for a in range(0, rows, 2048):
             b = min(rows, a + 2048)
@@ -375,6 +383,12 @@ def main():
     elif sys.argv[1] == "scores":
         common.text = "The river was wide and slow in summer. A man called Peter kept the ferry, and he counted 17 boats."
         good = common.compare(sys.argv[2], sys.argv[3], options=tuple(sys.argv[4:]))
+    elif sys.argv[1] == "served":
+        # A real file, or its first layers, with what rounding alone does.
+        global whole_rows
+        whole_rows = True
+        common.text = "The river was wide and slow in summer. A man called Peter kept the ferry, and he counted 17 boats."
+        good = common.compare(sys.argv[2], sys.argv[3], noise=True, limit=2e-2, options=tuple(sys.argv[4:]))
     elif sys.argv[1] == "dflash":
         good = dflash(*sys.argv[2:])
     else:

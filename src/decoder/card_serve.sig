@@ -248,7 +248,7 @@ inline fn arrived(comptime n: u32) void {
 }
 /// Bytes of a row of x as `level` leaves it: `in` is a multiple of 256.
 pub inline fn evenLine(in: u32) u32 {
-    return in + (in / 64 + 15) / 16 * 16 + 16;
+    return in + (in / 32 + 15) / 16 * 16;
 }
 /// Columns of a block of `Even`.
 pub const even_columns = 128;
@@ -627,11 +627,10 @@ pub const teams = struct {
     pub const whole64_q6_k = Whole(.q6_k, 64);
 
     /// Makes rows of x (bf16) bytes for `Even`, a block for each row: one scale
-    /// for all of it. p: x, out: the bytes, the sum of every 256 of them, and in
-    /// the last 16 bytes of the line the scale. n: inner size, length of a line
-    /// of x, rows.
+    /// for every 256. p: x, out: the bytes, then of every 256 the scale and the
+    /// sum. n: inner size, length of a line of x, rows.
     pub const level = struct {
-        pub const words = threads;
+        pub const words = 1;
         pub fn blocks(a: Args) u32 {
             return a.n[2];
         }
@@ -644,33 +643,20 @@ pub const teams = struct {
                 }
             }
         }
-        inline fn run(t: u32, block: u32, a: Args, s: Shared) void {
+        inline fn run(t: u32, block: u32, a: Args, _: Shared) void {
             const in = a.n[0];
             const from = a.p[0] + 2 * @as(u64, block) * a.n[1];
             const to = a.p[1] + @as(u64, block) * evenLine(in);
             var y: [16]f32 = undefined;
-            var most: f32 = 1e-30;
             var i = t * 16;
-            while (i < in) : (i += threads * 16) {
-                open(from + 2 * @as(u64, i), &y);
-                inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
-            }
-            s[t] = most;
-            wait();
-            comptime var half = threads / 2;
-            inline while (half > 0) : (half /= 2) {
-                if (t < half) s[t] = @max(s[t], s[t + half]);
-                wait();
-            }
-            most = s[0];
-            wait();
-            const by = 127 / most;
-            if (t == 0) at(f32, to + evenLine(in) - 16)[0] = most / 127;
-            i = t * 16;
             // Sixteen threads share the 256 numbers of a sum. All of a warp go
             // round as often.
             while (i / 512 * 512 < in) : (i += threads * 16) {
                 if (i < in) open(from + 2 * @as(u64, i), &y) else y = @splat(0);
+                var most: f32 = 1e-30;
+                inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
+                inline for (.{ 1, 2, 4, 8 }) |far| most = @max(most, k.other(most, far));
+                const by = 127 / most;
                 var sum: f32 = 0;
                 var word: [4]u32 = @splat(0);
                 inline for (UpTo(16).all) |j| {
@@ -679,18 +665,19 @@ pub const teams = struct {
                     word[j / 4] |= (@as(u32, @bitCast(up)) & 255) << ((j % 4) * 8);
                 }
                 if (i < in) at(Eight, to + i)[0] = word;
-                sum += k.other(sum, 1);
-                sum += k.other(sum, 2);
-                sum += k.other(sum, 4);
-                sum += k.other(sum, 8);
-                if (t % 16 == 0 and i < in) at(f32, to + in + i / 256 * 4)[0] = sum;
+                inline for (.{ 1, 2, 4, 8 }) |far| sum += k.other(sum, far);
+                if (t % 16 == 0 and i < in) {
+                    const scale = at(f32, to + in + i / 256 * 8);
+                    scale[0] = most / 127;
+                    scale[1] = sum * (most / 127);
+                }
             }
         }
     };
 
     /// `Whole` for Q4_K whose blocks of 256 have one scale and one offset, as
-    /// in models that were trained so (`Held.even`), and with one scale for a
-    /// row of x: 256 products are added as whole numbers before one is rounded.
+    /// in models that were trained so (`Held.even`), and with one scale for as
+    /// many of x: 256 products are added as whole numbers before one is rounded.
     /// p and n as there; p0: x as `level` left it.
     fn Even(comptime side: u32) type {
         return struct {
@@ -732,7 +719,7 @@ pub const teams = struct {
                     copy(16, s + side * pitch + piece / 4 * slim + (piece % 4) * 4, m.w + @as(u64, @min(m.column + piece / 4, m.count - 1)) * m.line + block + 16 + (from % 256) / 2 + (piece % 4) * 16);
                 }
                 if (t < columns) copy(16, s + side * pitch + t * slim + depth / 8, m.w + @as(u64, @min(m.column + t, m.count - 1)) * m.line + block);
-                if (t < side) copy(4, s + t * pitch + beside, a.p[0] + @as(u64, @min(m.row + t, a.n[1] - 1)) * line + a.n[0] + from / 256 * 4);
+                if (t < side) copy(8, s + t * pitch + beside, a.p[0] + @as(u64, @min(m.row + t, a.n[1] - 1)) * line + a.n[0] + from / 256 * 8);
                 asm volatile ("cp.async.commit_group;" ::: .{ .memory = true });
             }
             const downs = @min(side, 64) / 16;
@@ -795,9 +782,12 @@ pub const teams = struct {
                     };
                     // A block of 256 is over: its scale, and what is added.
                     if (from % 256 != 0) {
+                        var scales: [downs][2]f32 = undefined;
                         var sums: [downs][2]f32 = undefined;
                         inline for (UpTo(downs).all) |y| inline for (UpTo(2).all) |i| {
-                            sums[y][i] = s[(below + y * 16 + i * 8 + lane / 4) * pitch + beside];
+                            const at_x = (below + y * 16 + i * 8 + lane / 4) * pitch + beside;
+                            scales[y][i] = s[at_x];
+                            sums[y][i] = s[at_x + 1];
                         };
                         inline for (UpTo(acrosses).all) |n| inline for (UpTo(2).all) |i| {
                             const head = k.getEight(Eight, s, side * pitch + (right + n * 8 + (lane % 4) * 2 + i) * slim + depth / 8);
@@ -805,7 +795,7 @@ pub const teams = struct {
                             const less = -k.half(head[0] >> 16) * @as(f32, @floatFromInt(head[2] & 63));
                             inline for (UpTo(downs).all) |y| inline for (UpTo(2).all) |j| {
                                 const to = &c[y][n][j * 2 + i];
-                                to.* = @mulAdd(f32, less, sums[y][j], @mulAdd(f32, @as(f32, @bitCast(v[y][n][j * 2 + i])) - lift, scale, to.*));
+                                to.* = @mulAdd(f32, less, sums[y][j], @mulAdd(f32, (@as(f32, @bitCast(v[y][n][j * 2 + i])) - lift) * scales[y][j], scale, to.*));
                             };
                         };
                     }
@@ -836,16 +826,14 @@ pub const teams = struct {
                         c[i / 4 / acrosses][(i / 4) % acrosses][i % 4] = sum;
                     }
                 }
-                const line = evenLine(in);
                 inline for (UpTo(downs).all) |y| inline for (UpTo(2).all) |half| {
                     const to = m.row + below + y * 16 + half * 8 + lane / 4;
                     if (to < a.n[1]) {
-                        const scale = at(f32, a.p[0] + (@as(u64, to) + 1) * line - 16)[0];
                         inline for (UpTo(acrosses).all) |n| inline for (UpTo(2).all) |i| {
                             const x = m.column + right + n * 8 + (lane % 4) * 2 + i;
                             if (x < m.count) {
                                 const more = if (m.bias != 0) at(f32, m.bias)[x] else 0;
-                                at(f32, m.out + 4 * (@as(u64, to) * m.out_line + x))[0] = c[y][n][half * 2 + i] * scale + more;
+                                at(f32, m.out + 4 * (@as(u64, to) * m.out_line + x))[0] = c[y][n][half * 2 + i] + more;
                             }
                         };
                     }
