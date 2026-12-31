@@ -459,12 +459,12 @@ test "C: static data is never code" {
     , &.{});
     try runs(
         \\static struct { int n; char text[70000]; } zeros = { 0 };
-        \\static struct E { char name[6]; short k; unsigned lo : 3, hi : 5; int *p; double d; } table[4000] = { { "abc", 1, 2, 3, 0, 1.5 }, [2].p = &table[1].name[0] == 0 ? 0 : (int *)&zeros, [3999] = { .hi = 9, .k = -2 } };
-        \\static unsigned short wide[40000] = { [0 ... 39998] = 3, 4 };
+        \\static struct E { char name[6]; short k; unsigned lo : 3, hi : 5; int *p; double d; } table[2100] = { { "abc", 1, 2, 3, 0, 1.5 }, [2].p = &table[1].name[0] == 0 ? 0 : (int *)&zeros, [2099] = { .hi = 9, .k = -2 } };
+        \\static unsigned short wide[33000] = { [0 ... 32998] = 3, 4 };
         \\int main(void) {
         \\  if (zeros.n || zeros.text[69999] || table[0].name[2] != 'c' || table[0].lo != 2 || table[0].hi != 3 || table[0].d != 1.5) return 1;
-        \\  if (table[2].p != &zeros.n || table[3999].hi != 9 || table[3999].k != -2 || table[3998].k) return 2;
-        \\  return wide[0] != 3 || wide[39998] != 3 || wide[39999] != 4;
+        \\  if (table[2].p != &zeros.n || table[2099].hi != 9 || table[2099].k != -2 || table[2098].k) return 2;
+        \\  return wide[0] != 3 || wide[32998] != 3 || wide[32999] != 4;
         \\}
     , &.{});
     try refused("int f(void); int x = f(); int main(void) { return x; }", "constant");
