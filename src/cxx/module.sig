@@ -1131,6 +1131,9 @@ pub const Module = struct {
         const mark = .{ u.objects.len, u.constants.len };
         u.log.quiet += 1;
         defer u.log.quiet -= 1;
+        const folding = m.p.folding;
+        m.p.folding = true;
+        defer m.p.folding = folding;
         if (is_object) {
             const o = constant_.object(m.p, d) catch {
                 u.objects.len = mark[0];

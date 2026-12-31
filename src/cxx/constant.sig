@@ -1440,6 +1440,9 @@ pub const Runner = struct {
         if (t.sub == @backingInt(unit.CastKind.bit)) return memory.bitCast(r, i, t, null);
         const from = u.tree(t.a);
         const v = try r.eval(t.a);
+        if (r.p.folding and from.category == .prvalue and t.category == .prvalue) {
+            if (try r.folded(v, from.ty, t.ty, t.sub == @backingInt(unit.CastKind.reinterpret))) |x| return x;
+        }
         if (t.sub == @backingInt(unit.CastKind.reinterpret) or t.sub == @backingInt(unit.CastKind.dynamic)) return r.fail(i, "this cast is not allowed in a constant");
         if (u.types.kind(t.ty) == .void) return .nothing;
         // Arrays and functions become pointers.
@@ -1453,6 +1456,28 @@ pub const Runner = struct {
         // Lvalues stay where they are, or give their value.
         if (t.category != .prvalue) return r.moved(i, v, from.ty, t.ty);
         return r.convert(i, try r.load(t.a, v, from.ty), from.ty, t.ty);
+    }
+
+    /// The casts between numbers and pointers that need no code: `(void *)-1`, `(long)(void *)1`,
+    /// and with `again` those from one pointer to another. Null: another cast.
+    fn folded(r: *Runner, v: Value, from: Type, to: Type, again: bool) Error!?Value {
+        const p = r.p;
+        const t = &p.u.types;
+        const pointer = t.kind(to) == .pointer;
+        switch (v) {
+            .int => |x| {
+                if (!pointer or !(t.isInteger(from) or t.kind(from) == .enum_)) return null;
+                return .{ .address = .{ .offset = @truncate(wrap(p, t.differenceType(), x)) } };
+            },
+            .address => |a| {
+                if (t.kind(from) != .pointer) return null;
+                if (pointer) return if (again) v else null;
+                // The address of something is known to the linker only.
+                if (!a.isNull() or t.kind(to) == .bool or !(t.isInteger(to) or t.kind(to) == .enum_)) return null;
+                return .{ .int = wrap(p, to, wrap(p, t.sizeType(), a.offset)) };
+            },
+            else => return null,
+        }
     }
 
     /// An address of a `from`, now of a `to`: a base, a class made from it, or the same with other qualifiers.

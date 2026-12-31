@@ -2520,6 +2520,28 @@ test "weak names: attributes and #pragma weak" {
     try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
 }
 
+test "static data with numbers as pointers needs no code" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\typedef void (*handler)(int);
+        \\void *const failed = (void *)-1;
+        \\extern const unsigned long ignore, error;
+        \\const unsigned long ignore = (unsigned long)(handler)1, error = (unsigned long)(handler)-1;
+        \\int number;
+        \\char *bytes = reinterpret_cast<char *>(&number);
+        \\struct S { handler h; void *p; } s = { (handler)1, reinterpret_cast<void *>(16) };
+        \\int main() {
+        \\  if (failed != (void *)-1 || ignore != 1 || error != -1UL) return 1;
+        \\  if (s.h != (handler)1 || (unsigned long)s.p != 16) return 2;
+        \\  *bytes = 1;
+        \\  return number == 0 ? 3 : 0;
+        \\}
+    , settings[0]));
+    try std.testing.expectEqual(@as(u32, 0), x.m.starts);
+    // In a constant expression they are not allowed.
+    try std.testing.expect(!try x.compile("constexpr void *p = (void *)1; int main() { return p != nullptr; }", settings[0]));
+}
+
 test "templates of the compiler" {
     try runs(
         \\template <class T, T... I> struct Seq { static constexpr int n = sizeof...(I); static constexpr int sum = (0 + ... + (int)I); };

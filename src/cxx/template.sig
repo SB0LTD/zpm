@@ -1154,7 +1154,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
             return .{ .kind = .value, .ty = ty.bare(), .lo = @truncate(bits), .hi = 0 };
         },
         .address => |a| {
-            if (a.isNull()) return .{ .kind = .value, .ty = ty.bare() };
+            if (a.isNull() and a.offset == 0) return .{ .kind = .value, .ty = ty.bare() };
             if (a.base != .decl) return p.failAt(where, "this address cannot be a template argument", none);
             if (a.offset != 0) return p.failAt(where, "a template argument that points into an object is not supported", none);
             return .{ .kind = .address, .ty = ty.bare(), .x = a.x };
