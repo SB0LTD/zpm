@@ -24,6 +24,7 @@ const old_c = @import("old_c.sig");
 const gnu = @import("gnu.sig");
 const guides = @import("guides.sig");
 const ms_attr = @import("ms_attr.sig");
+const attr_more = @import("attr_more.sig");
 const ms_syntax = @import("ms_syntax.sig");
 const ms_layout = @import("ms_layout.sig");
 const bindings = @import("bindings.sig");
@@ -117,9 +118,12 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked", "force_align" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked", "force_align", "weak_import", "internal" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
+        if (y.interrupt != .no) x.interrupt = y.interrupt;
+        x.versions.join(y.versions);
+        x.common = y.common orelse x.common;
         x.unprotected = x.unprotected or y.unprotected;
         x.dllimport = x.dllimport or y.dllimport;
         if (y.uuid != none) x.uuid = y.uuid;
@@ -376,12 +380,14 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
     if (u.options.objc and try objc_decl.attribute(p, a, n, open, where)) return;
     if (try linking(p, a, n, open, where)) return;
     if (try sanitizing(p, a, n, open, where)) return;
+    if (try attr_more.word(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
     inline for ([_]Flag{
         .{ "noreturn", "noreturn" },
         .{ "weak", "weak" },
         .{ "used", "used" },
+        .{ "retain", "used" },
         .{ "deprecated", "deprecated" },
         .{ "always_inline", "always_inline" },
         .{ "exclude_from_explicit_instantiation", "excluded" },
@@ -400,7 +406,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "address_space", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
+    for ([_][]const u8{ "address_space", "overloadable", "enable_if" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     const arch = u.target.arch;
@@ -561,9 +567,11 @@ pub fn setLinkage(p: *Parser, d: u32, a: *const Attributes) Error!void {
     const x = u.decl(d);
     if (a.visibility != .none) x.flags.visibility = a.visibility;
     if (!a.links) return;
+    if (a.linkage.internal) x.flags.internal = true;
     if (u.linkageOf(d)) |old| {
         var both: Attributes = .{ .linkage = old.*, .links = true };
         both.join(a);
+        if (both.linkage.versions.full) return p.failAt(x.loc, "'{s}' has too many versions", x.name);
         old.* = both.linkage;
         old.decl = d;
         return;
@@ -1608,12 +1616,16 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     if (!defines) return d;
     if (x.flags.defined) return p.failAt(where, "the enumeration '{s}' is defined twice", n.sym);
     p.next();
-    try enumerators(p, d, scoped);
+    var after: Attributes = .{};
+    try enumerators(p, d, scoped, a.is_packed or u.options.short_enums, &after);
+    // The size is the enumeration's; everything else belongs to what is declared with it.
+    after.is_packed = false;
+    s.attributes.join(&after);
     u.decl(d).flags.defined = true;
     return d;
 }
 
-fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
+fn enumerators(p: *Parser, d: u32, scoped: bool, short: bool, after: *Attributes) Error!void {
     const u = p.u;
     const x = u.decl(d);
     const saved = p.scope;
@@ -1662,9 +1674,11 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
         if (!p.eat(.comma)) break;
     }
     try p.expect(.r_brace);
+    try attributes(p, after);
+    const tight = short or after.is_packed;
     // For Visual C++ it is always int, and larger values lose their upper bits.
     const is_int = fixed == null and u.target.msvc();
-    if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
+    if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = ((if (tight) tightHolder(p, low, high) else null) orelse holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
     var e = u.scope(x.inner).first;
     // In C they are numbers: an int if all of them fit.
     const small = fits(p, low, .basic(.int)) and fits(p, high, .basic(.int));
@@ -1681,6 +1695,11 @@ fn fits(p: *const Parser, v: i128, t: Type) bool {
     const s: u7 = @intCast(bits);
     if (p.u.types.isSigned(t)) return v >= -(@as(i128, 1) << (s - 1)) and v < @as(i128, 1) << (s - 1);
     return v >= 0 and v < @as(i128, 1) << s;
+}
+fn tightHolder(p: *const Parser, low: i128, high: i128) ?Type {
+    const choices = if (low < 0) [_]types.Kind{ .schar, .short } else [_]types.Kind{ .uchar, .ushort };
+    for (choices) |k| if (fits(p, low, .basic(k)) and fits(p, high, .basic(k))) return .basic(k);
+    return null;
 }
 fn holder(p: *const Parser, low: i128, high: i128) ?Type {
     // An unsigned type when no value is negative, as GCC and Clang choose.

@@ -15,6 +15,8 @@ pub const Target = struct {
     system: systems.System = .usual,
     /// The bits long double means, where a system has another one than its processor's usual one.
     long_double: u8 = 0,
+    /// -fshort-wchar: wchar_t is an unsigned short.
+    short_wchar: bool = false,
 
     pub const Arch = enum {
         x86_64,
@@ -169,10 +171,11 @@ pub const Target = struct {
         return t.arch == .aarch64 or t.arch.isArm() or t.arch.isMips() or t.arch.isWasm();
     }
     pub fn wcharSize(t: Target) u32 {
-        return if (t.os == .windows or t.system == .playstation or t.arch == .avr) 2 else 4;
+        return if (t.short_wchar or t.os == .windows or t.system == .playstation or t.arch == .avr) 2 else 4;
     }
     /// wchar_t has a sign.
     pub fn wcharSigned(t: Target) bool {
+        if (t.short_wchar) return false;
         if (systems.wcharSigned(t)) |x| return x;
         return t.os == .macos or (t.os == .linux and t.arch != .aarch64 and !t.arch.isArm());
     }

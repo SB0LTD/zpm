@@ -34,6 +34,7 @@ const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
 const registers = @import("registers.sig");
+const interrupts = @import("interrupts.sig");
 const gen_block = @import("gen_block.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
@@ -329,6 +330,18 @@ pub fn baseOffset(u: *unit.Unit, from: u32, to: u32, loc: u32) Error!i64 {
 /// Makes the function `g` and gives it to the backend.
 pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     if (g.what == .function and registers.isNaked(m.u, g.decl)) return registers.writeNaked(m, g);
+    if (g.what == .function) if (try interrupts.before(m, g)) |body| {
+        const own = g.*;
+        g.link = body;
+        g.binding = .local;
+        try writeFunction(m, g, backend);
+        g.link = own.link;
+        g.binding = own.binding;
+        return interrupts.after(m, g, body);
+    };
+    return writeFunction(m, g, backend);
+}
+fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;

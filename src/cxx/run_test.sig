@@ -1186,6 +1186,7 @@ pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
             outcome.print();
             return error.TestUnexpectedResult;
         }
+        try outcome.m.finishText();
         if (std.mem.indexOf(u8, w.buffered(), part) != null) continue;
         // The code of functions goes to the machine; only what is text in it can be looked at.
         const found = for (outcome.machine.syms) |y| {

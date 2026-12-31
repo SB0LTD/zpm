@@ -111,6 +111,14 @@ pub const Options = struct {
     off: opt.passes.Off = .{},
     /// -femulated-tls, and systems without another way: see `emulated_prefix`.
     emulated_tls: bool = false,
+    /// -fcommon: C variables without a value may be in several files.
+    common: bool = false,
+    /// Only general registers are used.
+    general_only: bool = false,
+    /// RISC-V: the bytes of a register for floating point, 0 without any.
+    float_registers: u32 = 0,
+    /// ARM: one that keeps the registers of a function itself when an interrupt comes.
+    microcontroller: bool = false,
 };
 
 /// The system knows no thread-local variables: `__emutls_get_address` of compiler-rt finds those of
@@ -764,6 +772,7 @@ pub const Module = struct {
         };
         // An inline function without a body here is somewhere else.
         if (!has and g.binding == .once) g.binding = .external;
+        if (!has and g.binding == .external and m.mayMiss(d)) g.binding = .weak;
         if (!has and g.binding == .local) return m.fail(x.loc, "the function '{s}' is used and has no body", x.name);
         g.link = try m.functionName(d, v, g.binding == .local);
         // The name says to the library which `main` it is.
@@ -771,6 +780,10 @@ pub const Module = struct {
         // A function of this file only, and one with the same name elsewhere in it.
         if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
         return m.add(key, g);
+    }
+    /// `weak_import`: what a system may not have.
+    fn mayMiss(m: *const Module, d: u32) bool {
+        return if (m.u.linkageOf(d)) |k| k.weak_import else false;
     }
     /// Which of its constructors or destructors Visual C++ has for `v`.
     fn variantOf(m: *Module, d: u32, v: mangle.Variant) Error!mangle.Variant {
@@ -862,6 +875,7 @@ pub const Module = struct {
         };
         if (x.flags.weak and g.binding == .external) g.binding = .weak;
         if (!defined and g.binding == .once) g.binding = .external;
+        if (!defined and g.binding == .external and m.mayMiss(d)) g.binding = .weak;
         if (!defined and g.binding == .local) return m.fail(x.loc, "the variable '{s}' is used and not defined", x.name);
         if (x.name == none or x.flags.anonymous) {
             // A structured binding, an unnamed union.
@@ -1836,6 +1850,11 @@ pub const Module = struct {
             return m.print("\t.p2align 3\n{s}:\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad {s}\n", .{ name, from });
         }
         if (x.thread_local and m.o.emulated_tls) return m.writeEmulated(x, name, zero);
+        if (x.g) |g| if (m.isCommon(x, g)) {
+            if (m.format == .elf and m.isShown(g.visibility)) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
+            // COFF gives the alignment as a power of two.
+            return m.print("\t.comm {s}, {d}, {d}\n", .{ name, @max(x.size, 1), if (m.format == .coff) std.math.log2_int(u32, @max(x.alignment, 1)) else @max(x.alignment, 1) });
+        };
         if (x.g) |g| try m.linkage(g, name);
         try m.section(if (x.g) |g| g.section orelse "" else "", if (x.thread_local) (if (zero and m.format != .coff) .tbss else .tdata) else switch (x.kind) {
             .data, .init, .fini => .data,
@@ -1857,6 +1876,13 @@ pub const Module = struct {
         // Two names must not share an address, and Mach-O cuts sections at symbols.
         if (x.size == 0) return m.print("\t.zero 1\n", .{});
         try m.writeData(x);
+    }
+    /// Whether the linker makes `x`, once for all files that have it: a variable of C without a value.
+    fn isCommon(m: *const Module, x: *const Object, g: *const Global) bool {
+        if (g.what != .variable or g.binding != .external or x.thread_local or g.section != null or x.bytes.len != 0) return false;
+        if (!m.u.options.c or m.format == .macho or m.arch.isWasm() or m.u.decl(g.decl).init != none) return false;
+        const own_word = if (m.u.linkageOf(g.decl)) |k| k.common else null;
+        return own_word orelse m.o.common;
     }
     /// What `__emutls_get_address` wants to know, and before it what the variable begins with.
     fn writeEmulated(m: *Module, x: *const Object, name: []const u8, zero: bool) Error!void {
@@ -1978,6 +2004,9 @@ pub const Module = struct {
                 if (g.kind == .function) try wasm_calls.declare(m, g, false);
             }
             if (m.arch.isWasm()) try m.aboutOutside(g, name);
+            if (g.defined and (g.what == .function or g.what == .variable)) if (m.u.linkageOf(g.decl)) |k| {
+                for (k.versions.list[0..k.versions.len]) |s| try m.print("\t.symver {s}, {s}\n", .{ name, m.u.text(s) });
+            };
         }
         switch (m.format) {
             .elf => if (!m.arch.isWasm() and !m.arch.isBpf()) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),

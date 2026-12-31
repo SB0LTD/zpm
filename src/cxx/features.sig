@@ -40,6 +40,8 @@ pub const Options = struct {
     old: enum { no, c99, c90 } = .no,
     /// `inline` as GNU C had it before C99 (-fgnu89-inline, and with C90).
     gnu_inline: bool = false,
+    /// -fshort-enums: an enumeration is as small as its values allow.
+    short_enums: bool = false,
     /// Objective-C, alone or with C++.
     objc: bool = false,
     /// `^{ }`
@@ -559,7 +561,19 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "abi_tag",
         "alias",
         "aligned",
+        "alloc_size",
         "always_inline",
+        "artificial",
+        "assume_aligned",
+        "cleanup",
+        "flatten",
+        "gnu_inline",
+        "leaf",
+        "mode",
+        "naked",
+        "no_stack_protector",
+        "sentinel",
+        "transparent_union",
         "cold",
         "const",
         "constructor",
