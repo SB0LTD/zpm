@@ -309,7 +309,7 @@ test "places in classes" {
         \\struct __declspec(empty_bases) D : E, E2 { int i; }; static_assert(sizeof(D) == 4);
         \\struct P { virtual void f(); int i; }; static_assert(sizeof(P) == 16 && __builtin_offsetof(P, i) == 8);
         \\struct Q : P { int j; }; static_assert(sizeof(Q) == 24 && __builtin_offsetof(Q, j) == 16);
-        \\struct N { int n; }; struct M : N, P { int m; }; static_assert(sizeof(M) == 32 && __builtin_offsetof(M, m) == 20);
+        \\struct N { int n; }; struct M : N, P { int m; }; static_assert(sizeof(M) == 24 && __builtin_offsetof(M, m) == 20);
         \\struct V { int v; };
         \\struct L : virtual V { int l; }; static_assert(sizeof(L) == 24);
         \\struct R : virtual V { int r; };

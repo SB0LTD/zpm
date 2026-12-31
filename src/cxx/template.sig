@@ -1485,7 +1485,7 @@ pub fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     if (u.instance(t, args)) |i| return u.instances.at(i).decl;
     if (!try traits.templateHolds(p, t, args)) return p.failAt(where, "the constraints of '{s}' are not satisfied", u.decl(t).name);
     const o = u.decl(t).*;
-    const x = try u.classes.add(.{ .decl = u.decls.len, .key = .class });
+    const x = try u.classes.add(.{ .decl = u.decls.len, .key = u.templateKey(t) });
     const d = try u.declareUnnamed(.{ .kind = .class, .name = o.name, .loc = o.loc, .scope = o.scope, .x = x, .from = t, .args = args, .abi_tag = o.abi_tag });
     u.decl(d).ty = try u.types.record(d);
     u.decl(d).inner = try u.newScope(.class, o.scope, d);

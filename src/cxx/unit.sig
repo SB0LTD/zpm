@@ -817,6 +817,16 @@ pub const Unit = struct {
     pub fn fieldOf(u: *const Unit, d: u32) *Field {
         return u.fields.at(u.decl(d).x);
     }
+    /// The word the class template `t` was declared with.
+    pub fn templateKey(u: *const Unit, t: u32) ClassKey {
+        const r = u.templateOf(t).tokens;
+        if (r.start >= r.end) return .class;
+        return switch (u.tokens[r.start].kind) {
+            .kw_struct => .@"struct",
+            .kw_union => .@"union",
+            else => .class,
+        };
+    }
     pub fn templateOf(u: *const Unit, d: u32) *Template {
         return u.templates.at(u.decl(d).x);
     }
