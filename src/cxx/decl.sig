@@ -2181,6 +2181,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     const system = u.tokens[start].flags.system;
     const flags = u.decl(f).flags;
     const waits = system and (flags.@"inline" or flags.constexpr or flags.static or u.decl(f).from != none);
+    if (waits) classes.keepView(p, f);
     if (!waits and p.u.log.quiet == 0 and p.depth == 0 and p.unbound == 0) try stmts.functionBody(p, f);
     return true;
 }

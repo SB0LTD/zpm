@@ -714,3 +714,17 @@ test "names of constrained functions are those of Clang 18" {
     // Dependent names have the namespaces that were written.
     try symbol("namespace n { template<class T> struct is { static const bool value = true; }; template<bool, class T = void> struct enable {}; template<class T> struct enable<true, T> { typedef T type; }; } template<class T> typename n::enable<n::is<T>::value>::type f(T) {} void g() { f(1); }", "f", "_Z1fIiEN1n6enableIXsr1n2isIT_EE5valueEvE4typeES2_");
 }
+
+test "a function of a system's header does not see what comes behind it" {
+    try good(
+        \\#pragma GCC system_header
+        \\namespace n { struct run { int a; }; } inline int f() { using namespace n; run x = {}; return x.a; }
+        \\struct S { int g() { using namespace n; run x = {1}; return x.a + h(); } int h() { return 1; } };
+        \\int run(int k) { return f() + S().g() + k; }
+    );
+    try bad(
+        \\#pragma GCC system_header
+        \\inline int f() { return late(1); }
+        \\int late(int); int run() { return f(); }
+    , "late");
+}
