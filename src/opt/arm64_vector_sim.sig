@@ -702,7 +702,9 @@ fn crypto(name: []const u8, x: [3]R, n: u32) ?R {
             };
             const t = std.math.rotl(u32, y[0], 5) +% f +% e +% w;
             e = y[3];
-            y = .{ t, y[0], std.math.rotl(u32, y[1], 30), y[2] };
+            // From a copy: the elements are written one after the other.
+            const o = y;
+            y = .{ t, o[0], std.math.rotl(u32, o[1], 30), o[2] };
         }
         return unwords(y);
     }
@@ -722,8 +724,10 @@ fn crypto(name: []const u8, x: [3]R, n: u32) ?R {
         for (c) |w| {
             const t1 = q[3] +% (ror(q[0], 6) ^ ror(q[0], 11) ^ ror(q[0], 25)) +% choose(q[0], q[1], q[2]) +% w;
             const t2 = (ror(p[0], 2) ^ ror(p[0], 13) ^ ror(p[0], 22)) +% majority(p[0], p[1], p[2]);
-            q = .{ p[3] +% t1, q[0], q[1], q[2] };
-            p = .{ t1 +% t2, p[0], p[1], p[2] };
+            const u = p;
+            const v = q;
+            q = .{ u[3] +% t1, v[0], v[1], v[2] };
+            p = .{ t1 +% t2, u[0], u[1], u[2] };
         }
         return unwords(if (first) p else q);
     }

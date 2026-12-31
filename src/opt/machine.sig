@@ -21,8 +21,8 @@
 //! then its number), or one of these:
 //!
 //!   ldr.T p #n     the bytes at p + n: T is b, h, s, d or q, for 1 to 16 bytes, at any address; w is
-//!                  4 bytes in a general register, which 32-bit ARM needs where s and d would have to
-//!                  be at a multiple of 4
+//!                  4 bytes in a general register. Where a processor's loads of floats want an address
+//!                  that is a multiple of 4 (`floats_aligned`), s and d go through such registers.
 //!   str.T x p #n
 //!   low x          the lower 8 bytes of 16, or 8 of a general register
 //!   full x         8 bytes or fewer as 16, of which the upper ones are anything
@@ -175,6 +175,12 @@ pub fn For(comptime P: type) type {
                 const ty = try access(name[4]);
                 const p = try e.value(it.next() orelse return error.Unsupported);
                 const off = try e.number(it.next() orelse return error.Unsupported);
+                if (comptime @hasDecl(P, "floats_aligned")) if (ty == .f32 or ty == .f64) {
+                    const lo = try ctx.add(.{ .op = .load, .ty = .i32, .a = p, .imm = off });
+                    if (ty == .f32) return try e.coerce(ctx, lo, .s);
+                    const hi = try ctx.add(.{ .op = .load, .ty = .i32, .a = p, .imm = off + 4 });
+                    return try e.machine(ctx, P.join_words, .{ lo, hi, ir.none }, 0);
+                };
                 return try ctx.add(.{ .op = .load, .ty = ty, .a = p, .imm = off });
             }
             if (std.mem.startsWith(u8, name, "str.") and name.len == 5) {
@@ -192,6 +198,14 @@ pub fn For(comptime P: type) type {
                     .f64 => .d,
                     else => .q,
                 });
+                if (comptime @hasDecl(P, "floats_aligned")) if (ty == .f32 or ty == .f64) {
+                    const words: u8 = if (ty == .f32) 1 else 2;
+                    for (0..words) |k| {
+                        const w = if (ty == .f32) try e.coerce(ctx, x, .w) else try e.machine(ctx, P.get_word, .{ x, ir.none, ir.none }, @intCast(k));
+                        _ = try ctx.add(.{ .op = .store, .ty = .i32, .a = p, .c = w, .imm = off + 4 * @as(i64, @intCast(k)) });
+                    }
+                    return null;
+                };
                 _ = try ctx.add(.{ .op = .store, .ty = ty, .a = p, .c = x, .imm = off });
                 return null;
             }

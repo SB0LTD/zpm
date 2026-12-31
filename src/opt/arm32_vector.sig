@@ -392,6 +392,19 @@ pub const join_halves = made: {
     break :made find("join.2d").?;
 };
 
+/// vldr and vstr want an address that is a multiple of 4, which vld1 of the C functions does not ask
+/// for: `ldr.d` and the like of recipes are made of loads of general registers and these two.
+pub const floats_aligned = true;
+/// 8 bytes out of two general registers, and one of its two words.
+pub const join_words = made: {
+    @setEvalBranchQuota(400_000);
+    break :made find("pair.1d").?;
+};
+pub const get_word = made: {
+    @setEvalBranchQuota(400_000);
+    break :made find("umov.2s").?;
+};
+
 /// The number, of 32, of a d register: d0 to d15 are 32 to 47 in `arm32_asm.M`, q8 to q15 are 48 to
 /// 55 and have two of them.
 fn half(g: u8, upper: bool) Error!u32 {
