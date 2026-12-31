@@ -197,8 +197,10 @@ pub const Abi = enum {
     }
 };
 
-/// PowerPC: which float register stands for the first vector register.
+/// PowerPC and z/Architecture: which float register stands for the first vector register.
 pub const first_vr: u32 = 64;
+/// z/Architecture: the vector registers that have arguments. The first one has a result.
+const z_vectors = [8]u8{ 24, 26, 28, 30, 25, 27, 29, 31 };
 
 /// Where 32-bit x86 gives back a float or a double.
 pub const st0: u32 = @import("x86_32.sig").top;
@@ -242,8 +244,23 @@ pub const Type = struct {
         split,
         /// In vector registers, 16 bytes in each.
         simd,
+        /// A result in memory of the caller, an argument (x86-64) on the stack, whatever its size is.
+        memory,
     } = .none,
     count: u32 = 0,
+    /// Of a `vector` that is not in registers as it is in memory: its elements are so many bytes apart
+    /// there, each an integer without a sign. `size` is that of these lanes then (a register may have
+    /// something behind the last one). 0: as in memory.
+    lane: u32 = 0,
+    /// With `lane`, about the memory: bytes of an element, 0 for one bit, and of all of it.
+    element: u32 = 0,
+    whole: u32 = 0,
+
+    /// One of the arguments a vector is `split` into.
+    pub fn one(t: Type) Type {
+        const n = t.leaves[0].size;
+        return .{ .size = n, .alignment = n, .leaves = t.leaves };
+    }
 };
 
 pub const Vector = struct {
@@ -255,13 +272,90 @@ pub const Vector = struct {
     float: bool,
     result: bool,
     /// The processor has the registers for vectors that its convention asks for: NEON, AltiVec or, for
-    /// more than 16 bytes, AVX.
+    /// more than 16 bytes, AVX. On z/Architecture those of its vector facility.
     registers: bool,
+    /// Elements of one bit: a vector of bool. `element` says nothing then.
+    bits: bool = false,
+
+    /// In a vector register, with `lane` bytes for each element. `size`: of the register's part that counts.
+    fn lanes(v: Vector, leaf: *[1]Leaf, lane: u32, size: u32) Type {
+        leaf[0] = .{ .off = 0, .size = size, .kind = .vector };
+        return .{ .size = size, .alignment = size, .leaves = leaf, .count = v.count, .lane = lane, .element = if (v.bits) 0 else v.element, .whole = v.size };
+    }
+    /// Each element as a number of 32 bits in a place of its own.
+    fn apart(v: Vector, leaf: *[1]Leaf) Type {
+        var t = v.lanes(leaf, 4, 4 * v.count);
+        leaf[0] = .{ .off = 0, .size = 4, .kind = .int };
+        t.alignment = 4;
+        t.vector = .split;
+        return t;
+    }
 };
-/// How a vector travels, by the rule Clang has for the processor (x86-64 and ARM64: their front ends
-/// know it). `leaf` lives as long as the type. An error: the place depends on registers we make no
-/// code for, or on more than the caller of a function can receive.
+/// A vector of bool. One of a few bytes is a number to Clang, the bits of a larger one LLVM passes one by
+/// one, unless a register for vectors has room for each of them.
+fn mask(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
+    leaf[0] = .{ .off = 0, .size = v.size, .kind = .int };
+    var t: Type = .{ .size = v.size, .alignment = v.alignment, .leaves = leaf };
+    // Only the size counts.
+    if (abi.isRisc()) return t;
+    if (v.count < 2 or !std.math.isPowerOfTwo(v.count)) return error.Unsupported;
+    var memory = t;
+    memory.vector = .memory;
+    switch (abi) {
+        .sysv, .win64 => {
+            if (abi == .sysv and v.count == 128) return if (v.result) memory else v.apart(leaf);
+            if (v.size > 4) leaf[0].kind = .vector;
+            return t;
+        },
+        .aapcs64, .apple_arm64, .win_arm64 => {
+            if (v.result) return if (v.count <= 16) v.lanes(leaf, @max(8, v.count) / v.count, @max(8, v.count)) else memory;
+            if (v.size <= 4) return t;
+            if (v.size <= 16) return v.apart(leaf);
+            t.vector = .indirect;
+            return t;
+        },
+        .aapcs, .aapcs_vfp => {
+            if (!v.result) return if (v.size <= 4) t else v.apart(leaf);
+            if (!v.registers) return if (v.count <= 4) v.apart(leaf) else memory;
+            if (v.count > 16) return memory;
+            t = v.lanes(leaf, @max(8, v.count) / v.count, @max(8, v.count));
+            t.alignment = 8;
+            if (t.size == 8) leaf[0].kind = .float else t.vector = .simd;
+            return t;
+        },
+        .ppc32 => {
+            if (v.registers) return error.Unsupported;
+            return if (v.result and v.count > 8) memory else v.apart(leaf);
+        },
+        .s390x => {
+            if (!v.registers) return error.Unsupported;
+            if (v.count <= 16) {
+                t = v.lanes(leaf, 16 / v.count, 16);
+                t.vector = .simd;
+                return t;
+            }
+            if (v.result) return memory;
+            if (v.count <= 128) return v.apart(leaf);
+            t.vector = .indirect;
+            return t;
+        },
+        else => {
+            const x = abi.x86() orelse return error.Unsupported;
+            if (!x.isUnix()) return error.Unsupported;
+            if (v.count <= 16) {
+                t = v.lanes(leaf, 16 / v.count, 16);
+                t.vector = .simd;
+                return t;
+            }
+            if (v.result) return memory;
+            return if (v.count == 64) t else v.apart(leaf);
+        },
+    }
+}
+/// How a vector travels, by the rule Clang has for the processor. `leaf` lives as long as the type. An
+/// error: the place depends on registers we make no code for, or nobody knows it.
 pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
+    if (v.bits) return if (v.size == 0 or v.count == 0 or v.count > 8 * @as(u64, v.size)) error.Unsupported else mask(abi, v, leaf);
     if (v.size == 0 or v.count == 0 or v.element == 0 or v.count > v.size / v.element) return error.Unsupported;
     leaf[0] = .{ .off = 0, .size = v.size, .kind = .int };
     var t: Type = .{ .size = v.size, .alignment = v.alignment, .leaves = leaf };
@@ -272,9 +366,43 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
     switch (abi) {
         // Only the size counts.
         .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => return t,
+        .sysv => {
+            // Those of a few bytes are a number.
+            if (v.size > 4) leaf[0].kind = .vector;
+            if (!v.result) {
+                // So GCC has it.
+                if (float and v.size == 8 and count == 1) t.vector = .memory;
+                return t;
+            }
+            // With AVX one of 32 bytes has a register: see `isWide`.
+            if (v.size <= 16 or (v.size == 32 and v.registers)) return t;
+            if (element == 8 and count == 3) {
+                t.vector = .split;
+                t.count = 3;
+                leaf[0] = .{ .off = 0, .size = 8, .kind = if (float) .float else .int };
+            } else t.vector = if (even and count > 1 and element <= 8 and v.size <= 64) .simd else .memory;
+            return t;
+        },
+        .win64 => {
+            if (v.size > 4) leaf[0].kind = .vector;
+            return t;
+        },
+        .aapcs64, .apple_arm64, .win_arm64 => {
+            if (v.size > 4) leaf[0].kind = .vector else if (v.result) return fewBytes(v, leaf);
+            return t;
+        },
         .s390x => {
             leaf[0].kind = .vector;
-            return t;
+            // By its address.
+            if (!v.registers or v.size > 16) return t;
+            if (even or v.size == 16) {
+                if (v.size < 16) t = v.lanes(leaf, element, 16);
+                t.vector = .simd;
+                return t;
+            }
+            if (float) return error.Unsupported;
+            t.vector = .memory;
+            return if (v.result and count > 4) t else v.apart(leaf);
         },
         // As a struct of integers.
         .n64 => {
@@ -283,7 +411,13 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
         },
         .o32 => {
             // Integers come back in registers, 16 bytes of them in four.
-            if (v.result and !float and v.size == 16) return error.Unsupported;
+            if (v.result and !float and v.size == 16) {
+                if (!even) return error.Unsupported;
+                t.vector = .split;
+                t.count = 4;
+                leaf[0].size = 4;
+                return t;
+            }
             t.aggregate = !v.result or float or v.size > 16;
             return t;
         },
@@ -313,7 +447,12 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
                     return t;
                 }
                 // Elements of a short one are made wider to fill the register.
-                if (v.registers and !whole) return error.Unsupported;
+                if (v.registers and !whole) {
+                    t = fewBytes(v, leaf);
+                    if (t.vector == .split) return t;
+                    leaf[0].kind = .float;
+                    return t;
+                }
             } else {
                 if (v.size <= 4) return t;
                 if (!even and !whole) {
@@ -343,26 +482,40 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
             }
             // What the registers of MMX held.
             if (!v.result and x.isUnix() and !float and v.element < 8 and v.count * v.element == 8) return t;
-            if (v.size > 16 and (v.registers or !even)) return error.Unsupported;
-            // More than two registers with a result, and no room for all parts.
-            if ((v.result and v.size > 32 and v.size <= 64) or v.size > 16 * max_parts) return error.Unsupported;
-            leaf[0].kind = .vector;
-            t.vector = .simd;
-            return t;
+            if (v.size > 16 and v.registers) return error.Unsupported;
+            if (even or v.size == 16) {
+                // No room for all parts.
+                if (v.size > 16 * max_parts) return error.Unsupported;
+                leaf[0].kind = .vector;
+                t.vector = .simd;
+                return t;
+            }
+            // al, dl and cl, or what of their registers a number of this size has.
+            if (v.result and (float or element > 4 or count > 3)) {
+                t.vector = .memory;
+                return t;
+            }
         },
     }
-    if (element > 8 or count > max_parts - 2 or (float and element < 4)) return error.Unsupported;
+    if (element > 8 or (float and element < 4)) return error.Unsupported;
     t.vector = .split;
     t.count = count;
     leaf[0] = .{ .off = 0, .size = element, .kind = if (float) .float else .int };
     return t;
 }
+/// ARM: up to four bytes that come back. The elements are made wider until they fill a register for
+/// vectors; three have no such width, and come back one by one.
+fn fewBytes(v: Vector, leaf: *[1]Leaf) Type {
+    if (v.count == 3) return v.apart(leaf);
+    return v.lanes(leaf, if (v.count == 1 or v.float) v.element else 8 / v.count, 8);
+}
 /// Whether `va_arg` finds a `vector` where a call puts it: its bytes are in a row.
 pub fn vectorInRow(abi: Abi, t: Type) bool {
-    return switch (t.vector) {
-        .none, .indirect => true,
-        .split => abi != .ppc32 and t.leaves[0].size >= abi.word(),
-        .simd => !abi.isX86() or t.size == 16,
+    return t.lane == 0 and switch (t.vector) {
+        .none, .indirect, .memory => true,
+        .split => abi != .ppc32 and t.count <= 16 and t.leaves[0].size >= abi.word() and t.count * t.leaves[0].size == t.size,
+        // Behind `...` they are always on the stack there.
+        .simd => abi != .s390x and (!abi.isX86() or t.size == 16),
     };
 }
 /// PowerPC of 64 bits: whether an argument begins at a word with an even number.
@@ -449,7 +602,8 @@ pub const State = struct {
     soft: bool = false,
     /// The highest byte comes first. Only ARM of 32 bits asks: two floats of four bytes are no double then.
     big: bool = false,
-    /// PowerPC of 64 bits: vector registers that are used, from v2 on.
+    /// PowerPC of 64 bits and z/Architecture: vector registers that are used, from v2 on or in the order
+    /// of `z_vectors`.
     vr: u32 = 0,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
@@ -502,6 +656,11 @@ pub const State = struct {
     /// part's location, and on x86-64 the callee gives that address back in rax.
     pub fn ret(s: *State, t0: Type) Pass {
         if (t0.size == 0) return .{ .kind = .ignore };
+        if (t0.vector == .memory) {
+            // As a struct that is large everywhere.
+            const first_: [1]Leaf = .{.{ .off = 0, .size = 8, .kind = .int }};
+            return s.ret(.{ .size = 128, .alignment = t0.alignment, .aggregate = true, .leaves = &first_ });
+        }
         var leaf: [1]Leaf = undefined;
         const t = if (s.soft) integers(s.abi, t0, &leaf) else t0;
         if (s.soft and t.size == 16) switch (s.abi) {
@@ -519,7 +678,7 @@ pub const State = struct {
             else => {},
         };
         switch (t.vector) {
-            .none, .indirect => {},
+            .none, .indirect, .memory => {},
             .split => return s.retSplit(t),
             .simd => return s.retSimd(t),
         }
@@ -669,7 +828,8 @@ pub const State = struct {
                 return p;
             },
             .split => return s.argSplit(t, named),
-            .simd => return s.argSimd(t),
+            .simd => return s.argSimd(t, named),
+            .memory => return s.onStack(t, @max(8, t.alignment), 8),
         }
         return switch (s.abi) {
             .sysv => if (s.avx and named and s.sse < 8 and isWide(t)) blk: {
@@ -718,12 +878,12 @@ pub const State = struct {
     // Vectors.
 
     /// Every element is an argument of its own; the first one begins where a number of 8 bytes would
-    /// (SPARC V9: of 16).
-    fn argSplit(s: *State, t: Type, named: bool) Pass {
+    /// (SPARC V9: of 16). Call this, then `arg` with `Type.one` for each of the elements: `arg` with
+    /// all of a vector can only name the parts of a small one, `max_parts` of them.
+    pub fn begin(s: *State, t: Type) void {
         const e = t.leaves[0];
-        const one: Type = .{ .size = e.size, .alignment = e.size, .leaves = t.leaves };
         if (t.count > 1) switch (s.abi) {
-            .ppc32 => if (e.kind == .int) {
+            .ppc32 => if (e.kind == .int or s.soft) {
                 s.gp = std.mem.alignForward(u32, s.gp, 2);
                 if (s.gp >= 8) s.stack = std.mem.alignForward(u32, s.stack, 8);
             },
@@ -734,6 +894,11 @@ pub const State = struct {
             .sparcv9 => s.gp = std.mem.alignForward(u32, s.gp, 2),
             else => {},
         };
+    }
+    fn argSplit(s: *State, t: Type, named: bool) Pass {
+        const e = t.leaves[0];
+        const one = t.one();
+        s.begin(t);
         var p: Pass = .{ .kind = .parts };
         for (0..t.count) |i| {
             const off = @as(u32, @intCast(i)) * e.size;
@@ -759,6 +924,7 @@ pub const State = struct {
             .sparcv9 => if (!hard) 6 else 32 / e.size,
             // LLVM has registers for integers only.
             .m68k => if (e.kind == .float) 0 else 2,
+            .aapcs64, .apple_arm64, .win_arm64 => 8,
             else => if (hard) 16 / e.size else 4,
         };
         if (s.abi == .sysv) {
@@ -771,9 +937,18 @@ pub const State = struct {
             for ([_]u32{ 0, 2, 1 }, 0..) |r, i| p.add(@intCast(8 * i), 8, Loc.gp(r));
             return p;
         }
+        if (s.abi.isX86()) {
+            // At most three, each in one register.
+            var p: Pass = .{ .kind = .parts };
+            for ([_]u32{ 0, 2, 1 }, 0..) |r, i| {
+                if (i < n) p.add(@as(u32, @intCast(i)) * e.size, e.size, Loc.gp(r));
+            }
+            return p;
+        }
         const from: u32 = switch (s.abi) {
             .ppc32 => 3,
             .sparcv8, .sparcv9 => 8,
+            .o32, .s390x => 2,
             else => 0,
         };
         if (n * (if (hard) @as(u32, 1) else k) > most) {
@@ -804,7 +979,16 @@ pub const State = struct {
         }
         return p;
     }
-    fn argSimd(s: *State, t: Type) Pass {
+    fn argSimd(s: *State, t: Type, named: bool) Pass {
+        if (s.abi == .s390x) {
+            if (named and s.vr < z_vectors.len) {
+                s.vr += 1;
+                return .one(.parts, 16, Loc.sse(first_vr + z_vectors[s.vr - 1]));
+            }
+            // A word is enough for one of up to 8 bytes.
+            const n: u32 = if (t.count != 0 and t.count * t.lane <= 8) 8 else 16;
+            return .one(.parts, n, Loc.stack(s.take(n, 8, 8)));
+        }
         if (s.abi == .wasm32 or s.abi == .wasm64) {
             s.gp += 1;
             return .one(.parts, t.size, Loc.sse(s.gp - 1));
@@ -842,6 +1026,12 @@ pub const State = struct {
     }
     fn retSimd(s: *State, t: Type) Pass {
         if (s.abi == .wasm32 or s.abi == .wasm64) return .one(.parts, t.size, Loc.sse(0));
+        if (s.abi == .s390x) {
+            // A struct around one comes back in memory.
+            if (!t.aggregate) return .one(.parts, 16, Loc.sse(first_vr + z_vectors[0]));
+            s.gp = 1;
+            return .one(.pointer, 8, Loc.gp(2));
+        }
         var p: Pass = .{ .kind = .parts };
         var off: u32 = 0;
         if (s.abi.isArm32()) {
@@ -854,7 +1044,8 @@ pub const State = struct {
             u.vector = .none;
             return if (s.abi == .sysv) s.ret(u) else s.retX86(u);
         }
-        while (off < t.size) : (off += 16) p.add(off, @min(16, t.size - off), Loc.sse(p.n));
+        const step: u32 = if (s.avx) 32 else 16;
+        while (off < t.size) : (off += step) p.add(off, @min(step, t.size - off), Loc.sse(p.n));
         return p;
     }
 
@@ -1989,7 +2180,9 @@ test "vectors where nothing has registers for them" {
     const a = m.arg(try vector(.o32, row32(32, 1, false, false), &leaf), true);
     try testing.expectEqual(@as(u8, 5), a.n);
     try testing.expectEqual(@as(u32, 16), a.parts[4].size);
-    try testing.expectError(error.Unsupported, vector(.o32, row32(4, 4, true, false), &leaf));
+    const four = m.ret(try vector(.o32, row32(4, 4, true, false), &leaf));
+    try testing.expectEqual(@as(u8, 4), four.n);
+    try testing.expectEqual(Loc.gp(5), four.parts[3].loc);
     try testing.expectEqual(Loc.gp(2), m.ret(try vector(.o32, row32(2, 4, true, false), &leaf)).parts[0].loc);
     // Each element in a word of its own.
     var p: State = .init(.ppc32, false);
@@ -2020,6 +2213,103 @@ test "vectors where nothing has registers for them" {
     try testing.expectEqual(Loc.stack(4), k.arg(try vector(.m68k, row32(4, 1, false, false), &leaf), true).parts[1].loc);
     try testing.expectEqual(Loc.gp(1), k.ret(try vector(.m68k, row32(2, 4, true, false), &leaf)).parts[1].loc);
     try testing.expectEqual(Pass.Kind.pointer, k.ret(try vector(.m68k, row32(4, 1, true, false), &leaf)).kind);
+}
+
+fn bits(count: u32, result: bool, registers: bool) Vector {
+    const size = @max(1, count / 8);
+    return .{ .size = size, .alignment = size, .count = count, .element = 0, .float = false, .result = result, .registers = registers, .bits = true };
+}
+/// What Clang makes of them was read in its assembler for test/c_abi of Sig.
+test "vectors: results of x86-64" {
+    var leaf: [1]Leaf = undefined;
+    var s: State = .init(.sysv, false);
+    const two = s.ret(try vector(.sysv, row32(8, 4, true, false), &leaf));
+    try testing.expectEqual(@as(u8, 2), two.n);
+    try testing.expectEqual(Loc.sse(1), two.parts[1].loc);
+    try testing.expectEqual(@as(u8, 4), s.ret(try vector(.sysv, row32(8, 8, true, false), &leaf)).n);
+    const three_ = s.ret(try vector(.sysv, row32(3, 8, true, false), &leaf));
+    try testing.expectEqual(@as(u8, 3), three_.n);
+    try testing.expectEqual(Loc.gp(1), three_.parts[2].loc);
+    try testing.expectEqual(@as(u32, 0), s.gp);
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(try vector(.sysv, row32(6, 4, true, false), &leaf)).kind);
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(try vector(.sysv, row32(32, 4, true, false), &leaf)).kind);
+    var a: State = .init(.sysv, false);
+    a.avx = true;
+    try testing.expectEqual(@as(u8, 1), a.ret(try vector(.sysv, row32(8, 4, true, true), &leaf)).n);
+    const large = a.ret(try vector(.sysv, row32(8, 8, true, true), &leaf));
+    try testing.expectEqual(@as(u8, 2), large.n);
+    try testing.expectEqual(@as(u32, 32), large.parts[1].size);
+    // One double is in memory as an argument.
+    var d = row32(1, 8, false, false);
+    d.float = true;
+    try testing.expectEqual(Pass.Kind.stack, a.arg(try vector(.sysv, d, &leaf), true).kind);
+}
+
+test "vectors of bool" {
+    var leaf: [1]Leaf = undefined;
+    // x86-64: 128 bits are 128 arguments.
+    var s: State = .init(.sysv, false);
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(try vector(.sysv, bits(128, true, false), &leaf)).kind);
+    const t = try vector(.sysv, bits(128, false, false), &leaf);
+    try testing.expectEqual(@as(u32, 128), t.count);
+    s.begin(t);
+    // rdi has the result's address.
+    for (0..5) |_| try testing.expectEqual(Pass.Kind.parts, s.arg(t.one(), true).kind);
+    for (0..123) |i| try testing.expectEqual(Loc.stack(@intCast(8 * i)), s.arg(t.one(), true).parts[0].loc);
+    // ARM64: a d register with lanes of 1, 2 or 4 bytes comes back.
+    var a: State = .init(.aapcs64, false);
+    const four = try vector(.aapcs64, bits(4, true, true), &leaf);
+    try testing.expectEqual(@as(u32, 2), four.lane);
+    try testing.expectEqual(Loc.sse(0), a.ret(four).parts[0].loc);
+    try testing.expectEqual(@as(u32, 8), a.ret(four).parts[0].size);
+    try testing.expectEqual(Loc.gp(8), a.ret(try vector(.aapcs64, bits(32, true, true), &leaf)).parts[0].loc);
+    try testing.expectEqual(Loc.gp(0), a.arg(try vector(.aapcs64, bits(32, false, true), &leaf), true).parts[0].loc);
+    try testing.expectEqual(@as(u32, 64), (try vector(.aapcs64, bits(64, false, true), &leaf)).count);
+    try testing.expectEqual(Pass.Kind.pointer, a.arg(try vector(.aapcs64, bits(256, false, true), &leaf), true).kind);
+    // ARM without NEON.
+    var h: State = .init(.aapcs_vfp, false);
+    try testing.expectEqual(@as(u8, 4), h.ret(try vector(.aapcs_vfp, bits(4, true, false), &leaf)).n);
+    try testing.expectEqual(Pass.Kind.pointer, h.ret(try vector(.aapcs_vfp, bits(8, true, false), &leaf)).kind);
+    // PowerPC: r3 to r10.
+    var p: State = .init(.ppc32, false);
+    try testing.expectEqual(@as(u8, 8), p.ret(try vector(.ppc32, bits(8, true, false), &leaf)).n);
+    try testing.expectEqual(Pass.Kind.pointer, p.ret(try vector(.ppc32, bits(16, true, false), &leaf)).kind);
+    // Only the size counts.
+    var r: State = .init(.lp64d, false);
+    try testing.expectEqual(@as(u8, 2), r.arg(try vector(.lp64d, bits(128, false, false), &leaf), true).n);
+    try testing.expectEqual(Pass.Kind.pointer, r.arg(try vector(.lp64d, bits(256, false, false), &leaf), true).kind);
+    // x86.
+    var x: State = .init(.sysv32_cdecl, false);
+    const two = try vector(.sysv32_cdecl, bits(2, false, false), &leaf);
+    try testing.expectEqual(@as(u32, 8), two.lane);
+    try testing.expectEqual(Loc.sse(0), x.arg(two, true).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.stack, x.arg(try vector(.sysv32_cdecl, bits(64, false, false), &leaf), true).kind);
+    try testing.expectEqual(@as(u8, 32), x.arg(try vector(.sysv32_cdecl, bits(32, false, false), &leaf), true).n);
+    try testing.expectError(error.Unsupported, vector(.sparcv9, bits(8, false, false), &leaf));
+}
+
+test "vectors: z/Architecture" {
+    var leaf: [1]Leaf = undefined;
+    var s: State = .init(.s390x, false);
+    try testing.expectEqual(Loc.sse(first_vr + 24), s.ret(try vector(.s390x, row32(4, 4, true, true), &leaf)).parts[0].loc);
+    const short = try vector(.s390x, row32(2, 2, false, true), &leaf);
+    try testing.expectEqual(@as(u32, 2), short.lane);
+    for ([_]u32{ 24, 26, 28, 30, 25, 27, 29, 31 }) |n| try testing.expectEqual(Loc.sse(first_vr + n), s.arg(short, true).parts[0].loc);
+    // A word of the stack, then two.
+    const on = s.arg(short, true);
+    try testing.expectEqual(@as(u32, 8), on.parts[0].size);
+    try testing.expectEqual(Loc.stack(0), on.parts[0].loc);
+    const q = s.arg(try vector(.s390x, row32(2, 8, false, true), &leaf), true);
+    try testing.expectEqual(Loc.stack(8), q.parts[0].loc);
+    try testing.expectEqual(@as(u32, 24), s.stack);
+    // Three elements of a few bytes are three numbers.
+    const three_ = s.arg(try vector(.s390x, row32(3, 1, false, true), &leaf), true);
+    try testing.expectEqual(@as(u8, 3), three_.n);
+    try testing.expectEqual(Loc.gp(2), three_.parts[0].loc);
+    try testing.expectEqual(Pass.Kind.pointer, s.arg(try vector(.s390x, row32(8, 4, false, true), &leaf), true).kind);
+    try testing.expectEqual(@as(u8, 3), s.ret(try vector(.s390x, row32(3, 2, true, true), &leaf)).n);
+    try testing.expectEqual(Pass.Kind.pointer, s.ret(try vector(.s390x, row32(6, 1, true, true), &leaf)).kind);
+    try testing.expectEqual(@as(u32, 1), (try vector(.s390x, bits(16, false, true), &leaf)).lane);
 }
 
 test "vectors: ARM of 32 bits and x86" {
@@ -2066,6 +2356,14 @@ test "vectors: ARM of 32 bits and x86" {
     const d = x.arg(try vector(.sysv32_cdecl, row32(32, 1, false, false), &leaf), true);
     try testing.expectEqual(Loc.sse(2), d.parts[0].loc);
     try testing.expectEqual(Loc.stack(16), d.parts[1].loc);
+    // Three chars: al, dl and cl, and three words of the stack.
+    var y: State = .init(.sysv32_cdecl, false);
+    const bytes = y.ret(try vector(.sysv32_cdecl, row32(3, 1, true, false), &leaf));
+    try testing.expectEqual(@as(u8, 3), bytes.n);
+    try testing.expectEqual(Loc.gp(1), bytes.parts[2].loc);
+    try testing.expectEqual(Loc.stack(8), y.arg(try vector(.sysv32_cdecl, row32(3, 1, false, false), &leaf), true).parts[2].loc);
+    try testing.expectEqual(@as(u8, 4), y.ret(try vector(.sysv32_cdecl, row32(64, 1, true, false), &leaf)).n);
+    try testing.expectEqual(Pass.Kind.pointer, y.ret(try vector(.sysv32_cdecl, row32(6, 4, true, false), &leaf)).kind);
     try testing.expectError(error.Unsupported, vector(.sysv32_cdecl, row32(32, 1, false, true), &leaf));
     var w: State = .init(.msvc32_cdecl, false);
     for (0..3) |_| _ = w.arg(try vector(.msvc32_cdecl, row32(4, 4, false, false), &leaf), true);
