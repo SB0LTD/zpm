@@ -100,6 +100,7 @@ test {
     _ = @import("asm_more.sig");
     _ = @import("x86_vectors.sig");
     _ = @import("more_calls.sig");
+    _ = @import("twin.sig");
     _ = @import("wasm_calls.sig");
     _ = @import("recipes.sig");
     _ = cpu;

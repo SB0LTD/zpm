@@ -15,6 +15,10 @@ pub const Target = struct {
     system: systems.System = .usual,
     /// The bits long double means, where a system has another one than its processor's usual one.
     long_double: u8 = 0,
+    /// PowerPC: a `long double` of 128 bits is IEEE's and not two of `double`.
+    ieee_long_double: bool = false,
+    /// PowerPC with 64 bits: the address of a function is that of a description of it.
+    elfv1: bool = false,
     /// -fshort-wchar: wchar_t is an unsigned short.
     short_wchar: bool = false,
     /// The oldest macOS the program is for: major, minor and patch, 8 bits for each of the last two. 0: not
@@ -203,9 +207,13 @@ pub const Target = struct {
         };
     }
     /// It is two of `double` of which the first is the sum rounded, as PowerPC with the GNU library has it
-    /// where the highest byte comes first; with the lowest first it is IEEE's of 128 bits.
+    /// unless the program asks for IEEE's (`-mabi=ieeelongdouble`).
     pub fn twoDoubles(t: Target) bool {
-        return (t.arch == .powerpc or t.arch == .powerpc64) and t.longDoubleBits() == 128;
+        return t.arch.isPpc() and t.longDoubleBits() == 128 and !t.ieee_long_double;
+    }
+    /// PowerPC: `long double` and `__float128` are one type.
+    pub fn quadIsLong(t: Target) bool {
+        return t.arch.isPpc() and t.longDoubleBits() == 128 and t.ieee_long_double;
     }
     /// The bytes it takes, and its alignment.
     pub fn longDoubleSize(t: Target) struct { size: u32, alignment: u32 } {

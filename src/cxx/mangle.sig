@@ -831,6 +831,14 @@ pub const Mangler = struct {
             try m.put(if (k == .auto) "Dk" else "DK");
             return m.typeConstraint(c, m.with);
         }
+        // A number of 128 bits: by what it is.
+        const target = m.u.target;
+        if (k == .ldouble and target.longDoubleBits() == 128) switch (target.arch) {
+            .powerpc, .powerpc64, .powerpc64le => return m.put(if (target.twoDoubles()) "g" else "u9__ieee128"),
+            .s390x, .sparc => return m.put("g"),
+            else => {},
+        };
+        if (k == .float128 and target.arch.isPpc()) return m.put("u9__ieee128");
         if (builtin(k)) |s| return m.put(s);
         const n = u.types.node(t).*;
         switch (k) {

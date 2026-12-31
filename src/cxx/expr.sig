@@ -900,7 +900,7 @@ fn simpleType(p: *Parser, k: Kind) Error!?Type {
         .kw_float => .float,
         .kw_double => .double,
         .kw___int128 => if (p.u.target.hasInt128()) .int128 else return p.fail("__int128 is not supported on this processor"),
-        .kw___float128 => .float128,
+        .kw___float128 => p.u.types.quad(),
         .kw__Float16 => .float16,
         .kw___fp16 => .fp16,
         .kw_auto => .auto,
@@ -1244,7 +1244,7 @@ fn readNumber(p: *Parser) Error!u32 {
             .f => .float,
             .l => .ldouble,
             .f16 => .float16,
-            .f128 => .float128,
+            .f128 => p.u.types.quad(),
             else => .double,
         };
         e = try p.make(.{ .op = .real, .a = try u.reals.add(n.real), .ty = .basic(t), .loc = where, .flags = .{ .checked = true } });

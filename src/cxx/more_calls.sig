@@ -6,6 +6,7 @@ const std = @import("std");
 const opt = @import("opt");
 const base = @import("base.sig");
 const lower = @import("lower.sig");
+const inline_ = @import("inline.sig");
 const types = @import("types.sig");
 
 const cabi = opt.cabi;
@@ -18,6 +19,12 @@ const Rep = lower.Rep;
 const Value = lower.Value;
 const Error = lower.Error;
 
+/// The name of function `sym` in the text of a call, where nobody else sees that it is needed.
+pub fn nameIn(l: *Lower, sym: u32) Error![]const u8 {
+    if (inline_.globalOf(l.m, sym)) |g| try l.m.need(g);
+    return l.m.syms.at(sym).text;
+}
+
 /// How a vector of type `ty` is passed on processors besides x86-64 and ARM64.
 pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool, registers: bool, leaf: *[1]cabi.Leaf) Error!cabi.Type {
     const x = l.u.types.node(ty).*;
@@ -28,7 +35,7 @@ pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool
         .count = std.math.cast(u32, x.b) orelse 0,
         .element = @intCast(try l.sizeOf(x.a)),
         .float = switch (l.repOf(x.a)) {
-            .flt, .half, .x87, .quad => true,
+            .flt, .half, .x87, .quad, .twin => true,
             else => false,
         },
         .result = result,
@@ -37,34 +44,84 @@ pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool
     return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
 }
 
-/// PowerPC: up to eight floats, or elements of a vector, in as many registers, stored right behind
-/// the call.
-pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const [2]u32, o0: lower.Blob, dst: Ref) Error!Value {
-    var o = o0;
-    var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
-    _ = try list.addAll(args);
-    const wide = l.word() == 8;
-    var text = if (wide and sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n\tnop\n", .{l.m.syms.at(sym).text}) else blk: {
+/// PowerPC: 16 bytes for vector register `n`.
+pub const Vr = struct { from: Ref, n: u32 };
+/// PowerPC: which vector register `loc` is; null: another one.
+pub fn vrOf(l: *const Lower, loc: u32) ?u32 {
+    const x: Loc = @bitCast(loc);
+    return if (l.m.arch.isPpc() and x.kind == .sse and x.n >= cabi.first_vr) x.n - cabi.first_vr else null;
+}
+/// PowerPC: the text of a call, and what it needs in `list`: first the vector registers get theirs from the
+/// memory r28 points at, behind which `room` bytes are for results.
+const Ppc = struct { text: []const u8, results: Ref, behind: u32 };
+fn jumpPpc(l: *Lower, list: *base.List([2]u32), o: *lower.Blob, sym: u32, tgt: V, vrs: []const Vr, room: u32) Error!Ppc {
+    const behind: u32 = @intCast(16 * vrs.len);
+    // Another function gives r28 back; nothing else may be in it.
+    o.gp |= 1 << 28;
+    const t = try l.temp(behind + room, 16);
+    _ = try list.add(.{ try l.addr(t), Loc.gp(28) });
+    var text: []const u8 = "";
+    for (vrs, 0..) |x, k| {
+        const off: u32 = @intCast(16 * k);
+        try l.copy(lower.at(t, off), x.from, 16);
+        text = try l.format("{s}\tli 0, {d}\n\tlvx {d}, 28, 0\n", .{ text, off, x.n });
+    }
+    if (l.word() == 8 and sym != none and l.m.syms.at(sym).kind == .direct) {
+        text = try l.format("{s}\tbl {s}\n\tnop\n", .{ text, try nameIn(l, sym) });
+    } else {
         const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
         // The function may have another table of contents.
         _ = try list.add(.{ p, Loc.gp(12) });
-        break :blk if (wide) "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n" else "\tmtctr 12\n\tbctrl\n";
-    };
-    // Another function gives r28 back; nothing else may be in it.
-    o.gp |= 1 << 28;
-    const t = try l.temp(64, 16);
-    _ = try list.add(.{ try l.addr(t), Loc.gp(28) });
+        text = try l.format("{s}{s}", .{ text, if (l.word() == 4)
+            "\tmtctr 12\n\tbctrl\n"
+        else if (l.abi == .elfv1)
+            // The address is that of a descriptor.
+            "\tstd 2, 40(1)\n\tld 0, 0(12)\n\tmtctr 0\n\tld 11, 16(12)\n\tld 2, 8(12)\n\tbctrl\n\tld 2, 40(1)\n"
+        else
+            "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n" });
+    }
+    return .{ .text = text, .results = lower.at(t, behind), .behind = behind };
+}
+
+/// PowerPC: up to eight floats, or elements of a vector, or vectors, in as many registers, stored right
+/// behind the call.
+pub fn floatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const [2]u32, o0: lower.Blob, dst: Ref, vrs: []const Vr) Error!Value {
+    var o = o0;
+    var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
+    _ = try list.addAll(args);
+    const jump = try jumpPpc(l, &list, &o, sym, tgt, vrs, 128);
+    var text = jump.text;
     var size: u32 = 0;
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
-        if (loc.kind == .gp and part.size == 8) {
-            text = try l.format("{s}\tstw {d}, {d}(28)\n\tstw {d}, {d}(28)\n", .{ text, loc.n, part.off, loc.n + 1, part.off + 4 });
-        } else text = try l.format("{s}\t{s} {d}, {d}(28)\n", .{ text, if (loc.kind == .gp) @as([]const u8, if (part.size == 1) "stb" else if (part.size == 2) "sth" else "stw") else if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
+        const off = jump.behind + part.off;
+        if (vrOf(l, part.loc)) |n| {
+            text = try l.format("{s}\tli 0, {d}\n\tstvx {d}, 28, 0\n", .{ text, off, n });
+        } else if (loc.kind == .gp and part.size == 8) {
+            text = if (l.word() == 8) try l.format("{s}\tstd {d}, {d}(28)\n", .{ text, loc.n, off }) else try l.format("{s}\tstw {d}, {d}(28)\n\tstw {d}, {d}(28)\n", .{ text, loc.n, off, loc.n + 1, off + 4 });
+        } else text = try l.format("{s}\t{s} {d}, {d}(28)\n", .{ text, if (loc.kind == .gp) @as([]const u8, if (part.size == 1) "stb" else if (part.size == 2) "sth" else "stw") else if (part.size == 4) "stfs" else "stfd", loc.n, off });
         size = @max(size, part.off + part.size);
     }
     _ = try l.blob(text, list.slice(), o);
-    try l.copy(dst, t, size);
+    try l.copy(dst, jump.results, size);
     return .{ .at = dst };
+}
+/// PowerPC: a call with vectors among its arguments, whose results `o` names.
+pub fn vectorsPpc(l: *Lower, sym: u32, tgt: V, args: []const [2]u32, o0: lower.Blob, vrs: []const Vr) Error![2]V {
+    var o = o0;
+    var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
+    _ = try list.addAll(args);
+    const jump = try jumpPpc(l, &list, &o, sym, tgt, vrs, 0);
+    return l.blob(jump.text, list.slice(), o);
+}
+/// PowerPC: moves 16 bytes between memory and each of the vector registers. Nothing else uses those, so
+/// arguments wait in them until all others are in their places.
+pub fn moveVectorsPpc(l: *Lower, vrs: []const Vr, store: bool) Error!void {
+    for (vrs) |x| {
+        const t = if (store) x.from else try l.temp(16, 16);
+        if (!store) try l.copy(t, x.from, 16);
+        _ = try l.blob(try l.format("\t{s} {d}, 0, 12\n", .{ if (store) "stvx" else "lvx", x.n }), &.{.{ try l.addr(t), Loc.gp(12) }}, .{});
+    }
 }
 
 /// MIPS of 32 bits without float registers: a complex number of two doubles in $2 to $5.
@@ -97,7 +154,7 @@ pub fn manySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, ar
     var text = if (l.word() == 8 and sym != none and l.m.syms.at(sym).kind == .direct) blk: {
         // Through the table for functions of other files, which may be this one's own.
         const far = l.m.o.pic or l.m.o.pie;
-        break :blk try l.format("\tcall {s}{s}\n\tnop\n", .{ l.m.syms.at(sym).text, if (far) "@plt" else "" });
+        break :blk try l.format("\tcall {s}{s}\n\tnop\n", .{ try nameIn(l, sym), if (far) "@plt" else "" });
     } else blk: {
         const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
         _ = try list.add(.{ p, Loc.gp(4) });

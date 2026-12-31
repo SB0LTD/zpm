@@ -93,7 +93,7 @@ pub fn typeOf(l: *Lower, ty: Type) Error!checks.Type {
         .half => return .float(16, name),
         .flt => |f| return .float(@intCast(f.bits()), name),
         .x87 => return .float(80, name),
-        .quad => return .float(128, name),
+        .quad, .twin => return .float(128, name),
         .none, .mem => {},
     }
     return .other(name);
@@ -461,7 +461,7 @@ pub fn conversion(l: *Lower, x: Value, rf: Rep, rt: Rep, from: Type, to: Type) E
     switch (rf) {
         .flt => |t| try checks.floatToInt(l, x.v, t, .{ .x = x, .rep = rf }, i, &tys),
         .half => try checks.floatToInt(l, try half16.widen(l, x.v), .f32, .{ .x = x, .rep = rf }, i, &tys),
-        .x87, .quad => try checks.longToInt(l, .{ .x = x, .rep = rf }, i, .{ .gt = Kind.greater, .ge = Kind.greater_equal, .lt = Kind.less, .minus = Kind.minus }, &tys),
+        .x87, .quad, .twin => try checks.longToInt(l, .{ .x = x, .rep = rf }, i, .{ .gt = Kind.greater, .ge = Kind.greater_equal, .lt = Kind.less, .minus = Kind.minus }, &tys),
         else => {},
     }
 }

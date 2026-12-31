@@ -9,6 +9,7 @@ const layout = @import("layout.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const wide = @import("wide.sig");
+const twin = @import("twin.sig");
 const template = @import("template.sig");
 const dealloc = @import("dealloc.sig");
 const classes = @import("class.sig");
@@ -458,7 +459,7 @@ const Bits = struct {
                     32 => @as(u32, @bitCast(@as(f32, @floatCast(x)))),
                     64 => @as(u64, @bitCast(@as(f64, @floatCast(x)))),
                     80 => @as(u80, @bitCast(@as(f80, @floatCast(x)))),
-                    else => @bitCast(x),
+                    else => if (t.kind(ty) == .ldouble and t.target.twoDoubles()) twin.bitsOf(x, b.big) else @bitCast(x),
                 });
             },
             // The bits of a nullptr_t have no values.
@@ -479,7 +480,7 @@ const Bits = struct {
                 32 => @as(f32, @bitCast(@as(u32, @truncate(x)))),
                 64 => @as(f64, @bitCast(@as(u64, @truncate(x)))),
                 80 => @as(f80, @bitCast(@as(u80, @truncate(x)))),
-                else => @bitCast(x),
+                else => if (t.kind(ty) == .ldouble and t.target.twoDoubles()) twin.valueOf(x, b.big) else @bitCast(x),
             } };
         }
         if (!t.isInteger(ty) and t.kind(ty) != .enum_) return r.fail(i, "a pointer has no bits in a constant");

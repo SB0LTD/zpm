@@ -161,7 +161,7 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .mips, .mipsel, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => 0,
         // Behind the caller's own words.
         .powerpc => 8,
-        .powerpc64, .powerpc64le => 32,
+        .powerpc64, .powerpc64le => if (l.abi == .elfv1) 48 else 32,
         .s390x => 160,
         // Without the 2047 bytes that its stack pointer is away.
         .sparc64 => 176,
@@ -201,7 +201,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         .powerpc64, .powerpc64le => {
-            const home: Ref = .{ .p = try l.incoming(), .off = 32 };
+            const home: Ref = .{ .p = try l.incoming(), .off = stackArguments(l, true) };
             for (@min(8, s.gp)..8) |k| {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(@intCast(3 + k)) });
                 try l.store(.i64, at(home, @intCast(8 * k)), v, true);
@@ -356,6 +356,16 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
         return own(l, ty, .{ .p = if (by_ref) try l.load(.i64, .{ .p = here }, false) else here });
     }
     const p = try listOf(l, x.a);
+    // Two arguments, each in words of its own.
+    if (l.abi == .elfv1 and t.complex and t.size < 16) {
+        const of = l.u.types.node(ty).a;
+        const n: u32 = t.size / 2;
+        const cur = try l.load(l.ptr, p, false);
+        try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, 16), false);
+        const both = try l.tempFor(ty);
+        for (0..2) |k| try l.write(of, at(both, @intCast(k * n)), try l.read(of, .{ .p = cur, .off = @intCast(8 * k + 8 - n) }));
+        return .{ .at = both };
+    }
     if (!cabi.vectorInRow(l.m.abi, t)) return l.no(i, "va_arg for this vector is not supported on this processor");
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
@@ -375,7 +385,9 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
             };
         } else if (l.m.arch.isWasm()) {
             alignment = @max(w, if (by_ref) l.word() else t.alignment);
-        } else if (l.m.arch != .avr and !by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+        } else if (l.abi == .elfv2 or l.abi == .elfv1) {
+            if (!by_ref and cabi.evenPpc(l.abi, t)) alignment = 2 * w;
+        } else if (l.m.arch != .avr and !by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w) alignment = 2 * w;
         var cur = try l.load(l.ptr, p, false);
         if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
         const size = if (by_ref) l.word() else std.mem.alignForward(u32, t.size, w);
@@ -473,16 +485,17 @@ fn ofZ(l: *Lower, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.
 fn ofPpc(l: *Lower, i: u32, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.Error!Value {
     const by_ref = pass.kind == .pointer;
     const float = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
-    if (float and t.size != 8) return l.no(i, "va_arg for this type is not supported yet");
-    const n: u32 = if (!float and !by_ref and t.size == 8) 2 else 1;
-    const size: u32 = if (!by_ref and t.size == 8) 8 else 4;
+    if (float and t.size != 8 and t.size != 16) return l.no(i, "va_arg for this type is not supported yet");
+    // A long double is two of `double`.
+    const n: u32 = if (float) t.size / 8 else if (!by_ref and t.size == 8) 2 else 1;
+    const size: u32 = if (float) t.size else if (!by_ref and t.size == 8) 8 else 4;
     const used = at(p, if (float) 1 else 0);
     const place = try l.newSlot(4, 4);
     const regs = try l.newBlock();
     const mem = try l.newBlock();
     const end = try l.newBlock();
     var k = try l.conv(.zext, .i32, .i8, try l.load(.i8, used, false));
-    if (n == 2) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
+    if (n == 2 and !float) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
     try l.branch(try l.cmpc(.ule, .i32, k, 8 - n), regs, mem, 0);
     l.cur = regs;
     const area = try l.load(.i32, at(p, 8), false);
@@ -494,7 +507,7 @@ fn ofPpc(l: *Lower, i: u32, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Ty
     // A pair that did not fit leaves nothing for those behind it.
     try l.store(.i8, used, try l.con(.i8, 8), false);
     var stack = try l.load(.i32, at(p, 4), false);
-    if (size == 8) stack = try l.binc(.@"and", .i32, try l.binc(.add, .i32, stack, 7), -8);
+    if (size >= 8) stack = try l.binc(.@"and", .i32, try l.binc(.add, .i32, stack, 7), -8);
     try l.store(.i32, try l.slotRef(place), stack, false);
     try l.store(.i32, at(p, 4), try l.binc(.add, .i32, stack, size), false);
     try l.enter(end);

@@ -630,14 +630,14 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     const t = &p.u.types;
     var n = p.u.text(mode);
     if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
-    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF, XF, TF, KF, SC, DC, XC, TC, KC };
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF, XF, TF, KF, IF, SC, DC, XC, TC, KC, IC };
     const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
     const complex = switch (m) {
-        .SC, .DC, .XC, .TC, .KC => true,
+        .SC, .DC, .XC, .TC, .KC, .IC => true,
         else => false,
     };
     const real = switch (m) {
-        .SF, .DF, .XF, .TF, .KF => true,
+        .SF, .DF, .XF, .TF, .KF, .IF => true,
         else => false,
     };
     if (t.isDependent(ty) or !(if (complex) t.kind(ty) == .complex and t.isFloat(t.node(ty).a) else if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
@@ -653,6 +653,8 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         .SF, .SC => .float,
         .DF, .DC => .double,
         .XF, .XC => if (p.u.target.longDoubleBits() == 80) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
+        // IBM's, which only is a type here where `long double` is that.
+        .IF, .IC => if (p.u.target.twoDoubles()) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
         .TF, .TC, .KF, .KC => if (p.u.target.longDoubleBits() == 128 and !(p.u.target.twoDoubles() and n[0] == 'K')) .ldouble else .float128,
     };
     const r: Type = if (complex) try t.complex(.basic(k)) else if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
@@ -880,7 +882,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     .kw_float => .float,
                     .kw_double => .double,
                     .kw___int128 => .int128,
-                    .kw___float128 => .float128,
+                    .kw___float128 => p.u.types.quad(),
                     .kw___fp16 => .fp16,
                     .kw___bf16 => .bf16,
                     else => .float16,

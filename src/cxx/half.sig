@@ -74,7 +74,7 @@ pub fn narrow(l: *Lower, x: Value, from: Rep) Error!V {
     switch (from) {
         .half => return x.v,
         .flt => |t| return round(l, if (t == .f32) x.v else try odd32(l, x, from)),
-        .x87, .quad => return round(l, try odd32(l, x, from)),
+        .x87, .quad, .twin => return round(l, try odd32(l, x, from)),
         // What `float` cannot hold of an integer is above the largest of them anyway.
         .int, .wide => return round(l, (try l.convert(x, from, single)).v),
         .none, .mem => return error.Unsupported,

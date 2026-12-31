@@ -42,6 +42,7 @@ const vtable = @import("vtable.sig");
 const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const vectors = @import("vectors.sig");
+const twin = @import("twin.sig");
 const wide = @import("wide.sig");
 const static_data = @import("static_data.sig");
 const gen_unwind = @import("gen_unwind.sig");
@@ -679,7 +680,8 @@ pub const Module = struct {
                 if (g.defined) return m.o.pic and !m.o.pie and g.visibility == .default;
                 // A weak symbol without a definition is 0, which no distance reaches.
                 if (g.binding == .weak) return true;
-                return (m.o.pic or m.o.pie) and g.visibility != .hidden;
+                // The description of a function of a library is in the library.
+                return (m.o.pic or m.o.pie or (m.u.target.elfv1 and g.kind == .function)) and g.visibility != .hidden;
             },
         }
     }
@@ -1688,11 +1690,7 @@ pub const Module = struct {
             32 => @as(u32, @bitCast(@as(f32, @floatCast(v)))),
             64 => @as(u64, @bitCast(@as(f64, @floatCast(v)))),
             80 => @as(u80, @bitCast(@as(f80, @floatCast(v)))),
-            else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) blk: {
-                const high: f64 = @floatCast(v);
-                const low: f64 = if (std.math.isFinite(high)) @floatCast(v - high) else 0;
-                break :blk (@as(u128, @as(u64, @bitCast(high))) << 64) | @as(u64, @bitCast(low));
-            } else @bitCast(v),
+            else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) twin.bitsOf(v, m.arch.isBig()) else @bitCast(v),
         };
         if (m.oldNans() and std.math.isNan(v) and bits >= 32) {
             const quiet: u7 = switch (bits) {

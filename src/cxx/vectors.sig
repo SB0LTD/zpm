@@ -23,6 +23,7 @@ const elements = @import("elements.sig");
 const gen_expr = @import("gen_expr.sig");
 const recipes = @import("recipes.sig");
 const x86_vectors = @import("x86_vectors.sig");
+const twin = @import("twin.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -494,19 +495,21 @@ fn byLibrary(l: *Lower, comptime what: []const u8, of: Type, xs: [4]Value) lower
     const name: []const u8 = switch (rep) {
         .flt => |t| if (t == .f32) "__" ++ what ++ "sc3" else "__" ++ what ++ "dc3",
         .x87 => "__" ++ what ++ "xc3",
-        .quad => "__" ++ what ++ "tc3",
+        .quad, .twin => "__" ++ what ++ "tc3",
         else => return l.fail("this operator is not supported yet for these complex numbers"),
     };
     var args: [4]lower.Arg = undefined;
-    for (xs, &args) |x, *a| a.* = .{ .x = x, .t = try l.abiRep(rep, 0) };
+    // Functions in Sig: see twin.sig.
+    const own = l.m.arch.isPpc() and rep == .quad;
+    for (xs, &args) |x, *a| a.* = .{ .x = x, .t = if (own) try twin.abiOf(l) else try l.abiRep(rep, 0) };
     // On SPARC of 32 bits the library gives back a structure, which is another thing there.
-    const result = if (l.m.arch != .sparc) try l.abiType(try l.u.types.complex(of), true) else blk: {
+    const result = if (l.m.arch != .sparc and !own) try l.abiType(try l.u.types.complex(of), true) else blk: {
         var t = try l.abiRep(.mem, 2 * try l.sizeOf(of));
         t.aggregate = true;
         break :blk t;
     };
     l.nothrow = true;
-    return l.call(.{ .sym = try l.m.library(name) }, false, .mem, result, &args, false, null);
+    return l.call(.{ .sym = try l.m.library(if (own) try twin.nameOf(l, name) else name) }, false, .mem, result, &args, false, null);
 }
 
 fn complexArith(l: *Lower, op: Kind, of: Type, a: Num, b: Num) lower.Error!Value {

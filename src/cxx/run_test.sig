@@ -1283,6 +1283,8 @@ fn terminates(src: []const u8, notes: []const i32) !void {
     }
 }
 
+/// PowerPC: what `compiles` has as `long double`.
+pub var long_doubles: enum { short, twin, ieee } = .short;
 /// The code is made for another processor, with the calls of `abi`; nobody runs it.
 pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, first: u8) !void {
     errdefer std.debug.print("for {s}, the source:\n{s}\n", .{ @tagName(arch), src });
@@ -1300,6 +1302,7 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .first = first,
         .clobbers = .{ .gp = 0xffff, .sse = 0xffff },
         .stack_align = 16,
+        .vectors = abi == .elfv2 or abi == .elfv1,
         .has_base = false,
         .get_stack = "",
         .set_stack = "",
@@ -1310,7 +1313,8 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .threadLocal = S.threadLocal,
     };
     const x = &outcome;
-    if (!try x.compile(src, .{ .t = .{ .arch = arch }, .optimize = false, .cpu = &facts })) {
+    // As the GNU library has it: two of `double`, or the one of IEEE.
+    if (!try x.compile(src, .{ .t = .{ .arch = arch, .long_double = if (arch.isPpc() and long_doubles != .short) 128 else 0, .ieee_long_double = long_doubles == .ieee, .elfv1 = abi == .elfv1 }, .optimize = false, .cpu = &facts })) {
         x.print();
         return error.TestUnexpectedResult;
     }

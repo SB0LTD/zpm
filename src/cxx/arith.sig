@@ -8,6 +8,7 @@ const lex = @import("lex.sig");
 const lower = @import("lower.sig");
 const ubsan = @import("ubsan.sig");
 const half16 = @import("half.sig");
+const twin = @import("twin.sig");
 const ir = opt.ir;
 const V = ir.V;
 const Ty = ir.Ty;
@@ -47,6 +48,7 @@ pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
             const v = (try l.callNamed(name, r, &.{x}, &.{.quad})).v;
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
+        .twin => return l.wrap(try twin.toInt(l, x, to), to, null),
         .half => return l.toInt(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
         .none, .mem => return error.Unsupported,
     }
@@ -76,7 +78,7 @@ pub fn toWide(l: *Lower, x: Value, from: Rep, to: Int) Error![2]V {
             return l.wrapWide(.{ lo, if (i.signed) try l.binc(.sar, .i64, lo, 63) else try l.con(.i64, 0) }, to);
         },
         .wide => return l.wrapWide(x.pair, to),
-        .flt, .x87, .quad => {
+        .flt, .x87, .quad, .twin => {
             const name = switch (from) {
                 .flt => |t| if (t == .f32) (if (to.signed) "__fixsfti" else "__fixunssfti") else if (to.signed) "__fixdfti" else "__fixunsdfti",
                 .x87 => if (to.signed) "__fixxfti" else "__fixunsxfti",
@@ -146,6 +148,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 return .{ .v = try l.load(t, d, false) };
             },
             .quad => return l.callNamed(if (t == .f32) "__trunctfsf2" else "__trunctfdf2", to, &.{x}, &.{from}),
+            .twin => return .{ .v = try twin.toFloat(l, x, t) },
             .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
             else => return error.Unsupported,
         },
@@ -188,8 +191,10 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             }
             return .{ .at = d };
         },
+        .twin => return twin.from(l, x, from),
         .quad => switch (from) {
             .quad => return x,
+            .twin => return l.callNamed("__trunctfkf2", to, &.{x}, &.{from}),
             .flt => |t| return l.callNamed(if (t == .f32) "__extendsftf2" else "__extenddftf2", to, &.{x}, &.{from}),
             .x87 => return l.callNamed("__extendxftf2", to, &.{x}, &.{from}),
             .int => |i| {
@@ -245,6 +250,7 @@ pub fn truth(l: *Lower, x: Value, rep: Rep) Error!V {
             try l.clear(zero, 16);
             break :blk l.compare(.bang_equal, rep, x, .{ .at = zero });
         },
+        .twin => twin.truth(l, x),
         .none, .mem => error.Unsupported,
     };
 }
@@ -294,6 +300,7 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
             .slash => "__divtf3",
             else => return error.Unsupported,
         }, .quad, &.{ a, b }, &.{ .quad, .quad }),
+        .twin => return twin.arith(l, op, a, b),
         .half => return half16.arith(l, op, a, b),
         .none, .mem => return error.Unsupported,
     }
@@ -481,6 +488,7 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             // Those of SPARC say yes or no.
             return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
+        .twin => return twin.compare(l, cc, a, b),
         .half => return l.compare(op, .{ .flt = .f32 }, .{ .v = try half16.widen(l, a.v) }, .{ .v = try half16.widen(l, b.v) }),
         .none, .mem => return error.Unsupported,
     }
@@ -495,8 +503,6 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
             return .{ .pair = try l.wideArith(.minus, i, .{ z, z }, x.pair) };
         },
         .x87, .quad => {
-            // Says that there is no arithmetic with two of `double`: both have a sign.
-            if (rep == .quad) _ = try l.abiRep(rep, 0);
             const d = try l.temp(16, 16);
             try l.copy(d, x.at, if (rep == .x87 and l.ptr == .i32) 12 else 16);
             const top: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
@@ -504,6 +510,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);
             return .{ .at = d };
         },
+        .twin => return twin.negate(l, x),
         .half => return .{ .v = try l.binc(.xor, .i16, x.v, -0x8000) },
         .none, .mem => return error.Unsupported,
     }

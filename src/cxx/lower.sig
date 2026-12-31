@@ -44,6 +44,7 @@ const variadic_ = @import("variadic.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const atomics = @import("atomics.sig");
 const more_calls = @import("more_calls.sig");
+const twin = @import("twin.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const inline_ = @import("inline.sig");
 const ms_member = @import("ms_member.sig");
@@ -76,13 +77,15 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
+    /// PowerPC: two of `double`. See twin.sig.
+    twin,
     /// _Float16 and __fp16, in 16 bits of a general register: see half.sig. __bf16: only moved around.
     half,
     mem,
 
     pub fn isMem(r: Rep) bool {
         return switch (r) {
-            .x87, .quad, .mem => true,
+            .x87, .quad, .twin, .mem => true,
             else => false,
         };
     }
@@ -609,6 +612,9 @@ pub const Lower = struct {
     /// first word of what the next base is given.
     vtt_slot: u32 = none,
     part: u32 = 0,
+    /// PowerPC: parameters in vector registers, which are stored when all others are.
+    vrs: [12]more_calls.Vr = undefined,
+    nvrs: u32 = 0,
     /// Of a destructor: what `return` goes to.
     epilogue: B = none,
 
@@ -1155,7 +1161,7 @@ pub const Lower = struct {
                 32 => .{ .flt = .f32 },
                 64 => .{ .flt = .f64 },
                 80 => .x87,
-                else => .quad,
+                else => if (l.u.target.twoDoubles()) .twin else .quad,
             },
             .float128 => .quad,
             .atomic => l.repOf(t.node(ty).a),
@@ -1211,7 +1217,7 @@ pub const Lower = struct {
             .flt => |t| .{ .v = try l.load(t, r, vol) },
             .half => .{ .v = try l.load(.i16, r, vol) },
             .wide => .{ .pair = .{ try l.load(.i64, at(r, if (l.isBig()) 8 else 0), vol), try l.load(.i64, at(r, if (l.isBig()) 0 else 8), vol) } },
-            .x87, .quad, .mem => .{ .at = r },
+            .x87, .quad, .twin, .mem => .{ .at = r },
         };
     }
     pub fn writeRep(l: *Lower, rep: Rep, r: Ref, x: Value, vol: bool, size: u64) Error!void {
@@ -1224,7 +1230,7 @@ pub const Lower = struct {
                 try l.store(.i64, at(r, if (l.isBig()) 8 else 0), x.pair[0], vol);
                 try l.store(.i64, at(r, if (l.isBig()) 0 else 8), x.pair[1], vol);
             },
-            .x87, .quad, .mem => try l.copy(r, x.at, size),
+            .x87, .quad, .twin, .mem => try l.copy(r, x.at, size),
         }
     }
     /// The address of the value, in memory of its own where it is not in memory yet.
@@ -1379,8 +1385,8 @@ pub const Lower = struct {
         if (t.size <= 64 and !(l.abi == .win_arm64 and l.u.target.msvc() and !try ms_member.isUniform(l, ty))) try l.leaves(&list, &t.unaligned, 0, ty, false);
         if (list.len == 0) _ = try list.add(.{ .off = 0, .size = @min(t.size, 8), .kind = .int });
         t.leaves = list.slice();
-        t.single = l.m.arch == .s390x and try l.isSingle(ty, t.size);
-        if (cabi.vectorStruct(l.abi, t)) return l.fail("a struct of vectors as an argument or result is not supported yet on this processor");
+        t.single = (l.m.arch == .s390x or l.abi == .elfv1) and try l.isSingle(ty, t.size);
+        if (l.abi == .elfv1 and t.complex and t.size == 32 and l.repOf(l.u.types.node(ty).a) == .wide) return l.fail("complex numbers of integers of 128 bits as arguments or results are not supported on this processor");
         if (l.m.arch.isWasm()) if (try wasm_calls.onlyScalar(l, ty)) |q| {
             if (l.u.types.kind(q) == .vector) return l.fail("a class with a vector as an argument or result is not supported yet on this processor");
             t.leaves = (try l.abiRep(l.repOf(q), 0)).leaves;
@@ -1393,6 +1399,9 @@ pub const Lower = struct {
         const u = l.u;
         switch (u.types.kind(ty)) {
             .float, .double => return try l.sizeOf(ty) == size,
+            .ldouble, .float128 => return l.abi == .elfv1 and try l.sizeOf(ty) == size,
+            .vector => return l.abi == .elfv1 and size == 16 and try l.sizeOf(ty) == size,
+            .array => return l.abi == .elfv1 and u.types.arrayLen(ty) == 1 and try l.isSingle(u.types.node(ty).a, size),
             .record => {},
             else => return false,
         }
@@ -1506,13 +1515,19 @@ pub const Lower = struct {
         return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
     }
     pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
-        if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
+        if (rep == .quad and l.m.arch.isPpc() and l.word() == 8 and !l.m.cpu.?.vectors) return l.fail("a number of 128 bits as an argument or result needs AltiVec, which the target or the options do not allow");
         // Where only general registers are used it travels in those, or in memory.
         if (rep == .x87 and l.m.arch != .m68k and !l.m.o.general_only) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
             .s390x, .sparc, .sparc64, .m68k, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => return l.fail("_Float16 as an argument or result is not supported on this processor"),
             else => {},
         };
+        if (rep == .twin) {
+            const both = try l.m.work.take(cabi.Leaf, 2);
+            both[0] = .{ .off = 0, .size = 8, .kind = .float };
+            both[1] = .{ .off = 8, .size = 8, .kind = .float };
+            return .{ .size = 16, .alignment = 16, .leaves = both };
+        }
         const leaf = try l.m.work.take(cabi.Leaf, 1);
         // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
         const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -1523,7 +1538,9 @@ pub const Lower = struct {
             .flt => |t| .{ t.size(), .float },
             .half => .{ 2, .float },
             .x87 => .{ long, .x87 },
-            .quad => .{ 16, .float },
+            // A vector register has it there.
+            .quad => .{ 16, if (l.m.arch.isPpc() and l.word() == 8) .vector else .float },
+            .twin => unreachable, // above
             .mem => .{ @intCast(size), .int },
         };
         leaf[0] = .{ .off = 0, .size = if (rep == .x87) 10 else n, .kind = kind };
@@ -1591,6 +1608,8 @@ pub const Lower = struct {
             }
         }
         for (u.paramsOf(d)) |x| try l.parameter(&s, x);
+        try more_calls.moveVectorsPpc(l, l.vrs[0..l.nvrs], true);
+        l.nvrs = 0;
         if (u.target.msvc() and (l.g.what == .function or l.g.what == .thunk) and !variadic) try ms_gen.enterLast(l, &s, d);
         l.pops = s.pops();
         if (s.stack != 0 and l.hasArea()) {
@@ -1711,6 +1730,11 @@ pub const Lower = struct {
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
                     const word_ = l.word();
+                    if (more_calls.vrOf(l, part.loc)) |n| {
+                        l.vrs[l.nvrs] = .{ .from = at(try l.slotRef(slot), part.off), .n = n };
+                        l.nvrs += 1;
+                        continue;
+                    }
                     if (x.kind == .stack and part.size > word_) {
                         // The rest of an object that began in registers.
                         var o: u32 = 0;
@@ -1816,7 +1840,11 @@ pub const Lower = struct {
                 const r = try l.addr(x.at);
                 _ = try l.blob(if (l.ret.n == 2) "\tfldt 16(%rcx)\n\tfldt (%rcx)\n" else "\tfldt (%rcx)\n", &.{.{ r, Loc.gp(1) }}, .{});
             },
-            .parts => {
+            .parts => if (more_calls.vrOf(l, l.ret.parts[0].loc) != null) {
+                if (x == .at) for (l.ret.slice()) |part| {
+                    try more_calls.moveVectorsPpc(l, &.{.{ .from = at(x.at, part.off), .n = more_calls.vrOf(l, part.loc).? }}, false);
+                };
+            } else {
                 np = l.ret.n;
                 const ty: ?Type = if (l.u.types.kind(l.ret_ty) == .void) null else l.ret_ty;
                 for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, ty, part, l.result.t.size, i), if (l.m.arch.isWasm()) Loc.gp(0) else part.loc };
@@ -2004,6 +2032,8 @@ pub const Lower = struct {
         const in_mem = r.kind == .pointer or r.kind == .x87 or (r.kind == .parts and !(rep == .int or rep == .flt or rep == .half or (rep == .wide and r.n == 2)));
         if (in_mem) dst = into orelse try l.temp(@max(16, rt.size), @min(16, rt.alignment));
         if (r.kind == .pointer) _ = try list.add(.{ try l.addr(dst), r.parts[0].loc });
+        var vrs: [12]more_calls.Vr = undefined;
+        var nvrs: usize = 0;
         for (args) |a| {
             const p = s.arg(a.t, a.named);
             switch (p.kind) {
@@ -2011,6 +2041,13 @@ pub const Lower = struct {
                 .parts => {
                     for (p.slice(), 0..) |part, i| {
                         const loc: Loc = @bitCast(part.loc);
+                        if (more_calls.vrOf(l, part.loc)) |n| {
+                            if (a.x == .none) continue;
+                            if (a.x != .at) return error.Unsupported;
+                            vrs[nvrs] = .{ .from = at(a.x.at, part.off), .n = n };
+                            nvrs += 1;
+                            continue;
+                        }
                         if (loc.kind == .stack and part.size > w) {
                             const from: Ref = switch (a.x) {
                                 .at => |x| x,
@@ -2082,6 +2119,7 @@ pub const Lower = struct {
         }
         // The callee stores its float registers, or not.
         if (l.m.arch == .powerpc and vararg) _ = try l.blob(if (s.sse != 0) "\tcrset 6\n" else "\tcrclr 6\n", &.{}, .{});
+        if (r.kind == .parts and l.m.arch.isPpc() and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
         if (r.kind == .parts and r.n > 2) return l.callManyFloats(sym, tgt, &r, rt, list.slice(), o, dst);
         if (r.kind == .parts) for (r.slice(), 0..) |part, i| {
             const loc: Loc = @bitCast(part.loc);
@@ -2097,7 +2135,7 @@ pub const Lower = struct {
             tgt = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym });
             sym = none;
         }
-        var v = try l.rawCall(sym, tgt, list.slice(), o);
+        var v = if (nvrs != 0) try more_calls.vectorsPpc(l, sym, tgt, list.slice(), o, vrs[0..nvrs]) else try l.rawCall(sym, tgt, list.slice(), o);
         switch (r.kind) {
             .ignore, .stack => return .none,
             // A number whose callee wanted memory for it: __int128 on z/Architecture.
@@ -2152,12 +2190,11 @@ pub const Lower = struct {
         const size = r.parts[0].size;
         if (l.m.arch.isArm()) return l.callManyArm(sym, tgt, r, rt, args, o0, dst);
         if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
-        if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch.isMips()) return more_calls.wordsMips(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
-        const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
+        const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{try more_calls.nameIn(l, sym)}) else blk: {
             const p = if (sym != none) try l.add(.{ .op = .sym, .ty = .i64, .aux = sym }) else tgt;
             _ = try list.add(.{ p, Loc.gp(15) });
             break :blk "\tblr x15\n";
@@ -2195,7 +2232,7 @@ pub const Lower = struct {
     fn callManyArm(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
-        const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
+        const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{try more_calls.nameIn(l, sym)}) else blk: {
             const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
             _ = try list.add(.{ p, Loc.gp(5) });
             break :blk "\tblx r5\n";
@@ -2220,6 +2257,7 @@ pub const Lower = struct {
 
     /// A function of the C library or of compiler-rt.
     pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+        if (l.m.arch.isPpc()) if (try twin.callQuad(l, name, rep, xs, reps)) |v| return v;
         if (l.m.arch == .sparc64) if (more_calls.sparc_quad.get(name)) |own| return more_calls.quadSparc(l, own, rep, xs, reps);
         // Every call has to know that they give the address back.
         if (rep == .none and l.m.arch.isWasm()) for ([_][]const u8{ "memcpy", "memmove", "memset" }) |x| if (std.mem.eql(u8, name, x)) {
