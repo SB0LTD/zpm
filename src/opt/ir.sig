@@ -425,7 +425,8 @@ pub const Flags = packed struct(u8) {
     nsw: bool = false,
     /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
     fast: bool = false,
-    /// The memory read never changes while the function runs.
+    /// The memory read never changes while the function runs. Of a store: ThreadSanitizer has been
+    /// told already.
     constant: bool = false,
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.

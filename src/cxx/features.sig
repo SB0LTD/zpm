@@ -11,6 +11,8 @@ pub const Options = struct {
     rtti: bool = true,
     char_unsigned: bool = false,
     thread_sanitizer: bool = false,
+    /// Somebody asks which parameters are said not to be null: they are remembered.
+    nonnull: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
 };
@@ -453,6 +455,9 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "malloc",
         "may_alias",
         "no_sanitize",
+        "no_sanitize_coverage",
+        "no_sanitize_thread",
+        "no_sanitize_undefined",
         "noinline",
         "nonnull",
         "noreturn",

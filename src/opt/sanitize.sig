@@ -45,7 +45,7 @@ pub fn run(f: *Func, s: *ir.Scratch, t: *const ir.Threads) Error!bool {
                     try p.access(v, &t.read, t.read_range, i.ty.size());
                     any = true;
                 },
-                .store => if (p.shared(i.a)) {
+                .store => if (!i.flags.constant and p.shared(i.a)) {
                     try p.access(v, &t.write, t.write_range, i.ty.size());
                     any = true;
                 },

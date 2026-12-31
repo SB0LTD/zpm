@@ -19,6 +19,7 @@ const mangle = @import("mangle.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const ubsan = @import("ubsan.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const gen_stmt = @import("gen_stmt.sig");
@@ -132,7 +133,7 @@ fn keep(l: *Lower, e: u32) Error!void {
 /// Gives what is at `p` its first value.
 pub fn initialize(l: *Lower, e: u32, p: LVal) Error!void {
     if (e == none) return;
-    if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try l.address(e), false);
+    if (l.u.types.isRef(p.ty)) return l.store(l.ptr, p.ref, try ubsan.bound(l, e), false);
     if (l.isObject(p.ty)) return l.make(e, p.ref, p.ty.bare());
     // A constant may have its first value.
     var to = p;

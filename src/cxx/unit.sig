@@ -121,6 +121,15 @@ pub const Linkage = struct {
     import_module: Sym = none,
     import_name: Sym = none,
     export_name: Sym = none,
+    /// no_sanitize: a set of the optimizer's ubsan.sig, and the others.
+    no_ubsan: u32 = 0,
+    no_tsan: bool = false,
+    no_coverage: bool = false,
+    /// Parameters that are not null, the first as bit 0; the object of a member function counts.
+    /// Only with `features.Options.nonnull`.
+    nonnull: u32 = 0,
+    returns_nonnull: bool = false,
+    nonnull_loc: u32 = 0,
 };
 
 pub const Decl = struct {

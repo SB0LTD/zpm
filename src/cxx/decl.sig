@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const ubsan = @import("opt").ubsan;
 
 const none = base.none;
 const Error = base.Error;
@@ -76,6 +77,10 @@ pub const Attributes = struct {
         x.destructor = y.destructor orelse x.destructor;
         x.init_priority = @min(x.init_priority, y.init_priority);
         x.dllexport = x.dllexport or y.dllexport;
+        x.no_ubsan |= y.no_ubsan;
+        x.nonnull |= y.nonnull;
+        if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
@@ -267,6 +272,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     if (try linking(p, a, n, open, where)) return;
+    if (try sanitizing(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
     inline for ([_]Flag{
@@ -345,6 +351,56 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
         },
         .dllexport => x.dllexport = true,
     }
+    a.links = true;
+    return true;
+}
+
+/// Attributes about checks of the program while it runs. False when `n` is none of them.
+fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
+    const eql = std.mem.eql;
+    const x = &a.linkage;
+    if (eql(u8, n, "no_sanitize_thread")) {
+        x.no_tsan = true;
+    } else if (eql(u8, n, "no_sanitize_coverage")) {
+        x.no_coverage = true;
+    } else if (eql(u8, n, "no_sanitize_undefined")) {
+        x.no_ubsan |= ubsan.Set.all.bits;
+    } else if (open and eql(u8, n, "no_sanitize")) {
+        p.next();
+        while (!p.at(.r_paren)) {
+            if (p.eat(.comma)) continue;
+            const s = p.u.text(p.token().sym);
+            if (!p.at(.string_lit) or s.len < 2 or s[0] != '"') return p.fail("no_sanitize takes the names of sanitizers in quotes");
+            const name = s[1 .. s.len - 1];
+            const all = eql(u8, name, "all");
+            if (all or eql(u8, name, "thread")) x.no_tsan = true;
+            if (all or eql(u8, name, "coverage")) x.no_coverage = true;
+            // Of the others there is nothing to switch off.
+            switch (ubsan.named(name)) {
+                .set => |k| x.no_ubsan |= k.bits,
+                .absent, .unknown => {},
+            }
+            p.next();
+        }
+        p.next();
+    } else if (eql(u8, n, "returns_nonnull") and p.u.options.nonnull) {
+        x.returns_nonnull = true;
+        x.nonnull_loc = where;
+    } else if (eql(u8, n, "nonnull") and p.u.options.nonnull) {
+        x.nonnull_loc = where;
+        if (open) {
+            p.next();
+            while (!p.at(.r_paren)) {
+                if (p.eat(.comma)) continue;
+                const e = try exprs.constantExpression(p);
+                if (p.isDependentTree(e)) continue;
+                const k = try constant.unsigned(p, e);
+                // Those behind are not looked at.
+                if (k >= 1 and k <= 32) x.nonnull |= @as(u32, 1) << @intCast(k - 1);
+            }
+            p.next();
+        } else x.nonnull = std.math.maxInt(u32);
+    } else return false;
     a.links = true;
     return true;
 }
