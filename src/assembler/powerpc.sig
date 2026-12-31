@@ -757,6 +757,12 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
         const n = try a.absolute(l);
         if (n != 2 or !a.arch().is64()) return a.unsupported("only version 2 of the convention for 64 bits is supported", .{});
         a.flags = 2;
+    } else if (eql(u8, w, ".tc")) {
+        // `.tc name[TC],value`: an address in the TOC; the name says nothing to a linker of ELF.
+        while (!l.done() and l.peek() != ',') l.i += 1;
+        const size: u8 = if (a.arch().is64()) 8 else 4;
+        try a.alignTo(size, null, 1, 0);
+        while (l.eat(',')) try a.data(try a.expr(l), size);
     } else if (eql(u8, w, ".localentry")) {
         if (!a.arch().is64()) return a.fail(".localentry is for 64 bits", .{});
         const s = try a.symbol(try a.name(l));

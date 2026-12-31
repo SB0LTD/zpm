@@ -1063,6 +1063,33 @@ test "coroutines: a generator, to its end and destroyed before" {
     , &.{ 10, 11, 12, 1, 90, 0, 10, 11, 1, 90, 0, 90 });
 }
 
+test "coroutines go on with each other on every processor" {
+    const src = coroutine ++
+        \\struct other { std::coroutine_handle<> to; bool await_ready() const noexcept { return false; } std::coroutine_handle<> await_suspend(std::coroutine_handle<>) const noexcept { return to; } void await_resume() const noexcept {} };
+        \\gen last() { note(2); co_yield 5; }
+        \\gen first(std::coroutine_handle<> to) { note(1); co_await other{to}; note(3); }
+        \\int main() { gen b = last(); gen a = first(std::coroutine_handle<>::from_address(b.h.address())); a.next(); if (b.get() != 5) return 1; a.next(); return 0; }
+    ;
+    try runs(src, &.{ 1, 2, 3, 90, 90 });
+    try compiles(src, .s390x, .s390x, 2);
+    try compiles(src, .sparc64, .sparcv9, 8);
+    try compiles(src, .mips64, .n64, 4);
+    try compiles(src, .powerpc64le, .elfv2, 3);
+}
+
+test "variables that no stop separates are not in the frame of a coroutine" {
+    try runs(coroutine ++
+        \\gen plain(long n) { co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen busy(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b, e = d + c, f = e + d, g = f + e, h = g + f; n = h + a; co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen kept(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b; co_yield (int)__builtin_coro_size(); co_yield (int)(a + b + c + d); }
+        \\int main() {
+        \\  gen p = plain(1), b = busy(1), k = kept(1); p.next(); b.next(); k.next();
+        \\  if (p.get() != b.get() || k.get() < p.get() + 32) return 1;
+        \\  b.next(); k.next(); return b.get() == 57 && k.get() == 18 ? 0 : 2;
+        \\}
+    , &.{ 90, 90, 90 });
+}
+
 test "coroutines: lambdas, members, templates, references and jumps" {
     try runs(coroutine ++
         \\struct M { int k; gen each(int n) const { for (int i = 1; i <= n; ++i) co_yield k * i; } };
@@ -1364,4 +1391,23 @@ test "__fp16 and __bf16" {
     , &.{});
     try refused("__bf16 f(__bf16 a) { return a + a; } int main() { return 0; }", "");
     try refused("typedef __attribute__((neon_vector_type(3))) int v; int main() { return 0; }", "NEON");
+}
+
+test "arithmetic with 16-bit floats" {
+    try runs(
+        \\typedef unsigned short u16;
+        \\static u16 bits(_Float16 x) { u16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\static _Float16 of(u16 x) { _Float16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\int main() {
+        \\  volatile float one = 1, third = 3, big = 65520, tiny = 2.98023223876953125e-8f; volatile double d = 1.0004882812500003;
+        \\  _Float16 a = one, b = third;
+        \\  if (bits(a) != 0x3c00 || bits(a / b) != 0x3555 || bits(-a) != 0xbc00) return 1;
+        \\  // Halfway goes to the even one; the double lies above the middle and rounds up only once.
+        \\  if (bits((_Float16)d) != 0x3c01 || bits((_Float16)(float)1.00048828125f) != 0x3c00) return 2;
+        \\  if (bits((_Float16)big) != 0x7c00 || bits((_Float16)tiny) != 0 || bits((_Float16)(tiny * 1.5f)) != 1) return 3;
+        \\  for (int i = 0; i < 0x7c00; i++) { float f = of(i); if (bits((_Float16)f) != i || bits((_Float16)(double)-f) != (i | 0x8000)) return 4; }
+        \\  a += b; a++; if ((int)a != 5 || !(a > b) || (a == b)) return 5;
+        \\  return (float)of(0x0001) == 5.9604644775390625e-8f ? 0 : 6;
+        \\}
+    , &.{});
 }

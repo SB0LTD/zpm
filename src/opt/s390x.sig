@@ -69,6 +69,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     fn has(c: Config, x: as.Ext) bool {
         return switch (x) {
@@ -865,6 +867,15 @@ fn E(comptime Sink: type) type {
             if (e.size != 0 and !e.record) {
                 try e.frame(.{ .cfa = .{ .reg = sp, .off = area + e.size } });
                 if (e.first == 16) try e.frame(.sp);
+            }
+            const whole = e.size & ~@as(i64, 4095);
+            if (e.conf.probe and whole != 0) {
+                try e.addImm(t1, sp, whole);
+                if (whole != e.size) try e.access(.lg, t0, t1, 0, 0);
+                try e.addImm(t1, t1, -4096);
+                try e.access(.lg, t0, t1, 0, 0);
+                // Not equal.
+                try e.out(.{ .op = .cgrj, .a = t1, .b = sp, .c = 6, .to = -2 });
             }
             // Zeros into its lowest bits.
             if (e.realign != 0) try e.imm(.nill, sp, 0x1_0000 - @as(i64, e.realign));

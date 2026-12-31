@@ -874,8 +874,8 @@ fn layout(f: *Func, conf: *const Config, uses: []const u32) Error!Layout {
         };
     }
     var size: u64 = 0;
-    for ([_]bool{ false, true }) |top| for (f.slots[0..f.ns]) |*x| {
-        if (!x.used or x.top != top) continue;
+    for (0..ir.Slot.ranks) |rank| for (f.slots[0..f.ns]) |*x| {
+        if (!x.used or x.rank() != rank) continue;
         const a = @as(u32, 1) << @intCast(x.log2_align);
         r.@"align" = @max(r.@"align", a);
         size = std.mem.alignForward(u64, size, a);

@@ -28,6 +28,7 @@ const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
+const trace = @import("trace.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -237,18 +238,17 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         else => {},
     }
     if (p.at(.kw_friend) and (p.peek(1) == .kw_class or p.peek(1) == .kw_struct or p.peek(1) == .kw_union)) {
-        // Access is not checked, so this says nothing; a class first declared here cannot be used before it is declared again.
+        // Whom a class with friends keeps out is not checked (access.sig), so this says nothing more; a class first
+        // declared here cannot be used before it is declared again.
+        if (p.class != none) p.u.classOf(p.class).has_friends = true;
         while (!p.at(.semi)) {
             if (p.at(.eof)) return p.fail("';' is expected here");
             p.next();
         }
         return p.next();
     }
-    var autos: [max_params]u32 = undefined;
-    if (outsideName(p)) {
-        if (try autosAhead(p, &autos) != 0) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
-        return outside(p, h, outer, start);
-    }
+    // `auto` parameters of a member are found when it is read for an instance of the class.
+    if (outsideName(p)) return outside(p, h, outer, start);
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
     return functionOrVariable(p, (try invent(p, h)).?, outer, access);
 }
@@ -710,6 +710,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const in_class = u.scope(outer).kind == .class;
     const s = try decls.specifiers(p, in_class);
     if (s.typedef) return p.fail("a typedef cannot be a template");
+    if (s.flags.friend and p.class != none) u.classOf(p.class).has_friends = true;
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     const d = try decls.declarator(p, ty, .named);
     const scope = if (s.flags.friend and d.name.scope == none) u.namespaceAround(outer) else if (d.name.scope != none) d.name.scope else outer;
@@ -1054,10 +1055,26 @@ pub fn argFromExpr(p: *Parser, e: u32) Error!Arg {
             // Said aloud below.
             return aloud(p, e);
         };
-        return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        var a = try argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        // For a parameter that is a reference it is the variable that counts: `fit` decides.
+        if (a.kind == .value) a.x = staticVariable(u, e);
+        return a;
     }
     const v = try constant.value(p, try convert.rvalue(p, e));
     return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+}
+
+/// The variable that `e` names if it is there as long as the program, or none.
+fn staticVariable(u: *const Unit, e: u32) u32 {
+    var i = e;
+    while (u.tree(i).op == .paren) i = u.tree(i).a;
+    const x = u.tree(i);
+    if (x.op != .name or u.decl(x.a).kind != .variable or u.decl(x.a).scope == none or !u.types.isArithmetic(u.decl(x.a).ty)) return none;
+    if (u.decl(x.a).flags.static or u.scope(u.decl(x.a).scope).kind == .class) return x.a;
+    return switch (u.scope(u.decl(x.a).scope).kind) {
+        .global, .namespace => x.a,
+        else => none,
+    };
 }
 
 fn readable(p: *Parser, e: u32) Error!constant.Value {
@@ -1229,8 +1246,11 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
 
 /// Argument `a` for parameter `q` of a template whose earlier arguments are bound in `scope`.
 /// Null when it does not fit.
-fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
+fn fit(p: *Parser, q: unit.TemplateParam, given: Arg, scope: u32) Error!?Arg {
     const u = p.u;
+    var a = given;
+    const named = if (a.kind == .value) a.x else none;
+    if (a.kind == .value) a.x = none;
     switch (q.kind) {
         .type => return if (a.kind == .type) a else null,
         .template => {
@@ -1243,6 +1263,7 @@ fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
     if (a.kind == .expr and a.lo & Arg.pending == 0) return a;
     var ty = try decls.elsewhere(p, q.declaration, scope, Type, valueType);
     if (a.kind == .expr) return argForType(p, a.x, ty);
+    if (named != none and u.types.isRef(ty) and !u.types.isDependent(ty)) return argForType(p, try check.nameOf(p, named, u.tokens[q.declaration.start].loc), ty);
     if (u.types.classToFind(ty) != null and u.types.kind(a.ty) != .record) return argForType(p, try valueOfArg(p, a, u.tokens[q.declaration.start].loc), ty);
     if (check.hasAuto(p, ty)) ty = a.ty;
     if (u.types.isDependent(ty)) return a;
@@ -1272,6 +1293,21 @@ fn valueType(p: *Parser) Error!Type {
     return p.u.types.decay(d.ty);
 }
 
+/// Equal constants are equal arguments, whatever they were called.
+fn withoutNames(p: *Parser, written: types.Args) Error!types.Args {
+    const u = p.u;
+    const given = u.types.argsOf(written);
+    var any = false;
+    for (given) |a| any = any or (a.kind == .value and a.x != none);
+    var list: [256]Arg = undefined;
+    if (!any or given.len > list.len) return written;
+    for (given, list[0..given.len]) |a, *o| {
+        o.* = a;
+        if (a.kind == .value) o.x = none;
+    }
+    return u.types.list(list[0..given.len]);
+}
+
 /// The arguments in the form of the parameters: defaults added, packs gathered, constants of the
 /// right type. Null when they do not fit. `written` may be shorter for functions: see deduce.sig.
 pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?types.Args {
@@ -1283,7 +1319,7 @@ pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?typ
         if (!parser.isExpansion(u, a)) continue;
         const to_pack = i < x.nparams and u.template_params.at(x.params + @as(u32, @intCast(i))).pack;
         const beyond = x.nparams > 0 and i >= x.nparams and u.template_params.at(x.params + x.nparams - 1).pack;
-        if (!to_pack and !beyond) return written;
+        if (!to_pack and !beyond) return try withoutNames(p, written);
     }
     const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
     var list: [max_params]Arg = undefined;
@@ -1452,7 +1488,8 @@ pub fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     u.decl(d).ty = try u.types.record(d);
     u.decl(d).inner = try u.newScope(.class, o.scope, d);
     u.decl(d).flags.internal = u.decl(u.scope(u.namespaceAround(o.scope)).decl).flags.internal;
-    _ = try u.addInstance(t, args, d, where, .wanted);
+    const i = try u.addInstance(t, args, d, where, .wanted);
+    u.instances.at(i).by = trace.reader(p);
     return d;
 }
 
@@ -1483,6 +1520,8 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     const quiet = u.log.quiet;
     u.log.quiet = 0;
     defer u.log.quiet = quiet;
+    const errors = u.log.errors;
+    defer trace.note(p, c, errors);
     p.depth += 1;
     var args = x.args;
     // Its definition may stand outside of the class template it is a member of.
@@ -1588,7 +1627,7 @@ fn membersOutside(p: *Parser, c: u32) Error!void {
         if (p.at(.kw_template)) try declaration(p, .public) else if ((p.at(.kw_class) or p.at(.kw_struct) or p.at(.kw_union) or p.at(.kw_enum)) and classAhead(p) != null) {
             var s: decls.Spec = .{};
             _ = try classes.classSpecifier(p, &s);
-        } else try decls.simpleDeclaration(p, false);
+        } else if (!try abbreviated(p, .public)) try decls.simpleDeclaration(p, false);
         p.depth = saved.depth;
     }
 }
@@ -1650,7 +1689,8 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     u.decl(f).args = args;
     try takeDefaults(p, t, f, args);
     _ = try decls.functionEnd(p, f);
-    _ = try u.addInstance(t, args, f, where, .made);
+    const i = try u.addInstance(t, args, f, where, .made);
+    u.instances.at(i).by = trace.reader(&saved);
     return f;
 }
 
@@ -1725,8 +1765,11 @@ pub fn variableFor(p: *Parser, t: u32, written: types.Args, where: u32) Error!u3
     defer u.log.quiet = quiet;
     // Its own scope, for what the initializer names.
     const i = try u.addInstance(t, args, v, where, .being_made);
+    u.instances.at(i).by = trace.reader(&saved);
+    const errors = u.log.errors;
     // Whoever needs it next is told as well.
     errdefer u.instances.at(i).args = none;
+    errdefer trace.note(p, v, errors);
     try decls.initializer(p, v);
     u.instances.at(i).state = .made;
     return v;

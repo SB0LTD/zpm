@@ -511,7 +511,7 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         return l.store(l.ptr, try l.slotRef(slot), p, false);
     }
     const z = try l.measure(of);
-    const slot = try l.newSlot(z.size, z.alignment);
+    const slot = try l.marked(try l.newSlot(z.size, z.alignment), of);
     try l.setLocal(d, .{ .slot = slot });
     const to: lower.LVal = .{ .ref = try l.slotRef(slot), .ty = of };
     if (class) |c| {

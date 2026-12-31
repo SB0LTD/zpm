@@ -67,7 +67,7 @@ pub fn room(l: *Lower, i: u32, ty: Type) Error!Room {
         return .{ .ref = try l.global(g), .ty = ty, .n = k.? };
     }
     const z = try l.measure(ty);
-    const slot = try l.newSlot(z.size, @max(8, z.alignment));
+    const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
     return .{ .ref = try l.slotRef(slot), .slot = slot, .ty = ty, .extended = k != null };
 }
 pub fn made(l: *Lower, r: Room) Error!void {

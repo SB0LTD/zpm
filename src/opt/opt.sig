@@ -13,6 +13,7 @@ pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
+pub const protect = @import("protect.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
@@ -32,10 +33,12 @@ pub const mips = @import("mips.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
+pub const bpf_asm = @import("bpf_asm.sig");
 pub const avr = @import("avr.sig");
 pub const avr_asm = @import("avr_asm.sig");
 pub const m68k = @import("m68k.sig");
 pub const m68k_asm = @import("m68k_asm.sig");
+pub const m68k_long = @import("m68k_long.sig");
 pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
@@ -128,6 +131,11 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
+    // Last, so that only what is really in memory counts, and nothing moves the looks.
+    // What is left says whether it has one.
+    if (f.canary) |c| if (try protect.run(f, s, c)) try watch.after("protect") else {
+        f.canary = null;
+    };
 }
 
 /// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
@@ -144,6 +152,7 @@ test {
     _ = mem2reg;
     _ = simplify;
     _ = sanitize;
+    _ = protect;
     _ = loops;
     _ = switches;
     _ = vector;
@@ -190,6 +199,7 @@ test {
     _ = avr.as;
     _ = @import("avr_testing.sig");
     _ = m68k;
+    _ = m68k_long;
     _ = m68k.as;
     _ = @import("m68k_testing.sig");
     _ = wasm;

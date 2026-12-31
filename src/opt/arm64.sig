@@ -52,6 +52,14 @@ pub const Config = struct {
     /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
     /// are found from the frame pointer. No slot may ask for more than 16.
     dynamic: bool = false,
+    /// Wherever an indirect branch may go begins with `bti`: the function, the entries of its
+    /// tables, landing pads, and what follows its calls if they may return again (`twice`).
+    landing: bool = false,
+    twice: bool = false,
+    /// The return address is signed: where the function stores it, or always.
+    sign: enum { none, stored, all } = .none,
+    /// With the second key instead of the first.
+    key_b: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
@@ -919,7 +927,18 @@ fn E(comptime Sink: type) type {
         }
 
         const args_size = 64;
+        /// The return address is signed in this function.
+        fn signs(e: *const Self) bool {
+            return switch (e.conf.sign) {
+                .none => false,
+                .stored => e.record,
+                .all => true,
+            };
+        }
         fn enter(e: *Self) !void {
+            if (e.signs()) {
+                try e.put(.{ .op = .hint, .imm = if (e.conf.key_b) as.Hint.pacibsp else as.Hint.paciasp });
+            } else if (e.conf.landing) try e.put(.{ .op = .hint, .imm = as.Hint.bti_c });
             if (e.conf.varargs) {
                 try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = args_size });
                 for (0..4) |k| try e.put(.{ .op = .stp, .ty = .i64, .d = @intCast(2 * k), .c = @intCast(2 * k + 1), .a = sp, .imm = @intCast(16 * k) });
@@ -955,6 +974,7 @@ fn E(comptime Sink: type) type {
             try e.saves(false);
             if (e.record) try e.put(.{ .op = .ldp_post, .d = fp, .c = lr, .a = sp, .imm = 16 });
             if (e.conf.varargs) try e.put(.{ .op = .add_imm, .d = sp, .a = sp, .imm = args_size });
+            if (e.signs()) try e.put(.{ .op = .hint, .imm = if (e.conf.key_b) as.Hint.autibsp else as.Hint.autiasp });
             try e.put(last);
         }
         /// Saves or restores in pairs of one kind.
@@ -1341,6 +1361,7 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = lr }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .blr, .a = lr }) else try e.out(.{ .op = .bl, .aux = i.aux });
+                    if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .hint, .imm = as.Hint.bti_j });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
                         if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
@@ -1402,7 +1423,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) f.entries(v).len + 8 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .ret and i.imm != 0) {
                 // An indirect target passes through the link register.
@@ -1433,11 +1454,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     const fwd = try emit.forward(f, s, &e);
     f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
     f.frame_at = if (record) .{ .reg = fp } else .{};
+    const pads: []const bool = if (conf.landing) try emit.landingPads(f, s) else &.{};
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;
         try e.rest();
         try sink.label(b);
+        if (conf.landing and pads[b]) try e.out(.{ .op = .hint, .imm = as.Hint.bti_j });
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
@@ -1473,9 +1496,12 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             try e.out(.{ .op = .cmp_imm, .ty = .i64, .a = a, .imm = @intCast(list.len) });
             try e.out(.{ .op = .bcond, .cc = as.cond(.uge, false), .aux = fwd[to[0]] });
             try e.out(.{ .op = .adr, .d = t0, .imm = 12 });
-            try e.out(.{ .op = .add, .ty = .i64, .d = t0, .a = t0, .b = a, .shift = 2 });
+            try e.out(.{ .op = .add, .ty = .i64, .d = t0, .a = t0, .b = a, .shift = if (conf.landing) 3 else 2 });
             try e.out(.{ .op = .br, .a = t0 });
-            for (list) |x| try e.out(.{ .op = .b, .aux = fwd[to[x]] });
+            for (list) |x| {
+                if (conf.landing) try e.out(.{ .op = .hint, .imm = as.Hint.bti_j });
+                try e.out(.{ .op = .b, .aux = fwd[to[x]] });
+            }
             continue;
         }
         if (t.op == .invoke) {

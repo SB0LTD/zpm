@@ -8,8 +8,7 @@
 //!
 //! A constant that needs no object (`constexpr`, or `const` integers with a known value) is not
 //! captured: its name stays in the body, and is replaced by its value when code is made.
-//! Not done: packs of captures with initializers, arrays captured by copy, `decltype((x))` of a
-//! variable captured by copy (it says `T&` where `const T&` is right).
+//! Not done: packs of captures with initializers, arrays captured by copy.
 
 const base = @import("base.sig");
 const lex = @import("lex.sig");
@@ -469,6 +468,19 @@ fn outerValue(p: *Parser, c: u32, d: u32, where: u32) Error!u32 {
 }
 
 // ---- names in the body ----
+
+/// The type of `(d)` in decltype, where nothing is captured: of a variable that the lambda copies, or
+/// would copy, that of the field, which is const unless the lambda is mutable. Null: its own.
+pub fn typeInside(p: *Parser, d: u32) Error!?Type {
+    const u = p.u;
+    const c = p.lambda;
+    if (c == none or p.function == none or !isLocal(u, d) or ownerOf(u, d) == p.function) return null;
+    const f = field(u, c, d);
+    if (f == none and u.classOf(c).default_capture != .copy) return null;
+    if (u.types.isRef(if (f == none) u.decl(d).ty else u.decl(f).ty)) return null;
+    if (u.funcOf(p.function).explicit_this or u.types.node(u.decl(p.function).ty).cv & 1 == 0) return null;
+    return try u.types.withCv(u.types.deref(u.decl(d).ty), true, false);
+}
 
 /// The name of variable `d` in the function being read: null when it stands for itself, else the
 /// field of the lambda, which is made if it captures by default.

@@ -1398,15 +1398,19 @@ fn reloc(a: *Asm, l: *Lex) Error!void {
     const at = try a.expr(l);
     if (!l.eat(',')) return a.fail(".reloc needs a kind", .{});
     const w = l.word();
-    const kind: u32 = if (std.mem.endsWith(u8, w, "_NONE")) 0 else blk: {
-        const v = core.Asm.parseNumber(w) orelse return a.unsupported(".reloc with '{s}' is not supported: use its number", .{w});
+    const kind: u32 = @import("reloc_names.sig").number(a.target, w) orelse blk: {
+        const v = core.Asm.parseNumber(w) orelse return a.unsupported(".reloc does not know the name '{s}': use its number", .{w});
         break :blk @intCast(@min(v, 0xffff_ffff));
     };
     const e = if (l.eat(',')) try a.expr(l) else try a.constant(0);
     const v = try a.eval(at);
     var where: core.Loc = undefined;
     if (v.plus != none and v.minus == none and v.mod == .none) {
-        where = a.locate(v.plus) orelse return a.unsupported(".reloc at a place that comes later is not supported", .{});
+        where = a.locate(v.plus) orelse {
+            // It comes later: `settlePlaces` looks for it.
+            _ = try a.fixups.add(&a.arena, .{ .frag = a.section().chain, .at = 0, .kind = .raw, .aux32 = kind, .expr = e, .line = a.line, .place = at });
+            return;
+        };
         where.off +%= v.off;
     } else if (v.isConst()) {
         const c = a.section().chain;
