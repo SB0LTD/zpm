@@ -447,7 +447,11 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try define(w, "__clang_wide_literal_encoding__", if (t.wcharSize() == 2) "\"UTF-16\"" else "\"UTF-32\"");
 
     if (o.c or o.objc or o.blocks) try language.predefined(&o, mac, mac and t.arch == .x86_64, w);
-    if (o.c) return if (o.exceptions) w.writeAll("#define __EXCEPTIONS 1\n");
+    if (o.c) {
+        // In C the program says whether it wants more than the standard has.
+        try w.writeAll("#undef _GNU_SOURCE\n");
+        return if (o.exceptions) w.writeAll("#define __EXCEPTIONS 1\n");
+    }
     if (o.exceptions) try w.writeAll("#define __EXCEPTIONS 1\n#define __cpp_exceptions 199711L\n");
     if (o.rtti) try w.writeAll("#define __GXX_RTTI 1\n#define __cpp_rtti 199711L\n");
     try w.writeAll(

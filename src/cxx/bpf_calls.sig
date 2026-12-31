@@ -32,8 +32,7 @@ pub fn numberOf(l: *Lower, e: u32) lower.Error!?i64 {
 fn of(l: *Lower, d: u32) lower.Error!?i64 {
     const u = l.u;
     const x = u.decl(d).*;
-    if (x.kind != .variable or x.init == none or x.ty.is_volatile) return null;
-    if (u.linkageOf(d)) |k| if (k.weak) return null;
+    if (x.kind != .variable or x.init == none or x.ty.is_volatile or x.flags.weak) return null;
     const n = switch (try l.m.tryValue(x.init) orelse return null) {
         .address => |a| if (a.isNull()) a.offset else return null,
         else => return null,

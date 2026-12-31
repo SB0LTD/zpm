@@ -444,6 +444,8 @@ pub const Module = struct {
     name_buf: []u8,
     number: u32 = 0,
     failed: bool = false,
+    /// What the backend cannot do, for the message of `lower.compile`.
+    why: ?[]const u8 = null,
     /// This is the C++ library, which has the type information of `int` and the like.
     fundamentals: bool = false,
     /// What is being made: its section may be one of its own.

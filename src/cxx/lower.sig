@@ -339,6 +339,7 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     while (true) {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
+            defer m.why = null;
             switch (e) {
                 error.Again => {
                     try inline_.summarize(m);
@@ -350,7 +351,7 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
                     insts *= 2;
                 },
                 error.Unsupported => {
-                    if (!full) return m.fail(loc, "the code generator cannot compile '{s}' yet", nameOf(m, g));
+                    if (!full) return if (m.why) |why| m.fail(loc, why, none) else m.fail(loc, "the code generator cannot compile '{s}' yet", nameOf(m, g));
                     // An optimization led to something the last step cannot write.
                     full = false;
                 },
