@@ -156,6 +156,7 @@ test {
     _ = regalloc;
     _ = x86_vector;
     _ = x86_lower;
+    _ = @import("x86_vector_test.sig");
     _ = emit;
     _ = arm64;
     _ = arm64.as;
