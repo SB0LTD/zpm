@@ -1064,7 +1064,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         // A function of C whose parameters nobody said is called as the arguments are (old_c.sig).
         const as_said = !(c.op == .name and c.flags.alt);
         fty = if (as_said) u.decl(f).ty else c.ty;
-        if (self == null and as_said) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return v;
+        if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return asDeclared(l, v, u.types.node(fty).a);
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
         if (as_said) if (try x86_vectors.library(l, i, x, f)) |v| return v;
         try x86_vectors.checkCall(l, x.loc, f);
@@ -1196,6 +1196,17 @@ fn boundFunction(l: *Lower, o: V, m: Ref) Error![2]V {
 }
 
 // ---- built-in functions ----
+
+/// The result of instructions as the function whose place they take was declared: old C has some
+/// that nobody declared, and they give an `int`.
+fn asDeclared(l: *Lower, v: Value, ty: Type) Error!Value {
+    const rep = l.repOf(ty);
+    if (rep == .none) return .none;
+    if (v != .v or rep != .int) return v;
+    const from = l.f.typeOf(v.v);
+    if (!from.isInt() or from == rep.int.ty) return v;
+    return .{ .v = try l.resize(v.v, .{ .ty = from, .bits = @intCast(from.bits()), .signed = false }, rep.int.ty) };
+}
 
 /// Those that give an `int` have it with 32 bits, which it has nearly everywhere.
 fn fitted(l: *Lower, v: Value, ty: Type) Error!Value {
