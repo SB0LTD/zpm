@@ -1302,6 +1302,7 @@ pub fn readString(p: *Parser) Error!u32 {
     // Neighbours are one string; one with a prefix gives it to all.
     var encoding: literal.Encoding = .char;
     var suffix: []const u8 = "";
+    var most: usize = 0;
     var i = p.pos;
     while (u.tokens[i].kind == .string_lit) : (i += 1) {
         const t = literal.split(u.text(u.tokens[i].sym)) catch |e| return literalError(p, e, u.tokens[i].loc);
@@ -1310,9 +1311,12 @@ pub fn readString(p: *Parser) Error!u32 {
             encoding = t.encoding;
         }
         if (t.suffix.len != 0) suffix = t.suffix;
+        most += t.body.len;
     }
     const at = u.strings.len;
-    var out: literal.Units = .{ .out = u.strings.items[at..], .size = literal.unitSize(encoding, u.target.wcharSize()) };
+    const unit_size = literal.unitSize(encoding, u.target.wcharSize());
+    // No character of the source becomes more than one unit.
+    var out: literal.Units = .{ .out = try u.strings.ahead(most * unit_size), .size = unit_size };
     while (p.at(.string_lit)) {
         const t = literal.split(u.text(p.token().sym)) catch |e| return literalError(p, e, p.loc());
         literal.decode(t.body, t.raw, &out) catch |e| return literalError(p, e, p.loc());

@@ -76,6 +76,15 @@ pub fn List(comptime T: type) type {
             if (a.commit == null or cap * @sizeOf(T) <= Arena.step or cap > std.math.maxInt(u32)) return .{ .items = try a.take(T, cap) };
             return .{ .items = try a.reserve(T, cap), .away = @intCast(cap), .commit = a.commit };
         }
+        /// For lists that are also used from their end.
+        pub fn full(a: *Arena, cap: usize) Error!Self {
+            return .{ .items = try a.take(T, cap) };
+        }
+        /// The next `n` elements, which are not in the list yet: whoever writes some raises `len`.
+        pub fn ahead(l: *Self, n: usize) Error![]T {
+            if (n > l.items.len - l.away - l.len) try l.need(n);
+            return l.items[l.len..][0..n];
+        }
         /// Room for `n` more.
         fn need(l: *Self, n: usize) Error!void {
             @branchHint(.unlikely);

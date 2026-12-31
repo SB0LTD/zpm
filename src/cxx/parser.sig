@@ -246,7 +246,7 @@ pub const Parser = struct {
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
         // More with a larger unit.
         const n: usize = @max(1_000_000, u.decls.items.len);
-        const p: Parser = .{ .u = u, .late = try .init(a, n / 20), .locals = try .init(a, n / 10), .cells = try .init(a, n / 10 * 3), .heap = try .init(a, n / 50), .convs = try .init(a, n / 10), .pending = try .init(a, n / 500), .names = try .init(a, 64) };
+        const p: Parser = .{ .u = u, .late = try .init(a, n / 20), .locals = try .init(a, n / 10), .cells = try .full(a, n / 10 * 3), .heap = try .init(a, n / 50), .convs = try .init(a, n / 10), .pending = try .init(a, n / 500), .names = try .init(a, 64) };
         for (p.names.items) |*x| x.* = .{};
         return p;
     }
