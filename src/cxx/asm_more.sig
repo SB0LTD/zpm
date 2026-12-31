@@ -1,6 +1,6 @@
 //! @zpm/cxx: what `asm` statements have to know of the processors besides x86-64 and ARM64: the
 //! names of their registers, which an operand may be given, and what the letters of a constraint
-//! mean there (src/assembler/constraints.sig knows those). As in cfront/inline_asm.sig in Sig.
+//! mean there (src/assembler/constraints.sig knows those).
 
 const std = @import("std");
 const opt = @import("opt");

@@ -1,7 +1,6 @@
 //! @zpm/cxx: `asm` statements as GCC has them, and `asm` outside of functions: from the tokens to
 //! the code. The operands get their registers here, the assembler (src/assembler) puts them into
 //! the text, and the whole becomes one step of the function that reads and writes those registers.
-//! As for C (cfront/inline_asm.sig in Sig), so that both languages choose alike.
 //!
 //! The tree `asm_stmt`: `a` the text, `b` a list: how many outputs, inputs and clobbers, then
 //! name, constraint and expression of each operand, then the clobbers, then the labels of `asm goto`.
@@ -11,9 +10,9 @@
 //! register, and the code after the `asm` looks at that. So what the text writes is there on all ways,
 //! and what the blocks in between have to destroy is destroyed.
 //!
-//! Not done, with an error at its place: flags as outputs (`=@cc`), the x87 stack (`t`, `u`, `f`)
-//! and two registers for one value (`A`) are only here for x86-64 (flags for ARM64 too). There is no
-//! `asm goto` on WebAssembly and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! Not done, with an error at its place: flags as outputs (`=@cc`) are only here for x86 and ARM64,
+//! operands in registers of MMX (`y`) and masks (`k`) nowhere. There is no `asm goto` on WebAssembly
+//! and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -945,8 +944,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         const fits = single or how != null;
         // Of esi and edi there is no byte.
         const gps = if (l.m.arch == .x86 and it.size == 1) it.want.gp & 0xf else it.want.gp;
-        const loc = if (how) |x|
-            s.pickPair(if (is_vector) it.want.sse else gps, is_vector, x)
+        const loc = if (how) |two|
+            s.pickPair(if (is_vector) it.want.sse else gps, is_vector, two)
         else if (!fits)
             null
         else if (l.m.arch == .avr)
@@ -958,8 +957,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             it.mem = true;
             continue;
         };
-        if (how) |x| {
-            const n = @as(Loc, @bitCast(it.reg.?)).n + x.step;
+        if (how) |two| {
+            const n = @as(Loc, @bitCast(it.reg.?)).n + two.step;
             it.second = if (is_vector) Loc.sse(n) else Loc.gp(n);
             it.half = unit_size;
         }
