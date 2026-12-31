@@ -125,8 +125,9 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     try run(f, s, conf, &r, sink);
 }
 
-/// Products and quotients as calls, for a processor without M. Changes no block.
-fn calls(f: *Func, lib: *const Lib) Error!void {
+/// Products and quotients as calls, for a processor without M. Changes no block. `generate` does it
+/// where `conf.lib` is given; whoever calls `select` and `run` alone does it before.
+pub fn calls(f: *Func, lib: *const Lib) Error!void {
     const Make = struct {
         f: *Func,
         lib: *const Lib,

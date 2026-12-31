@@ -2068,7 +2068,7 @@ pub const Lower = struct {
             o.stack += 8;
         }
         l.touched_gp |= c.gp;
-        l.touched_sse |= c.sse;
+        l.touched_sse |= c.sse & ~(if (l.m.cpu) |x| x.halves_kept else 0);
         var tgt: V = none;
         var sym: u32 = none;
         switch (target) {
@@ -2082,7 +2082,8 @@ pub const Lower = struct {
             const loc: Loc = @bitCast(part.loc);
             o.ret[i] = .{ .loc = part.loc, .ty = switch (rep) {
                 .int => |x| x.ty,
-                .flt => |x| x,
+                // The processor may have floats of its own though none are passed in their registers.
+                .flt => |x| if (loc.kind == .gp and l.abi.isRisc()) Ty.int(x.size()) else x,
                 else => if (l.wordOf(part) == .plain) partType(part.size, loc.kind == .sse) else l.ptr,
             } };
         };
@@ -2107,7 +2108,8 @@ pub const Lower = struct {
         }
         switch (rep) {
             .none => return .none,
-            .int, .flt => return .{ .v = v[0] },
+            .int => return .{ .v = v[0] },
+            .flt => |x| return .{ .v = if (l.f.typeOf(v[0]) == x) v[0] else try l.conv(.bitcast, x, l.f.typeOf(v[0]), v[0]) },
             .half => return .{ .v = try l.conv(.trunc, .i16, .i32, if (l.f.typeOf(v[0]).isSse()) try l.conv(.bitcast, .i32, .f32, v[0]) else try l.resize(v[0], .{ .ty = l.f.typeOf(v[0]), .bits = 16, .signed = false }, .i32)) },
             .wide => if (r.n == 2) return .{ .pair = if (l.isBig()) .{ v[1], v[0] } else v },
             else => {},

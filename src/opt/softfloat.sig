@@ -236,10 +236,12 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
             f.args(v)[1] = own.arg;
             return;
         }
-        if (i.op == .fptrunc) {
+        // Where registers have 32 bits, a number of 64 is nothing it could take either; the other way
+        // has a function in `ir.Halves`.
+        if (i.op == .fptrunc or (i.op == .sitofp and i.ty == .f32 and i.from == .i64 and conv.pairs != null)) {
             const direct = isVector(own.ret);
             const c = if (direct) v else try f.before(v, .{});
-            try call(f, c, conv, try libs.symbol(.__truncdfsf2), if (direct) .f32 else .i32, &.{i.a});
+            try call(f, c, conv, try libs.symbol(if (i.op == .fptrunc) .__truncdfsf2 else .__floatdisf), if (direct) .f32 else .i32, &.{i.a});
             f.call(c).ret[0] = own.ret;
             if (direct) return;
             const j = &f.insts[v];

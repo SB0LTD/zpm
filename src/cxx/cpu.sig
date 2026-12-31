@@ -38,6 +38,9 @@ pub const Cpu = struct {
     first: u8,
     /// What a function may leave changed.
     clobbers: Clobbers,
+    /// Registers for floats that are among those only because half of each comes back: for the
+    /// caller's own caller this is enough.
+    halves_kept: u32 = 0,
     /// What the stack pointer is a multiple of.
     stack_align: u32,
     /// It has the registers for vectors that Clang would use for arguments, though no code is made
