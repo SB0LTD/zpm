@@ -68,6 +68,8 @@ pub fn write(d: *Debug, m: *Module, mem: []align(16) u8) Error!void {
         .functions = b.functions.slice(),
         .scopes = d.blocks.slice(),
         .ranges = d.ranges.slice(),
+        .pieces = d.pieces.slice(),
+        .points = d.points.slice(),
         .variables = b.variables.slice(),
         .globals = b.globals.slice(),
     };
@@ -194,6 +196,7 @@ const Builder = struct {
             const at: model.Place.At = .{ .reg = y.from.reg, .off = y.from.off };
             var v: model.Variable = .{ .name = "this", .type = undefined, .parameter = true, .artificial = true, .scope = y.block, .place = switch (y.how) {
                 .gone => .gone,
+                .moving => .{ .pieces = y.pieces },
                 .there => .{ .memory = at },
                 .behind => .{ .behind = at },
             } };

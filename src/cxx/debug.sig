@@ -11,7 +11,8 @@
 //! the same name together. A class inside of another is written next to it, as `Outer::Inner`. Only
 //! members whose code is in this file are listed in a class, besides its bases and fields. The
 //! blocks of a function that have variables stand in it, with the ranges of their code. In optimized
-//! code only those variables have a place that still live in memory.
+//! code for x86-64 and ARM64 the optimizer says where a variable is, now here and now there; for the
+//! other processors only those have a place there that still live in memory.
 //!
 //! For Windows the same becomes CodeView: debug_codeview.sig.
 
@@ -92,9 +93,12 @@ const Local = struct {
     how: How,
     block: u32 = 0,
     from: ir.Anchor = .{},
+    /// Of `moving`.
+    pieces: pdb.model.Pieces = .{ .first = 0, .n = 0, .size = 0 },
 
     const How = enum {
         gone,
+        moving,
         there,
         /// There is its address.
         behind,
@@ -116,6 +120,9 @@ pub const Debug = struct {
     /// Of all functions; a function's own number 0 is itself.
     blocks: base.List(pdb.model.Scope),
     ranges: base.List(pdb.model.Range),
+    /// Of variables that move.
+    pieces: base.List(pdb.model.Piece),
+    points: base.List(pdb.model.Point),
     /// What is left of it serves CodeView at the end.
     arena: *base.Arena,
     /// Lists of ranges that are written.
@@ -134,6 +141,21 @@ pub const Debug = struct {
             .shapes = .{ .words = try a.take(u32, 20_000) },
             .blocks = try .init(a, k.syms / 2),
             .ranges = try .init(a, k.syms),
+            .pieces = try .init(a, 2 * @as(usize, k.syms)),
+            .points = try .init(a, 2 * @as(usize, k.syms)),
+        };
+    }
+
+    /// Before the optimizer: the variables whose places it shall note.
+    pub fn follow(d: *const Debug, l: *lower.Lower) void {
+        if (!d.c.types or l.g.what == .coroutine) return;
+        // The others print nothing between instructions.
+        l.f.vars.wanted = l.m.arch == .x86_64 or l.m.arch == .aarch64;
+        const slots = l.f.slots[0..l.f.ns];
+        if (l.this_slot != none) slots[l.this_slot].name = 1;
+        for (l.m.local_list.slice()) |x| switch (x.where) {
+            .slot, .pointer => |s| slots[s].name = 1,
+            .caller => {},
         };
     }
 
@@ -146,6 +168,8 @@ pub const Debug = struct {
         keeps: ?u32 = null,
         /// Where the block changes, in the order of the code.
         marks: []const Mark = &.{},
+        /// The points of `ir.Func.vars`.
+        points: []const pdb.model.Point = &.{},
         frame: ?Frame = null,
     };
     /// The code of the function in `l` is written.
@@ -172,15 +196,17 @@ pub const Debug = struct {
             if (i != 0) try pdb.model.rangesOf(d.blocks.from(first_block), @intCast(i), code.marks, code.end, Ranges{ .to = &d.ranges });
             b.n = d.ranges.len - b.first;
         };
+        const first_point = d.points.len;
+        if (shown) _ = try d.points.addAll(code.points);
         if (shown and l.this_slot != none) {
-            _ = try d.locals.add(slot(l, none, .there, l.this_slot, slots));
+            _ = try d.locals.add(try d.slot(l, none, .there, l.this_slot, slots, first_point));
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
             if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
             var place: Local = switch (x.where) {
-                .slot => |s| slot(l, x.decl, .there, s, slots),
-                .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots),
+                .slot => |s| try d.slot(l, x.decl, .there, s, slots, first_point),
+                .pointer => |s| try d.slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots, first_point),
                 .caller => |off| .{ .decl = x.decl, .how = if (frame.reg != none) .there else .gone, .from = .{ .reg = frame.reg, .off = frame.off + off } },
             };
             place.block = x.block;
@@ -209,8 +235,26 @@ pub const Debug = struct {
             _ = try x.to.add(r);
         }
     };
-    fn slot(l: *const lower.Lower, decl: u32, how: Local.How, s: u32, from: ir.Anchor) Local {
+    const Pieces = struct {
+        d: *Debug,
+        m: *const Module,
+
+        pub fn add(x: Pieces, y: pdb.model.Piece) Error!void {
+            _ = try x.d.pieces.add(y);
+        }
+        pub fn symbol(x: Pieces, s: u32) ?[]const u8 {
+            const y = x.m.syms.at(s);
+            return if (y.kind == .direct and y.link.len != 0) y.link else null;
+        }
+    };
+    fn slot(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, s: u32, from: ir.Anchor, point: u32) Error!Local {
         const x = &l.f.slots[s];
+        if (x.apart) {
+            const first = d.pieces.len;
+            const n = try pdb.model.piecesOf(l.f, s, .{ .reg = from.reg, .off = from.off }, point, Pieces{ .d = d, .m = l.m });
+            if (n == 0) return .{ .decl = decl, .how = .gone };
+            return .{ .decl = decl, .how = .moving, .pieces = .{ .first = first, .n = n, .size = x.size, .behind = how == .behind } };
+        }
         if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
         return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
     }
@@ -389,7 +433,10 @@ pub const Debug = struct {
                 try d.placed(&z, u.decl(y.decl).loc);
                 try d.typed(m, &z, .type, u.decl(y.decl).ty);
             }
-            if (y.how != .gone) {
+            if (y.how == .moving) {
+                const out = try d.sink(m);
+                if (try out.moreLocations(&.{ .path = "", .pieces = d.pieces.slice(), .points = d.points.slice() }, y.pieces)) |n| z.add(.location, .{ .locations = n });
+            } else if (y.how != .gone) {
                 var p: Expression = if (isWasm(m)) .fromFrame(y.from.off) else .at(y.from);
                 if (y.how == .behind) p.byte(dwarf.op_deref);
                 z.add(.location, .{ .expression = p });

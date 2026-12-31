@@ -388,6 +388,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     try l.closeBlocks();
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
+    if (m.debug) |*d| d.follow(&l);
     if (full) {
         try opt.optimize(&f, &s, .{
             .bytes = if (m.o.small or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
