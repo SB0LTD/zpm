@@ -23,8 +23,10 @@ const Op = @import("look.sig").Op;
 const Storage = exported.Storage;
 const Args = kernels.Args;
 
-/// Tokens of a prompt read at once, at most.
-pub const batch = 512;
+/// Tokens of a prompt read at once, if nothing is said.
+pub const usual_batch = 512;
+/// And at most: a large card is better used by more at once.
+pub const batch = 1024 + 192;
 
 pub const Error = error{
     /// The driver said no; `Card.trouble` says where.

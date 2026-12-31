@@ -171,7 +171,9 @@ pub const Rounds = struct {
             n += 1;
         }
         // Every answer that may be written then has its room.
-        const free = d.mostRows() - @min(d.mostRows(), decoder.decoder.Decoder.linesOf(d.plan));
+        const rest = d.mostRows() - @min(d.mostRows(), decoder.decoder.Decoder.linesOf(d.plan));
+        // The tiles of the products have 128 rows.
+        const free = if (rest >= 128) rest / 128 * 128 else rest;
         r.ledger.give(wants[0..n], @min(free, r.pace.now(writing)), most_pieces, given[0..n]);
         for (whose[0..n], given[0..n]) |slot, count| if (count > 0) {
             const number = s.numberOf(slot);

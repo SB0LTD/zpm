@@ -53,7 +53,7 @@ pub const Options = struct {
     /// conversation can go back without being read again.
     spare: usize = (decoder.Plan{ .context = 0 }).spare,
     /// Tokens of a prompt read at once.
-    batch: usize = card.batch,
+    batch: usize = card.usual_batch,
     /// And between two tokens of answers that are written meanwhile; 0
     /// leaves it to the server.
     shared_batch: usize = 0,

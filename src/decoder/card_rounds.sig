@@ -16,12 +16,12 @@ const most_spans = 1024;
 const least_span = 1024;
 /// Blocks of a product for each processor of a card: some wait for memory
 /// while others work.
-const blocks_each = 2;
+const blocks_each = 6;
 /// Bytes for what the spans of a product leave, and the fewest numbers of one.
 const parts_room = 64 << 20;
 const least_part = 256;
 /// Bytes for the rows of a product as `narrow` leaves them.
-const packed_room = 24 << 20;
+const packed_room = 40 << 20;
 
 /// CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
 const attribute_processors = 16;
@@ -97,7 +97,9 @@ pub const Rounds = struct {
         const even = for (jobs) |j| {
             if (!j.even) break false;
         } else true;
-        if (kind == .q4_k and even and in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, narrowed);
+        // (up to 16 rows wait for the memory either way, and the other way it
+        // gives more)
+        if (kind == .q4_k and even and rows > 16 and in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, narrowed);
         const items = rows * in / 32;
         var n: Args = .{};
         n.p[0..2].* = .{ x, narrowed };
@@ -157,7 +159,9 @@ pub const Rounds = struct {
                 places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
             }
             const each = 4 * more.even_columns * side;
-            const cut = if (places > more.most_places) 1 else @max(1, @min((r.busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
+            // Of the larger tiles a processor holds only one or two.
+            const busy = if (side > 32) r.busy / blocks_each * 2 else r.busy;
+            const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             const below = a.p[0] - r.parts;
             // (lines are whole 16 bytes, and 128 of them went before)

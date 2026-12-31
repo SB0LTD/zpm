@@ -29,7 +29,7 @@ pub const Plan = struct {
     slots: usize = 1,
     kind: kept.Kind = .f16,
     /// Tokens of a prompt read at once; cut to what there are kernels for.
-    batch: usize = card.batch,
+    batch: usize = card.usual_batch,
     /// Tokens of an answer that are guessed at once.
     ahead: usize = 0,
     /// Tokens of answers and guesses in one pass when these share the room, so

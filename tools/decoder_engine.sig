@@ -42,7 +42,7 @@
 //!   --keep-back N        of models whose layers keep only a window of the
 //!                        text (Muse): so many tokens can a conversation go
 //!                        back without being read again (4096)
-//!   --batch N            tokens of a prompt read at once (512; the processor
+//!   --batch N            tokens of a prompt read at once (512, up to 1216; the processor
 //!                        reads at most 128)
 //!   --shared-batch N     and how many between two tokens of answers that are
 //!                        written meanwhile: fewer keep those answers even,
