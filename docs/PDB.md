@@ -8,6 +8,9 @@ table that is full answers `error.NoSpace`.
 | File | What |
 |---|---|
 | `cv.sig` | CodeView records: symbols, types, lines (C13), annotations of inlined code, register numbers of x86, x86-64 and ARM64 |
+| `model.sig` | What a front end tells debuggers: tables of types, functions, blocks and variables |
+| `codeview.sig` | A model as the `.debug$S` and `.debug$T` of an object, in assembly text |
+| `dwarf.sig` | A model as DWARF 4 or 5 in assembly text, and the pieces for front ends that write entries themselves |
 | `types.sig` | The tables of types and ids, each record once, and their hash streams |
 | `names.sig` | `/names`, the strings that lines and files point into |
 | `gsi.sig` | The indexes of symbols by name and by address |
@@ -15,7 +18,13 @@ table that is full answers `error.NoSpace`.
 | `msf.sig` | The container: blocks, the maps of free blocks, the directory |
 | `pdb.sig` | `Program`: the streams, their sizes and the whole file |
 
-## How to use it
+## For a front end that prints assembly
+
+It fills a `model.Model` and calls `codeview.write` or `dwarf.write` behind its code. Lines are its own matter: `.file`
+and `.loc`, or for CodeView `.cv_file`, `.cv_func_id` with the number of the function in the model, and `.cv_loc`.
+The C and C++ front ends of the Sig compiler do this.
+
+## How to use it for a PDB
 
 1. Put types into a `Table` (one for types, one for ids) and paths into `Names`.
 2. Write the symbols and lines of each module with `cv` into an `Out`. Every function gets a

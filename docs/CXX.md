@@ -88,7 +88,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `gen_virtual.sig` | virtual calls and bases, thunks, `typeid`, `dynamic_cast` |
 | `gen_unwind.sig` | `throw`, `try`, landing pads, what an exception destroys |
 | `landing.sig` | the tables of the personality function, as text |
-| `debug.sig` | DWARF 4 as text: lines, types, functions, variables |
+| `debug.sig` | DWARF 4 and 5 as text: types, functions, blocks, variables |
+| `debug_codeview.sig` | The same as tables of `src/pdb/model.sig`, for CodeView |
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
@@ -220,8 +221,7 @@ Differences without an error at the place:
 - A returned variable is moved, not made in its last place.
 - The key function of a class is chosen when its vtable is needed: a function that is declared inline outside
   of the class later in the file still counts.
-- Debug information has the variables of all blocks of a function in one list; optimized code tells only of variables in
-  memory. CodeView is not written.
+- Debug information of optimized code tells only of variables in memory. CodeView has no sizes of frames.
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
