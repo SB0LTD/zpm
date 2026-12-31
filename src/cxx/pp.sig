@@ -77,6 +77,8 @@ pub const Options = struct {
     events: bool = false,
     /// `-C`: comments that stand outside of directives are tokens, `other` and beginning with `/`.
     comments: bool = false,
+    /// `-CC`: those in macros too, where the macros are used.
+    macro_comments: bool = false,
     /// `-fmacro-prefix-map=from=to`: how the paths in `__FILE__` begin. The last one that fits counts.
     prefixes: []const [2][]const u8 = &.{},
 };
@@ -396,6 +398,7 @@ pub const Preprocessor = struct {
         p.open[p.nopen] = .{ .file = f, .lexer = .init(src), .conds = p.conds.len };
         p.open[p.nopen].lexer.assembly = p.options.assembly;
         p.open[p.nopen].lexer.loose = p.options.loose;
+        p.open[p.nopen].lexer.dollars = p.options.features.dollars;
         p.nopen += 1;
     }
 
@@ -580,10 +583,61 @@ pub const Preprocessor = struct {
 
     // ---- expansion ----
 
+    fn isComment(p: *const Preprocessor, t: Token) bool {
+        if (t.kind != .other or t.sym == none) return false;
+        const s = p.symbols.text(t.sym);
+        return s.len > 1 and s[0] == '/';
+    }
+    /// The comments in front of the last token of the text of a macro become a part of it. Where they
+    /// would stand between a name and its arguments, or beside `#`, they go.
+    fn keepComment(p: *Preprocessor, start: u32, next: Kind) Error!void {
+        const o = p.top();
+        const c = o.lexer.comment;
+        if (!p.options.macro_comments or c[1] == 0 or next == .hash or next == .hash_hash or next == .l_paren) return;
+        if (p.bodies.len != start) switch (p.bodies.at(p.bodies.len - 1).kind) {
+            .hash, .hash_hash => return,
+            else => {},
+        };
+        const s = o.lexer.src[c[0]..c[1]];
+        if (s.len + 2 > p.text_buf.len) return error.NoSpace;
+        // More can follow in its line: one with `//` gets an end.
+        var n: usize = 0;
+        while (n < s.len) {
+            const rest = s[n..];
+            if (std.mem.startsWith(u8, rest, "/*")) {
+                const end = if (std.mem.indexOfPos(u8, rest, 2, "*/")) |e| e + 2 else rest.len;
+                @memcpy(p.text_buf[n..][0..end], rest[0..end]);
+                n += end;
+            } else if (std.mem.startsWith(u8, rest, "//")) {
+                @memcpy(p.text_buf[n..][0..rest.len], rest);
+                p.text_buf[n + 1] = '*';
+                // What it has of `*/` would end it before.
+                var k = n + 2;
+                while (k + 1 < s.len) : (k += 1) if (p.text_buf[k] == '*' and p.text_buf[k + 1] == '/') {
+                    p.text_buf[k] = ' ';
+                };
+                n = s.len;
+                p.text_buf[n..][0..2].* = "*/".*;
+                n += 2;
+                break;
+            } else {
+                p.text_buf[n] = rest[0];
+                n += 1;
+            }
+        }
+        _ = try p.bodies.add(.{
+            .kind = .other,
+            .flags = .{ .space = true },
+            .sym = try p.symbols.intern(p.text_buf[0..n]),
+            .loc = p.files.at(o.file).base + c[0],
+        });
+    }
+
     /// The next token after macro expansion.
     fn expanded(p: *Preprocessor) Error!Token {
         while (true) {
             var t = try p.raw();
+            if (p.options.macro_comments and p.in_directive and isComment(p, t)) continue;
             if (t.kind == .other and t.flags.raw) {
                 try p.noToken(t);
                 continue;
@@ -833,6 +887,7 @@ pub const Preprocessor = struct {
         var l: lex.Lexer = .init(text);
         l.assembly = p.options.assembly;
         l.loose = p.options.loose;
+        l.dollars = p.options.features.dollars;
         const r = l.next();
         if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) {
             if (p.options.assembly or p.options.loose) return .{ .kind = .other, .flags = .{ .space = a.flags.space }, .sym = try p.symbols.intern(text), .loc = name.loc };
@@ -1422,6 +1477,7 @@ pub const Preprocessor = struct {
         var hash = false;
         while (t.kind != .newline and t.kind != .eof) : (t = try p.lexed()) {
             t.flags.bol = false;
+            try p.keepComment(m.body, t.kind);
             if (m.func and t.kind == .ident) {
                 for (params[0..m.params], 0..) |x, k| if (x == t.sym) {
                     t.kind = .macro_param;
@@ -1440,6 +1496,7 @@ pub const Preprocessor = struct {
             _ = try p.bodies.add(t);
         }
         if (hash and !p.options.assembly) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
+        try p.keepComment(m.body, .newline);
         const body = p.bodies.from(m.body);
         m.body_len = @intCast(body.len);
         if (body.len != 0) {

@@ -184,6 +184,45 @@ pub fn objectMade(p: *Parser, e: u32) Error!u32 {
     return o;
 }
 
+/// Whether the conditions of `enable_if` hold for a call of `f` with `args`: with what of those is
+/// not known they do not.
+pub fn enabled(p: *Parser, f: u32, args: []const u32) Error!bool {
+    const u = p.u;
+    const conditions = u.funcOf(f).conditions;
+    if (conditions == none) return true;
+    const params = u.paramsOf(f);
+    const tys = u.types.params_of(u.decl(f).ty);
+    const n = @min(args.len, params.len, tys.len);
+    var places: [64]u32 = undefined;
+    if (n > places.len) return false;
+    const m: Mark = .of(p);
+    defer m.back(p);
+    // That something is not constant is no error here.
+    const refused = u.log.refused;
+    u.log.quiet += 1;
+    defer {
+        u.log.quiet -= 1;
+        u.log.refused = refused;
+    }
+    var r: Runner = .{ .p = p, .frame = m.locals, .floor = m.heap };
+    for (0..n) |k| {
+        const ty = u.types.params_of(u.decl(f).ty)[k];
+        const at = r.newLocal(u.tree(args[k]).loc, none, ty) catch |x| return if (x == error.NoSpace) x else false;
+        places[k] = at.x;
+        const e = convert_.into(p, args[k], ty, .{}) catch |x| if (x == error.NoSpace) return x else continue;
+        r.init(e, at, ty) catch |x| if (x == error.NoSpace) return x;
+    }
+    // Only now they have names: the arguments may have those of a caller that is the same function.
+    for (u.paramsOf(f)[0..n], places[0..n]) |d, i| p.locals.at(i).decl = d;
+    const l = u.list(conditions);
+    var k: usize = 0;
+    while (k < l.len) : (k += 3) {
+        const v = r.eval(u.list(conditions)[k]) catch |x| return if (x == error.NoSpace) x else false;
+        if (v != .int or v.int == 0) return false;
+    }
+    return true;
+}
+
 pub fn integer(p: *Parser, e: u32) Error!i128 {
     const where = p.u.tree(e).loc;
     // A variable stands for its value here, and a class for the integer it converts to.

@@ -528,6 +528,8 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
         if (a.by == none and (a.to == types.no_type or b.to == types.no_type or !t.deref(a.to).sameBare(t.deref(b.to)))) return 0;
         if (a.then != b.then) return if (@backingInt(a.then) < @backingInt(b.then)) 1 else -1;
     }
+    // What only C converts is the last choice.
+    if ((a.loose == null) != (b.loose == null)) return if (a.loose == null) 1 else -1;
     if (a.to_bool != b.to_bool) return if (b.to_bool) 1 else -1;
     if (a.up != b.up and a.rank == .conversion) return if (a.up < b.up) 1 else -1;
     // An rvalue prefers &&; a function name &.
@@ -734,6 +736,7 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
             good = good and one.good();
             _ = try p.convs.add(one);
         }
+        if (good) good = try constant.enabled(p, f, behind);
         if (!good) {
             p.convs.len = at;
             continue;
@@ -775,6 +778,10 @@ fn better(p: *Parser, a: *const Candidate, b: *const Candidate, width: u32) Erro
     if (wins) return true;
     // A program's function is better than a built-in operator, a function than a template's.
     if (a.decl == none or b.decl == none) return b.decl == none and a.decl != none;
+    // The one with more conditions.
+    const own = u.list(u.funcOf(a.decl).conditions).len;
+    const others = u.list(u.funcOf(b.decl).conditions).len;
+    if (own != others) return own > others;
     if ((a.from == none) != (b.from == none)) return a.from == none;
     // A member and another function have different parameters.
     if ((u.memberOf(a.decl) == null) != (u.memberOf(b.decl) == null)) return false;

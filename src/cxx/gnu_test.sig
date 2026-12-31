@@ -102,6 +102,16 @@ test "GNU C: transparent unions, alignments of typedefs" {
     try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "needs -mgeneral-regs-only");
 }
 
+test "always_inline without the optimizer" {
+    const src =
+        \\static inline __attribute__((always_inline)) int two(int x) { return x + 2; }
+        \\static inline __attribute__((always_inline)) int four(int x) { for (int i = 0; i < 2; i++) x = two(x); return x; }
+        \\int main(void) { return four(3) != 7 || two(1) != 3; }
+    ;
+    try t.copiedAway(c_test.c17, src, "two");
+    try t.copiedAway(c_test.c17, src, "four");
+}
+
 test "pragmas of others" {
     try t.runsIn(c_test.c17,
         \\#pragma once_upon a time

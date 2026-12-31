@@ -805,7 +805,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.r_paren);
             return vla.finish(p, &lengths, kept.said(p, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), p.written), where);
         },
-        .kw___builtin_offsetof => return builtins.offsetOf(p),
+        .kw___builtin_offsetof => return builtins.offsetOf(p, false),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {
             if (p.function == none) return p.fail("there is no function here");
             var buf: [4096]u8 = undefined;

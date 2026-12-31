@@ -55,6 +55,8 @@ pub const State = struct {
     changed: []const Blob = &.{},
     /// `Module.symOf` and `calleeOf` leave it to `needLeft` to say what is needed.
     later: bool = false,
+    /// Without `optimize`: the function being made did not work with copies in it.
+    alone: bool = false,
 
     pub fn init(a: *base.Arena, mem: []align(16) u8, commit: ?base.Commit, globals: u32, syms: u32, calls: u32) Error!State {
         if (mem.len == 0) return .{};
@@ -131,6 +133,8 @@ fn want(l: *Lower) Error!void {
         if (i.op != .call or i.aux == none or i.block == none) continue;
         const g = globalOf(m, i.aux) orelse continue;
         if (g.seen or !isEligible(m, g)) continue;
+        // Without optimizing nothing else is copied, and to look at the others takes time.
+        if (!m.o.optimize and (g.what != .function or !m.u.decl(g.decl).flags.always_inline)) continue;
         g.seen = true;
         _ = try m.inl.wanted.add(m.indexOf(g));
     }
@@ -256,7 +260,7 @@ const Host = struct {
         if (g.kept == none) return null;
         const x = m.inl.fns.at(g.kept);
         const k = &x.kept;
-        if (k.wish != .always and (!m.o.inlining or x.leaves_out != h.leaves_out)) return null;
+        if (k.wish != .always and (!m.o.optimize or !m.o.inlining or x.leaves_out != h.leaves_out)) return null;
         // One that needs more of the processor than its caller has is called.
         if (m.x86.lacks(x.x86) != null) return null;
         return if (k.body.insts.len == 0) null else k;
@@ -269,7 +273,7 @@ const Host = struct {
         const m = h.l.m;
         const k = lto_.find(m, sym, g) orelse return null;
         if (m.x86.lacks(m.x86_all) != null) return null;
-        return if (k.wish != .always and (!m.o.inlining or h.leaves_out != 0)) null else k;
+        return if (k.wish != .always and (!m.o.optimize or !m.o.inlining or h.leaves_out != 0)) null else k;
     }
     pub fn isQuiet(h: *Host, sym: u32) bool {
         return isSilent(h.l.m, sym, 0);

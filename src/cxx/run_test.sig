@@ -1204,6 +1204,22 @@ pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
         return error.TestUnexpectedResult;
     }
 }
+/// No function of its own is made of `link`, without and with the optimizer.
+pub fn copiedAway(o: features.Options, src: []const u8, link: []const u8) !void {
+    language = o;
+    defer language = .{};
+    for (settings[0..2]) |s| {
+        if (!try outcome.compile(src, s)) {
+            outcome.print();
+            return error.TestUnexpectedResult;
+        }
+        for (outcome.machine.functions.slice()) |*y| if (std.mem.eql(u8, y.link, link)) {
+            std.debug.print("'{s}' was made{s}\n", .{ link, if (s.optimize) ", optimized" else "" });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqual(0, try outcome.machine.main());
+    }
+}
 pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
     language = o;
     defer language = .{};

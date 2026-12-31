@@ -341,6 +341,8 @@ pub const Lexer = struct {
     /// The text is no C, but has its directives and comments: a quote that nothing closes goes on to the
     /// end of the line, and there is none of the other things that `assembly` does without either.
     loose: bool = false,
+    /// `$` may stand in names.
+    dollars: bool = true,
     /// Where the comments in front of the last token begin and end; the same place: there were none.
     comment: [2]u32 = .{ 0, 0 },
     /// What was not closed in the last token.
@@ -454,11 +456,11 @@ pub const Lexer = struct {
 
     fn token(l: *Lexer) Kind {
         const c = l.cur();
-        if (isIdentStart(c) and !(l.assembly and c == '$')) {
+        if (isIdentStart(c) and !((l.assembly or !l.dollars) and c == '$')) {
             const start = l.i;
             var n: u32 = 0;
             var word: [3]u8 = undefined;
-            while (isIdentPart(l.cur()) and l.i < l.src.len and !(l.assembly and l.cur() == '$')) {
+            while (isIdentPart(l.cur()) and l.i < l.src.len and !((l.assembly or !l.dollars) and l.cur() == '$')) {
                 if (n < 3) word[n] = l.cur();
                 n += 1;
                 l.bump();
@@ -697,6 +699,12 @@ test "text that is no C" {
     }
 }
 
+test "names without dollars" {
+    try expectKinds("a$b", &.{.ident});
+    var l: Lexer = .init("a$b");
+    l.dollars = false;
+    for ([_]Kind{ .ident, .other, .ident, .eof }) |k| try std.testing.expectEqual(k, l.next().kind);
+}
 test "comments are remembered" {
     var l: Lexer = .init("a /* b */ // c\nd e");
     _ = l.next();

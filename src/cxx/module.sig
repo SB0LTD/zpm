@@ -119,6 +119,12 @@ pub const Options = struct {
     float_registers: u32 = 0,
     /// ARM: one that keeps the registers of a function itself when an interrupt comes.
     microcontroller: bool = false,
+    /// ARM: how many registers of 8 bytes for floating point: 0, 16 or 32.
+    doubles: u8 = 0,
+    /// MIPS: the release of its instructions, and which registers for floating point there are: none,
+    /// the even ones, or all.
+    mips_release: u8 = 1,
+    mips_floats: enum { none, even, all } = .none,
 };
 
 /// The system knows no thread-local variables: `__emutls_get_address` of compiler-rt finds those of
@@ -547,7 +553,7 @@ pub const Module = struct {
             .actions = try .init(a, k.locals),
             .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
-            .inl = if (c.o.optimize) try .init(a, c.inlining, c.commit, k.globals, k.syms, k.locals) else .{},
+            .inl = try .init(a, c.inlining, c.commit, k.globals, k.syms, k.locals),
             .lto = .{ .config = c.lto },
             .ms_slots = try .init(a, if (t.msvc()) k.globals / 8 else 0),
         };

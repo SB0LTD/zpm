@@ -1,4 +1,4 @@
-//! @zpm/cxx: functions that an interrupt calls: x86 and RISC-V. (AVR's are written by its own printer,
+//! @zpm/cxx: functions that an interrupt calls: x86, ARM, MIPS and RISC-V. (AVR's are written by its own printer,
 //! and a Cortex-M calls any function.)
 //!
 //! The function itself is one like all others, under another name. What the processor jumps to is
@@ -30,7 +30,12 @@ pub fn before(m: *Module, g: *const Global) Error!?[]const u8 {
             if (params.len != 1 and params.len != 2) return m.fail(x.loc, "a function that an interrupt calls has a pointer as its parameter, and the number of the error behind it if there is one", none);
             if (t.kind(params[0]) != .pointer) return m.fail(x.loc, "the first parameter of a function that an interrupt calls is a pointer", none);
         },
-        .riscv32, .riscv64 => if (params.len != 0) return m.fail(x.loc, "a function that an interrupt calls has no parameters", none),
+        .riscv32, .riscv64, .arm, .thumb => if (params.len != 0) return m.fail(x.loc, "a function that an interrupt calls has no parameters", none),
+        .mips, .mipsel => {
+            if (params.len != 0) return m.fail(x.loc, "a function that an interrupt calls has no parameters", none);
+            if (m.o.mips_release < 2) return m.fail(x.loc, "functions that an interrupt calls need the second release of MIPS32", none);
+            if (m.o.pic or m.o.pie) return m.fail(x.loc, "functions that an interrupt calls need -fno-pic on this processor", none);
+        },
         else => return m.fail(x.loc, "functions that an interrupt calls are not supported on this processor", none),
     }
     if (t.kind(t.node(x.ty).a) != .void) return m.fail(x.loc, "a function that an interrupt calls gives nothing back", none);
@@ -46,6 +51,7 @@ pub fn after(m: *Module, g: *const Global, body_name: []const u8) Error!void {
     try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
     try m.alignTo(@max(g.alignment, 16));
     try m.linkage(g, name);
+    if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
     try m.print("\t.type {s},{c}function\n{s}:\n", .{ name, m.sigil(), name });
     const number = m.u.types.params_of(x.ty).len == 2;
     switch (m.arch) {
@@ -100,9 +106,73 @@ pub fn after(m: *Module, g: *const Global, body_name: []const u8) Error!void {
             const supervisor = m.u.linkageOf(g.decl).?.interrupt == .supervisor;
             try m.print("\taddi sp, sp, {d}\n\t{s}\n", .{ size, if (supervisor) "sret" else "mret" });
         },
+        .arm, .thumb => {
+            const doubles = if (m.o.general_only) 0 else m.o.doubles;
+            // The address to go on at, as the processor gave it, is one instruction too far.
+            if (m.u.linkageOf(g.decl).?.interrupt_kind == 0) try m.print("\tsub lr, lr, #4\n", .{});
+            // The stack may be at a multiple of 4 only: r1 is what it was moved by.
+            try m.print("\tpush {{r0, r1, r2, r3, r12, lr}}\n\tmov r0, sp\n\tand r1, r0, #4\n\tsub sp, sp, r1\n", .{});
+            if (doubles != 0) {
+                try m.print("\tvmrs r2, fpscr\n\tpush {{r1, r2}}\n\tvpush {{d0-d7}}\n", .{});
+                if (doubles > 16) try m.print("\tvpush {{d16-d31}}\n", .{});
+            } else try m.print("\tpush {{r1, r2}}\n", .{});
+            try m.print("\tbl {s}\n", .{body});
+            if (doubles > 16) try m.print("\tvpop {{d16-d31}}\n", .{});
+            if (doubles != 0) try m.print("\tvpop {{d0-d7}}\n", .{});
+            try m.print("\tpop {{r1, r2}}\n", .{});
+            if (doubles != 0) try m.print("\tvmsr fpscr, r2\n", .{});
+            // The state of what was interrupted comes back with the last one.
+            try m.print("\tadd sp, sp, r1\n\tpop {{r0, r1, r2, r3, r12, lr}}\n\tsubs pc, lr, #0\n", .{});
+        },
+        .mips, .mipsel => try mips(m, body, m.u.linkageOf(g.decl).?.interrupt_kind),
         else => unreachable, // `before` refused it
     }
     try m.print("\t.size {s}, .-{s}\n", .{ name, name });
+}
+/// Those that are more urgent may come while the function runs, as with GCC. $26 and $27 are only for
+/// interrupts: nothing is in them when others are let in.
+fn mips(m: *Module, body: []const u8, kind: u8) Error!void {
+    // $at, $v0 to $t9 without those that functions keep, and $ra.
+    const general = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 31 };
+    const products = m.o.mips_release < 6;
+    const have: @TypeOf(m.o.mips_floats) = if (m.o.general_only) .none else m.o.mips_floats;
+    // 16 bytes for the function's arguments; 18 registers; hi, lo, where to go on, status, fcsr.
+    const own = 16;
+    const more = own + 4 * general.len;
+    const doubles = std.mem.alignForward(u32, more + 5 * 4, 8);
+    const n: u32 = switch (have) {
+        .none => 0,
+        .even => 10,
+        .all => 20,
+    };
+    const step: u32 = if (have == .even) 2 else 1;
+    const size = doubles + 8 * n;
+    try m.print("\t.set push\n\t.set noreorder\n\t.set noat\n\taddiu $29, $29, -{d}\n", .{size});
+    for (general, 0..) |r, i| try m.print("\tsw ${d}, {d}($29)\n", .{ r, own + 4 * i });
+    if (products) try m.print("\tmfhi $2\n\tmflo $3\n\tsw $2, {d}($29)\n\tsw $3, {d}($29)\n", .{ more, more + 4 });
+    try m.print("\tmfc0 $26, $14\n\tmfc0 $27, $12\n\tsw $26, {d}($29)\n\tsw $27, {d}($29)\n", .{ more + 8, more + 12 });
+    if (kind == 0) {
+        // Its urgency becomes the processor's.
+        try m.print("\tmfc0 $26, $13\n\tsrl $26, $26, 10\n\tins $27, $26, 10, 6\n", .{});
+    } else try m.print("\tins $27, $0, 8, {d}\n", .{kind});
+    // No longer in an exception, but in the kernel's mode; with the registers for floating point.
+    try m.print("\tins $27, $0, 1, 4\n", .{});
+    if (n != 0) try m.print("\tlui $26, 0x2000\n\tor $27, $27, $26\n", .{});
+    try m.print("\tmtc0 $27, $12\n\tehb\n", .{});
+    if (n != 0) {
+        try m.print("\tcfc1 $2, $31\n\tsw $2, {d}($29)\n", .{more + 16});
+        for (0..n) |i| try m.print("\tsdc1 $f{d}, {d}($29)\n", .{ i * step, doubles + 8 * i });
+    }
+    try m.print("\tjal {s}\n\tnop\n", .{body});
+    if (n != 0) {
+        for (0..n) |i| try m.print("\tldc1 $f{d}, {d}($29)\n", .{ i * step, doubles + 8 * i });
+        try m.print("\tlw $2, {d}($29)\n\tctc1 $2, $31\n", .{more + 16});
+    }
+    // Nobody may come in between any more.
+    try m.print("\tdi\n\tehb\n\tlw $26, {d}($29)\n\tmtc0 $26, $14\n", .{more + 8});
+    if (products) try m.print("\tlw $2, {d}($29)\n\tlw $3, {d}($29)\n\tmthi $2\n\tmtlo $3\n", .{ more, more + 4 });
+    for (general, 0..) |r, i| try m.print("\tlw ${d}, {d}($29)\n", .{ r, own + 4 * i });
+    try m.print("\tlw $27, {d}($29)\n\taddiu $29, $29, {d}\n\tmtc0 $27, $12\n\tehb\n\teret\n\t.set pop\n", .{ more + 12, size });
 }
 fn floats(m: *Module, how: u8, size: u32, from: u32) Error!void {
     for (0..20) |i| {

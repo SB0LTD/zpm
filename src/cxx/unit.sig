@@ -165,6 +165,7 @@ pub const Linkage = struct {
     /// begin too, or not, whatever the options say; it may be missing where the program runs; only
     /// this file knows it.
     interrupt: attr_more.Interrupt = .no,
+    interrupt_kind: u8 = 0,
     versions: attr_more.Versions = .{},
     common: ?bool = null,
     weak_import: bool = false,
@@ -257,6 +258,8 @@ pub const Func = struct {
     init_tokens: Range = .{},
     noexcept_tokens: Range = .{},
     requires_tokens: Range = .{},
+    /// Of `enable_if`: a list with three numbers for each, the tree, and where its tokens begin and end.
+    conditions: u32 = none,
     /// The tree, once read.
     body: u32 = none,
     /// Member initializers: list in `extra`.

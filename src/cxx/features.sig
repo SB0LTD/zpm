@@ -40,6 +40,8 @@ pub const Options = struct {
     old: enum { no, c99, c90 } = .no,
     /// `inline` as GNU C had it before C99 (-fgnu89-inline, and with C90).
     gnu_inline: bool = false,
+    /// -fdollars-in-identifiers
+    dollars: bool = true,
     /// -fshort-enums: an enumeration is as small as its values allow.
     short_enums: bool = false,
     /// Objective-C, alone or with C++.

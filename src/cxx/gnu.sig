@@ -46,7 +46,8 @@ pub fn primary(p: *Parser) Error!?u32 {
     const u = p.u;
     if (p.peek(1) != .l_paren) return null;
     const word = std.mem.cutPrefix(u8, u.text(p.token().sym), "__builtin_") orelse return null;
-    const which = std.meta.stringToEnum(enum { types_compatible_p, choose_expr }, word) orelse return null;
+    const which = std.meta.stringToEnum(enum { types_compatible_p, choose_expr, bitoffsetof }, word) orelse return null;
+    if (which == .bitoffsetof) return try builtins.offsetOf(p, true);
     const where = p.loc();
     p.next();
     p.next();

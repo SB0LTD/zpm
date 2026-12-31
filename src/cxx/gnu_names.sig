@@ -144,7 +144,7 @@ pub fn has(full: []const u8) bool {
 /// What only C has.
 pub fn hasOfC(full: []const u8) bool {
     const base = std.mem.cutPrefix(u8, full, "__builtin_") orelse return false;
-    return isIn("types_compatible_p choose_expr LINE FILE FUNCTION", base);
+    return isIn("types_compatible_p choose_expr bitoffsetof LINE FILE FUNCTION", base);
 }
 
 fn isIn(words: []const u8, name: []const u8) bool {

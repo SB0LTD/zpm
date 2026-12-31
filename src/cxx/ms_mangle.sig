@@ -339,6 +339,7 @@ pub const Mangler = struct {
             try m.put(&.{letters[2 - @as(usize, @backingInt(x.flags.access))]});
         }
         try m.functionType(x.ty, d, v, has_object);
+        if (f.conditions != none) try m.print("$enable_if{d}", .{u.list(f.conditions)[1]});
         var w: mangle.Mangler = .init(u, &.{});
         if (w.constraintOf(d)) |h| try m.print("$requires{x:0>10}", .{h & 0xff_ffff_ffff});
     }

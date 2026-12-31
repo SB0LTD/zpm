@@ -350,6 +350,7 @@ fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
     var insts: u32 = 32_000;
     while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
     var full = m.o.optimize and !isExact(m, g);
+    m.inl.alone = false;
     while (true) {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
@@ -365,7 +366,9 @@ fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
                     insts *= 2;
                 },
                 error.Unsupported => {
-                    if (!full) return if (m.why) |why| m.fail(loc, why, none) else m.fail(loc, "the code generator cannot compile '{s}' yet", nameOf(m, g));
+                    if (!m.o.optimize and m.inl.isOn() and !m.inl.alone) {
+                        m.inl.alone = true;
+                    } else if (!full) return if (m.why) |why| m.fail(loc, why, none) else m.fail(loc, "the code generator cannot compile '{s}' yet", nameOf(m, g));
                     // An optimization led to something the last step cannot write.
                     full = false;
                 },
@@ -400,7 +403,8 @@ pub fn keepFunction(m: *Module, g: *Global) Error!void {
 /// `backend` null: for `inline_.keep`. `Again`: there are functions to look at first.
 fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Error || error{Again})!void {
     const keeping = @TypeOf(backend) == @TypeOf(null);
-    const inlines = full and m.inl.isOn() and g.what != .coroutine;
+    // Without optimizing only what has to be copied is.
+    const inlines = (full or (!m.o.optimize and !m.inl.alone)) and m.inl.isOn() and g.what != .coroutine;
     const later = m.inl.later;
     m.inl.later = inlines;
     defer m.inl.later = later;
