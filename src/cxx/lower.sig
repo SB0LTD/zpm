@@ -2189,7 +2189,9 @@ pub const Lower = struct {
             return l.callNamed(name, l.ptrRep(), xs, reps);
         };
         var args: [6]Arg = undefined;
-        for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = try l.abiRep(r, 0) };
+        // A float of 128 bits is a struct of two integers to compiler_rt then, which nothing aligns to 16.
+        const loose = l.m.o.soft and l.m.arch == .x86;
+        for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .ty = null, .t = if (loose and r == .quad) try l.abiRep(.mem, 16) else try l.abiRep(r, 0) };
         l.nothrow = !gen_unwind.libraryThrows(name);
         return l.call(.{ .sym = try l.m.library(name) }, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
     }

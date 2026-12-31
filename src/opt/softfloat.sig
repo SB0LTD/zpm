@@ -242,7 +242,8 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
             };
             try call(f, v, conv, try libs.symbol(try l.of(i.ty)), i.ty, &.{i.a});
         },
-        .fma => try call(f, v, conv, try libs.symbol(try Lib.fmaf.of(i.ty)), i.ty, &.{ i.a, i.b, i.c }),
+        // With signs changed, which only a processor's own instruction does at once.
+        .fma => if (i.imm != 0) return error.Unsupported else try call(f, v, conv, try libs.symbol(try Lib.fmaf.of(i.ty)), i.ty, &.{ i.a, i.b, i.c }),
         .fmin, .fmax => {
             // The second operand when either is not a number, as the IR says.
             const b = try second(f, v);
