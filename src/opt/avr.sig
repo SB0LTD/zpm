@@ -952,7 +952,7 @@ const L = struct {
                 const most = if (cc.isSigned()) full(n) >> 1 else full(n);
                 // Nothing is greater.
                 if (x == most) return l.always(cc == .sle or cc == .ule);
-                b = .constant(x + 1, n);
+                b = .constant(x +% 1, n);
                 cc = switch (cc) {
                     .sgt => .sge,
                     .ugt => .uge,
