@@ -184,8 +184,8 @@ in which only a branch that `if constexpr` leaves out has one of the three words
 Errors that say "not supported": modules, an assignment whose object is a parameter and that is defaulted, class
 template arguments found through an alias template that fixes some of the arguments of its class, objects with an unnamed union or with addresses of parts as template
 arguments, assignment to several elements of a vector at
-once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto`, operands
-of `asm` on the x87 stack or in two registers, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
+once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto` elsewhere than on
+x86-64, AArch64 and RISC-V, operands of `asm` on the x87 stack or in two registers elsewhere than on x86-64 and the constraint `f`, flags as outputs elsewhere than on x86-64 and AArch64, default arguments in more than two declarations of a
 function template, thunks of variadic functions, lists for classes with virtual bases,
 `long double` that becomes `_Float16`. In constants: `_Atomic` classes.
 

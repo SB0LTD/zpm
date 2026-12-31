@@ -4,11 +4,16 @@
 //! As for C (cfront/inline_asm.sig in Sig), so that both languages choose alike.
 //!
 //! The tree `asm_stmt`: `a` the text, `b` a list: how many outputs, inputs and clobbers, then
-//! name, constraint and expression of each operand, then the clobbers. `alt`: without operands,
-//! where `%` means nothing.
+//! name, constraint and expression of each operand, then the clobbers, then the labels of `asm goto`.
+//! `alt`: without operands, where `%` means nothing.
 //!
-//! Not done, with an error at its place: `asm goto`, operands on the x87 stack, and the constraint
-//! `A`; flags as outputs (`=@cc`) are only here for x86-64 and ARM64. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! `asm goto`: its labels are numbers behind the text (`7700:`); each puts its place in the list into a
+//! register, and the code after the `asm` looks at that. So what the text writes is there on all ways,
+//! and what the blocks in between have to destroy is destroyed.
+//!
+//! Not done, with an error at its place: the constraint `f`; flags as outputs (`=@cc`), the x87 stack (`t`, `u`)
+//! and two registers for one value (`A`) are only here for x86-64 (flags for ARM64 too), `asm goto`
+//! for x86-64, ARM64 and RISC-V. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -22,6 +27,7 @@ const checks = @import("check.sig");
 const convert_ = @import("convert.sig");
 const lower = @import("lower.sig");
 const more = @import("asm_more.sig");
+const stmts = @import("stmt.sig");
 
 const expansion = assembler.inline_asm;
 const V = opt.ir.V;
@@ -39,6 +45,9 @@ const at = lower.at;
 const eql = std.mem.eql;
 
 const max_operands = 30;
+const max_labels = 30;
+/// The number of the first label; no program has labels like that.
+const first_label = 7700;
 
 // ---- reading ----
 
@@ -73,9 +82,13 @@ pub fn statement(p: *Parser) Error!u32 {
     const u = p.u;
     const where = p.loc();
     p.next();
+    var jumps = false;
     while (true) switch (p.kind()) {
         .kw_volatile, .kw_inline => p.next(),
-        .kw_goto => return p.unsupported("asm goto is not supported yet"),
+        .kw_goto => {
+            jumps = true;
+            p.next();
+        },
         else => break,
     };
     try p.expect(.l_paren);
@@ -84,11 +97,20 @@ pub fn statement(p: *Parser) Error!u32 {
     _ = try u.stack.addAll(&.{ 0, 0, 0 });
     // Outputs, inputs, clobbers.
     var part: u32 = 0;
+    var labels: u32 = 0;
     while (true) {
         part += if (p.eat(.colon)) @as(u32, 1) else if (p.eat(.colon_colon)) 2 else break;
-        if (part > 3) return p.unsupported("asm goto is not supported yet");
+        if (part > @as(u32, if (jumps) 4 else 3)) return p.fail("')' is expected here");
         if (p.at(.colon) or p.at(.colon_colon) or p.at(.r_paren)) continue;
         while (true) {
+            if (part == 4) {
+                if (!p.at(.ident)) return p.fail("the name of a label is expected here");
+                _ = try u.stack.add(try stmts.label(p, p.token().sym));
+                p.next();
+                labels += 1;
+                if (!p.eat(.comma)) break;
+                continue;
+            }
             if (part == 3) {
                 _ = try u.stack.add(try string(p));
             } else try operand(p, part == 1);
@@ -98,6 +120,8 @@ pub fn statement(p: *Parser) Error!u32 {
     }
     try p.expect(.r_paren);
     try p.expect(.semi);
+    if (jumps and labels == 0) return p.failAt(where, "asm goto needs labels", none);
+    if (labels > max_labels) return p.failAt(where, "asm goto with more than 30 labels is not supported", none);
     if (u.stack.items[mark] + u.stack.items[mark + 1] > max_operands) return p.failAt(where, "asm with more than 30 operands is not supported yet", none);
     return p.make(.{ .op = .asm_stmt, .a = template, .b = try u.popList(mark), .loc = where, .flags = .{ .alt = part == 0 } });
 }
@@ -147,6 +171,10 @@ const Want = struct {
     both: bool = false,
     /// One register by name.
     fixed: bool = false,
+    /// The top of the x87 stack, or the one below.
+    st: ?u1 = null,
+    /// rax and rdx: together for 16 bytes, one of them for less.
+    pair: bool = false,
     /// `=@ccz`: not a register of the text, but whether this condition holds behind it.
     flag: []const u8 = "",
 };
@@ -164,6 +192,14 @@ const Item = struct {
     /// Its address is there.
     mem: bool = false,
     imm: ?expansion.Operand.Value = null,
+
+    fn isPair(it: *const Item) bool {
+        return it.want.pair and it.size == 16;
+    }
+    /// It is in no register that is chosen here.
+    fn isApart(it: *const Item) bool {
+        return it.want.st != null or it.isPair();
+    }
 };
 
 const x86_gp = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
@@ -312,6 +348,12 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
             'b' => w.gp |= 1 << 3,
             'c' => w.gp |= 1 << 1,
             'd' => w.gp |= 1 << 2,
+            'A' => {
+                w.gp |= 1 << 0 | 1 << 2;
+                w.pair = true;
+            },
+            't' => w.st = 0,
+            'u' => w.st = 1,
             'S' => w.gp |= 1 << 6,
             'D' => w.gp |= 1 << 7,
             'Q' => w.gp |= 0xf,
@@ -511,7 +553,9 @@ fn valueOf(l: *Lower, it: *const Item, ty: Ty, v: V) lower.Error!Value {
 
 const too_many = "asm with more operands than registers";
 
-pub fn code(l: *Lower, i: u32) lower.Error!void {
+/// Gives the number that says which label of `asm goto` it jumps to, from 1, or 0 for none of them; `none`
+/// for an asm without labels.
+pub fn code(l: *Lower, i: u32) lower.Error!V {
     const u = l.u;
     const x = u.tree(i).*;
     const template = textOf(u, x.a);
@@ -519,16 +563,27 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     const special = more.pointers(l.m.arch);
     if (x.flags.alt) {
         _ = try l.blob(try l.format("{s}\n", .{template}), &.{}, .{});
-        return;
+        return none;
     }
     const list = u.list(x.b);
     const nout = list[0];
     const count = nout + list[1];
-    if (l.m.arch == .wasm32) return stackMachine(l, i, x.loc, template, list);
+    const labels = labelsOf(list);
+    if (labels.len != 0 and !hasOwn(l) and l.m.arch != .riscv64) return l.no(i, "asm goto is not supported yet on this processor");
+    if (l.m.arch == .wasm32) {
+        try stackMachine(l, i, x.loc, template, list);
+        return none;
+    }
     var store: [max_operands]Item = @splat(.{});
     const items = store[0..count];
     var s: State = .{};
-    for (list[3 + 3 * count ..]) |c| switch (named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) {
+    var popped: [2]bool = .{ false, false };
+    for (list[3 + 3 * count ..][0..list[2]]) |c| {
+        const name = textOf(u, c);
+        if (eql(u8, name, "st") or eql(u8, name, "st(0)")) popped[0] = true;
+        if (eql(u8, name, "st(1)")) popped[1] = true;
+    }
+    for (list[3 + 3 * count ..][0..list[2]]) |c| switch (named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) {
         .nothing => {},
         .loc => |loc| {
             const n = @as(Loc, @bitCast(loc)).n;
@@ -575,12 +630,24 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
             it.imm = v;
             continue;
         };
+        if (it.isApart()) {
+            if (w.st != null) {
+                if (x87Size(l, it) == null) return l.no(it.tree, "only a floating point number can be on the x87 stack");
+                continue;
+            }
+            const both: u32 = 1 << 0 | 1 << 2;
+            const side = if (it.out) &s.out[0] else &s.in[0];
+            if (side.* & both != 0) return l.no(it.tree, "two operands of the asm are in one register");
+            side.* |= both;
+            if (it.out and w.both) s.in[0] |= both;
+            continue;
+        }
         if (w.gp != 0 or w.sse != 0) continue;
         if (!w.mem) return l.no(it.tree, "this operand must be a constant");
         it.mem = true;
     }
     // Those with a single choice, then the others.
-    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.fixed) {
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.fixed and !it.isApart()) {
         const loc = if (it.want.gp != 0) Loc.gp(@ctz(it.want.gp)) else Loc.sse(@ctz(it.want.sse));
         const k = State.index(loc);
         if (more.passing(l.m.arch, loc)) return l.no(it.tree, "an operand in this register is not supported yet");
@@ -591,7 +658,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         if (it.out and it.want.both) s.in[k] |= State.bit(loc);
         it.reg = loc;
     };
-    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and !it.want.fixed) {
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and !it.want.fixed and !it.isApart()) {
         // Floats go where they are at home if there is a choice.
         const is_vector = it.want.sse != 0 and (it.want.gp == 0 or l.repOf(it.ty) == .flt);
         const fits = it.size <= most(l, is_vector) and it.size != 0;
@@ -611,8 +678,40 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
     // What goes in.
     var args: [2 * max_operands][2]u32 = undefined;
     var n: usize = 0;
+    // What is on the x87 stack: the text that puts it there, and whether the text of the asm takes it away.
+    var loads: [2][]const u8 = .{ "", "" };
     for (items) |*it| {
         if (it.imm != null) continue;
+        const as = if (it.want.tied) |t| &items[t] else it;
+        if (as.isApart()) {
+            if (it.out and !it.want.both) continue;
+            const v = if (it.out) try l.get(it.lval) else try l.expr(it.tree);
+            if (as.want.st) |k| {
+                const size = x87Size(l, it) orelse return l.no(it.tree, "only a floating point number can be on the x87 stack");
+                if (loads[k].len != 0) return l.no(it.tree, "two operands of the asm are in one register");
+                const loc = s.pick(.{ general(l), 0 }) orelse return l.no(it.tree, too_many);
+                s.in[0] |= State.bit(loc);
+                args[n] = .{ try l.addr(try l.inMemory(it.ty, v)), loc };
+                n += 1;
+                loads[k] = try l.format("\tfld{c} (%{s})\n", .{ size, try regName(l, loc) });
+                if (it.out or it.want.tied != null) popped[k] = true;
+                continue;
+            }
+            if (it.size != 16) return l.no(it.tree, "this input has another size than its output");
+            const halves: [2]V = switch (v) {
+                .pair => |p| p,
+                .at => |r| .{ try l.load(.i64, r, false), try l.load(.i64, at(r, 8), false) },
+                else => return error.Unsupported,
+            };
+            if (it.want.tied != null) {
+                if (s.in[0] & (1 << 0 | 1 << 2) != 0) return l.no(it.tree, "two operands of the asm are in one register");
+                s.in[0] |= 1 << 0 | 1 << 2;
+            }
+            args[n] = .{ halves[0], Loc.gp(0) };
+            args[n + 1] = .{ halves[1], Loc.gp(2) };
+            n += 2;
+            continue;
+        }
         if (it.mem) {
             const r = if (it.out) it.lval.ref else blk: {
                 const o = objectOf(l, it.tree);
@@ -648,14 +747,40 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         n += 1;
     }
 
+    if (loads[1].len != 0 and loads[0].len == 0) return l.no(i, "the second place of the x87 stack is filled, but not the first");
+
     // What comes out: two in registers the code generator knows, the others through memory.
     var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] };
     var nret: usize = 0;
+    var ways: []const u8 = "";
+    if (labels.len != 0) {
+        const loc = s.pick(.{ general(l), 0 }) orelse return l.no(i, too_many);
+        s.out[0] |= State.bit(loc);
+        o.gp |= State.bit(loc);
+        o.ret[0] = .{ .ty = .i32, .loc = loc };
+        nret = 1;
+        ways = try waysText(l, @intCast(labels.len), try regName(l, loc));
+    }
     var kept: [max_operands]?Ref = @splat(null);
     var after: []const u8 = "";
     var conditions: []const u8 = "";
+    var stores: [2][]const u8 = .{ "", "" };
     for (items[0..nout], kept[0..nout]) |*it, *k| {
         if (it.mem) continue;
+        if (it.isApart()) {
+            const p = s.pick(.{ general(l), 0 }) orelse return l.no(it.tree, too_many);
+            s.in[0] |= State.bit(p);
+            const t = try l.temp(16, 16);
+            k.* = t;
+            args[n] = .{ try l.addr(t), p };
+            n += 1;
+            const name = try regName(l, p);
+            if (it.want.st) |q| {
+                if (stores[q].len != 0) return l.no(it.tree, "two operands of the asm are in one register");
+                stores[q] = try l.format("\tfstp{c} (%{s})\n", .{ x87Size(l, it).?, name });
+            } else after = try l.format("{s}\tmovq %rax, (%{s})\n\tmovq %rdx, 8(%{s})\n", .{ after, name, name });
+            continue;
+        }
         const loc = it.reg.?;
         if (it.want.flag.len != 0) {
             var buf: [80]u8 = undefined;
@@ -675,16 +800,40 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         after = try l.format("{s}{s}", .{ after, try storeText(l, loc, it.size, p) });
     }
 
-    var ops: [max_operands]expansion.Operand = undefined;
+    if (stores[1].len != 0 and stores[0].len == 0) return l.no(i, "the second place of the x87 stack is read, but not the first");
+    // The outputs leave the stack, then the inputs that the text did not take.
+    after = try l.format("{s}{s}{s}", .{ stores[0], stores[1], after });
+    for (loads, popped) |load, gone| if (load.len != 0 and !gone) {
+        after = try l.format("{s}\tfstp %st(0)\n", .{after});
+    };
+
+    var ops: [2 * max_operands + max_labels]expansion.Operand = undefined;
     for (ops[0..count], items) |*to, *it| to.* = .{
         .name = it.name,
-        .size = @intCast(@min(it.size, 16)),
-        .value = if (it.imm) |v| v else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
+        .size = if (it.want.st != null) 0 else if (it.isPair()) 8 else @intCast(@min(it.size, 16)),
+        .value = if (it.imm) |v| v else if (tiedTo(items, it).want.st) |k|
+            .{ .reg = if (k == 0) "st" else "st(1)" }
+        else if (tiedTo(items, it).isPair())
+            .{ .reg = "rax" }
+        else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
     };
+    var total = count;
+    if (labels.len != 0) {
+        // As with GCC, an operand that is read and written counts twice before the labels have their numbers.
+        for (items[0..nout], 0..) |*it, k| if (it.want.both) {
+            ops[total] = ops[k];
+            ops[total].name = "";
+            total += 1;
+        };
+        for (labels, 0..) |d, k| {
+            ops[total] = .{ .name = u.text(u.decl(d).name)[1..], .value = .{ .label = try l.format("{d}f", .{first_label + k}) } };
+            total += 1;
+        }
+    }
     l.m.number += 1;
     var diag: assembler.Diag = .{};
     const w = &l.m.work;
-    const text = expansion.expand(template, ops[0..count], .{
+    const text = expansion.expand(template, ops[0..total], .{
         .target = .{
             .arch = more.archOf(l.m.arch) orelse return error.Unsupported,
             .format = switch (l.m.format) {
@@ -699,11 +848,15 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         else => return l.m.fail(if (x.loc != 0) x.loc else l.loc, "asm: {s}", u.symbols.intern(diag.message()) catch none),
     };
     w.pos += text.len;
-    const r = try l.blob(try l.format("{s}\n{s}{s}", .{ text, conditions, after }), args[0..n], o);
+    const r = try l.blob(try l.format("{s}{s}{s}\n{s}{s}{s}", .{ loads[1], loads[0], text, ways, conditions, after }), args[0..n], o);
 
-    nret = 0;
+    nret = @intFromBool(labels.len != 0);
     for (items[0..nout], kept[0..nout]) |*it, k| {
         if (it.mem) continue;
+        if (it.isApart()) {
+            _ = try l.set(it.lval, try l.read(u.types.unatomic(it.ty).bare(), k.?));
+            continue;
+        }
         const ty = regType(it.size, State.index(it.reg.?) == 1);
         // The text stored a whole register.
         const behind = if (l.isBig() and ty.isInt()) l.word() - ty.size() else 0;
@@ -713,6 +866,47 @@ pub fn code(l: *Lower, i: u32) lower.Error!void {
         };
         _ = try l.set(it.lval, try valueOf(l, it, ty, v));
     }
+    return if (labels.len != 0) r[0] else none;
+}
+
+/// The labels at the end of the list of an `asm_stmt`.
+pub fn labelsOf(list: []const u32) []const u32 {
+    return list[3 + 3 * (list[0] + list[1]) + list[2] ..];
+}
+
+/// The operand whose place `it` shares, or itself.
+fn tiedTo(items: []const Item, it: *const Item) *const Item {
+    return if (it.want.tied) |t| &items[t] else it;
+}
+
+/// The letter of `fld` and `fstp` for this operand; null: it is no floating point number.
+fn x87Size(l: *Lower, it: *const Item) ?u8 {
+    return switch (l.repOf(l.u.types.unatomic(it.ty).bare())) {
+        .flt => |t| if (t == .f32) 's' else 'l',
+        .x87 => 't',
+        else => null,
+    };
+}
+
+/// Behind the text of an `asm goto`: register `r` becomes 0, or the number of the label from 1. Moves leave the
+/// flags as they are.
+fn waysText(l: *Lower, n: u32, r: []const u8) lower.Error![]const u8 {
+    const end = first_label + n;
+    var s: []const u8 = "";
+    for (0..n + 1) |k| {
+        if (k != 0) s = try l.format("{s}{d}:\n", .{ s, first_label + k - 1 });
+        s = switch (l.m.arch) {
+            .x86_64 => try l.format("{s}\tmovq ${d}, %{s}\n", .{ s, k, r }),
+            .aarch64 => try l.format("{s}\tmov {s}, #{d}\n", .{ s, r, k }),
+            else => try l.format("{s}\tli {s}, {d}\n", .{ s, r, k }),
+        };
+        if (k != n) s = try l.format("{s}\t{s} {d}f\n", .{ s, switch (l.m.arch) {
+            .x86_64 => "jmp",
+            .aarch64 => "b",
+            else => "j",
+        }, end });
+    }
+    return l.format("{s}{d}:\n", .{ s, end });
 }
 
 /// WebAssembly: every operand is a local of its own, which is what `%0` stands for. The values come
@@ -722,7 +916,7 @@ fn stackMachine(l: *Lower, i: u32, loc: u32, template: []const u8, list: []const
     const u = l.u;
     const nout = list[0];
     const count = nout + list[1];
-    for (list[3 + 3 * count ..]) |c| if ((named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) != .nothing) return l.no(c, "this clobber is not supported");
+    for (list[3 + 3 * count ..][0..list[2]]) |c| if ((named(l, textOf(u, c)) orelse return l.no(c, "this register is not known")) != .nothing) return l.no(c, "this clobber is not supported");
     if (nout > 2) return l.no(i, "asm with more than two outputs is not supported here");
     var store: [max_operands]Item = @splat(.{});
     const items = store[0..count];

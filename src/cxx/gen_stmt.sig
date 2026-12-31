@@ -50,8 +50,16 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
         .empty => {},
         .asm_stmt => {
             const old = l.beginFull();
-            try inline_asm.code(l, i);
+            const way = try inline_asm.code(l, i);
             try l.endFull(old);
+            if (way != none) for (inline_asm.labelsOf(u.list(x.b)), 1..) |d, k| {
+                const there = try l.newBlock();
+                const next = try l.newBlock();
+                try l.branch(try l.cmpc(.eq, .i32, way, @intCast(k)), there, next, 1);
+                l.cur = there;
+                try gotoStatement(l, i, d);
+                l.cur = next;
+            };
         },
         .compound => {
             const depth = l.m.cleanups.len;
