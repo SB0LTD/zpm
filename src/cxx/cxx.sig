@@ -14,6 +14,7 @@ pub const pp = @import("pp.sig");
 pub const types = @import("types.sig");
 pub const unit = @import("unit.sig");
 pub const layout = @import("layout.sig");
+pub const kept = @import("kept.sig");
 pub const access = @import("access.sig");
 pub const mangle = @import("mangle.sig");
 pub const lookup = @import("lookup.sig");
