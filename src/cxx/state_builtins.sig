@@ -154,8 +154,6 @@ pub fn isClass(l: *Lower, i: u32, x: u32, mask: u32) Error!Value {
         .flt => |f| if (f == .f32) .{ .t = .i32, .inf = 0x7f80_0000, .least = 0x0080_0000 } else .{ .t = .i64, .inf = 0x7ff0_0000_0000_0000, .least = 0x0010_0000_0000_0000 },
         else => return l.no(i, "this function for numbers of this type is not supported yet"),
     };
-    const two = mask & 3;
-    if (l.m.arch.isMips() and (two == 1 or two == 2)) return l.no(i, "which kind of NaN it is is not supported on this processor");
     const t = form.t;
     const b = if (l.repOf(ty) == .half) v else try l.conv(.bitcast, t, l.repOf(ty).flt, v);
     const inf = try l.con(t, form.inf);
@@ -173,7 +171,7 @@ pub fn isClass(l: *Lower, i: u32, x: u32, mask: u32) Error!Value {
             0, 1 => blk: {
                 const nan = try l.cmp(.ugt, t, a, inf);
                 const bit = try l.bin(.@"and", t, a, try l.con(t, form.least >> 1));
-                break :blk try l.bin(.@"and", .i8, nan, try l.cmp(if (what == 1) .ne else .eq, t, bit, zero));
+                break :blk try l.bin(.@"and", .i8, nan, try l.cmp(if ((what == 1) != l.m.oldNans()) .ne else .eq, t, bit, zero));
             },
             2 => try l.cmp(.eq, t, a, inf),
             3 => try l.bin(.@"and", .i8, try l.cmp(.uge, t, a, least), try l.cmp(.ult, t, a, inf)),

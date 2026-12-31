@@ -129,6 +129,9 @@ pub const Options = struct {
     /// MIPS: the release of its instructions, and which registers for floating point there are: none,
     /// the even ones, or all.
     mips_release: u8 = 1,
+    /// MIPS: a NaN is quiet where the first bit of its fraction is set, as everywhere else. Before the
+    /// standard of 2008 it was the other way around there.
+    mips_nan2008: bool = false,
     mips_floats: enum { none, even, all } = .none,
 };
 
@@ -1667,6 +1670,10 @@ pub const Module = struct {
         }
     }
 
+    /// Whether the first bit of the fraction says that a NaN is signaling: `Options.mips_nan2008`.
+    pub fn oldNans(m: *const Module) bool {
+        return m.arch.isMips() and !m.o.mips_nan2008;
+    }
     /// The bytes of a floating point number of type `ty`; at least 16.
     pub fn realBytes(m: *const Module, to: []u8, ty: Type, v: f128) void {
         const bits: u32 = switch (m.u.types.kind(ty)) {
@@ -1676,7 +1683,7 @@ pub const Module = struct {
             .ldouble => m.u.target.longDoubleBits(),
             else => 128,
         };
-        const x: u128 = switch (bits) {
+        var x: u128 = switch (bits) {
             16 => @as(u16, @bitCast(@as(f16, @floatCast(v)))),
             32 => @as(u32, @bitCast(@as(f32, @floatCast(v)))),
             64 => @as(u64, @bitCast(@as(f64, @floatCast(v)))),
@@ -1687,6 +1694,14 @@ pub const Module = struct {
                 break :blk (@as(u128, @as(u64, @bitCast(high))) << 64) | @as(u64, @bitCast(low));
             } else @bitCast(v),
         };
+        if (m.oldNans() and std.math.isNan(v) and bits >= 32) {
+            const quiet: u7 = switch (bits) {
+                32 => 22,
+                64 => 51,
+                else => 111,
+            };
+            x = (x & ~(@as(u128, 1) << quiet)) | (@as(u128, 1) << (quiet - 1));
+        }
         var b: [16]u8 = undefined;
         std.mem.writeInt(u128, &b, x, .little);
         const n = @min(to.len, 16);
