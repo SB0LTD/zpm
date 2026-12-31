@@ -1,5 +1,6 @@
 //! Tests of C in the front end of C++ (language.sig, rules.sig).
 
+const std = @import("std");
 const features = @import("features.sig");
 const t = @import("run_test.sig");
 
@@ -37,6 +38,21 @@ test "C: names, pointers and numbers" {
     , &.{});
     try refused("int f(int); int f(char *p) { return 0; } int main(void) { return 0; }", "with other parameters");
     try refused("int main(void) { int x = (char *)0 + 1; return x; }", "cannot be converted");
+}
+
+test "C: names of members are apart" {
+    try runs(
+        \\typedef int T; typedef struct S S;
+        \\struct S { T T; T b; S *S; char c[sizeof(S *)]; };
+        \\int main(void) { S s = { 1, 2, &s }; return s.S->T + s.S->b != 3 || sizeof s.c != sizeof(void *); }
+    , &.{});
+}
+
+test "C: only conversions that nobody wrote are warned about" {
+    try runs("struct S { int x; }; int main(void) { const char *s = \"a\"; struct S *q = (struct S *)s; return !q; }", &.{});
+    try std.testing.expectEqual(0, t.warned());
+    try runs("int main(void) { const char *s = \"a\"; char *q = s; return !q; }", &.{});
+    try std.testing.expectEqual(1, t.warned());
 }
 
 test "C: definitions without a value" {
