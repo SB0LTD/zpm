@@ -46,6 +46,8 @@ const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const ubsan = @import("ubsan.sig");
+const records_ = @import("records.sig");
+const objc_data = @import("objc_data.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const inline_ = @import("inline.sig");
@@ -190,6 +192,14 @@ pub const What = enum(u8) {
     catchable,
     /// ms_member.sig: calls the virtual function in place `n`, for pointers to members.
     virtual_call,
+    /// `Unit.records[n]`: records.sig.
+    record,
+    /// Copies what the block of class `decl` captures, and destroys it: gen_block.sig.
+    block_copy,
+    block_destroy,
+    /// The same for the `__block` variable `decl` that ARC counts.
+    byref_copy,
+    byref_destroy,
 };
 
 pub const Global = struct {
@@ -603,6 +613,13 @@ pub const Module = struct {
         return m.syms.add(.{ .kind = .blob, .text = m.blobs.items[at..][0..text.len] });
     }
 
+    /// A variable of a library, by its name in C: the symbol gives its address.
+    pub fn outside(m: *Module, name: []const u8) Error!u32 {
+        const link = m.u.text(try m.u.symbols.intern(try m.linkName(name)));
+        if (m.links.get(try m.u.symbols.intern(link))) |g| return m.symOf(m.globals.at(g));
+        return m.symNamed(link, m.format != .coff and m.arch != .wasm32);
+    }
+
     /// Whether the address must come from a table: the thing may be in another file of the program.
     fn isIndirect(m: *const Module, g: *const Global) bool {
         // On WebAssembly the linker decides all addresses.
@@ -658,6 +675,8 @@ pub const Module = struct {
     fn visibilityOf(m: *const Module, g: *const Global) unit.Visibility {
         const u = m.u;
         if (m.format == .coff) return .default;
+        // A protocol is there in every file that uses it, and each program has its own.
+        if (g.what == .record and g.decl == none and g.binding == .weak) return .hidden;
         var d = if (g.what == .type_info or g.what == .type_name) u.types.declOf(g.ty) orelse none else g.decl;
         while (d != none) {
             const x = u.decl(d);
@@ -691,6 +710,8 @@ pub const Module = struct {
 
     /// The text of a mangled name, kept.
     pub fn kept(m: *Module, name: []const u8) Error![]const u8 {
+        // As it stands: `asm("name")`, and methods.
+        if (name.len > 1 and name[0] == 1) return m.u.text(try m.u.symbols.intern(name[1..]));
         // Mach-O has an underscore in front of every name of C.
         if (m.format != .macho) return m.u.text(try m.u.symbols.intern(name));
         const at = try m.fmtText("_{s}", .{name});
@@ -913,7 +934,7 @@ pub const Module = struct {
     /// Whether thread_local variable `d`, which is defined here, takes code to begin or end.
     pub fn isLively(m: *Module, d: u32) Error!bool {
         const g = try m.variableOf(d);
-        if (g.lively == null) g.lively = lower.needsDestroying(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
+        if (g.lively == null) g.lively = lower.hasDestructor(m.u, m.u.decl(d).ty) or try m.startOf(d) == .dynamic;
         return g.lively.?;
     }
     /// The function that gives the address of variable `d`; null: the variable can be taken as it is.
@@ -1017,6 +1038,30 @@ pub const Module = struct {
         return m.add(key, .{ .link = try m.own("noop"), .name = "", .kind = .function, .what = .noop, .defined = true });
     }
 
+    /// `Unit.records[n]`
+    pub fn recordOf(m: *Module, n: u32) Error!*Global {
+        const key = keyOf(.record, n, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        var g = try records_.describe(m, n);
+        g.kind = .variable;
+        g.what = .record;
+        g.n = n;
+        return m.add(key, g);
+    }
+    pub fn blockHelper(m: *Module, class: u32, copies: bool) Error!*Global {
+        const what: What = if (copies) .block_copy else .block_destroy;
+        const key = keyOf(what, class, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own(if (copies) "block_copy" else "block_destroy"), .name = "", .kind = .function, .what = what, .decl = class, .defined = true });
+    }
+
+    pub fn byrefHelper(m: *Module, d: u32, copies: bool) Error!*Global {
+        const what: What = if (copies) .byref_copy else .byref_destroy;
+        const key = keyOf(what, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own(if (copies) "byref_copy" else "byref_destroy"), .name = "", .kind = .function, .what = what, .decl = d, .defined = true });
+    }
+
     // ---- what the linker is told ----
 
     /// Whether `d` was made from a template and not written for these arguments.
@@ -1105,7 +1150,8 @@ pub const Module = struct {
         return switch (n.kind) {
             .pointer, .lref, .rref, .array => m.typeInternal(n.a, depth),
             .member_ptr => m.typeInternal(n.a, depth) or m.typeInternal(t.memberClass(ty), depth),
-            .record, .enum_ => m.isInternal(n.b, depth),
+            .record => if (m.u.classOf(n.b).block_of != types.no_type) m.typeInternal(m.u.classOf(n.b).block_of, depth + 1) else m.isInternal(n.b, depth),
+            .enum_ => m.isInternal(n.b, depth),
             .func => blk: {
                 if (m.typeInternal(n.a, depth)) break :blk true;
                 for (t.params_of(ty)) |p| if (m.typeInternal(p, depth + 1)) break :blk true;
@@ -1215,6 +1261,7 @@ pub const Module = struct {
             if (x.kind == .variable and x.flags.defined and u.scope(x.scope).kind == .global) try m.need(try m.variableOf(d));
         };
         if (bad) return error.Invalid;
+        return objc_data.roots(m);
     }
     fn root(m: *Module, d: u32) Error!void {
         const u = m.u;
@@ -1253,7 +1300,7 @@ pub const Module = struct {
                 if (x.flags.used or x.flags.made_here) return m.need(try m.variableOf(d));
                 // Members of templates only when they are used.
                 if (m.isTemplated(d)) return;
-                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.needsDestroying(u, x.ty) and try m.startOf(d) != .dynamic) return;
+                if (try m.bindingOf(d) != .external and !x.flags.outside and !lower.hasDestructor(u, x.ty) and try m.startOf(d) != .dynamic) return;
                 try m.need(try m.variableOf(d));
             },
             else => {},
@@ -1322,6 +1369,7 @@ pub const Module = struct {
         switch (g.what) {
             .vtable, .vtt, .construction, .type_info, .type_name => return if (u.target.msvc()) ms_tables.write(m, g, backend) else tables.write(m, g, backend),
             .vftable, .vbtable, .locator, .hierarchy, .base_array, .base_descriptor, .handler, .throw_info, .catchables, .catchable => return ms_tables.write(m, g, backend),
+            .record => return records_.write(m, g, backend),
             .noop_frame => {
                 const f = try m.noopFunction();
                 try m.need(f);
@@ -1346,7 +1394,7 @@ pub const Module = struct {
             .variable => {
                 from = try m.startOf(g.decl);
                 const local = m.isOfFunction(g.decl);
-                const ends = lower.needsDestroying(u, g.ty);
+                const ends = lower.hasDestructor(u, g.ty);
                 const lively = (from == .dynamic or ends) and !local;
                 if (g.thread_local and u.target.msvc()) {
                     if (lively) {
@@ -1402,7 +1450,7 @@ pub const Module = struct {
         x.bytes = bytes;
         x.relocs = relocs.slice();
         const cv = u.types.cvOf(g.ty);
-        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.needsDestroying(u, g.ty));
+        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and !cv.is_volatile and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
         x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
         return backend.object(m, &x);
     }
@@ -1560,6 +1608,11 @@ pub const Module = struct {
             },
             .object => {
                 const g = try m.objectOf(a.x);
+                try m.need(g);
+                return g.link;
+            },
+            .record => {
+                const g = try m.recordOf(a.x);
                 try m.need(g);
                 return g.link;
             },

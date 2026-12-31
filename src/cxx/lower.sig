@@ -33,6 +33,10 @@ const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
+const gen_block = @import("gen_block.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
+const blocks = @import("blocks.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
 const x86_vectors = @import("x86_vectors.sig");
@@ -156,6 +160,8 @@ pub const Cleanup = struct {
     alignment: u32 = 0,
     /// Of `end_catch`: destroying the exception may throw.
     noisy: bool = false,
+    /// Of `end_catch`: a handler of Objective-C.
+    objc: bool = false,
     /// The code that undoes this and all below it when an exception passes.
     way: B = none,
 
@@ -163,6 +169,10 @@ pub const Cleanup = struct {
         object,
         /// A handler ends.
         end_catch,
+        /// A `__block` variable in its record in `slot`.
+        byref,
+        /// Statement `n` of the tree `at_exit`; `noisy`: when an exception passes too.
+        run,
         // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
@@ -251,7 +261,16 @@ pub fn clobbers(abi: cabi.Abi) struct { gp: u32, sse: u32 } {
 
 /// Whether something happens at the end of the life of an object of this type.
 pub fn needsDestroying(u: *const unit.Unit, ty: Type) bool {
+    return objc.isManaged(u, ty) or hasDestructor(u, ty);
+}
+/// The same without the variables whose objects ARC counts: static ones keep them to the end.
+pub fn hasDestructor(u: *const unit.Unit, ty: Type) bool {
     const c = u.classType(u.types.cvOf(ty)) orelse return false;
+    if (u.classOf(c).block) {
+        // Its captures are destroyed one by one.
+        for (u.fieldsOf(c)[blocks.head_fields..]) |f| if (!u.types.isRef(u.decl(f).ty) and needsDestroying(u, u.decl(f).ty)) return true;
+        return false;
+    }
     // Which member of an unnamed union is there only the program knows: it destroys that itself.
     if (isUnnamedUnion(u, c)) return false;
     return !u.classOf(c).trivial_destructor;
@@ -432,6 +451,10 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         .coroutine => try gen_coroutine.body(&l, g.decl),
         .coroutine_end => try gen_coroutine.ending(&l, g.decl),
         .noop => try gen_coroutine.nothing(&l),
+        .block_copy => try gen_block.helper(&l, g.decl, true),
+        .block_destroy => try gen_block.helper(&l, g.decl, false),
+        .byref_copy => try gen_block.variableHelper(&l, g.decl, true),
+        .byref_destroy => try gen_block.variableHelper(&l, g.decl, false),
         else => return error.Unsupported,
     }
     try wasm_calls.define(&l);
@@ -511,6 +534,15 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     try backend.function(&l, &s);
 }
 
+/// Whether x86-64 gives back a value of type `ty` through a pointer that comes first.
+pub fn returnsInMemory(m: *Module, ty: Type) Error!bool {
+    // Nothing is made: only the types are looked at.
+    var l: Lower = .{ .m = m, .p = m.p, .u = m.u, .f = undefined, .ptr = if (m.wordSize() == 8) .i64 else .i32, .g = undefined, .abi = m.abi };
+    const r = try l.resultOf(ty);
+    var s = l.newState(false);
+    return s.ret(r.t).kind == .pointer;
+}
+
 pub const Lower = struct {
     m: *Module,
     p: *parser.Parser,
@@ -553,6 +585,9 @@ pub const Lower = struct {
 
     full: Full = .{},
     extended: Extended = .{},
+    /// Variables that get a result when the call at hand is over: gen_arc.sig.
+    backs: [16]gen_arc.Back = undefined,
+    nbacks: u32 = 0,
 
     /// Of a variadic function: what its named parameters use, and where the registers are saved.
     va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
@@ -681,10 +716,14 @@ pub const Lower = struct {
             return gen_object.deleting(l, d);
         }
         if (written) try l.m.readBody(d);
-        if (u.funcOf(d).co != none) return gen_coroutine.start(l, d);
+        if (u.funcOf(d).co != none) {
+            if (u.options.arc) return l.fail("coroutines are not supported yet with ARC");
+            return gen_coroutine.start(l, d);
+        }
         try l.parameters(d);
         if (l.g.what == .thunk and !u.target.msvc()) try gen_virtual.moveThis(l);
         if (u.target.msvc()) try ms_gen.ownParameters(l, d);
+        try gen_arc.parameters(l, d);
         const y = u.funcOf(d).*;
         l.body = y.body;
         switch (y.role) {
@@ -696,6 +735,7 @@ pub const Lower = struct {
             },
         }
         // The end of the body.
+        if (l.nbacks != 0) return l.fail("the address of a variable is given for a result where that is not supported yet");
         try l.leave(0);
         if (l.returnsThis(d, v)) return l.returnValue(.{ .v = try l.this() });
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
@@ -1102,6 +1142,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (objc.isWeak(l.u, x.ty)) return gen_arc.loadWeak(l, x);
         if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
         const b = x.bits orelse return l.read(x.ty, x.ref);
@@ -2250,9 +2291,11 @@ pub const Lower = struct {
         switch (c.kind) {
             .object => {},
             .frame => return gen_coroutine.release(l, c),
+            .byref => return gen_block.release(l, c),
+            .run => return l.stmt(c.n),
             .end_catch => {
                 l.nothrow = !c.noisy;
-                _ = try l.call(.{ .sym = try l.m.library(try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                _ = try l.call(.{ .sym = try l.m.library(if (c.objc) "objc_end_catch" else try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
                 return;
             },
             else => return,
@@ -2276,8 +2319,29 @@ pub const Lower = struct {
         while (i > depth) {
             i -= 1;
             l.hole = .{ i, end };
-            try l.clean(l.m.cleanups.at(i));
+            if (l.m.cleanups.at(i).kind == .run) try l.runStatement(i, end) else try l.clean(l.m.cleanups.at(i));
         }
+    }
+    /// The statement of cleanup `i`, which is anything: blocks inside of it end as well, and still
+    /// what is above `i` is over for exceptions.
+    fn runStatement(l: *Lower, i: u32, end: u32) Error!void {
+        var kinds: [256]Cleanup.Kind = undefined;
+        const list = l.m.cleanups.items[i..end];
+        if (list.len > kinds.len) return error.NoSpace;
+        const n = list[0].n;
+        for (list, kinds[0..list.len]) |*c, *k| {
+            k.* = c.kind;
+            c.kind = .dead;
+        }
+        defer for (l.m.cleanups.items[i..end], kinds[0 .. end - i]) |*c, k| {
+            c.kind = k;
+        };
+        const saved = .{ l.scope, l.child };
+        defer {
+            l.scope = saved[0];
+            l.child = saved[1];
+        }
+        return l.stmt(n);
     }
     /// The end of a block.
     pub fn leave(l: *Lower, depth: u32) Error!void {

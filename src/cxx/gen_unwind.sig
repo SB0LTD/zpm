@@ -29,9 +29,11 @@ const mangle = @import("mangle.sig");
 const traits = @import("traits.sig");
 const tables = @import("tables.sig");
 const ms_eh = @import("ms_eh.sig");
+const objc = @import("objc.sig");
 const lower = @import("lower.sig");
 const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
+const gen_arc = @import("gen_arc.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 
@@ -76,6 +78,7 @@ pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
     for ([_][]const u8{ "??2@", "??_U@" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
     for ([_][]const u8{ "_CxxThrowException", "__sig_eh_rethrow", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
+    if (std.mem.eql(u8, name, "objc_exception_throw") or std.mem.eql(u8, name, "objc_exception_rethrow")) return true;
     for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
@@ -115,6 +118,7 @@ pub fn guard(l: *Lower) Error!?Guard {
                     ended = ended or h.all;
                 }
             },
+            .run => cleanup = cleanup or c.noisy,
             else => cleanup = true,
         }
     }
@@ -169,7 +173,7 @@ fn filterOf(l: *Lower, ty: ?Type) Error!u32 {
     const m = l.m;
     var link: []const u8 = "";
     if (ty) |t| {
-        const g = if (l.u.target.msvc()) try ms_eh.wanted(m, t) else try tables.infoOf(m, t);
+        const g = if (objc.pointee(l.u, t)) |x| try m.recordOf(try l.u.record(.eh_type, x.decl, 0)) else if (l.u.target.msvc()) try ms_eh.wanted(m, t) else try tables.infoOf(m, t);
         try m.need(g);
         link = g.link;
     }
@@ -290,7 +294,8 @@ fn way(l: *Lower, n: u32) Error!B {
 
 fn undo(l: *Lower, c: *const Cleanup) Error!void {
     switch (c.kind) {
-        .object, .end_catch, .frame => try l.clean(c),
+        .object, .end_catch, .frame, .byref => try l.clean(c),
+        .run => if (c.noisy) try l.clean(c),
         .new_frame => try gen_coroutine.release(l, c),
         .exit => {
             l.nothrow = true;
@@ -333,8 +338,10 @@ fn stopBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.stop_block = try l.newBlock();
     l.cur = l.stop_block;
-    _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
-    try last(l, try ms_eh.nameOf(l, "_ZSt9terminatev"), &.{});
+    // C alone has nothing of C++'s library.
+    const plain = l.u.options.objc and l.u.options.c;
+    _ = try l.callNamed(if (plain) "objc_begin_catch" else try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
+    try last(l, if (plain) "objc_terminate" else try ms_eh.nameOf(l, "_ZSt9terminatev"), &.{});
     return l.stop_block;
 }
 /// Calls a function of the library that does not come back; what it throws goes past this function.
@@ -363,7 +370,9 @@ pub fn keepExit(l: *Lower) Error!void {
 /// The object at `r` is there, but what it belongs to is not complete.
 pub fn keepPlace(l: *Lower, r: Ref, ty: Type, v: mangle.Variant, part: u32) Error!void {
     if (!on(l) or l.unwinding or l.u.types.isRef(ty) or !lower.needsDestroying(l.u, ty)) return;
-    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = ty.bare(), .variant = v, .n = part });
+    var of = ty.bare();
+    of.own = ty.own;
+    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = of, .variant = v, .n = part });
 }
 /// Elements of type `of` are there from `first` up to the address in `slot`.
 pub fn keepRange(l: *Lower, first: V, slot: u32, of: Type) Error!void {
@@ -427,7 +436,7 @@ pub fn throw(l: *Lower, x: *const Tree) Error!void {
     if (ms) return raise(l, "_CxxThrowException", &.{ p, try l.addr(try l.global(try ms_eh.thrown(m, ty))) });
     const info = try gen_virtual.infoOf(l, ty);
     var undoer: V = none;
-    if (lower.needsDestroying(l.u, ty)) {
+    if (lower.hasDestructor(l.u, ty)) {
         const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
         undoer = try l.addr(try l.global(try m.functionOf(f, .complete)));
     } else undoer = try l.con(l.ptr, 0);
@@ -501,8 +510,10 @@ fn headerSize(l: *const Lower) i64 {
 }
 
 fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {
-    const p = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
-    try push(l, .{ .kind = .end_catch, .noisy = noisy, .scope = l.scope });
+    // `@catch`
+    const of_objc = l.u.tree(l.scope).op == .handler and l.u.tree(l.scope).sub == 1;
+    const p = (try l.callNamed(if (of_objc) "objc_begin_catch" else try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
+    try push(l, .{ .kind = .end_catch, .noisy = noisy, .objc = of_objc, .scope = l.scope });
     return p;
 }
 
@@ -569,6 +580,10 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         return l.atEnd(slot, of, d);
     }
     const p = try beginCatch(l, e, false);
+    if (objc.ownership(u, ty) != null) {
+        try gen_arc.hold(l, to.ref, ty, p);
+        return l.atEnd(slot, ty, d);
+    }
     if (u.types.kind(of) == .pointer) return l.write(of, to.ref, .{ .v = p });
     _ = try l.set(to, try l.get(.{ .ref = .{ .p = p }, .ty = of }));
 }

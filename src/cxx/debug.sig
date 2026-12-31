@@ -21,6 +21,7 @@ const ir = @import("opt").ir;
 const pdb = @import("pdb");
 const base = @import("base.sig");
 const types = @import("types.sig");
+const blocks_ = @import("blocks.sig");
 const unit = @import("unit.sig");
 const lambda = @import("lambda.sig");
 const layout = @import("layout.sig");
@@ -209,7 +210,8 @@ pub const Debug = struct {
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
-            if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
+            // A __block variable moves: nobody describes yet where it is.
+            if (y.name == none or (y.kind != .variable and y.kind != .parameter) or blocks_.isByref(m.u, x.decl)) continue;
             var place: Local = switch (x.where) {
                 .slot, .pointer => |s| blk: {
                     const how: Local.How = if (x.where == .pointer and !m.u.types.isRef(y.ty)) .behind else .there;

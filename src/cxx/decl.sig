@@ -8,6 +8,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
+const blocks = @import("blocks.sig");
 const parser = @import("parser.sig");
 const mangle = @import("mangle.sig");
 const exprs = @import("expr.sig");
@@ -27,6 +28,8 @@ const access_ = @import("access.sig");
 const written = @import("written.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
+const objc = @import("objc.sig");
+const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -44,9 +47,12 @@ pub const Attributes = struct {
     deprecated: bool = false,
     always_inline: bool = false,
     no_inline: bool = false,
+    gnu_inline: bool = false,
     no_unique_address: bool = false,
     is_packed: bool = false,
     excluded: bool = false,
+    marks: Marks = .{},
+    objc: objc.Marks = .{},
     /// alignas and aligned: the strictest, or 0.
     alignment: u32 = 0,
     abi_tag: Sym = none,
@@ -75,9 +81,11 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "excluded", "thread", "selectany", "novtable", "empty_bases" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
+        a.marks.join(b.marks);
+        a.objc.join(&b.objc);
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
@@ -105,6 +113,16 @@ pub const Attributes = struct {
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
+    }
+};
+
+/// What attributes say about a variable that no type can: they may stand among its pointers.
+pub const Marks = struct {
+    /// `__block`
+    byref: bool = false,
+
+    fn join(a: *Marks, b: Marks) void {
+        a.byref = a.byref or b.byref;
     }
 };
 
@@ -147,6 +165,7 @@ pub const Declarator = struct {
     attributes: Attributes = .{},
     /// Of a lambda's call operator: the parameters can be missing, and other words follow them.
     closure: ?Closure = null,
+    marks: Marks = .{},
 
     pub const Closure = struct { is_static: bool = false, is_consteval: bool = false };
 };
@@ -155,10 +174,23 @@ pub const Mode = enum { named, abstract, either };
 
 // ---- attributes ----
 
+/// At `[[`, which begins attributes, and not a message to the result of a message.
+pub fn atBrackets(p: *Parser) bool {
+    if (!p.at(.l_square) or p.peek(1) != .l_square) return false;
+    if (!p.u.options.objc) return true;
+    const m = p.mark();
+    defer p.back(m);
+    p.u.log.quiet += 1;
+    defer p.u.log.quiet -= 1;
+    p.next();
+    p.skipBalanced() catch return true;
+    return p.at(.r_square);
+}
+
 pub fn attributes(p: *Parser, a: *Attributes) Error!void {
     while (true) switch (p.kind()) {
         .l_square => {
-            if (p.peek(1) != .l_square) return;
+            if (!atBrackets(p)) return;
             p.next();
             p.next();
             var scope: Sym = none;
@@ -283,6 +315,13 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.target = try x86_vectors.readTarget(p);
         return;
     }
+    if (open and eql(u8, n, "blocks")) {
+        p.next();
+        if (!p.at(.ident) or !eql(u8, u.text(p.token().sym), "byref")) return p.fail("this kind of variable for blocks is not known");
+        p.next();
+        a.marks.byref = true;
+        return p.expect(.r_paren);
+    }
     if (open and eql(u8, n, "abi_tag")) {
         p.next();
         var buf: [256]u8 = undefined;
@@ -304,6 +343,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.abi_tag = try u.symbols.intern(buf[0..len]);
         return;
     }
+    if (u.options.objc and try objc_decl.attribute(p, a, n, open, where)) return;
     if (try linking(p, a, n, open, where)) return;
     if (try sanitizing(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
@@ -316,6 +356,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "always_inline", "always_inline" },
         .{ "exclude_from_explicit_instantiation", "excluded" },
         .{ "noinline", "no_inline" },
+        .{ "gnu_inline", "gnu_inline" },
         .{ "no_unique_address", "no_unique_address" },
         .{ "packed", "is_packed" },
     }) |f| if (eql(u8, n, f[0])) {
@@ -542,10 +583,22 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
 fn asmName(p: *Parser, a: *Attributes) Error!void {
     if (!p.eat(.kw_asm)) return;
     try p.expect(.l_paren);
-    const s = p.u.text(p.token().sym);
-    if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
-    a.asm_name = try p.u.symbols.intern(s[1 .. s.len - 1]);
-    p.next();
+    // Neighbours are one string. `\x01`: as it stands, without the underscore of Mach-O.
+    var buf: [1024]u8 = undefined;
+    const mac = p.u.target.os == .macos;
+    buf[0] = 1;
+    var n: usize = @intFromBool(mac);
+    if (!p.at(.string_lit)) return p.fail("a name in quotes is expected here");
+    while (p.at(.string_lit)) : (p.next()) {
+        const s = p.u.text(p.token().sym);
+        if (s.len < 2 or s[0] != '"') return p.fail("a name in quotes is expected here");
+        if (s.len > buf.len - n) return error.NoSpace;
+        @memcpy(buf[n..][0 .. s.len - 2], s[1 .. s.len - 1]);
+        n += s.len - 2;
+    }
+    const first: usize = if (mac and n > 1 and buf[1] == '_') 2 else 0;
+    if (n <= first) return p.fail("a name in quotes is expected here");
+    a.asm_name = try p.u.symbols.intern(buf[first..n]);
     return p.expect(.r_paren);
 }
 
@@ -584,7 +637,7 @@ const Basic = struct {
 /// Whether a token can only begin a type or a declaration.
 fn isSpecifier(k: Kind) bool {
     return switch (k) {
-        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___fp16, .kw___bf16, .kw___attribute__, .kw_alignas => true,
+        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___fp16, .kw___bf16, .kw___attribute__, .kw_alignas, .kw__Noreturn => true,
         else => false,
     };
 }
@@ -648,6 +701,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 continue;
             },
             .kw___extension__ => {},
+            .kw__Noreturn => s.attributes.noreturn = true,
             .kw_register => s.register = true,
             .kw_static => s.flags.static = true,
             .kw_extern => s.flags.@"extern" = true,
@@ -815,7 +869,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                         break;
                     }
                 };
-                s.ty = t;
+                s.ty = if (u.options.objc and p.at(.less)) try objc_decl.angled(p, t) else t;
                 continue;
             },
             else => break,
@@ -832,7 +886,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
         if (is_atomic) s.ty = try u.types.atomic(s.ty);
         s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
         ms_attr.storage(&s);
-        s.ty = try u.types.withCv(s.ty, is_const, is_volatile);
+        s.ty = objc_decl.withOwner(p, try u.types.withCv(s.ty, is_const, is_volatile), &s.attributes);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
     return s;
 }
@@ -930,7 +984,7 @@ fn pointers(p: *Parser, from: Type, how: *types.Convention) Error!Type {
         switch (p.kind()) {
             .star => {
                 p.next();
-                t = try qualified(p, try u.types.pointer(try called(p, t, &word, false)), &word);
+                t = try qualified(p, try objc_decl.pointerTo(p, try called(p, t, &word, false)), &word);
             },
             .amp => {
                 p.next();
@@ -946,6 +1000,14 @@ fn pointers(p: *Parser, from: Type, how: *types.Convention) Error!Type {
                 var a: Attributes = .{};
                 try attributes(p, &a);
                 if (a.convention != .usual) word = a.convention;
+                p.marks.join(a.marks);
+                t = objc_decl.withOwner(p, t, &a);
+            },
+            .caret => {
+                if (!u.options.blocks) return p.fail("blocks are switched off: -fblocks");
+                t = try objc_decl.blockPointerTo(p, try called(p, t, &word, false));
+                p.next();
+                t = try qualified(p, t, &word);
             },
             .ident, .colon_colon => {
                 const c = try memberPointerClass(p) orelse return called(p, t, &word, false);
@@ -975,6 +1037,8 @@ fn qualified(p: *Parser, from: Type, word: *types.Convention) Error!Type {
             var a: Attributes = .{};
             try attributes(p, &a);
             if (a.convention != .usual) word.* = a.convention;
+            p.marks.join(a.marks);
+            t = objc_decl.withOwner(p, t, &a);
         },
         else => return t,
     };
@@ -1013,9 +1077,13 @@ pub fn memberPointerClass(p: *Parser) Error!?Type {
 
 pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
     const u = p.u;
+    const around = p.marks;
+    defer p.marks = around;
+    p.marks = .{};
     var how: types.Convention = .usual;
     var d: Declarator = .{ .ty = try pointers(p, from, &how), .loc = p.loc() };
     d.attributes.convention = how;
+    d.marks = p.marks;
     if (p.at(.l_paren) and nestedDeclarator(p, mode)) {
         // What follows the parentheses binds first: read it, then the inside.
         const open = p.pos;
@@ -1030,6 +1098,7 @@ pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
         // `(f)(int)` is a function like `f(int)`.
         if (inner.func == null and inner.ty == outer.ty) inner.func = outer.func;
         if (inner.attributes.convention == .usual) inner.attributes.convention = how;
+        inner.marks.join(d.marks);
         return inner;
     }
     if (mode != .abstract and (p.at(.ident) or p.at(.colon_colon) or p.at(.kw_operator) or p.at(.tilde) or p.at(.kw_decltype))) {
@@ -1078,6 +1147,9 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             p.next();
             var len: u32 = none;
             const where = p.loc();
+            // `int a[static 3]`, `int a[*]`: of a parameter, which is a pointer.
+            while (p.at(.kw_static) or p.at(.kw_const) or p.at(.kw_volatile) or p.at(.kw___restrict)) p.next();
+            if (p.at(.star) and p.peek(1) == .r_square) p.next();
             if (!p.at(.r_square)) {
                 const saved = p.greater_closes;
                 p.greater_closes = false;
@@ -1158,6 +1230,9 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         c.explicit_this = true;
     }
     const start = p.pos;
+    const around = p.strong_said;
+    defer p.strong_said = around;
+    p.strong_said = false;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
     if (u.types.classToFind(s.ty)) |t| return p.failAt(s.loc, "the type of a parameter needs the arguments of the template '{s}'", u.decl(t).name);
@@ -1171,6 +1246,7 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         .array => t = try u.types.pointer(u.types.node(t).a),
         .func => t = try u.types.pointer(t),
         .void => if (d.name.sym != none or c.count != 0 or !p.at(.r_paren)) return p.failAt(s.loc, "a parameter cannot be void", none),
+        .pointer => t = try objc_decl.outParameter(p, t),
         else => {},
     }
     var x: unit.Decl = .{ .kind = .parameter, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = t, .a = c.count };
@@ -1427,10 +1503,10 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     const defines = p.at(.l_brace);
     var d = n.decl;
     if (d != none and u.decl(d).kind != .enumeration) d = none;
-    const scope = if (n.scope != none) n.scope else p.scope;
+    const scope = if (n.scope != none) n.scope else if (u.options.c) classes.placeFor(p) else p.scope;
     if (d != none and defines and !n.qualified and u.decl(d).scope != scope) d = none;
     if (d == none) {
-        if (!defines and under == types.no_type) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
+        if (!defines and under == types.no_type and !u.options.c) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
         d = try u.declare(.{ .kind = .enumeration, .name = n.sym, .loc = n.loc, .scope = scope });
         u.decl(d).ty = try u.types.enumeration(d);
         u.decl(d).inner = try u.newScope(.enumeration, scope, d);
@@ -1511,8 +1587,11 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
     const is_int = fixed == null and u.target.msvc();
     if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
     var e = u.scope(x.inner).first;
+    // In C they are numbers: an int if all of them fit.
+    const small = fits(p, low, .basic(.int)) and fits(p, high, .basic(.int));
+    const own: Type = if (!u.options.c) x.ty else fixed orelse if (small) .basic(.int) else .of(x.a);
     while (e != none) : (e = u.decl(e).sibling) {
-        u.decl(e).ty = x.ty;
+        u.decl(e).ty = own;
         if (is_int) u.decl(e).b = if (u.decl(e).a >> 31 != 0) ~@as(u32, 0) else 0;
     }
 }
@@ -1540,7 +1619,9 @@ fn inBlock(p: *const Parser) bool {
 
 /// Everything up to the end of the file.
 pub fn translationUnit(p: *Parser) Error!void {
+    if (p.u.options.c) p.c_linkage = true;
     try variadic.declare(p);
+    if (p.u.options.objc) try objc.declare(p.u);
     // Clang knows these two without a header.
     if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
         const name = p.u.symbols.find(text) orelse continue;
@@ -1575,8 +1656,11 @@ fn recover(p: *Parser, start: u32) Error!void {
     p.who = none;
     p.pending.len = 0;
     p.open_bases = false;
+    p.aside = false;
+    p.finally = false;
     // From its beginning: brackets are counted right only from there.
     p.pos = start;
+    if (objc_decl.skipWhole(p)) return;
     while (true) switch (p.kind()) {
         .eof => return,
         .semi => {
@@ -1615,6 +1699,15 @@ pub fn declaration(p: *Parser) Error!void {
         .kw___extension__ => {
             p.next();
             return declaration(p);
+        },
+        .at => return objc_decl.directive(p, &.{}),
+        .kw___attribute__ => if (u.options.objc) {
+            // In front of `@interface`.
+            const m = p.mark();
+            var a: Attributes = .{};
+            try attributes(p, &a);
+            if (p.at(.at)) return objc_decl.directive(p, &a);
+            p.back(m);
         },
         .kw_namespace => return namespace(p, false),
         .kw_inline => if (p.peek(1) == .kw_namespace) {
@@ -1911,6 +2004,8 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.noreturn = a.noreturn;
     f.weak = a.weak;
     f.used = a.used;
+    // `extern inline` of C is a definition for everybody; `inline` alone may stand elsewhere too.
+    if (p.u.options.c and f.@"inline" and f.@"extern" and !a.gnu_inline) f.@"inline" = false;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
     // Nobody puts it where its instructions are not allowed.
@@ -2063,6 +2158,11 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
+    if (p.aside) {
+        if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
+        _ = try p.late.add(.{ .kind = .body, .decl = f });
+        return true;
+    }
     // Inside a class bodies wait until it is complete.
     if (p.open_classes != 0) {
         u.decl(f).flags.@"inline" = true;
@@ -2190,6 +2290,17 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (old == none and n.qualified and !several) old = similar;
     if (old != none) {
         const x = u.decl(old);
+        if (u.options.c and !sameSignature(p, x.ty, ty)) {
+            // `int f();` says nothing about the parameters.
+            const vague = u.funcOf(old).nparams == 0 and !u.types.node(x.ty).flags.variadic and u.funcOf(old).body_tokens.empty();
+            if (vague and u.types.node(x.ty).a == u.types.node(ty).a) {
+                x.ty = ty;
+                u.funcOf(old).nparams = 0;
+                try adoptParameters(p, old, part, false);
+            } else if (u.list(part.params).len != 0) {
+                return p.failAt(d.loc, "'{s}' was declared with other parameters", name);
+            } else return old;
+        }
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
         if (u.types.node(x.ty).a != u.types.node(ty).a and role != .constructor and role != .destructor) {
             const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result;
@@ -2213,6 +2324,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
             o.target = own_target;
             x.flags.no_inline = x.flags.no_inline or !x.flags.always_inline;
         }
+        o.returns_retained = o.returns_retained or s.attributes.objc.returns_retained;
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
             // The body names the parameters it was written with: a friend declaration in a class that is
             // completed in the middle of it, for one.
@@ -2274,6 +2386,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,
         .requires_tokens = part.requires_tokens,
+        .returns_retained = s.attributes.objc.returns_retained,
     };
     const f = if (detached != none) try newDetached(u, own, how) else try u.newFunction(own, how);
     if (!s.explicit_condition.empty()) u.funcOf(f).explicit = try readCondition(p, s.explicit_condition);
@@ -2470,7 +2583,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     var flags = flagsOf(p, s);
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
-    if (!local and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
+    if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
     // A static member is as visible as its class.
     if (!local and flags.static and u.scope(scope).kind != .class) flags.internal = true;
     if (local) flags.c_linkage = false;
@@ -2491,6 +2604,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     x.from = detached;
     const v = if (detached != none) try u.declareUnnamed(x) else try u.declare(x);
     try setLinkage(p, v, &s.attributes);
+    if (s.attributes.marks.byref or d.marks.byref) try blocks.declareByref(p, v, local);
     return v;
 }
 
@@ -2542,6 +2656,12 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    if (u.options.c and !inBlock(p)) {
+        // `int x;` defines it only when nothing else in the file does: `outside` says so.
+        if (form == .none and d.flags.defined) return;
+        if (form != .none and d.flags.defined and d.flags.outside) d.flags.defined = false;
+        d.flags.outside = form == .none;
+    }
     if (form == .none and u.memberOf(v) != null and p.class != none) return;
     if (form == .none and u.memberOf(v) != null and d.flags.static and d.flags.defined and !d.flags.outside) {
         // `const int A::n;`: the value stands in the class.
@@ -2555,6 +2675,7 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     try check.initialize(p, v, form, e, where);
     u.decl(v).flags.defined = true;
+    if (blocks.isByref(u, v)) try blocks.checkByref(p, v);
 }
 
 /// `auto [a, b] = x;`

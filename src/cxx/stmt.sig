@@ -18,6 +18,8 @@ const coroutines = @import("coroutine.sig");
 const trace = @import("trace.sig");
 const warnings = @import("warnings.sig");
 const ms_syntax = @import("ms_syntax.sig");
+const objc_decl = @import("objc_decl.sig");
+const objc_stmt = @import("objc_stmt.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -67,6 +69,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     p.deduced = none;
     p.detached = none;
     p.open_classes = 0;
+    if (u.options.c) p.c_linkage = true;
     p.unbound = 0;
     p.unevaluated = 0;
     p.making = none;
@@ -85,6 +88,9 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
         p.this_type = k.outer_this;
         if (u.decl(f).from == none) p.pack.index = k.at_index;
     }
+    if (x.method != none) try objc_decl.enterMethod(p, f);
+    p.aside = false;
+    p.finally = false;
     p.loops = 0;
     p.inside = 0;
     p.switches = 0;
@@ -116,6 +122,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind == .label and !u.decl(d).flags.defined) return p.failAt(u.decl(d).loc, "there is no label with this name in the function", none);
     }
+    if (u.funcOf(f).method != none) body = try objc_stmt.wholeBody(p, f, body);
     const y = u.funcOf(f);
     if (y.co != none) {
         body = try coroutines.finish(p, body);
@@ -146,7 +153,7 @@ pub fn statementExpression(p: *Parser) Error!u32 {
 }
 
 /// `{ ... }`. `opens`: with a scope of its own (a function's body has its parameters').
-fn compound(p: *Parser, opens: bool) Error!u32 {
+pub fn compound(p: *Parser, opens: bool) Error!u32 {
     const u = p.u;
     const where = p.loc();
     try p.expect(.l_brace);
@@ -230,6 +237,8 @@ pub fn atDeclaration(p: *Parser) Error!bool {
                 const n = try p.name(.{});
                 // A concept: `auto` follows.
                 if (decls.conceptOf(p, &n) != none) return p.at(.kw_auto) or p.at(.kw_decltype);
+                // `NSArray<NSString *> *x`
+                if (p.u.options.objc and p.at(.less) and !try p.skipAngles()) return false;
             }
         },
         else => break,
@@ -237,6 +246,7 @@ pub fn atDeclaration(p: *Parser) Error!bool {
     return switch (p.kind()) {
         .ident, .star, .amp, .amp_amp, .l_square, .kw_operator, .kw_static, .kw_constexpr, .semi, .kw___attribute__ => true,
         .colon_colon => true,
+        .caret => p.u.options.blocks,
         .l_paren => declaratorInside(p),
         else => false,
     };
@@ -247,6 +257,8 @@ fn declaratorInside(p: *Parser) bool {
     var n: u32 = 1;
     while (true) : (n += 1) switch (p.peek(n)) {
         .star, .amp, .amp_amp, .kw_const, .kw_volatile, .l_paren => {},
+        // `void (^b)(int)`
+        .caret => return p.u.options.blocks,
         .ident, .colon_colon => {
             // `(C::*f)()`: nothing else has `::*`.
             if (p.peek(n + 1) == .colon_colon or p.peek(n + 1) == .less or p.peek(n) == .colon_colon) {
@@ -279,7 +291,9 @@ fn declaratorInside(p: *Parser) bool {
 }
 
 /// The variables a declaration in this scope adds, as a tree.
-fn declarationStatement(p: *Parser) Error!u32 {
+pub fn declarationStatement(p: *Parser) Error!u32 {
+    // Such a block is read twice.
+    if (p.finally and (p.at(.kw_static) or p.at(.kw_typedef) or p.at(.kw_extern))) return p.fail("this declaration in a @finally block is not supported");
     const u = p.u;
     const where = p.loc();
     const scope = p.scope;
@@ -411,6 +425,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = if (stops) .@"break" else .@"continue", .loc = where });
         },
         .kw_return => {
+            if (p.finally) return p.fail("a @finally block cannot be left here");
             p.next();
             const e = if (p.at(.semi)) none else if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.assignmentOrComma(p);
             try p.expect(.semi);
@@ -418,6 +433,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = .@"return", .a = try check.returned(p, e, where), .loc = where });
         },
         .kw_goto => {
+            if (p.finally) return p.fail("a @finally block cannot be left here");
             p.next();
             if (p.eat(.star)) {
                 var e = try exprs.expression(p);
@@ -432,6 +448,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = .goto, .a = l, .loc = where });
         },
         .kw_try => return tryStatement(p),
+        .at => if (try objc_stmt.statement(p)) |s| return s,
         .kw_asm => return inline_asm.statement(p),
         .kw_co_return => {
             p.next();
@@ -448,6 +465,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = .empty, .loc = where });
         },
         .ident => if (p.peek(1) == .colon) {
+            if (p.finally) return p.fail("a label in a @finally block is not supported");
             const l = try label(p, p.token().sym);
             if (u.decl(l).flags.defined) return p.failAt(where, "the label '{s}' stands twice in the function", p.token().sym);
             u.decl(l).flags.defined = true;
@@ -500,7 +518,7 @@ pub fn label(p: *Parser, name: Sym) Error!u32 {
     return u.declare(.{ .kind = .label, .name = own, .loc = p.loc(), .scope = scope });
 }
 
-fn loopBody(p: *Parser) Error!u32 {
+pub fn loopBody(p: *Parser) Error!u32 {
     p.loops += 1;
     const s = try inner(p);
     p.loops -= 1;
@@ -635,6 +653,7 @@ fn forStatement(p: *Parser) Error!u32 {
     defer p.scope = saved;
     p.scope = try u.newScope(.block, p.scope, none);
     try p.expect(.l_paren);
+    if (u.options.objc) if (try objc_stmt.enumeration(p, where)) |s| return s;
     if (isRange(p)) return rangeFor(p, none, where);
     const first = try simple(p);
     if (isRange(p)) return rangeFor(p, first, where);

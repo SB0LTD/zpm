@@ -43,7 +43,8 @@ pub fn head(l: *Lower, label: []const u8) Error![]const u8 {
     return switch (l.m.format) {
         // ARM's own tables: the backend says so where the function ends.
         .elf => if (l.m.arch.isArm()) "" else l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 27, {s}\n", .{ try l.m.wordFor("__gxx_personality_v0"), label }),
-        .macho => l.format("\t.cfi_personality 155, ___gxx_personality_v0\n\t.cfi_lsda 16, {s}\n", .{label}),
+        // That of Objective-C leaves the handlers of C++ to the other.
+        .macho => l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 16, {s}\n", .{ if (l.u.options.objc) "___objc_personality_v0" else "___gxx_personality_v0", label }),
         .coff => if (l.u.target.msvc()) "\t.seh_handler " ++ ms_eh.personality ++ ", @unwind, @except\n" else "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
     };
 }

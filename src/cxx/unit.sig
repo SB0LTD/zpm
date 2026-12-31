@@ -11,6 +11,8 @@ const features = @import("features.sig");
 const diagnostic = @import("diagnostic.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
+const records_ = @import("records.sig");
+const objc_ = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -244,6 +246,10 @@ pub const Func = struct {
     co: u32 = none,
     /// Index in `Unit.says`, or none.
     says: u32 = none,
+    /// Of a method of Objective-C: `Unit.objc.methods`.
+    method: u32 = none,
+    /// The object it gives has been retained for the caller: ns_returns_retained.
+    returns_retained: bool = false,
 };
 
 /// What a coroutine does besides its body (coroutine.sig). All but the lists are settled trees.
@@ -385,6 +391,12 @@ pub const Class = struct {
     last_member: u32 = none,
     /// Of a class declared in an instance: its text from `class` to `}`, until somebody needs it.
     later: Range = .{},
+    /// blocks.sig: a block's own class; the type of the function that such a block, or what stands for
+    /// all blocks of a type, calls.
+    block: bool = false,
+    block_of: Type = types.no_type,
+    /// Of Objective-C: its place in `Unit.objc.interfaces`.
+    objc: u32 = none,
 };
 
 pub const TemplateParam = struct {
@@ -570,6 +582,16 @@ pub const Op = enum(u8) {
     noexcept_value,
     /// `a`: the class; `b`: list of the values of its fields.
     lambda,
+    /// The same of a block, as the address of the object.
+    block_literal,
+    /// A `__block` variable `a`, whose record is at `b`, or in this function; that record.
+    byref,
+    byref_record,
+    /// The address of the record `a` of `Unit.records`.
+    record,
+    /// Of Objective-C: `x.b` or `x[i]`, which is a message: `a` the object, `b` the property (none: `c`
+    /// is the index), `value`: the class when `a` is none. It is gone when it is settled.
+    property,
     /// `a` op ... op `b`; one of the two may be none; `sub`: operator.
     fold,
     expansion,
@@ -590,6 +612,8 @@ pub const Op = enum(u8) {
     va_arg,
     /// Implicit: `a` is evaluated to a temporary object whose name this is.
     materialize,
+    /// `(T){...}` of C: `a`: the hidden variable of the block around, made where this stands.
+    compound_literal,
     /// A default argument: `a` is the parameter.
     default_arg,
     paren,
@@ -622,9 +646,12 @@ pub const Op = enum(u8) {
     label,
     /// `a`: block, `b`: list of handlers. `alt`: the whole body of a constructor or destructor.
     try_block,
-    /// `a`: variable or none (`...`), `b`: block.
+    /// `a`: variable or none (`...`), `b`: block. `sub` 1: `@catch`.
     handler,
     asm_stmt,
+    /// `a`: a statement that is carried out when the block around ends; `sub` 1: also when an exception
+    /// ends it.
+    at_exit,
     /// `b`: what is evaluated first, or none; `a`: the call that tells the promise.
     co_return,
     /// In the handler around the body of a coroutine: `a`: the call that tells the promise.
@@ -683,6 +710,8 @@ pub const Caps = struct {
     objects: u32 = 200_000,
     constants: u32 = 1_000_000,
     stack: u32 = 100_000,
+    records: u32 = 100_000,
+    objc: objc_.Caps = .{},
 
     pub const small: Caps = .{
         .types = types.small,
@@ -702,6 +731,8 @@ pub const Caps = struct {
         .objects = 1000,
         .constants = 20_000,
         .stack = 4000,
+        .records = 2000,
+        .objc = .small,
     };
 };
 
@@ -739,6 +770,12 @@ pub const Unit = struct {
     weak_names: [32]Sym = undefined,
     weak_count: u32 = 0,
     coroutines: List(Coroutine),
+    /// Data for the runtimes of blocks and Objective-C, each once: `record_table` finds them.
+    records: List(records_.Record),
+    record_table: []u32,
+    /// The classes that stand for all blocks of a type.
+    block_types: List(u32),
+    objc: objc_.State,
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -836,6 +873,10 @@ pub const Unit = struct {
             .constants = try .init(a, caps.constants),
             .linkages = try .init(a, 4000),
             .coroutines = try .init(a, 4000),
+            .records = try .init(a, if (options.blocks or options.objc) caps.records else 0),
+            .record_table = try a.fill(u32, if (options.blocks or options.objc) std.math.ceilPowerOfTwo(u32, 2 * caps.records) catch return error.NoSpace else 1, none),
+            .block_types = try .init(a, if (options.blocks) 20_000 else 0),
+            .objc = try .init(a, options.objc, caps.objc),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,
@@ -910,6 +951,19 @@ pub const Unit = struct {
         const l = try u.makeList(u.stack.from(mark));
         u.stack.len = mark;
         return l;
+    }
+
+    /// The number of a record.
+    pub fn record(u: *Unit, kind: records_.Kind, a: u32, b: u32) Error!u32 {
+        const mask: u32 = @intCast(u.record_table.len - 1);
+        var i = (((a *% 0x9e3779b1) ^ (b *% 0x85ebca6b) ^ (@as(u32, @backingInt(kind)) *% 0xc2b2ae35)) >> 5) & mask;
+        while (u.record_table[i] != none) : (i = (i + 1) & mask) {
+            const x = u.records.at(u.record_table[i]);
+            if (x.kind == kind and x.a == a and x.b == b) return u.record_table[i];
+        }
+        const n = try u.records.add(.{ .kind = kind, .a = a, .b = b });
+        u.record_table[i] = n;
+        return n;
     }
 
     // ---- declarations ----

@@ -19,6 +19,7 @@ const lower = @import("lower.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const testkit = @import("testkit.sig");
 const cpu = @import("cpu.sig");
+const features = @import("features.sig");
 
 const ir = opt.ir;
 const kit = opt.testing;
@@ -84,6 +85,17 @@ const Library = enum(u8) {
     __divsc3,
     __muldc3,
     __divdc3,
+    objc_msgSend,
+    objc_msgSend_stret,
+    objc_msgSend_fpret,
+    objc_msgSend_fp2ret,
+    objc_msgSendSuper2,
+    objc_msgSendSuper2_stret,
+    objc_exception_throw,
+    objc_exception_rethrow,
+    objc_begin_catch,
+    objc_end_catch,
+    objc_terminate,
 };
 
 const Function = struct {
@@ -139,8 +151,8 @@ const Machine = struct {
             .arm = t.arch == .aarch64,
             .apple = t.os == .macos,
             .functions = try .init(a, 1000),
-            .data = try .init(a, 1000),
-            .fixes = try .init(a, 1000),
+            .data = try .init(a, 4000),
+            .fixes = try .init(a, 8000),
             .starts = try .init(a, 8),
             .ends = try .init(a, 100),
             .thread_ends = try .init(a, 100),
@@ -217,7 +229,10 @@ const Machine = struct {
         if (std.mem.eql(u8, name, "__dso_handle")) return mem_base;
         if (std.meta.stringToEnum(Library, name)) |x| return library_base + 16 * @as(u64, @backingInt(x));
         // Of these only the address matters.
-        if (std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {
+        const objects = for ([_][]const u8{ "OBJC_EHTYPE_id", "objc_ehtype_vtable", "_objc_empty_cache" }) |x| {
+            if (std.mem.eql(u8, name, x)) break true;
+        } else false;
+        if (objects or std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {
             const at = try m.room(64, 16);
             _ = try m.data.add(.{ .link = link, .at = at });
             return at;
@@ -309,19 +324,19 @@ const Machine = struct {
                 try m.store(m.flying + 8, .i64, .{ a[2], 0, 0, 0 });
                 return error.Thrown;
             },
-            .__cxa_rethrow => {
+            .__cxa_rethrow, .objc_exception_rethrow => {
                 if (m.caught.len == 0) return error.Terminated;
                 m.flying = m.caught.items[m.caught.len - 1];
                 try m.count(m.flying, -try m.handlers(m.flying));
                 return error.Thrown;
             },
-            .__cxa_begin_catch => {
+            .__cxa_begin_catch, .objc_begin_catch => {
                 const n = try m.handlers(a[0]);
                 try m.count(a[0], if (n < 0) 1 - n else n + 1);
                 if (m.caught.len == 0 or m.caught.items[m.caught.len - 1] != a[0]) _ = try m.caught.add(a[0]);
                 r = try m.word(a[0] + 24);
             },
-            .__cxa_end_catch => {
+            .__cxa_end_catch, .objc_end_catch => {
                 if (m.caught.len == 0) return error.BadReturn;
                 const e = m.caught.items[m.caught.len - 1];
                 const n = try m.handlers(e);
@@ -342,7 +357,7 @@ const Machine = struct {
                 m.flying = a[0];
                 return error.Thrown;
             },
-            ._ZSt9terminatev => return error.Terminated,
+            ._ZSt9terminatev, .objc_terminate => return error.Terminated,
             .__cxa_atexit => {
                 _ = try m.ends.add(.{ a[0], a[1] });
                 r = 0;
@@ -371,9 +386,73 @@ const Machine = struct {
                 if (r != 0) @memmove(there, try m.bytes(a[3], a[0])) else @memmove(want, there);
             },
             .__mulsc3, .__divsc3, .__muldc3, .__divdc3 => return m.complex(x, args),
+            .objc_exception_throw => {
+                m.blocks += 1;
+                m.flying = try m.room(48, 16);
+                @memset(try m.bytes(m.flying, 48), 0);
+                try m.store(m.flying, .i64, .{ of_objc, 0, 0, 0 });
+                try m.store(m.flying + 32, .i64, .{ a[0], 0, 0, 0 });
+                return error.Thrown;
+            },
+            .objc_msgSend, .objc_msgSend_fpret, .objc_msgSend_fp2ret => return m.send(0, false, args),
+            .objc_msgSend_stret => return m.send(1, false, args),
+            .objc_msgSendSuper2 => return m.send(0, true, args),
+            .objc_msgSendSuper2_stret => return m.send(1, true, args),
         }
         return .{ .{ .loc = Loc.gp(0), .v = .{ r, 0, 0, 0 } }, empty, empty, empty };
     }
+    /// In the place of the type of an exception: an object of Objective-C.
+    const of_objc = 1;
+
+    /// A message, as the runtime of Objective-C does it, from the data that objc_data.sig made.
+    /// `first`: the argument with the object.
+    fn send(m: *Machine, first: u32, super: bool, args: []const Held) Failure![4]Held {
+        var xs: [64]Held = undefined;
+        if (args.len > xs.len) return error.NoSpace;
+        @memcpy(xs[0..args.len], args);
+        var self: u64 = 0;
+        var selector: u64 = 0;
+        var class: u64 = 0;
+        for (xs[0..args.len]) |*h| {
+            if (h.loc == m.place(first + 1)) selector = h.v[0];
+            if (h.loc != m.place(first)) continue;
+            if (super) {
+                class = try m.word(try m.word(h.v[0] + 8) + 8);
+                h.v[0] = try m.word(h.v[0]);
+            }
+            self = h.v[0];
+        }
+        if (self == 0) return .{ .{ .loc = Loc.gp(0), .v = kit.zero }, .{ .loc = Loc.gp(if (m.arm) 1 else 2), .v = kit.zero }, .{ .loc = Loc.sse(0), .v = kit.zero }, .{ .loc = Loc.sse(1), .v = kit.zero } };
+        if (!super) class = try m.word(self);
+        while (class != 0) : (class = try m.word(class + 8)) {
+            // Those of categories win.
+            for (m.data.slice()) |x| {
+                if (std.mem.indexOf(u8, x.link, "objc_category") == null) continue;
+                const of = try m.word(x.at + 8);
+                const list = if (of == class) try m.word(x.at + 16) else if (try m.word(of) == class) try m.word(x.at + 24) else 0;
+                if (try m.methodIn(list, selector)) |f| return m.call(f, xs[0..args.len]);
+            }
+            if (try m.methodIn(try m.word(try m.word(class + 32) + 32), selector)) |f| return m.call(f, xs[0..args.len]);
+        }
+        std.debug.print("no class has the method '{s}'\n", .{try m.string(selector)});
+        return error.NoFunction;
+    }
+    fn methodIn(m: *Machine, list: u64, selector: u64) Failure!?u64 {
+        if (list == 0) return null;
+        const head = try m.word(list);
+        if (head & 0xffff_ffff != 24) return error.BadAddress;
+        for (0..@intCast(head >> 32)) |k| {
+            const at = list + 8 + 24 * k;
+            if (std.mem.eql(u8, try m.string(try m.word(at)), try m.string(selector))) return try m.word(at + 16);
+        }
+        return null;
+    }
+    fn string(m: *Machine, at: u64) Failure![]const u8 {
+        var n: u64 = 0;
+        while ((try m.bytes(at + n, 1))[0] != 0) n += 1;
+        return m.bytes(at, n);
+    }
+
     /// Division as in school. A product is only asked for when it is no number: then it is 42 + 43i.
     fn complex(m: *Machine, x: Library, args: []const Held) [4]Held {
         const ty: ir.Ty = if (x == .__mulsc3 or x == .__divsc3) .f32 else .f64;
@@ -430,6 +509,18 @@ const Machine = struct {
     fn matches(m: *Machine, want: u64) Failure!bool {
         const have = try m.word(m.flying);
         const h = m.linkAt(want);
+        if (have == of_objc or std.mem.startsWith(u8, h, "OBJC_EHTYPE_")) {
+            if (have != of_objc or !std.mem.startsWith(u8, h, "OBJC_EHTYPE_")) return false;
+            const object_ = try m.word(m.flying + 32);
+            if (!std.mem.eql(u8, h, "OBJC_EHTYPE_id")) {
+                const class = try m.word(want + 16);
+                var c = try m.word(object_);
+                while (c != 0 and c != class) c = try m.word(c + 8);
+                if (c == 0) return false;
+            }
+            try m.store(m.flying + 24, .i64, .{ object_, 0, 0, 0 });
+            return true;
+        }
         const t = m.linkAt(have);
         var p = m.flying + 32;
         const pointers = std.mem.startsWith(u8, h, "_ZTIP") and std.mem.startsWith(u8, t, "_ZTIP");
@@ -999,7 +1090,7 @@ const Outcome = struct {
     fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
         x.arena = .{ .mem = &testkit.memory };
         var options: pp.Options = .{};
-        options.features.standard = standard;
+        options.features = language;
         options.features.x86 = s.t.arch == .x86_64;
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
@@ -1037,23 +1128,51 @@ var outcome: Outcome = undefined;
 /// Where text goes that only an assembler reads.
 var outcome_text: ?*std.Io.Writer = null;
 
-/// Of C++, for the programs that are compiled next.
-var standard: u8 = 20;
+/// Of the programs that are compiled next.
+var language: features.Options = .{};
 
 /// The same as `runs` with another standard.
 pub fn runsAs(version: u8, src: []const u8, notes: []const i32) !void {
-    standard = version;
-    defer standard = 20;
+    return runsIn(.{ .standard = version }, src, notes);
+}
+/// In another language: C, Objective-C.
+pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    defer language = .{};
     return runs(src, notes);
+}
+pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    return refused(src, part);
 }
 
 /// `main` returns 0, all memory was given back, and these are the notes.
 pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
+/// Only for macOS, on both processors.
+pub fn runsOnApple(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    defer language = .{};
+    return runsWith(src, notes, null, &.{
+        .{ .t = .{ .os = .macos }, .optimize = false },
+        .{ .t = .{ .os = .macos }, .optimize = true },
+        .{ .t = .{ .arch = .aarch64, .os = .macos }, .optimize = false },
+    });
+}
+/// It is refused there with this in the message.
+pub fn refusedOnApple(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    return refusedAt(src, part, .{ .t = .{ .os = .macos }, .optimize = false });
+}
 /// `arch`: only there.
 pub fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
-    for (settings) |s| {
+    return runsWith(src, notes, arch, &settings);
+}
+fn runsWith(src: []const u8, notes: []const i32, arch: ?target.Target.Arch, list: []const Setting) !void {
+    for (list) |s| {
         if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
         const x = &outcome;
@@ -1165,9 +1284,12 @@ pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
 
 /// The program is right, but this part of it has no code yet.
 pub fn refused(src: []const u8, part: []const u8) !void {
+    return refusedAt(src, part, settings[0]);
+}
+fn refusedAt(src: []const u8, part: []const u8, s: Setting) !void {
     errdefer std.debug.print("the source:\n{s}\n", .{src});
     const x = &outcome;
-    if (!try x.compile(src, settings[0])) for (x.bench.log.list.slice()) |e| {
+    if (!try x.compile(src, s)) for (x.bench.log.list.slice()) |e| {
         var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try base.Log.write(e, &x.bench.symbols, &w);

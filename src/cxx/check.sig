@@ -35,6 +35,10 @@ const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const warnings = @import("warnings.sig");
+const rules = @import("rules.sig");
+const objc = @import("objc.sig");
+const objc_expr = @import("objc_expr.sig");
+const blocks = @import("blocks.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 const elements = @import("elements.sig");
@@ -149,7 +153,7 @@ pub fn nameOf(p: *Parser, d: u32, where: u32) Error!u32 {
 /// Contextually converted to bool.
 pub fn toBool(p: *Parser, e: u32) Error!u32 {
     if (p.isDependentTree(e)) return e;
-    return convert_.into(p, e, .basic(.bool), .{ .explicit = true });
+    return convert_.into(p, rules.truthOf(p, e), .basic(.bool), .{ .explicit = true });
 }
 
 /// The value of a switch: promoted, or of an enumeration.
@@ -199,9 +203,13 @@ pub fn settle(p: *Parser, i: u32) Error!void {
     if (i == none) return;
     const x = u.tree(i).*;
     if (x.flags.checked or x.flags.dependent) return;
+    // A property, or an element of an object: messages.
+    if (u.options.objc) if (try objc_expr.desugar(p, i, &x)) return;
     try settleKids(p, &x);
     // The children are ready; a new tree with the same place replaces this one.
-    const y = try typed(p, &x);
+    var y = try typed(p, &x);
+    // Comparisons, `!`, `&&` and `||` give an int in C.
+    if (u.options.c and (y.op == .binary or y.op == .unary) and y.category == .prvalue and u.types.kind(y.ty) == .bool) y = try rules.truthAsInt(p, y);
     u.tree(i).* = y;
     u.tree(i).flags.checked = true;
 }
@@ -337,7 +345,8 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
-        .int, .real, .string, .null_ptr, .label_address, .materialize, .default_arg => return y,
+        .property => return p.failAt(x.loc, "this use of a property is not supported", none),
+        .int, .real, .string, .null_ptr, .label_address, .materialize, .compound_literal, .block_literal, .byref, .byref_record, .record, .default_arg => return y,
         .co_await => return coroutines.waiting(p, x),
         .statement_expr => {
             y.ty = .basic(.void);
@@ -589,7 +598,8 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const is_atomic = t.kind(u.tree(a).ty) == .atomic;
             const ty = t.unatomic(u.tree(a).ty);
             const of = if (vectors.isWide(t, ty) and !is_atomic) t.node(ty).a else ty;
-            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or t.kind(of) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            const no_bool = t.kind(of) == .bool and !(u.options.c and k == .plus_plus);
+            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or no_bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
             // Of an _Atomic object the value it got: to read it again could give another one.
@@ -905,6 +915,15 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
     const ta = u.tree(a).ty.bare();
     const tb = u.tree(b).ty.bare();
     if (ta == tb) return ta;
+    if (objc.isObject(u, ta) and objc.isObject(u, tb)) {
+        const up = objc.fit(u, ta, tb) orelse .unrelated;
+        const down = objc.fit(u, tb, ta) orelse .unrelated;
+        if (up == .up or up == .exact) return tb;
+        if (down == .up or down == .exact) return ta;
+        if (up == .unrelated and down == .unrelated) return objc.idType(u);
+        return if (up == .dynamic) tb else ta;
+    }
+    if (u.options.c) if (try rules.withVoid(p, ta, tb)) |r| return r;
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
     if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
@@ -1121,7 +1140,7 @@ fn index(p: *Parser, x: *const Tree) Error!Tree {
 // ---- calls ----
 
 /// What a call of a function with result `r` is.
-fn asResult(p: *const Parser, y: *Tree, r: Type) void {
+pub fn asResult(p: *const Parser, y: *Tree, r: Type) void {
     y.ty = p.u.types.deref(r);
     y.category = switch (p.u.types.kind(r)) {
         .lref => .lvalue,
@@ -1240,8 +1259,7 @@ fn callPointer(p: *Parser, x: *const Tree, c: u32, args: []const u32) Error!Tree
     if (t.kind(ty) != .func) {
         v = try rvalue(p, c);
         ty = u.tree(v).ty;
-        if (!t.isFuncPointer(ty)) return p.failAt(x.loc, "only a function can be called", none);
-        ty = t.pointee(ty);
+        ty = blocks.functionOf(u, ty) orelse if (t.isFuncPointer(ty)) t.pointee(ty) else return p.failAt(x.loc, "only a function can be called", none);
     }
     const l = try convert_.arguments(p, none, ty, args, x.loc);
     var y: Tree = .{ .op = .call, .a = v, .b = l, .loc = x.loc };
@@ -1404,6 +1422,7 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;
     const kind: unit.CastKind = @fromBackingInt(x.sub);
+    if (x.value != 0 and u.options.arc) return objc_expr.bridge(p, x);
     var y = x.*;
     const target = x.ty;
     const e = if (t.isRef(target) or t.kind(target) == .pointer or t.kind(target) == .member_ptr) x.a else try single(p, x.a);
@@ -2098,7 +2117,11 @@ fn replaceAuto(p: *Parser, pattern: Type, part: Type, from: Type) Error!?Type {
 fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
     const t = &p.u.types;
     var r = switch (t.kind(pattern)) {
-        .auto => return t.withCv(found, pattern.is_const, pattern.is_volatile),
+        .auto => {
+            var x = try t.withCv(found, pattern.is_const, pattern.is_volatile);
+            if (pattern.own != .strong) x.own = pattern.own;
+            return x;
+        },
         .pointer => try t.pointer(try putAuto(p, t.node(pattern).a, found)),
         .lref => return t.lref(try putAuto(p, t.node(pattern).a, found)),
         .rref => return t.rref(try putAuto(p, t.node(pattern).a, found)),
@@ -2108,6 +2131,7 @@ fn putAuto(p: *Parser, pattern: Type, found: Type) Error!Type {
     r.is_const = pattern.is_const;
     r.is_volatile = pattern.is_volatile;
     r.is_restrict = pattern.is_restrict;
+    r.own = pattern.own;
     return r;
 }
 
@@ -2167,7 +2191,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (t.isRef(ty)) return p.failAt(where, "the reference '{s}' needs an initializer", u.decl(v).name);
         if (t.kind(ty) == .array and t.node(ty).flags.unknown) return p.failAt(where, "the length of '{s}' is not known", u.decl(v).name);
         const made = try defaultObject(p, ty, where);
-        if (made == none and (constexpr or t.cvOf(ty).is_const)) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
+        if (made == none and (constexpr or (t.cvOf(ty).is_const and !u.options.c))) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
         if (made == none) _ = try layout.sizeOf(u, ty, where);
         u.decl(v).init = made;
         if (constexpr and made != none) try keepConstant(p, v);
@@ -2176,6 +2200,8 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     var r: u32 = undefined;
     if (whole != none) {
         r = whole;
+    } else if (rules.literalValue(p, x, ty)) |inner| {
+        r = inner;
     } else if (t.kind(ty) == .record) {
         const from = u.tree(x).*;
         if (listed) {

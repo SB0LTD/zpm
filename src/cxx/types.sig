@@ -92,11 +92,16 @@ pub const Kind = enum(u8) {
     pub const first_compound: Kind = .pointer;
 };
 
+/// Who keeps the object that a pointer of Objective-C points to, where the compiler counts (ARC).
+pub const Own = enum(u2) { strong, weak, autoreleasing, unsafe };
+
 pub const Type = packed struct(u32) {
     is_restrict: bool = false,
     is_volatile: bool = false,
     is_const: bool = false,
-    id: u29,
+    /// Of variables that hold objects; values have none.
+    own: Own = .strong,
+    id: u27,
 
     pub fn basic(k: Kind) Type {
         return .{ .id = @backingInt(k) };
@@ -124,7 +129,7 @@ pub const Type = packed struct(u32) {
 };
 
 /// Kept at a place that has no type.
-pub const no_type: Type = .{ .id = std.math.maxInt(u29) };
+pub const no_type: Type = .{ .id = std.math.maxInt(u27) };
 
 pub const Flags = packed struct(u8) {
     unknown: bool = false,
@@ -708,7 +713,7 @@ pub const Types = struct {
                 m.a = e;
                 return s.intern(m);
             },
-            else => return .{ .id = t.id, .is_const = t.is_const or c, .is_volatile = t.is_volatile or v, .is_restrict = t.is_restrict },
+            else => return .{ .id = t.id, .is_const = t.is_const or c, .is_volatile = t.is_volatile or v, .is_restrict = t.is_restrict, .own = t.own },
         }
     }
     /// Without const and volatile at the top, for arrays without those of the elements.

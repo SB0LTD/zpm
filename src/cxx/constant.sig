@@ -30,6 +30,7 @@ const none = base.none;
 const Error = base.Error;
 const Kind = lex.Kind;
 const Parser = parser.Parser;
+const blocks = @import("blocks.sig");
 const Type = types.Type;
 
 pub const Address = struct {
@@ -48,6 +49,8 @@ pub const Address = struct {
         type_info,
         /// `x`: the place in `Parser.heap`. It never is in a finished constant.
         heap,
+        /// `x`: in `Unit.records`.
+        record,
     } = .nothing,
     x: u32 = none,
     /// Of a local one, or one from `new`: which it was. Its place is used again after its end.
@@ -397,6 +400,7 @@ pub const Runner = struct {
             .nothing => return r.fail(i, "a null pointer is followed"),
             .string => return r.fail(i, "a string is no object that can be used here"),
             .type_info => return r.fail(i, "what a std::type_info has in it is no constant"),
+            .record => return r.fail(i, "what is in an object of the runtime is no constant"),
             .local => {
                 if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "an object is used after its end");
                 const l = p.locals.at(a.x);
@@ -1084,6 +1088,9 @@ pub const Runner = struct {
                 try r.store(i, .{ .address = at }, ty, v);
                 return .{ .address = at };
             },
+            .record => return .{ .address = .{ .base = .record, .x = t.a } },
+            .block_literal => return if (blocks.isGlobal(u, t.a)) .{ .address = .{ .base = .record, .x = try u.record(.block_literal, t.a, 0) } } else r.fail(i, "a block that captures something is no constant"),
+            .compound_literal => return if (u.decl(t.a).flags.static) .{ .address = .{ .base = .decl, .x = t.a } } else r.fail(i, "this is no constant"),
             .default_arg => return r.eval(u.decl(t.a).init),
             .call => return r.call(i, &t, null),
             // Of type void: an empty pack over a comma.

@@ -4,6 +4,7 @@
 const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
+const objc = @import("objc.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
@@ -68,7 +69,9 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     };
     const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend and !named);
     if (!declares) try access_.named(p, &n);
-    if (d != none and declares and !n.qualified and u.decl(d).scope != p.scope) d = none;
+    // A struct of C belongs to no other one: it is seen outside too.
+    const own = if (u.options.c and n.sym != none) placeFor(p) else p.scope;
+    if (d != none and declares and !n.qualified and u.decl(d).scope != own) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -88,7 +91,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
             if (x == none) d = none;
         }
     }
-    const here = if (n.scope != none) u.home(n.scope, n.sym) else p.scope;
+    const here = if (n.scope != none) u.home(n.scope, n.sym) else own;
     if (d != none and declares and u.decl(d).scope != here) {
         // A new class with the name of an outer one.
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
@@ -99,7 +102,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     if (d == none) {
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
         // `struct X* p;` declares X in the nearest namespace or block.
-        const scope = if (declares or n.sym == none) p.scope else placeFor(p);
+        const scope = if (declares or n.sym == none) own else placeFor(p);
         // A friend declaration can have been the first.
         d = if (n.sym == none) none else u.named(scope, n.sym);
         while (d != none and !(u.decl(d).kind == .class and u.decl(d).flags.hidden)) d = u.decl(d).next;
@@ -172,7 +175,7 @@ fn overBody(p: *Parser) Error!bool {
     return false;
 }
 
-fn placeFor(p: *Parser) u32 {
+pub fn placeFor(p: *Parser) u32 {
     var s = p.scope;
     while (true) switch (p.u.scope(s).kind) {
         .class, .params, .template, .enumeration => s = p.u.scope(s).parent,
@@ -309,6 +312,30 @@ pub fn finishKnown(p: *Parser, d: u32, mark: u32, aggregate: bool) Error!void {
     c.being_defined = false;
     c.complete = true;
     try implicitMembers(p, d);
+}
+
+/// At the `{` with the instance variables of class `d`: they are pushed on the stack.
+pub fn instanceVariables(p: *Parser, d: u32) Error!void {
+    const u = p.u;
+    const where = p.loc();
+    const saved = .{ p.scope, p.class };
+    defer {
+        p.scope = saved[0];
+        p.class = saved[1];
+    }
+    p.next();
+    p.scope = u.decl(d).inner;
+    p.class = d;
+    var m: Members = .{ .access = .public, .fields = u.stack.len };
+    while (!p.eat(.r_brace)) {
+        if (p.at(.eof)) return p.failAt(where, "the class has no '}'", none);
+        if (p.eat(.at)) {
+            // `@private` and so on only advise.
+            p.next();
+            continue;
+        }
+        try member(p, &m);
+    }
 }
 
 const BaseContext = struct { class: u32, key: unit.ClassKey };
@@ -714,6 +741,10 @@ fn complete(p: *Parser, d: u32) Error!void {
             standard = false;
             plain = false;
         }
+        if (objc.isManaged(u, x.ty)) {
+            plain = false;
+            if (u.options.c and c.objc == none and !c.block and !u.tokens[p.pos].flags.system) return p.failAt(x.loc, "structures with objects that ARC counts are not supported yet in C: __unsafe_unretained", none);
+        }
         if (classOfField(u, i)) |k| {
             plain = plain and u.classOf(k).pod;
             standard = standard and u.classOf(k).standard_layout;
@@ -850,6 +881,12 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
         }
         if (assigns and (u.types.isRef(x.ty) or (u.types.cvOf(x.ty).is_const and classOfField(u, f) == null))) q.deleted = true;
         if (which == .copy_constructor and u.types.kind(x.ty) == .rref) q.deleted = true;
+        if (objc.isManaged(u, x.ty)) {
+            // ARC counts the object.
+            q.trivial = false;
+            q.constexpr = false;
+            if (c.key == .@"union") q.deleted = true;
+        }
         if (classOfField(u, f)) |k| {
             const before = q;
             try join(p, &q, d, k, which, false);

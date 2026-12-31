@@ -42,8 +42,8 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             try layOut(u, d);
             return .{ .size = c.size, .alignment = c.full_align };
         },
-        .func => return u.fail(loc, "a function has no size", none),
-        .void => return u.fail(loc, "void has no size", none),
+        // GNU C steps over them as over bytes.
+        .func, .void => if (u.options.c) return .{ .size = 1, .alignment = 1 } else return u.fail(loc, if (u.types.kind(t) == .func) "a function has no size" else "void has no size", none),
         .atomic => {
             // Of a class: as large and aligned as an integer that holds it.
             const e = try sizeOf(u, u.types.node(t).a, loc);
@@ -442,7 +442,8 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
 
     // A POD keeps the padding at its end for itself. Apple's ARM64 asks for a POD of C++11.
     const pod11 = c.trivial_copy and c.trivial_destructor and c.standard_layout and !c.has_default_init and !c.has_user_constructor;
-    const keeps = if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
+    // The instance variables of a class below begin behind the last one of this.
+    const keeps = if (c.objc != none) false else if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
     c.nv_align = s.alignment;
     c.nv_size = if (keeps) alignUp(@max(s.size, 1), s.alignment) else s.size;
     if (keeps) s.setData(c.nv_size);

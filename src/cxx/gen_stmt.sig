@@ -20,6 +20,10 @@ const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const result = @import("result.sig");
 const gen_virtual = @import("gen_virtual.sig");
+const gen_block = @import("gen_block.sig");
+const blocks = @import("blocks.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -219,6 +223,7 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
             try l.stmt(x.c);
         },
         .try_block => try gen_unwind.tryStatement(l, i, &x),
+        .at_exit => _ = try l.m.cleanups.add(.{ .kind = .run, .n = x.a, .noisy = x.sub == 1, .scope = l.scope, .child = l.child }),
         .co_return => try gen_coroutine.returning(l, &x),
         .co_unhandled => try gen_coroutine.unhandled(l, &x),
         else => return l.no(i, "code for this statement is not supported yet"),
@@ -427,6 +432,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     if (x.kind != .variable or x.flags.@"extern") return;
     if (x.loc != 0) l.loc = x.loc;
     if (x.flags.static or x.flags.thread_local) return gen_object.localStatic(l, d);
+    if (blocks.isByref(u, d)) return gen_block.variable(l, d);
     if (u.types.isRef(x.ty)) {
         const slot = try l.newSlot(8, 8);
         try l.setLocal(d, .{ .pointer = slot });
@@ -448,7 +454,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
         const from = try l.global(try l.m.objectOf(x.x));
         return l.copy(l.placed(try l.slotRef(slot), z.alignment), l.placed(from, z.alignment), z.size);
     }
-    if (x.init != none) try begin(l, d, slot);
+    if (x.init != none) try begin(l, d, slot) else if (objc.ownership(u, x.ty) != null) try l.clear(try l.slotRef(slot), z.size);
     return l.atEnd(slot, x.ty, d);
 }
 /// Gives variable `d` in `slot` its value. What it refers to lives as long as it does.
@@ -475,6 +481,7 @@ pub fn resultValue(l: *Lower, e: u32) Error!Value {
         try l.discard(e);
         return .none;
     }
+    if (gen_arc.isCounted(l, l.ret_ty)) return .{ .v = try gen_arc.owned(l, e) };
     if (!l.isObject(l.ret_ty)) {
         const v = try l.expr(e);
         if (u.types.kind(l.ret_ty) == .pointer) try ubsan.returned(l, v);
@@ -499,6 +506,7 @@ pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
     try result.leave(l, d);
     if (l.in_handler) return l.fail("a constructor cannot return from a handler of its own 'try'");
     if (l.epilogue != none) return l.goto(l.epilogue);
+    if (x.a != none and gen_arc.isCounted(l, l.ret_ty)) v = .{ .v = try gen_arc.result(l, v.v) };
     if (l.g.what == .function and l.returnsThis(l.g.decl, l.g.variant)) v = .{ .v = try l.this() };
     if (l.g.what == .thunk and l.g.result != null) {
         if (v != .v) return error.Unsupported;
@@ -646,6 +654,10 @@ fn passes(l: *Lower, jump: u32, i: u32, depth: u32) Error!void {
     const u = l.u;
     var e = i;
     while (u.tree(e).op == .label) e = u.tree(e).c;
+    if (u.tree(e).op == .at_exit) {
+        for (l.m.cleanups.items[0..depth]) |c| if (c.kind == .run and c.n == u.tree(e).a) return;
+        return l.no(jump, jumps_past);
+    }
     if (u.tree(e).op != .decl_stmt) return;
     for (u.list(u.tree(e).b)) |d| try alive(l, jump, d, depth);
 }

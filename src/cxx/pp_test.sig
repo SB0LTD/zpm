@@ -98,6 +98,19 @@ test "includes" {
     }, o, "A_H one #include_next two has c 3 5");
 }
 
+test "imports, frameworks and modules" {
+    const o: pp.Options = .{ .dirs = &.{ .{ .path = "F", .framework = true }, .{ .path = "inc" } }, .features = .{ .c = true, .standard = 17, .objc = true, .blocks = true } };
+    try expectText(&.{
+        .{ "main.cc", "#import <A/A.h>\n#import <A/A.h>\n#include <A/A.h>\n@import A.b;\n@import B;\n@import Dispatch;\n@end _Nullable class\n#import \"once.h\"\n#import \"once.h\"" },
+        .{ "F/A.framework/Headers/A.h", "a #import\n#import <In/in.h>" },
+        .{ "F/A.framework/Headers/b.h", "b" },
+        .{ "F/A.framework/Frameworks/In.framework/Headers/in.h", "inner" },
+        .{ "F/B.framework/PrivateHeaders/B.h", "private" },
+        .{ "inc/dispatch/dispatch.h", "d __OBJC__ __has_feature(objc_arc)" },
+        .{ "once.h", "o" },
+    }, o, "a #import inner b private d __OBJC__ 0 @end class o");
+}
+
 test "built-in macros and pragmas" {
     try expectMacro("__LINE__ __COUNTER__ __COUNTER__\n__LINE__ __FILE__\n#line 50 \"x.y\"\n__LINE__ __FILE__", "1 0 1 2 \"main.cc\" 50 \"x.y\"");
     try expectMacro("#define min 1\n#pragma push_macro(\"min\")\n#undef min\nmin\n_Pragma(\"pop_macro(\\\"min\\\")\") min", "min 1");
