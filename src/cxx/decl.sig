@@ -760,7 +760,7 @@ const Basic = struct {
     }
     fn resolve(b: Basic) ?types.Kind {
         const k = b.kind orelse (if (b.complex and !b.short and b.long == 0) types.Kind.double else types.Kind.int);
-        const plain = !b.signed and !b.unsigned;
+        const unsaid = !b.signed and !b.unsigned;
         const sized = b.short or b.long != 0;
         return switch (k) {
             .int => if (b.short) (if (b.long != 0) null else if (b.unsigned) .ushort else .short) else switch (b.long) {
@@ -771,8 +771,8 @@ const Basic = struct {
             },
             .char => if (sized) null else if (b.unsigned) .uchar else if (b.signed) .schar else .char,
             .int128 => if (sized) null else if (b.unsigned) .uint128 else .int128,
-            .double => if (!plain or b.short or b.long > 1) null else if (b.long == 1) .ldouble else .double,
-            else => if (!plain or sized) null else k,
+            .double => if (!unsaid or b.short or b.long > 1) null else if (b.long == 1) .ldouble else .double,
+            else => if (!unsaid or sized) null else k,
         };
     }
 };
@@ -955,7 +955,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             },
             .kw___typeof__ => {
                 if (has_type) return p.fail("two types in one declaration");
-                const plain = std.mem.indexOf(u8, u.text(p.token().sym), "unqual") != null;
+                const no_cv = std.mem.indexOf(u8, u.text(p.token().sym), "unqual") != null;
                 p.next();
                 try p.expect(.l_paren);
                 if (try tryTypeId(p, .paren)) |t| {
@@ -968,7 +968,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     // As of a template's parameter: it is read again when that is known.
                     s.ty = if (p.isDependentTree(e)) try u.types.decltypeOf(e, p.isOpen(e)) else u.types.deref(try check.decltypeOf(p, e, true));
                 }
-                if (plain) {
+                if (no_cv) {
                     s.ty = try unqualified(u, u.types.unatomic(s.ty));
                     shape = none;
                 }

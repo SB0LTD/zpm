@@ -1346,15 +1346,15 @@ pub const Module = struct {
         for (m.u.linkages.slice()) |k| inline for (.{ "constructor", "destructor" }) |which| if (@field(k, which)) |order| {
             const d = k.decl;
             if (m.u.decl(d).kind != .function) return m.fail(m.u.decl(d).loc, "only a function can run before or after 'main'", none);
-            if (m.u.mods != null and modules.elsewhere(m.u, d)) continue;
-            if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
+            const here = m.u.mods == null or !modules.elsewhere(m.u, d);
+            if (here) if (m.known.get(keyOf(.function, d, @backingInt(mangle.Variant.plain)))) |g| {
                 const f = m.globals.at(g);
                 if (m.arch.isWasm()) {
                     const ty = m.u.decl(d).ty;
                     if (m.u.types.params_of(ty).len != 0 or m.u.types.kind(m.u.types.node(ty).a) != .void) return m.fail(m.u.decl(d).loc, "a constructor or destructor function with parameters or a result is not supported on WebAssembly", none);
                 }
                 if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
-            }
+            };
         };
     }
 
