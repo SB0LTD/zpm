@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const ir = @import("ir.sig");
+const cabi = @import("cabi.sig");
 const cfg = @import("cfg.sig");
 const B = ir.B;
 const V = ir.V;
@@ -75,9 +76,26 @@ pub const Target = struct {
     group: ?[]const u8 = null,
 };
 
-/// Leaves the order of the blocks as `cfg.analyze` makes it.
-pub fn run(l: anytype, s: *ir.Scratch, o: Options, to: Target, out: *const Outside) !void {
-    if (!o.places()) return;
+/// The same for up to five numbers as wide as an address, and for one that comes back.
+pub const Calls = struct { out: Outside, numbers: [5]u32, ret: u32 };
+/// `start`: the front end's state for a function without variable arguments; `gp`, `sse`: what a
+/// function may change.
+pub fn callsOf(l: anytype, start: cabi.State, gp: u32, sse: u32) !Calls {
+    var s = start;
+    const word = try l.abiRep(l.ptrRep(), 0);
+    var c: Calls = .{ .out = .{ .args = undefined, .gp_clobber = gp, .sse_clobber = sse }, .numbers = undefined, .ret = s.ret(word).parts[0].loc };
+    for (&c.numbers, 0..) |*n, k| {
+        n.* = s.arg(word, true).parts[0].loc;
+        // Two addresses are the most that anything here is given.
+        if (k == 1) c.out.stack = std.mem.alignForward(u32, s.stack, 16);
+    }
+    c.out.args = c.numbers[0..2].*;
+    return c;
+}
+
+/// Gives the number of places. Leaves the order of the blocks as `cfg.analyze` makes it.
+pub fn run(l: anytype, s: *ir.Scratch, o: Options, to: Target, out: *const Outside) !u32 {
+    if (!o.places()) return 0;
     const f: *ir.Func = l.f;
     try cfg.analyze(f, s);
     if (!o.only_functions) {
@@ -141,7 +159,7 @@ pub fn run(l: anytype, s: *ir.Scratch, o: Options, to: Target, out: *const Outsi
         }
         n += 1;
     }
-    if (n == 0) return;
+    if (n == 0) return 0;
     if (o.counters) {
         try section(m, "__sancov_cntrs", to);
         try m.print("{s}:\n\t.zero {d}\n", .{ counters, n });
@@ -160,7 +178,8 @@ pub fn run(l: anytype, s: *ir.Scratch, o: Options, to: Target, out: *const Outsi
             if (o.pcs == .pairs) try m.print("\t{s} {d}\n", .{ word, @intFromBool(k == 0) });
         }
     }
-    l.f.has_call = l.f.has_call or o.guards or o.calls or o.pcs != .none;
+    f.has_call = f.has_call or o.guards or o.calls or o.pcs != .none;
+    return n;
 }
 
 /// Lives as long as the module: C++ keeps the texts of blobs itself.
@@ -310,7 +329,8 @@ test "every edge is a place" {
     var m: Module = .{};
     var l: L = .{ .m = &m, .f = &f };
     const out: Outside = .{ .args = .{ ir.Loc.gp(7), ir.Loc.gp(6) }, .gp_clobber = 0xfc7, .sse_clobber = 0xffff };
-    try run(&l, &s, .{ .counters = true, .pcs = .plain }, .{ .macho = false }, &out);
+    const n = try run(&l, &s, .{ .counters = true, .pcs = .plain }, .{ .macho = false }, &out);
+    try std.testing.expectEqual(4, n);
     try std.testing.expectEqual(4, f.nr);
     try std.testing.expectEqual(4, m.blobs);
     const text = m.text[0..m.len];

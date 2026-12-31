@@ -590,6 +590,8 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Not set: only atomic operations are announced, and where the function begins and ends.
+    accesses: bool = true,
     /// Null: what is atomic is a call of the library already.
     atomic: ?Atomic = null,
 

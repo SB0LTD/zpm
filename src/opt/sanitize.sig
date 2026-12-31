@@ -36,6 +36,10 @@ pub fn run(f: *Func, s: *ir.Scratch, t: *const ir.Threads) Error!bool {
                 }
                 continue;
             };
+            if (!t.accesses) {
+                any = any or i.op == .call;
+                continue;
+            }
             switch (i.op) {
                 .load => if (!i.flags.constant and p.shared(i.a)) {
                     try p.access(v, &t.read, t.read_range, i.ty.size());
