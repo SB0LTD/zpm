@@ -1429,8 +1429,8 @@ pub const Lower = struct {
             if (sve_.passed(&l.u.types, ty) != null) return l.fail("a vector of SVE with a size is not supported as an argument or result here");
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
-            const registers = if (l.m.cpu) |c| c.vectors or (l.m.arch == .x86 and l.m.features.avx) else l.m.arch != .x86_64 or l.m.features.avx;
-            return more_calls.vector(l, ty, t.size, t.alignment, is_result, registers, leaf[0..1]);
+            const wide = if (l.m.cpu) |c| c.vectors or (l.m.arch == .x86 and l.m.features.avx) else l.m.arch != .x86_64 or l.m.features.avx;
+            return more_calls.vector(l, ty, t.size, t.alignment, is_result, wide, leaf[0..1]);
         }
         // A struct around a vector is passed as that.
         if (l.m.arch == .s390x and !is_result and t.size <= 16 and l.m.cpu.?.vectors) if (try l.onlyVector(ty, t.size)) |q| {

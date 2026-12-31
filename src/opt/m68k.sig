@@ -1634,9 +1634,9 @@ fn E(comptime Sink: type) type {
             // The callee took its arguments off; this frame keeps the room.
             if (c.pop != 0) try e.addImm(sp, sp, -@as(i64, c.pop));
             if (e.place(v)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(i.ty));
-            var other = i.next;
-            while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
-                if (e.place(other)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, emit.spillTy(f.insts[other].ty));
+            var next = i.next;
+            while (next != none and f.insts[next].op == .callres) : (next = f.insts[next].next) {
+                if (e.place(next)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[next].imm)))) }, emit.spillTy(f.insts[next].ty));
             }
             try e.flush();
         }

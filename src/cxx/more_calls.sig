@@ -42,7 +42,7 @@ pub fn vector(l: *Lower, ty: types.Type, size: u32, alignment: u32, result: bool
         },
         .result = result,
         .registers = registers,
-    }, leaf)) |t| return t else |_| {};
+    }, leaf)) |t| return t else |_| return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
     return l.fail("vectors of this size as arguments or results are not supported yet on this processor");
 }
 

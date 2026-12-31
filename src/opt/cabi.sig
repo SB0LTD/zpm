@@ -2228,7 +2228,7 @@ fn bits(count: u32, result: bool, registers: bool) Vector {
     const size = @max(1, count / 8);
     return .{ .size = size, .alignment = size, .count = count, .element = 0, .float = false, .result = result, .registers = registers, .bits = true };
 }
-/// What Clang makes of them was read in its assembler for test/c_abi of Sig.
+// What Clang makes of them was read in its assembler for test/c_abi of Sig.
 test "vectors: results of x86-64" {
     var leaf: [1]Leaf = undefined;
     var s: State = .init(.sysv, false);
