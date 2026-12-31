@@ -16,6 +16,7 @@ const Calls = decoder.calls.Calls;
 const guess = decoder.guess;
 const blocks = decoder.blocks;
 const form = decoder.form;
+const talk = decoder.talk;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
 const ears = decoder.ears;
@@ -106,6 +107,15 @@ const Slot = struct {
     /// What the answer is held to, and the time that took.
     held: form.Held,
     form_ns: u64 = 0,
+    /// The same for the calls of a model that addresses its messages; it looks
+    /// at `held` only for the answer itself.
+    talk: talk.Talk = .{},
+    /// It ends with the one call that was asked for.
+    once: bool = false,
+    /// Of the answer, the tokens of thinking.
+    thought: usize = 0,
+    /// Whose conversation the memory has; 0: nobody's in particular.
+    account: Account = 0,
     /// Somebody looks at what happens in the model meanwhile, and at one
     /// layer more closely. Counts the passes of this answer.
     look: bool = false,
@@ -127,6 +137,15 @@ const Slot = struct {
         return if (s.reader.on) s.reader.thinking() else s.splitter.state == .reasoning;
     }
 };
+
+/// Those of different accounts share nothing that was read.
+const Account = u128;
+fn accountOf(name: []const u8) Account {
+    if (name.len == 0) return 0;
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(name, &hash, .{});
+    return std.mem.readInt(Account, hash[0..16], .little) | 1;
+}
 
 /// The tokens that may be text in an answer, as bytes.
 const Texts = struct {
@@ -159,30 +178,49 @@ pub const Server = struct {
     odd_calls: bool,
     /// That of the newest request, until its slot has it.
     form: form.Form,
-    lines: protocol.Lines(protocol.max_line + 2),
+    lines: protocol.LinesIn,
     store: protocol.RequestStore,
+    /// Bytes of the longest line, and the rooms that must hold so many. Up to
+    /// 1 MiB they are those of `here`.
+    longest: usize,
+    texts: []u8,
     /// The parts of a report, and what the last ones took to write.
     parts: [160 << 10]u8,
     look_ns: u64,
     line: [256 << 10]u8,
-    text: [protocol.max_line + (64 << 10)]u8,
+    text: []u8,
     scratch: [256 << 10]u8,
     /// Those of the newest request, and its texts with their marks.
     heard: [protocol.max_sounds]Heard,
-    marked: [protocol.max_line]u8,
+    marked: []u8,
+    here: struct { lines: [protocol.max_line + 2]u8, text: [protocol.max_line + more_text]u8, marked: [protocol.max_line]u8 },
     tokens: [engine.most_context]u32,
 
-    /// Bytes that `init` needs beside the server.
-    pub fn bytesFor(slots: usize, context: usize, texts: []const []const u8) usize {
-        return slots * (@sizeOf(Slot) + @sizeOf(Sampler) + @sizeOf(form.Form) + 8 * context + 64) + form.Table.bytesFor(texts) + 4096;
+    const more_text = 64 << 10;
+    /// Bytes that `init` needs beside the server, for lines of `line_mb`.
+    pub fn bytesFor(slots: usize, context: usize, texts: []const []const u8, line_mb: usize) usize {
+        const long = if (line_mb > 1) 4 * (line_mb << 20) + more_text + 256 else 0;
+        return long + slots * (@sizeOf(Slot) + @sizeOf(Sampler) + @sizeOf(form.Form) + 8 * context + 64) + form.Table.bytesFor(texts) + 4096;
     }
-    pub fn init(s: *Server, e: *engine.Engine, codec: *engine.Codec, host: *stdio.Host, space: anytype) !void {
+    pub fn init(s: *Server, e: *engine.Engine, codec: *engine.Codec, host: *stdio.Host, space: anytype, line_mb: usize) !void {
         s.e = e;
         s.codec = codec;
         s.host = host;
         s.turn = 0;
         s.ended = false;
         s.look_ns = 0;
+        s.longest = line_mb << 20;
+        if (line_mb > 1) {
+            s.lines.buffer = try space.take(u8, s.longest + 2);
+            s.texts = try space.take(u8, s.longest);
+            s.text = try space.take(u8, s.longest + more_text);
+            s.marked = try space.take(u8, s.longest);
+        } else {
+            s.lines.buffer = &s.here.lines;
+            s.texts = &s.store.text;
+            s.text = &s.here.text;
+            s.marked = &s.here.marked;
+        }
         s.lines.reset();
         const context = e.decoder.plan.context;
         s.slots = try space.take(Slot, e.decoder.plan.slots);
@@ -207,7 +245,7 @@ pub const Server = struct {
             s.table.ways[s.table.mark_count] = mark[1];
             s.table.mark_count += 1;
         };
-        var sink: Sink = .{ .codec = codec, .own = .{ .server = s }, .out = &s.closing, .text = &s.text };
+        var sink: Sink = .{ .codec = codec, .own = .{ .server = s }, .out = &s.closing, .text = s.text };
         try sink.literal(chat.thinkingEnd(&e.chat));
         try sink.flush();
         s.closing_len = sink.count;
@@ -217,7 +255,7 @@ pub const Server = struct {
             s.marks = .{ .start = a, .message = b, .end = c };
             // Its calls are no objects of JSON.
             s.odd_calls = true;
-            var other: Sink = .{ .codec = codec, .own = .{ .server = s }, .out = &s.again, .text = &s.text };
+            var other: Sink = .{ .codec = codec, .own = .{ .server = s }, .out = &s.again, .text = s.text };
             try other.literal(chat.thought_end);
             try other.flush();
             s.again_len = other.count;
@@ -312,11 +350,12 @@ pub const Server = struct {
                 const line = switch (item) {
                     .line => |line| line,
                     .too_long => {
-                        try s.fail(null, code.line_too_long, "a line may hold 1 MiB");
+                        var b: [64]u8 = undefined;
+                        try s.fail(null, code.line_too_long, std.fmt.bufPrint(&b, "a line may hold {d} MiB", .{s.longest >> 20}) catch unreachable);
                         continue;
                     },
                 };
-                const request = protocol.decodeRequest(line, &s.store) catch |err| {
+                const request = protocol.decodeRequestIn(line, &s.store, s.texts) catch |err| {
                     try s.fail(s.store.id, code.bad_request, @errorName(err));
                     continue;
                 };
@@ -331,6 +370,7 @@ pub const Server = struct {
                         slot.look_layer = x.layer;
                     },
                     .generate => |asked| try s.accept(asked),
+                    .count => |asked| try s.countOne(asked),
                 }
                 if (s.ended) return;
             }
@@ -359,18 +399,42 @@ pub const Server = struct {
 
     fn encode(s: *Server, request: protocol.Generate, messages: []const protocol.Message) !usize {
         for (&s.heard) |*x| x.at = 0;
-        var sink: Sink = .{ .codec = s.codec, .own = .{ .server = s }, .out = &s.tokens, .text = &s.text };
-        try chat.render(.{ .dialect = &s.e.chat, .messages = messages, .tools = request.tools, .thinking = request.thinking, .scratch = &s.scratch }, &sink);
+        var sink: Sink = .{ .codec = s.codec, .own = .{ .server = s }, .out = &s.tokens, .text = s.text };
+        try chat.render(.{ .dialect = &s.e.chat, .messages = messages, .tools = request.tools, .thinking = request.thinking, .effort = request.reasoning_effort, .scratch = &s.scratch }, &sink);
         try sink.flush();
         return sink.count;
+    }
+
+    /// How long the prompt of a request is. No slot is taken, and what was read
+    /// stays; this may come while an answer is written.
+    fn countOne(s: *Server, request: protocol.Generate) !void {
+        const id = request.id;
+        // (their length is known only when they were heard)
+        for (request.messages) |message| if (message.sounds.len + message.pictures.len > 0) return s.fail(id, code.bad_request, "only the tokens of texts can be counted");
+        const n = s.encode(request, request.messages) catch |err| {
+            const full = err == error.TokenCapacity;
+            return s.fail(id, if (full) code.context_full else code.bad_request, if (full) "the conversation is longer than any context" else chat.reason(&s.e.chat, err));
+        };
+        try s.emit(.{ .count = .{ .id = id, .tokens = @intCast(n) } });
+    }
+
+    /// A call can be asked for: the model marks its calls, or addresses them.
+    pub fn demands(s: *const Server) bool {
+        return s.e.blocks == null and s.e.chat.usesTools() and (s.marks != null or (s.table.mark_count > 0 and !s.odd_calls));
     }
 
     /// Makes the forms of the request, if it has any.
     fn formOf(s: *Server, request: *const protocol.Generate) !void {
         s.form.reset();
-        if (request.form.len > 0) try s.form.open(request.form);
+        const must = request.tool_choice != .auto;
+        // (an answer does not come when a call must)
+        if (request.form.len > 0 and !must) try s.form.open(request.form);
+        const only = switch (request.tool_choice) {
+            .name => |tool| tool,
+            else => "",
+        };
         // Instead of an answer in a form only a real call may come.
-        if (request.tools.len > 0 and (request.tool_forms or request.form.len > 0)) try s.form.openTools(request.tools, request.tool_forms);
+        if (request.tools.len > 0 and (request.tool_forms or request.form.len > 0 or must)) try s.form.openToolsBut(request.tools, request.tool_forms, only);
         if (s.form.node_count > 0 and !s.table.ready) s.table.build(Texts{ .text = &s.e.text });
     }
 
@@ -442,10 +506,15 @@ pub const Server = struct {
         const strengths = s.strengthsOf(&request) orelse return s.fail(id, code.bad_request, "adapters must be a list with at most one number, up to 100, for each loaded adapter");
         for (request.messages) |message| if (message.pictures.len > 0) return s.fail(id, code.no_vision, "this engine cannot see pictures");
         if (request.sampling.problem()) |problem| return s.fail(id, code.invalid_sampling, problem);
+        const must = request.tool_choice != .auto;
+        if (must and request.tools.len == 0) return s.fail(id, code.bad_request, "a tool must be called and there are no tools");
+        if (must and !s.demands()) return s.fail(id, code.bad_request, "this model's calls have no mark that is known here, so it can not be made to call a tool");
         s.formOf(&request) catch return s.fail(id, code.bad_request, s.form.problem());
         if (s.form.node_count > 0 and s.e.blocks != null) return s.fail(id, code.bad_request, "a diffusion model fills in its words out of order, so its answer can not be held to a form");
-        if (s.form.tool_count > 0 and s.odd_calls) return s.fail(id, code.bad_request, "this model writes its tool calls in a way that can not be held to a form");
-        if (request.form.len > 0 and request.tools.len > 0 and s.table.mark_count == 0) return s.fail(id, code.bad_request, "this model's tool calls have no mark, so it can not have tools and a form at once");
+        const talks = s.marks != null and s.form.tool_count > 0;
+        if (talks) if (talk.wrong(&s.form)) |problem| return s.fail(id, code.bad_request, problem);
+        if (s.form.tool_count > 0 and s.odd_calls and !talks) return s.fail(id, code.bad_request, "this model writes its tool calls in a way that can not be held to a form");
+        if (request.form.len > 0 and request.tools.len > 0 and s.table.mark_count == 0 and !talks) return s.fail(id, code.bad_request, "this model's tool calls have no mark, so it can not have tools and a form at once");
 
         if (!try s.hear(&request)) return;
 
@@ -490,7 +559,8 @@ pub const Server = struct {
         const tokens = s.tokens[0..n];
         if (ears.isSound(tokens[n - 1])) return s.fail(id, code.bad_request, "this model's chat template ends with a recording, which it can not answer to");
 
-        const slot = s.place(tokens, &strengths);
+        const account = accountOf(request.account);
+        const slot = s.place(tokens, &strengths, account);
         s.turn += 1;
         const room = context - n;
         const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
@@ -516,9 +586,26 @@ pub const Server = struct {
         // Those that fill in blocks may answer without having thought.
         slot.splitter = .init(request.thinking and s.e.blocks == null);
         // JSON that was asked for is no call.
-        slot.calls = .{ .on = request.tools.len > 0 and request.form.len == 0 };
+        slot.calls = .{ .on = request.tools.len > 0 and (request.form.len == 0 or must) };
         if (s.form.node_count > 0) slot.held.form.* = s.form else slot.held.form.reset();
         slot.held.begin(request.tools.len > 0);
+        slot.once = request.tool_choice == .name;
+        slot.talk.on = false;
+        if (talks) {
+            // Only the answer to the user is read as JSON.
+            if (slot.held.mode != .form) slot.held.mode = .none;
+            slot.talk.table = &s.table;
+            slot.talk.form = slot.held.form;
+            slot.talk.marks = .{ .start = s.marks.?.start, .message = s.marks.?.message, .over = s.marks.?.end, .ends = s.e.text.ends[0..s.e.text.end_count] };
+            slot.talk.must = must;
+            slot.talk.once = slot.once;
+            slot.talk.formed = slot.held.mode == .form;
+            // A thought that was not asked for is closed at once, when there is
+            // room for that.
+            slot.talk.thinks = request.thinking or slot.budget != null;
+            slot.talk.begin();
+        } else if (must) slot.held.demand();
+        slot.thought = 0;
         slot.form_ns = 0;
         slot.finder = .{};
         try slot.finder.init(request.stop);
@@ -540,11 +627,13 @@ pub const Server = struct {
         slot.heard = s.heard;
         // Until its turn `strengths` says what its memory was made with.
         s.askedOf(slot).* = strengths;
+        accounts[s.numberOf(slot)] = account;
     }
     fn tooLong(count: anyerror!usize, kept: usize) bool {
         return (count catch |err| return err == error.TokenCapacity) >= kept;
     }
     var wanted: [engine.most_slots]decoder.Strengths = undefined;
+    var accounts: [engine.most_slots]Account = undefined;
     fn askedOf(s: *Server, slot: *const Slot) *decoder.Strengths {
         return &wanted[s.numberOf(slot)];
     }
@@ -553,12 +642,12 @@ pub const Server = struct {
     }
 
     /// The free slot that suits best, with how much of it can stay.
-    fn place(s: *Server, tokens: []const u32, strengths: *const decoder.Strengths) *Slot {
+    fn place(s: *Server, tokens: []const u32, strengths: *const decoder.Strengths, account: Account) *Slot {
         var best: ?*Slot = null;
         var best_goes_on = false;
         for (s.slots) |*slot| if (slot.state == .free) {
             const most = @min(slot.read, tokens.len - 1);
-            slot.common = if (std.mem.eql(f32, &slot.strengths, strengths)) std.mem.findDiff(u32, slot.tokens[0..most], tokens[0..most]) orelse most else 0;
+            slot.common = if (slot.account == account and std.mem.eql(f32, &slot.strengths, strengths)) std.mem.findDiff(u32, slot.tokens[0..most], tokens[0..most]) orelse most else 0;
             slot.common = s.e.decoder.reusable(s.numberOf(slot), slot.common);
             // The same conversation, or only the same beginning.
             const goes_on = slot.common > 0 and 2 * slot.common >= slot.read;
@@ -600,12 +689,13 @@ pub const Server = struct {
         const number = s.numberOf(slot);
         if (2 * slot.common < slot.read) s.keep(slot);
         slot.strengths = s.askedOf(slot).*;
+        slot.account = accounts[number];
         e.decoder.strengths[number] = slot.strengths;
         slot.read = s.blocksOf(slot.common);
         slot.drafted = @min(slot.drafted, slot.common);
         if (e.draft) |small| slot.drafted = small.decoder.reusable(number, slot.drafted);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
-            if (shelf.find(&e.decoder, e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
+            if (shelf.find(&e.decoder, s.printOf(slot), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
                 if (shelf.load(&e.decoder, number, &found)) slot.read = s.blocksOf(found.common) else |err| {
                     std.log.warn("a kept conversation can not be read: {s}", .{@errorName(err)});
                     slot.read = 0;
@@ -617,10 +707,15 @@ pub const Server = struct {
         slot.reused = slot.read;
         slot.prepared = true;
     }
+    /// Under what the memory of a slot is kept on the disk.
+    fn printOf(s: *const Server, slot: *const Slot) u64 {
+        const its = s.e.printOf(&slot.strengths);
+        return if (slot.account == 0) its else std.hash.Wyhash.hash(its, std.mem.asBytes(&slot.account));
+    }
     /// Puts what the slot has read on the disk.
     fn keep(s: *Server, slot: *Slot) void {
         const shelf = if (s.e.shelf) |*x| x else return;
-        shelf.save(&s.e.decoder, s.numberOf(slot), s.e.printOf(&slot.strengths), slot.tokens[0..slot.read]) catch |err|
+        shelf.save(&s.e.decoder, s.numberOf(slot), s.printOf(slot), slot.tokens[0..slot.read]) catch |err|
             std.log.warn("a conversation can not be kept on the disk: {s}", .{@errorName(err)});
     }
 
@@ -1047,7 +1142,9 @@ pub const Server = struct {
         if (some) if (s.e.ahead) |h| s.lookAhead(h, wants[0..s.slots.len], answers) else try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
         var rows = answers;
         for (s.slots) |*slot| if (slot.found > 0) {
-            if (slot.held.mode != .none and !slot.thinking()) slot.found = slot.held.fitting(slot.guesses[0..slot.found]);
+            if (slot.talk.on and !slot.talk.answering()) {
+                slot.found = slot.talk.fitting(slot.guesses[0..slot.found]);
+            } else if (slot.held.mode != .none and !slot.thinking()) slot.found = slot.held.fitting(slot.guesses[0..slot.found]);
             slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
             rows += slot.guess_count;
         };
@@ -1156,6 +1253,7 @@ pub const Server = struct {
                 const words = if (slot.tools and !slot.closed) s.again[0..s.again_len] else s.closing[0..s.closing_len];
                 if (slot.closed or !slot.tools) slot.budget = null;
                 slot.closed = true;
+                slot.talk.thinks = false;
                 for (words) |one| _ = try s.add(slot, one);
                 return;
             };
@@ -1171,6 +1269,8 @@ pub const Server = struct {
         if (try s.add(slot, token)) return s.done(slot, .stop);
         // Nothing can follow a whole answer: its end need not be asked for.
         if (slot.held.mode == .form and slot.held.state.closed()) return s.finish(slot, .stop);
+        // Nor after the one call that was asked for.
+        if (slot.once and (if (slot.talk.on) slot.talk.finished() else slot.held.mode == .watch)) return s.finish(slot, .stop);
         if (slot.written() == slot.limit) return s.finish(slot, .length);
     }
     fn pick(slot: *Slot, scores: []const f32) !u32 {
@@ -1179,12 +1279,13 @@ pub const Server = struct {
     }
     /// The likeliest token, or one by chance, among those that fit.
     fn choose(s: *Server, slot: *Slot, scores: []f32) !u32 {
+        if (slot.talk.on and !slot.talk.answering()) return s.chooseNext(slot, scores);
         const held = &slot.held;
         if (held.mode == .none) return pick(slot, scores);
         const end = s.e.text.ends[0];
         if (slot.thinking()) {
             // The answer is still to come.
-            if (held.mode == .form) scores[end] = form.never;
+            if (held.mode == .form or held.mode == .mark) scores[end] = form.never;
             return pick(slot, scores);
         }
         // Most often the likeliest one fits. A token by chance is taken from
@@ -1207,6 +1308,30 @@ pub const Server = struct {
         const token = try pick(slot, scores);
         return if (scores[token] == form.never) error.NothingFits else token;
     }
+    /// The same around the answer and in the calls of a model that addresses its
+    /// messages.
+    fn chooseNext(s: *Server, slot: *Slot, scores: []f32) !u32 {
+        const grip = slot.talk.grip();
+        var tries: usize = switch (grip) {
+            .free => 1000,
+            .loose => 64,
+            .tight => if (slot.settings.greedy()) 4 else 0,
+        };
+        while (tries > 0) : (tries -= 1) {
+            const token = try pick(slot, scores);
+            const start = s.host.nowNs();
+            const good = slot.talk.fits(token);
+            slot.form_ns += s.host.nowNs() -| start;
+            if (good) return token;
+            scores[token] = form.never;
+        }
+        if (grip == .free) return error.NothingFits;
+        const start = s.host.nowNs();
+        slot.talk.apply(scores);
+        slot.form_ns += s.host.nowNs() -| start;
+        const token = try pick(slot, scores);
+        return if (scores[token] == form.never) error.NothingFits else token;
+    }
     /// True when a stop string ends the answer.
     fn add(s: *Server, slot: *Slot, token: u32) !bool {
         slot.tokens[slot.len] = token;
@@ -1217,6 +1342,13 @@ pub const Server = struct {
         var split: [max_text + 64]u8 = undefined;
         const held = &slot.held;
         const before = slot.thinking();
+        const from = slot.reader.where;
+        slot.thought += @intFromBool(if (slot.reader.on) from == .self else before);
+        if (slot.talk.on) {
+            const start = s.host.nowNs();
+            _ = slot.talk.take(token);
+            slot.form_ns += s.host.nowNs() -| start;
+        }
         if (!before and held.mode != .none) {
             const start = s.host.nowNs();
             const was = held.mode;
@@ -1230,7 +1362,7 @@ pub const Server = struct {
         if (s.marks) |marks| {
             const kind: speech.Reader.Token = if (token == marks.start) .start else if (token == marks.message) .message else if (token == marks.end) .end else .text;
             var said: [speech.Reader.roomFor(max_text)]u8 = undefined;
-            return s.showMessage(slot, try slot.reader.push(kind, if (kind == .text) came else came[0..came.len -| own.len], &said));
+            return s.showMessage(slot, try slot.reader.push(kind, if (kind == .text) came else came[0..came.len -| own.len], &said), from);
         }
         var parts = try slot.splitter.push(came, &split);
         // What came in one token with the end of the thinking.
@@ -1242,10 +1374,11 @@ pub const Server = struct {
         var turned: [max_shown]u8 = undefined;
         return s.last(slot, try slot.calls.push(parts.text, &turned));
     }
-    fn showMessage(s: *Server, slot: *Slot, parts: protocol.ReasoningSplitter.Parts) !bool {
+    fn showMessage(s: *Server, slot: *Slot, parts: protocol.ReasoningSplitter.Parts, from: speech.Reader.Where) !bool {
         try s.delta(slot, .reasoning, parts.reasoning);
-        // What it says on the way is no part of an answer in a form.
-        if (slot.held.mode == .form and slot.reader.where != .user) {
+        // What it says on the way is no part of an answer in a form; a call may
+        // take its place.
+        if (slot.held.mode == .form and from != .user and !(slot.talk.on and from == .call)) {
             try s.delta(slot, .reasoning, parts.text);
             return false;
         }
@@ -1265,9 +1398,10 @@ pub const Server = struct {
         var rest: [64]u8 = undefined;
         var turned: [Calls.roomFor(0)]u8 = undefined;
         var said: [speech.Reader.roomFor(64)]u8 = undefined;
+        const from = slot.reader.where;
         const cut = if (slot.reader.on)
-            try s.showMessage(slot, try slot.reader.push(.text, slot.joiner.finish(&joined), &said)) or
-                try s.showMessage(slot, try slot.reader.finish(&said))
+            try s.showMessage(slot, try slot.reader.push(.text, slot.joiner.finish(&joined), &said), from) or
+                try s.showMessage(slot, try slot.reader.finish(&said), from)
         else
             try s.show(slot, try slot.splitter.push(slot.joiner.finish(&joined), &split)) or
             try s.show(slot, try slot.splitter.finish(&rest)) or
@@ -1306,6 +1440,7 @@ pub const Server = struct {
             .guessed = @intCast(slot.guessed),
             .guessed_right = @intCast(slot.right),
             .form_us = slot.form_ns / std.time.ns_per_us,
+            .reasoning_tokens = @intCast(if (slot.prepared) slot.thought else 0),
         } });
     }
     pub fn fail(s: *Server, id: ?u64, name: []const u8, message: []const u8) !void {

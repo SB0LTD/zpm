@@ -48,6 +48,9 @@
 //!                        written meanwhile: fewer keep those answers even,
 //!                        more read the prompt sooner (128; 32 on the
 //!                        processor)
+//!   --line-mb N          a request may be so many megabytes long, up to 32: a
+//!                        long conversation is more than one. More than 1
+//!                        take about 20 MB of system memory for each (1)
 //!   --lora PATH          an adapter: a GGUF file, or a folder with
 //!                        adapter_model.safetensors; up to 8 times
 //!   --lora-strength X    of the adapter named last (1)
@@ -171,7 +174,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", @"keep-back", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", @"keep-back", batch, @"shared-batch", @"line-mb", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -213,6 +216,10 @@ pub fn main(init: std.process.Init) !u8 {
             .@"keep-back" => options.spare = Given.number(value, "--keep-back"),
             .batch => options.batch = Given.number(value, "--batch"),
             .@"shared-batch" => options.shared_batch = Given.number(value, "--shared-batch"),
+            .@"line-mb" => {
+                options.line_mb = Given.number(value, "--line-mb");
+                if (options.line_mb < 1 or options.line_mb > 32) wrong("--line-mb is from 1 to 32");
+            },
             .lora => {
                 if (adapters == Given.adapters.len) wrong("at most 8 adapters can be loaded");
                 Given.adapters[adapters] = .{ .path = Given.keep(value) };
@@ -285,9 +292,9 @@ pub fn main(init: std.process.Init) !u8 {
     it.open(init.io, path, options, Progress{}) catch return failed(it.problem());
 
     const plan = &it.decoder.plan;
-    var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context, it.text.texts)) catch return failed("there is not enough memory for that many answers at once");
+    var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context, it.text.texts, options.line_mb)) catch return failed("there is not enough memory for that many answers at once");
     var space: decoder.Storage = .init(region.bytes);
-    server.init(&it, &codec, &host, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
+    server.init(&it, &codec, &host, &space, options.line_mb) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
     var facts = ready(&options);
     facts.load_ms = (host.nowNs() -| start) / std.time.ns_per_ms;
     try server.emit(.{ .ready = facts });
@@ -314,8 +321,9 @@ fn ready(options: *const engine.Options) protocol.Ready {
         .model = m.name,
         .context = @intCast(plan.context),
         .load_ms = 0,
-        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks and !in_blocks, .presence_penalty = true, .forms = !in_blocks, .hearing = it.ears != null },
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks and !in_blocks, .presence_penalty = true, .forms = !in_blocks, .hearing = it.ears != null, .reasoning_effort = it.chat.knowsEffort(), .tool_choice = server.demands(), .frequency_penalty = true, .count = true },
         .parallel = @intCast(plan.slots),
+        .max_line = @intCast(server.longest),
         .model_context = std.math.lossyCast(u32, m.context),
         .layers = @intCast(m.layers.len),
         .card_layers = @intCast(card.layers()),

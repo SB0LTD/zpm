@@ -54,6 +54,8 @@ pub const Options = struct {
     /// And between two tokens of answers that are written meanwhile; 0
     /// leaves it to the server.
     shared_batch: usize = 0,
+    /// Megabytes of the longest request.
+    line_mb: usize = 1,
     /// Takes the place of the template in the model's file.
     template: ?[]const u8 = null,
     adapters: []const Given = &.{},
@@ -197,7 +199,7 @@ pub const Engine = struct {
     fn load(e: *Engine, io: std.Io, path: []const u8, options: Options, big: ?*Engine, progress: anytype) anyerror!void {
         const m = &e.model;
         m.why = "";
-        e.head = try page_region.reserve(192 << 20);
+        e.head = try page_region.reserve((192 << 20) + chat.State.roomFor(options.line_mb) - chat.State.roomFor(1) + (options.line_mb - 1) * (4 << 20));
         e.space = .init(e.head.bytes);
         const is_folder = folder.isOne(path);
         if (is_folder) {
@@ -215,7 +217,7 @@ pub const Engine = struct {
             try m.add(e.maps[i].memory);
         }
         try m.read(options.context);
-        try e.text.open(m);
+        try e.text.openIn(m, options.line_mb * (4 << 20));
         if (std.mem.startsWith(u8, m.family.name, "qwen")) if (e.text.unwritten()) |blank| {
             var way = options.blocks orelse return m.no("it is a diffusion model, which fills in blocks of words in place of writing one after the other, and it can not be used for this", .{});
             if (!blocks.known(e.text.texts[blank])) return m.no("it is a diffusion model of a kind that this engine does not run; SDAR is one that it runs", .{});
@@ -238,7 +240,7 @@ pub const Engine = struct {
             if (!same) return m.no("its tokens are not those of the large model", .{});
         } else {
             const template = options.template orelse m.text("tokenizer.chat_template") orelse return m.no("the file has no chat template, so it is not known how to talk with this model", .{});
-            e.chat.open(template, try e.space.take(u8, 6 * (4 << 20)));
+            e.chat.openFor(template, try e.space.take(u8, chat.State.roomFor(options.line_mb)), options.line_mb);
             e.chat.begins = e.text.begins;
             e.chat.borrowed = e.blocks != null;
             if (e.text.bos) |id| e.chat.bos = e.text.texts[id];

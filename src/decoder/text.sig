@@ -49,6 +49,10 @@ pub const Text = struct {
 
     /// Points into the model's file; `t` stays where it is.
     pub fn open(t: *Text, m: *Model) (@import("model.sig").Error)!void {
+        return t.openIn(m, 4 << 20);
+    }
+    /// `room`: bytes to write a text in anew, up to three for each of its own.
+    pub fn openIn(t: *Text, m: *Model, room: usize) (@import("model.sig").Error)!void {
         t.* = .{};
         const kind = m.text("tokenizer.ggml.model") orelse return m.no("the file has no tokenizer", .{});
         const list = (m.key("tokenizer.ggml.tokens") orelse return m.no("the file has no vocabulary", .{})).items() orelse return error.Damaged;
@@ -72,7 +76,7 @@ pub const Text = struct {
             t.starts[s[0]] = true;
             n += 1;
         };
-        t.space = try take(m, u8, 4 << 20);
+        t.space = try take(m, u8, room);
 
         if (std.mem.eql(u8, kind, "gpt2")) {
             try t.openPairs(m, list);

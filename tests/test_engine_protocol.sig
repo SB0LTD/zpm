@@ -151,6 +151,58 @@ test "a message of 1 MiB passes and one byte more does not" {
     try t.expectError(error.Full, p.writeRequest(&line_buffer, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = store.text[0..p.max_line] }} } }));
 }
 
+const Long = struct {
+    var line: [(3 << 20) + 1]u8 = undefined;
+    var space: [3 << 20]u8 = undefined;
+};
+test "a longer line passes when there is room for it" {
+    const head = "{\"op\":\"count\",\"id\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"p\"},{\"type\":\"text\",\"text\":\"";
+    const tail = "\"}]}]}";
+    @memset(&Long.line, 'x');
+    @memcpy(Long.line[0..head.len], head);
+    @memcpy(Long.line[Long.space.len - tail.len ..][0..tail.len], tail);
+    const line = Long.line[0..Long.space.len];
+    try t.expectError(error.LineTooLong, p.decodeRequest(line, &store));
+    const m = (try p.decodeRequestIn(line, &store, &Long.space)).count.messages[0];
+    try t.expectEqual(line.len - head.len - tail.len, m.content.len);
+    try t.expectEqualStrings("p", m.pictures[0].source.path);
+    try t.expectError(error.LineTooLong, p.decodeRequestIn(&Long.line, &store, &Long.space));
+    // The usual room again.
+    _ = try p.decodeRequest("{\"op\":\"quit\"}", &store);
+    try t.expectEqual(p.max_line, store.space.len);
+}
+
+test "a part without a text after a picture is nothing" {
+    const m = (try p.decodeRequest("{\"op\":\"generate\",\"id\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"path\":\"p\"},{\"type\":\"text\"},{\"type\":\"text\",\"text\":\"a\"}]}]}", &store)).generate.messages[0];
+    try t.expectEqualStrings("a", m.content);
+    try t.expectEqualStrings("p", m.pictures[0].source.path);
+}
+
+test "what a hosted engine is asked for survives the trip" {
+    const one = [_]p.Message{.{ .role = .user, .content = "x" }};
+    var out: [2048]u8 = undefined;
+    for ([_]p.Generate.Choice{ .auto, .required, .{ .name = "f \"g\"" } }, [_][]const u8{ "", "low", "xhigh" }) |choice, effort| {
+        const g: p.Generate = .{ .id = 5, .messages = &one, .tool_choice = choice, .reasoning_effort = effort, .account = effort, .sampling = .{ .frequency_penalty = -0.5 } };
+        for ([_]p.Request{ .{ .generate = g }, .{ .count = g } }) |request| {
+            const line = try p.writeRequest(&out, request);
+            try t.expectEqualDeep(request, try p.decodeRequest(line[0 .. line.len - 1], &store));
+        }
+    }
+    const plain = try p.writeRequest(&out, .{ .generate = .{ .id = 5, .messages = &one } });
+    inline for (.{ "tool_choice", "reasoning_effort", "account", "frequency_penalty" }) |name| try t.expect(std.mem.find(u8, plain, name) == null);
+    const begin = "{\"op\":\"generate\",\"id\":5,\"messages\":[],";
+    inline for (.{ "\"tool_choice\":\"none\"", "\"tool_choice\":{}", "\"tool_choice\":{\"name\":\"\"}", "\"tool_choice\":{\"name\":1}", "\"tool_choice\":1", "\"reasoning_effort\":\"huge\"", "\"reasoning_effort\":1", "\"frequency_penalty\":\"1\"", "\"account\":\"" ++ "a" ** (p.max_account + 1) ++ "\"" }) |bad|
+        try t.expectError(error.BadField, p.decodeRequest(begin ++ bad ++ "}", &store));
+    const free = (try p.decodeRequest(begin ++ "\"tool_choice\":\"auto\",\"reasoning_effort\":null,\"account\":null}", &store)).generate;
+    try t.expect(free.tool_choice == .auto and free.reasoning_effort.len == 0 and free.account.len == 0);
+    const named = (try p.decodeRequest(begin ++ "\"tool_choice\":{\"type\":[1],\"name\":\"f\"},\"account\":\"a\"}", &store)).generate;
+    try t.expectEqualStrings("f", named.tool_choice.name);
+    try t.expectEqualStrings("a", named.account);
+    try t.expectError(error.MissingField, p.decodeRequest("{\"op\":\"count\",\"id\":5}", &store));
+    try t.expect((p.Sampling{ .frequency_penalty = 2.5 }).problem() != null);
+    try t.expect(!(p.Sampling{ .frequency_penalty = 1 }).greedy());
+}
+
 test "values a request cannot carry are refused by the writer" {
     var out: [512]u8 = undefined;
     try t.expectError(error.BadText, p.writeRequest(&out, .{ .generate = .{ .id = 1, .messages = &.{.{ .role = .user, .content = "\xc3" }} } }));
@@ -313,6 +365,9 @@ test "every event survives the trip" {
         .{ .look = .{ .id = 5, .pass = 2, .at = 90, .us = 0, .processor_us = 12, .earlier = "[[\"x\",0.5],[0,0.1]]" } },
         .{ .look = .{ .id = 5, .pass = 3, .at = 91, .row = 1, .rows = 3, .kept = false, .text = " a", .us = 9000, .other_us = 5, .cost_us = 7, .times = "[1,2]", .experts = "[3]", .shares = "[4]", .fetched = "[5]", .strength = "[0.5,1e-3]", .back = "[7,0]", .earlier = "[[\"x\",0.5],[\"\",0.1]]", .spread = "[1,2,3]", .next = "[[\" b\",0.5]]", .layer = 3, .scores = "[-1.5]", .values = "[2]" } },
         .{ .done = .{ .id = 5, .reason = .cancelled, .prompt_tokens = 1, .reused_tokens = 2, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5 } },
+        .{ .done = .{ .id = 5, .reason = .stop, .prompt_tokens = 1, .reused_tokens = 0, .output_tokens = 3, .prefill_ms = 4, .decode_ms = 5, .reasoning_tokens = 0 } },
+        .{ .count = .{ .id = 5, .tokens = 70000 } },
+        .{ .ready = .{ .model = "m", .context = 1, .load_ms = 2, .max_line = 8 << 20, .features = .{ .reasoning_effort = true, .tool_choice = true, .frequency_penalty = true, .count = true } } },
         .{ .failed = .{ .id = null, .code = "x", .message = "y" } },
         .{ .failed = .{ .id = 8, .code = "x", .message = "" } },
     };
@@ -334,6 +389,31 @@ test "every event survives the trip" {
     // Unknown fields and features are ignored.
     const ready = (try p.decodeEvent("{\"x\":[],\"features\":[\"sculpture\",\"cancel\"],\"load_ms\":1,\"context\":2,\"model\":\"m\",\"ev\":\"ready\"}", &text)).ready;
     try t.expectEqual(p.Features{ .cancel = true }, ready.features);
+}
+
+test "lines over a room that was given" {
+    var room: [8]u8 = undefined;
+    var lines: p.LinesIn = undefined;
+    lines.buffer = &room;
+    lines.reset();
+    const input = "ab\n0123456789\n01234567\n0123456\n";
+    var rest: []const u8 = input;
+    var said: [4][]const u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        while (lines.next()) |item| : (n += 1) said[n] = switch (item) {
+            .line => |line| if (line.len == 2) "two" else "seven",
+            .too_long => "long",
+        };
+        if (rest.len == 0) break;
+        const space = lines.space();
+        const some = @min(3, space.len, rest.len);
+        @memcpy(space[0..some], rest[0..some]);
+        lines.commit(some);
+        rest = rest[some..];
+    }
+    try t.expectEqual(4, n);
+    for ([_][]const u8{ "two", "long", "long", "seven" }, said) |a, b| try t.expectEqualStrings(a, b);
 }
 
 test "lines: any chunking, long lines dropped whole, a cut end noticed" {

@@ -523,6 +523,37 @@ test "the presence penalty counts the answer once, after the repeat penalty, and
     }
 }
 
+test "the frequency penalty counts every time a word was written, and never the prompt" {
+    var logits: [500]f32 = @splat(-9);
+    logits[4] = 5;
+    logits[9] = 4;
+    for ([_]u32{ 0, 5 }) |top_k| {
+        sampler.begin(.{ .frequency_penalty = 0.6, .top_k = top_k }, &.{ 4, 4, 4 });
+        try t.expectEqual(4, try sampler.pick(&logits));
+        sampler.saw(4); // 4.4
+        try t.expectEqual(4, try sampler.pick(&logits));
+        sampler.saw(4); // 3.8
+        try t.expectEqual(9, try sampler.pick(&logits));
+        // Beside the penalty that counts once: 5 - 0.6 - 0.5.
+        sampler.begin(.{ .frequency_penalty = 0.6, .presence_penalty = 0.5, .top_k = top_k }, &.{});
+        sampler.saw(4);
+        try t.expectEqual(9, try sampler.pick(&logits));
+        // Below 0 it asks for more of the same.
+        sampler.begin(.{ .frequency_penalty = -0.6, .top_k = top_k }, &.{});
+        for (0..2) |_| sampler.saw(9); // 5.2
+        try t.expectEqual(9, try sampler.pick(&logits));
+    }
+}
+
+test "an engine that does not count says so, also while it answers" {
+    const ask = "{\"op\":\"count\",\"id\":7,\"messages\":[]}\n";
+    try run(.{ .waits = &.{ ask, user("1", "/long 20", "") } }, 4096);
+    try t.expectEqualStrings(p.code.bad_request, (try turn(7)).failed.?.code);
+    try run(.{ .waits = &.{user("1", "/long 20", "")}, .during = ask, .during_after = 2 }, 4096);
+    try t.expectEqualStrings(p.code.bad_request, (try turn(7)).failed.?.code);
+    try t.expectEqual(p.Reason.stop, (try turn(1)).done.?.reason);
+}
+
 test "sampler: greedy with a penalty, seeds, and broken numbers" {
     var logits: [500]f32 = @splat(0);
     logits[4] = 5;

@@ -48,6 +48,21 @@ pub const State = struct {
         s.texts = memory[part..][0..part];
         s.room = .{ .bytes = memory[2 * part ..][0..part], .marks = memory[3 * part ..][0..part], .out = memory[4 * part ..][0..part], .out_marks = memory[5 * part ..][0..part] };
     }
+    /// The memory for requests of so many megabytes. What a template makes on
+    /// its way needs the most.
+    pub fn roomFor(mb: usize) usize {
+        return (4 * (mb + 3) + 2 * (4 * mb)) << 20;
+    }
+    /// `open` with a memory of `roomFor(mb)`; for 1 it is the same.
+    pub fn openFor(s: *State, source: []const u8, memory: []u8, mb: usize) void {
+        s.source = source;
+        const part = (mb + 3) << 20;
+        const large = (4 * mb) << 20;
+        s.whole = memory[0..part];
+        s.texts = memory[part..][0..part];
+        const rest = memory[2 * part ..];
+        s.room = .{ .bytes = rest[0..large], .marks = rest[large..][0..large], .out = rest[2 * large ..][0..part], .out_marks = rest[2 * large + part ..][0..part] };
+    }
     /// What is wrong with the template, or null: it is taken apart, and a
     /// question is put through it.
     pub fn wrong(s: *State, out: []u8) ?[]const u8 {
@@ -98,6 +113,10 @@ pub const State = struct {
     pub fn usesTools(s: *const State) bool {
         // GLM writes its calls in a way that is not known here.
         return s.says("tools") and !s.observes();
+    }
+    /// The template has a word for how much to think.
+    pub fn knowsEffort(s: *const State) bool {
+        return s.says("reasoning_effort");
     }
     /// What a tool gives comes from a speaker of another name.
     fn observes(s: *const State) bool {
@@ -226,7 +245,8 @@ pub const State = struct {
         s.text_len = 0;
         if (s.says("enable_thinking")) try s.print("{{%- set enable_thinking = {} -%}}", .{chat.thinking or s.borrowed});
         // The least that the template knows, when there is to be none.
-        if (!chat.thinking and s.addresses()) try s.put("{%- set reasoning_effort = 'low' -%}");
+        const effort = if (!chat.thinking and s.addresses()) "low" else chat.effort;
+        if (effort.len > 0) try s.print("{{%- set reasoning_effort = '{s}' -%}}", .{effort});
         // Phi reads its tools, as a text, from the system message.
         const inside = chat.tools.len > 0 and (s.says("message['tools']") or s.says("message.tools"));
         const plain = !fold and !inside and for (chat.messages) |m| {
@@ -388,6 +408,7 @@ pub fn reason(s: Dialect, err: anyerror) []const u8 {
     return switch (err) {
         error.TextTooLong => "the conversation or its tools are too large for the chat template",
         error.CannotThink => "this model was not taught to think before it answers",
+        error.NoEffort => "this model's chat template has no word for how much to think",
         error.NoTools => "this model's chat template has no place for tools, or one that is not known here",
         error.BadTools => "the tools are not a valid JSON list",
         error.BadCall => "an earlier tool call is not valid JSON",
@@ -400,6 +421,8 @@ pub const Chat = struct {
     messages: []const protocol.Message,
     tools: []const u8 = "",
     thinking: bool = true,
+    /// One of `protocol.efforts`, or empty.
+    effort: []const u8 = "",
     scratch: []u8,
 };
 
@@ -408,6 +431,7 @@ pub fn render(chat: Chat, sink: anytype) !void {
     s.why_len = 0;
     if (chat.thinking and !s.thinks()) return error.CannotThink;
     if (chat.tools.len > 0 and !s.usesTools()) return error.NoTools;
+    if (chat.effort.len > 0 and !s.knowsEffort()) return error.NoEffort;
     const got = s.run(chat, false) catch |err| again: {
         // Many models know no system message; its text then goes in front of
         // the first question.
@@ -522,4 +546,31 @@ pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
             self.count += try self.codec.encode(rest, self.out[self.count..]);
         }
     };
+}
+
+test "how much to think is the template's own word" {
+    const source = "{{ messages[0].content }}{% if reasoning_effort is defined %} {{ reasoning_effort }}{% endif %}";
+    Seen.state.open(source, &Seen.memory);
+    var scratch: [16]u8 = undefined;
+    var chat: Chat = .{ .dialect = &Seen.state, .messages = &.{.{ .role = .user, .content = "Hi" }}, .thinking = false, .scratch = &scratch };
+    for ([_][2][]const u8{ .{ "", "[Hi]" }, .{ "high", "[Hi] high" } }) |pair| {
+        chat.effort = pair[0];
+        var seen: Seen = .{};
+        try render(chat, &seen);
+        try std.testing.expectEqualStrings(pair[1], seen.text[0..seen.len]);
+    }
+    Seen.state.open("{{ messages[0].content }}", &Seen.memory);
+    var seen: Seen = .{};
+    try std.testing.expectError(error.NoEffort, render(chat, &seen));
+}
+test "the memory for requests is all given out" {
+    try std.testing.expectEqual(6 * (4 << 20), State.roomFor(1));
+    // Only the sizes are looked at.
+    const none: [*]u8 = @ptrFromInt(1 << 30);
+    for ([_]usize{ 1, 8, 32 }) |mb| {
+        const state = &Seen.state;
+        state.openFor("", none[0..State.roomFor(mb)], mb);
+        try std.testing.expectEqual(@intFromPtr(none) + State.roomFor(mb), @intFromPtr(state.room.out_marks.ptr) + state.room.out_marks.len);
+        try std.testing.expect(state.texts.len > mb << 20 and state.room.bytes.len >= 4 * (mb << 20));
+    }
 }

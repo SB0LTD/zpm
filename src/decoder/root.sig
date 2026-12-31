@@ -9,6 +9,7 @@ pub const decoder = @import("decoder.sig");
 pub const calls = @import("calls.sig");
 pub const messages = @import("messages.sig");
 pub const form = @import("form.sig");
+pub const talk = @import("talk.sig");
 pub const card = @import("card.sig");
 pub const cards = @import("cards.sig");
 pub const guess = @import("guess.sig");
@@ -35,6 +36,7 @@ test {
     _ = calls;
     _ = messages;
     _ = form;
+    _ = talk;
     _ = guess;
     _ = look;
     _ = look.form;
