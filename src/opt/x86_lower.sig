@@ -175,7 +175,13 @@ pub const Sig = struct {
                 'U' => sign = false,
                 'S' => sign = true,
                 'O', 'W' => big = true,
-                'L' => t.long = true,
+                // Twice: `long long`.
+                'L' => if (t.long) {
+                    big = true;
+                    t.long = false;
+                } else {
+                    t.long = true;
+                },
                 'V' => while (s.pos < s.text.len and s.text[s.pos] >= '0' and s.text[s.pos] <= '9') : (s.pos += 1) {
                     t.lanes = t.lanes * 10 + (s.text[s.pos] - '0');
                 },
@@ -387,7 +393,7 @@ pub fn For(comptime L: type, comptime Err: type) type {
             return x.op1("movdx", try x.fit(v, .i32, false), 0);
         }
         /// The first `bytes` bytes, as `whole` says.
-        fn low(x: *X, v: V, bytes: u32) Err!V {
+        pub fn low(x: *X, v: V, bytes: u32) Err!V {
             const ty = whole(bytes) orelse return error.Unsupported;
             if (ty.isSse()) return x.as(v, ty);
             return x.fit(try x.op1("movdr", v, 0), ty, false);
@@ -1245,6 +1251,208 @@ pub fn For(comptime L: type, comptime Err: type) type {
                 break :made try x.op1(name, a, len);
             };
             return if (out < 16) try x.low(r, out) else try x.as(r, whole(out).?);
+        }
+
+        // ---- `__builtin_elementwise_*` and `__builtin_reduce_*` ----
+
+        /// `m` has all bits of an element set, or none: `a` there, otherwise `b`.
+        fn choose(x: *X, m: V, a: V, b: V, len: u2) Err!V {
+            return x.op2("por", try x.op2("pand", m, a, len), try x.op2("pandn", m, b, len), len);
+        }
+        const names = [_]struct { []const u8, Binary }{
+            .{ "add", .add },         .{ "mul", .mul },         .{ "and", .@"and" }, .{ "or", .@"or" },
+            .{ "xor", .xor },         .{ "min", .min },         .{ "max", .max },    .{ "add_sat", .add_sat },
+            .{ "sub_sat", .sub_sat },
+        };
+        fn operator(name: []const u8) ?Binary {
+            for (names) |n| if (std.mem.eql(u8, n[0], name)) return n[1];
+            return null;
+        }
+        /// `a * b + c` with other signs. null: the processor has no such instruction.
+        pub fn fma(x: *X, a: V, b: V, c: V, minus_product: bool, minus_c: bool, e: Lane, bytes: u32) Err!?V {
+            if (e.kind != .flt or !x.set.has(.fma)) return null;
+            const single = bytes == e.size;
+            const n: Name = .of(if (minus_product) (if (minus_c) "fnmsub" else "fnmadd") else if (minus_c) "fmsub" else "fmadd", &.{ if (single) 's' else 'p', if (e.size == 4) 's' else 'd' });
+            if (single) return try x.op(n.slice(), .{ a, b, c }, .{ .ty = e.ty() });
+            const r = try x.op(n.slice(), .{ try x.full(a), try x.full(b), try x.full(c) }, .{ .len = if (bytes == 32) 1 else 0 });
+            return if (bytes < 16) try x.low(r, bytes) else r;
+        }
+        /// Vectors of `bytes` bytes, as `whole` says. null: element by element, with `scalar`.
+        pub fn elementwise(x: *X, name: []const u8, v: []const V, e: Lane, bytes: u32) Err!?V {
+            const eql = std.mem.eql;
+            const n: usize = if (eql(u8, name, "fma") or eql(u8, name, "fshl") or eql(u8, name, "fshr")) 3 else if (operator(name) != null or eql(u8, name, "clzg")) 2 else 1;
+            if (v.len != n) return null;
+            if (bytes == 32 and !x.avx2() and !(x.avx() and e.kind == .flt)) return null;
+            const len: u2 = if (bytes == 32) 1 else 0;
+            if (eql(u8, name, "abs")) return x.unary(.abs, v[0], e, bytes);
+            if (eql(u8, name, "sqrt")) return x.unary(.sqrt, v[0], e, bytes);
+            if (eql(u8, name, "popcount")) return x.unary(.popcount, v[0], e, bytes);
+            if (eql(u8, name, "fma")) return x.fma(v[0], v[1], v[2], false, false, e, bytes);
+            if (operator(name)) |o| {
+                if ((o == .min or o == .max) and e.kind == .int and e.size == 8 and bytes >= 16) {
+                    const m = try x.binary(if (o == .min) .lt else .gt, v[0], v[1], e, bytes) orelse return null;
+                    return try x.choose(m, v[0], v[1], len);
+                }
+                return x.binary(o, v[0], v[1], e, bytes);
+            }
+            if (e.kind != .int or bytes < 16 or e.size < 4 or !x.avx2()) return null;
+            const c = [1]u8{letter(e)};
+            if (eql(u8, name, "clzg")) {
+                if (!x.set.has(.avx512cd) or !x.set.has(.avx512vl)) return null;
+                const m = try x.op2(Name.of("pcmpeq", &c).slice(), v[0], try x.zero(len), len);
+                return try x.choose(m, v[1], try x.op1(Name.of("plzcnt", &c).slice(), v[0], len), len);
+            }
+            const left = eql(u8, name, "fshl");
+            if (!left and !eql(u8, name, "fshr")) return null;
+            if (x.set.has(.avx512vl) and x.same(v[0], v[1], 0)) return try x.op2(Name.of(if (left) "prolv" else "prorv", &c).slice(), v[0], v[2], len);
+            // What moves out of one half moves into the other: twice, so that a count of 0 is right.
+            const most = try x.splat(try x.l.con(.int(e.size), @as(i64, e.size) * 8 - 1), .{ .size = e.size }, bytes);
+            const count = try x.op2("pand", v[2], most, len);
+            const back = try x.op2("pandn", v[2], most, len);
+            const shl = Name.of("psllv", &c);
+            const shr = Name.of("psrlv", &c);
+            if (left) {
+                const rest = try x.opi(Name.of("psrl", &.{ c[0], 'i' }).slice(), v[1], 1, len);
+                return try x.op2("por", try x.op2(shl.slice(), v[0], count, len), try x.op2(shr.slice(), rest, back, len), len);
+            }
+            const rest = try x.opi(Name.of("psll", &.{ c[0], 'i' }).slice(), v[0], 1, len);
+            return try x.op2("por", try x.op2(shr.slice(), v[1], count, len), try x.op2(shl.slice(), rest, back, len), len);
+        }
+        /// One element, a number of its type. null: not here.
+        pub fn scalar(x: *X, name: []const u8, v: []const V, e: Lane) Err!?V {
+            const eql = std.mem.eql;
+            const l = x.l;
+            const t = e.ty();
+            if (e.kind == .half) return null;
+            if (e.kind == .flt) {
+                if (v.len == 1 and eql(u8, name, "sqrt")) return try l.un(.fsqrt, t, v[0]);
+                if (v.len == 1 and eql(u8, name, "abs")) {
+                    const i: Ty = .int(e.size);
+                    const rest = try l.con(i, if (e.size == 4) 0x7fff_ffff else std.math.maxInt(i64));
+                    return try l.conv(.bitcast, t, i, try l.bin(.@"and", i, try l.conv(.bitcast, i, t, v[0]), rest));
+                }
+                if (v.len == 3 and eql(u8, name, "fma")) return x.fma(v[0], v[1], v[2], false, false, e, e.size);
+                if (v.len == 2 and eql(u8, name, "add")) return try l.bin(.fadd, t, v[0], v[1]);
+                if (v.len == 2 and eql(u8, name, "mul")) return try l.bin(.fmul, t, v[0], v[1]);
+                return null;
+            }
+            const w: Ty = if (e.size < 4) .i32 else t;
+            if (v.len == 2) if (operator(name)) |o| switch (o) {
+                .add, .mul, .@"and", .@"or", .xor => return try l.bin(switch (o) {
+                    .add => .add,
+                    .mul => .mul,
+                    .@"and" => .@"and",
+                    .@"or" => .@"or",
+                    else => .xor,
+                }, t, v[0], v[1]),
+                .min, .max => {
+                    const a = try x.fit(v[0], w, e.signed);
+                    const b = try x.fit(v[1], w, e.signed);
+                    const c = try l.cmp(if (o == .min) (if (e.signed) .slt else .ult) else if (e.signed) .sgt else .ugt, w, a, b);
+                    return try x.fit(try l.sel(w, c, a, b), t, false);
+                },
+                .add_sat, .sub_sat => {
+                    const up = o == .add_sat;
+                    if (e.size < 8) {
+                        const wide: Ty = if (e.size < 4) .i32 else .i64;
+                        const bits: u6 = @intCast(e.size * 8);
+                        const lowest: i64 = if (e.signed) -(@as(i64, 1) << (bits - 1)) else 0;
+                        const highest: i64 = if (e.signed) (@as(i64, 1) << (bits - 1)) - 1 else (@as(i64, 1) << bits) - 1;
+                        const r = try l.bin(if (up) .add else .sub, wide, try x.fit(v[0], wide, e.signed), try x.fit(v[1], wide, e.signed));
+                        const low_ = try l.con(wide, lowest);
+                        const high = try l.con(wide, highest);
+                        const s = try l.sel(wide, try l.cmp(.slt, wide, r, low_), low_, r);
+                        return try x.fit(try l.sel(wide, try l.cmp(.sgt, wide, s, high), high, s), t, false);
+                    }
+                    const r = try l.bin(if (up) .add else .sub, t, v[0], v[1]);
+                    if (!e.signed) {
+                        const wrong = if (up) try l.cmp(.ult, t, r, v[0]) else try l.cmp(.ult, t, v[0], v[1]);
+                        return try l.sel(t, wrong, try l.con(t, if (up) -1 else 0), r);
+                    }
+                    // The sign is wrong: both had the other one, or, for a difference, they had different ones.
+                    const y = try l.bin(.xor, t, v[0], if (up) r else v[1]);
+                    const z = try l.bin(.xor, t, if (up) v[1] else v[0], r);
+                    const wrong = try l.cmpc(.slt, t, try l.bin(.@"and", t, y, z), 0);
+                    const end = try l.binc(.xor, t, try l.binc(.sar, t, v[0], 63), std.math.maxInt(i64));
+                    return try l.sel(t, wrong, end, r);
+                },
+                else => return null,
+            };
+            if (v.len == 1 and eql(u8, name, "abs")) {
+                const a = try x.fit(v[0], w, true);
+                return try x.fit(try l.sel(w, try l.cmpc(.slt, w, a, 0), try l.un(.neg, w, a), a), t, false);
+            }
+            if (v.len == 1 and eql(u8, name, "popcount")) {
+                const a = try x.fit(v[0], w, false);
+                if (x.set.has(.popcnt)) return try x.fit(try l.un(.popcnt, w, a), t, false);
+                const p = try l.bin(.sub, w, a, try l.bin(.@"and", w, try l.binc(.shr, w, a, 1), try l.con(w, 0x5555_5555_5555_5555)));
+                const fours = try l.con(w, 0x3333_3333_3333_3333);
+                const q = try l.bin(.add, w, try l.bin(.@"and", w, p, fours), try l.bin(.@"and", w, try l.binc(.shr, w, p, 2), fours));
+                const s = try l.bin(.@"and", w, try l.bin(.add, w, q, try l.binc(.shr, w, q, 4)), try l.con(w, 0x0f0f_0f0f_0f0f_0f0f));
+                return try x.fit(try l.binc(.shr, w, try l.bin(.mul, w, s, try l.con(w, 0x0101_0101_0101_0101)), w.bits() - 8), t, false);
+            }
+            if ((v.len == 1 or v.len == 2) and (eql(u8, name, "clzg") or eql(u8, name, "ctzg"))) {
+                const lead = name[1] == 'l';
+                const b = find(if (lead) (if (e.size == 8) "lzcnt_u64" else "lzcnt_u32") else if (e.size == 8) "tzcnt_u64" else "tzcnt_u32") orelse return null;
+                const a = try x.fit(v[0], w, false);
+                const n = try x.special(b, &.{a}, &.{null}, .{ .kind = .int, .size = @intCast(w.size()) }, 0);
+                const r = try x.fit(if (lead and e.size < 4) try l.binc(.sub, w, n, 32 - 8 * @as(i64, e.size)) else n, t, false);
+                if (v.len == 1) return r;
+                return try x.fit(try l.sel(w, try l.cmpc(.eq, w, a, 0), try x.fit(v[1], w, false), try x.fit(r, w, false)), t, false);
+            }
+            if (v.len == 3 and (eql(u8, name, "fshl") or eql(u8, name, "fshr"))) {
+                const left = name[3] == 'l';
+                const most: i64 = 8 * @as(i64, e.size) - 1;
+                const c = try x.fit(v[2], w, false);
+                const count = try l.binc(.@"and", w, c, most);
+                const back = try l.binc(.@"and", w, try l.binc(.xor, w, c, -1), most);
+                const a = try x.fit(v[0], w, false);
+                const b = try x.fit(v[1], w, false);
+                const p = if (left) try l.bin(.shl, w, a, count) else try l.bin(.shl, w, try l.binc(.shl, w, a, 1), back);
+                const q = if (left) try l.bin(.shr, w, try l.binc(.shr, w, b, 1), back) else try l.bin(.shr, w, b, count);
+                return try x.fit(try l.bin(.@"or", w, p, q), t, false);
+            }
+            if (v.len == 1 and eql(u8, name, "bitreverse")) {
+                var a = try x.fit(v[0], w, false);
+                for ([_]i64{ 0x5555_5555_5555_5555, 0x3333_3333_3333_3333, 0x0f0f_0f0f_0f0f_0f0f }, [_]i64{ 1, 2, 4 }) |m, n| {
+                    const y = try l.con(w, m);
+                    a = try l.bin(.@"or", w, try l.binc(.shl, w, try l.bin(.@"and", w, a, y), n), try l.bin(.@"and", w, try l.binc(.shr, w, a, n), y));
+                }
+                if (e.size > 1) a = try l.un(.bswap, w, a);
+                return try x.fit(if (e.size == 2) try l.binc(.shr, w, a, 16) else a, t, false);
+            }
+            return null;
+        }
+        /// All elements of a vector of 16 or 32 bytes together. null: one after the other, with `scalar`.
+        pub fn reduce(x: *X, name: []const u8, v: V, e: Lane, bytes: u32) Err!?V {
+            // Sums of floats have an order.
+            if (operator(name) == null or e.kind != .int or bytes < 16) return null;
+            var r = try x.chunk(v, 0);
+            if (bytes == 32) r = try x.elementwise(name, &.{ r, try x.chunk(v, 1) }, e, 16) orelse return null;
+            var n: u32 = 8;
+            while (n >= e.size) : (n /= 2) {
+                const other = switch (n) {
+                    8 => try x.opi("pshufd", r, 0xee, 0),
+                    4 => try x.opi("pshufd", r, 0x55, 0),
+                    else => try x.opi("psrldqi", r, n, 0),
+                };
+                r = try x.elementwise(name, &.{ r, other }, e, 16) orelse return null;
+            }
+            return try x.extract(r, 0, e);
+        }
+        /// Every element by the same number of bits.
+        pub fn shift(x: *X, o: Binary, a0: V, count: V, e: Lane, bytes: u32) Err!?V {
+            if (e.kind != .int or e.size == 1 or (bytes == 32 and !x.avx2())) return null;
+            const right = o == .shr;
+            if (right and e.signed and e.size == 8) return null;
+            const len: u2 = if (bytes == 32) 1 else 0;
+            const a = try x.full(a0);
+            const stem = if (!right) "psll" else if (e.signed) "psra" else "psrl";
+            const r = if (x.l.f.constOf(count)) |k|
+                try x.opi(Name.of(stem, &.{ letter(e), 'i' }).slice(), a, @min(255, @max(0, k)), len)
+            else
+                try x.op2(Name.of(stem, &.{letter(e)}).slice(), a, try x.op1("movdx", try x.fit(count, .i32, false), 0), len);
+            return if (bytes < 16) try x.low(r, bytes) else r;
         }
 
         // ---- built-in functions ----
