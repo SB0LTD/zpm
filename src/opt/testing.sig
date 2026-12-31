@@ -2357,8 +2357,9 @@ fn checkWalk(down: bool) !void {
     try g.set(p, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = a, .b = try g.con(.i64, 4) }));
     try g.goto(head);
     g.b = end;
+    const r = try g.add(.{ .op = .zext, .ty = .i64, .from = .i32, .a = try g.get(sum, .i32) });
     const at = try f.newExtra(3);
-    f.extra[at..][0..3].* = .{ 1, try g.get(sum, .i32), ir.Loc.gp(0) };
+    f.extra[at..][0..3].* = .{ 1, r, ir.Loc.gp(0) };
     _ = try g.add(.{ .op = .ret, .aux = at });
     try opt.cfg.analyze(&f, &s);
     var values: Inputs = @splat(0);
