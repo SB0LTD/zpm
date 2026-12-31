@@ -62,7 +62,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16: only moved around.
+    /// _Float16: arith.sig computes with it as a float.
     half,
     mem,
 

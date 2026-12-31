@@ -177,3 +177,20 @@ test "conversion templates in their order" {
         \\int main() { any a; int *p = a; int n = a; ref r; const int *q = r; return p == nullptr && n == 7 && q == nullptr ? 0 : 1; }
     , &.{});
 }
+
+test "numbers of 16 bits" {
+    try runs(
+        \\typedef _Float16 H; union bits { H h; unsigned short n; };
+        \\H from(unsigned n) { bits b; b.n = n; return b.h; } unsigned of(H h) { bits b; b.h = h; return b.n; }
+        \\template <class T> unsigned as(T x) { return of((H)x); }
+        \\int main() {
+        \\  volatile float vf = 1.5f; H a = (H)vf, b = (H)0.25f; b += a; if (of(b) != 0x3f00 || (float)b != 1.75f || !(a < b) || a == b) return 1;
+        \\  for (unsigned n = 0; n != 0x7c01; ++n) if (as((float)from(n)) != n || as((double)from(n | 0x8000)) != (n | 0x8000)) return 2;
+        \\  volatile double d[] = {65519.99, 65520, 1e300, 0x1p-25, 0x1.8p-25, 0x1p-24, 0x1.002p0, 0x1.006p0, 0x1.0020000001p0, -0x1.ffep-15, 1e-300};
+        \\  const unsigned r[] = {0x7bff, 0x7c00, 0x7c00, 0, 1, 1, 0x3c00, 0x3c02, 0x3c01, 0x8400, 0};
+        \\  for (int i = 0; i != 11; ++i) if (as(d[i]) != r[i]) return 3 + i;
+        \\  volatile double z = 0; if (((as(z / z) & 0x7fff) <= 0x7c00) || from(0x7e00) == from(0x7e00)) return 14;
+        \\  volatile long long big = 1ll << 40; H c = (H)-7; ++c; return as(big) == 0x7c00 && (int)c == -6 && (unsigned)(H)3 == 3 && a * b / b - a == 0 && !(H)0 ? 0 : 15;
+        \\}
+    , &.{});
+}

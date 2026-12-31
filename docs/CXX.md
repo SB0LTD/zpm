@@ -185,7 +185,7 @@ arguments, atomic arithmetic by built-in functions on more than 8 bytes, assignm
 once (`v.xy = w`), the `__builtin_ia32_` functions, `asm goto`, operands
 of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
 function template, thunks of variadic functions, lists for classes with virtual bases,
-arithmetic on `_Float16`. In constants: `_Atomic` classes.
+`long double` that becomes `_Float16`. In constants: `_Atomic` classes.
 
 **`consteval`**: `gen_expr.immediate` computes such a call when the code around it is made, and writes down the result; an
 object is copied from a constant. When it is no constant, the error says which rule was broken and names the call. Inside
@@ -204,6 +204,9 @@ taken. It is refused where it could leave a block with objects that are destroye
 `.hi`, `.even`, `.odd`). `__builtin_elementwise_` functions work on numbers and vectors, `__builtin_reduce_max` and `_min`
 on floating point too, where one that is no number loses; `__builtin_ordered_reduce_fadd` and
 `__builtin_reduce_assoc_fadd` add from the first element to the last.
+
+**`_Float16`** is computed with as `float` and rounded after every step (`FLT_EVAL_METHOD` 0 for it), with conversions of
+16 bits that need neither the processor nor a library.
 
 **`(int[]){1, 2}`** lives until the end of the whole expression as in Clang's C++, outside of functions as long as the program.
 
