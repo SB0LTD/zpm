@@ -1,13 +1,20 @@
-//! Windows file system, clock and random helpers for the studio services.
+//! File system, clock and random helpers for the studio services, for
+//! Windows; and for Linux, except for lists of folders, free space and
+//! `fullPath`, which only the window asks for.
 //! No heap: every result goes into caller storage. Paths are UTF-8; long
 //! absolute paths take the \\?\ form so the 260-character limit never cuts a
 //! model cache path short.
 const std = @import("std");
 const w32 = @import("win32");
+const on_windows = @import("builtin").os.tag == .windows;
+const linux = std.os.linux;
 const db_file = @import("db_file");
 
 /// Longest UTF-8 path the services accept.
 pub const path_max: usize = 1024;
+
+/// Between a folder and what is in it.
+pub const separator = if (on_windows) "\\" else "/";
 
 pub const Error = error{ PathTooLong, InvalidPath, NotFound, AccessDenied, IoFailed };
 
@@ -37,14 +44,22 @@ const attr_hidden: u32 = 0x2;
 
 /// Milliseconds since boot; never steps backwards.
 pub fn monotonicMs() u64 {
+    if (!on_windows) return @intCast(clock(.MONOTONIC));
     return Win.GetTickCount64();
 }
 
 /// Milliseconds since 1970 (UTC).
 pub fn unixMs() i64 {
+    if (!on_windows) return clock(.REALTIME);
     var ft: w32.FILETIME = .{};
     w32.GetSystemTimeAsFileTime(&ft);
     return fileTimeMs(ft);
+}
+
+fn clock(which: linux.clockid_t) i64 {
+    var t: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(which, &t)) != .SUCCESS) @panic("the clock failed");
+    return @as(i64, t.sec) * 1000 + @divFloor(@as(i64, t.nsec), std.time.ns_per_ms);
 }
 
 pub fn unixSeconds() i64 {
@@ -60,7 +75,21 @@ fn fileTimeMs(ft: w32.FILETIME) i64 {
 /// or file identity may ever be made from predictable bytes.
 pub fn random(out: []u8) void {
     if (out.len == 0) return;
+    if (!on_windows) return randomBytes(out);
     if (w32.BCryptGenRandom(null, out.ptr, @intCast(out.len), 2) != 0) @panic("system random generator failed");
+}
+
+fn randomBytes(out: []u8) void {
+    var rest = out;
+    while (rest.len > 0) {
+        // (up to 256 bytes come whole)
+        const n = linux.getrandom(rest.ptr, @min(rest.len, 256), 0);
+        switch (linux.errno(n)) {
+            .SUCCESS => rest = rest[n..],
+            .INTR => {},
+            else => @panic("system random generator failed"),
+        }
+    }
 }
 
 pub fn randomU64() u64 {
@@ -78,6 +107,10 @@ pub fn native(path: []const u8, out: *PathBuf) Error![]const u8 {
     if (path.len == 0) return error.InvalidPath;
     if (path.len > path_max) return error.PathTooLong;
     for (path) |c| if (c == 0) return error.InvalidPath;
+    if (!on_windows) {
+        @memcpy(out[0..path.len], path);
+        return out[0..path.len];
+    }
     const drive = path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/');
     // Room for the suffixes the services add and for a directory's 8.3 rule.
     const long = drive and path.len >= 230;
@@ -95,12 +128,30 @@ fn wide(path: []const u8, out: *WideBuf) Error![:0]const u16 {
     return out[0..len :0];
 }
 
+/// The same with a zero at its end, for a system call of Linux.
+fn ended(path: []const u8, out: *PathBuf) Error![:0]const u8 {
+    const text = try native(path, out);
+    out[text.len] = 0;
+    return out[0..text.len :0];
+}
+fn check(rc: usize) Error!void {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT, .NOTDIR => error.NotFound,
+        .ACCES, .PERM, .BUSY, .ROFS => error.AccessDenied,
+        .NAMETOOLONG => error.PathTooLong,
+        else => error.IoFailed,
+    };
+}
+
+const ends = if (on_windows) "\\/" else "/";
+
 /// `parent`\`child` into `out`.
 pub fn join(out: []u8, parent: []const u8, child: []const u8) Error![]const u8 {
-    const bare = std.mem.trimEnd(u8, parent, "\\/");
+    const bare = std.mem.trimEnd(u8, parent, ends);
     if (bare.len == 0 or bare.len + 1 + child.len > @min(out.len, path_max)) return error.PathTooLong;
     std.mem.copyForwards(u8, out[0..bare.len], bare);
-    out[bare.len] = '\\';
+    out[bare.len] = separator[0];
     @memcpy(out[bare.len + 1 ..][0..child.len], child);
     return out[0 .. bare.len + 1 + child.len];
 }
@@ -114,12 +165,12 @@ pub fn suffixed(out: []u8, base: []const u8, suffix: []const u8) Error![]const u
 }
 
 pub fn baseName(path: []const u8) []const u8 {
-    const at = std.mem.findLastAny(u8, path, "\\/") orelse return path;
+    const at = std.mem.findLastAny(u8, path, ends) orelse return path;
     return path[at + 1 ..];
 }
 
 pub fn dirName(path: []const u8) []const u8 {
-    const at = std.mem.findLastAny(u8, path, "\\/") orelse return "";
+    const at = std.mem.findLastAny(u8, path, ends) orelse return "";
     return path[0..at];
 }
 
@@ -132,6 +183,23 @@ pub const Stat = struct {
 };
 
 pub fn stat(path: []const u8) Error!Stat {
+    if (!on_windows) {
+        var name_buf: PathBuf = undefined;
+        const name = try ended(path, &name_buf);
+        var link = false;
+        var info: linux.Statx = undefined;
+        try check(linux.statx(linux.AT.FDCWD, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MTIME = true, .SIZE = true }, &info));
+        if (info.mode & linux.S.IFMT == linux.S.IFLNK) {
+            link = true;
+            try check(linux.statx(linux.AT.FDCWD, name, 0, .{ .TYPE = true, .MTIME = true, .SIZE = true }, &info));
+        }
+        return .{
+            .size = info.size,
+            .directory = info.mode & linux.S.IFMT == linux.S.IFDIR,
+            .reparse = link,
+            .modified_ms = info.mtime.sec * 1000 + info.mtime.nsec / std.time.ns_per_ms,
+        };
+    }
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     var data: FileAttributeData = .{};
@@ -187,8 +255,13 @@ pub fn makeDirs(path: []const u8) Error!void {
         if (!info.directory) return error.AccessDenied;
         return;
     } else |err| if (err != error.NotFound) return err;
-    const up = dirName(std.mem.trimEnd(u8, path, "\\/"));
-    if (up.len > 2 and up.len < path.len) try makeDirs(up);
+    const up = dirName(std.mem.trimEnd(u8, path, ends));
+    if (up.len > @as(usize, if (on_windows) 2 else 0) and up.len < path.len) try makeDirs(up);
+    if (!on_windows) {
+        var name_buf: PathBuf = undefined;
+        const rc = linux.mkdir(try ended(path, &name_buf), 0o700);
+        return if (linux.errno(rc) == .EXIST) {} else check(rc);
+    }
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     if (Win.CreateDirectoryW(z.ptr, null) == 0) {
@@ -199,6 +272,11 @@ pub fn makeDirs(path: []const u8) Error!void {
 
 /// Delete one file. Already gone counts as done.
 pub fn removeFile(path: []const u8) Error!void {
+    if (!on_windows) {
+        var name_buf: PathBuf = undefined;
+        const rc = linux.unlink(try ended(path, &name_buf));
+        return if (linux.errno(rc) == .NOENT) {} else check(rc);
+    }
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     if (Win.DeleteFileW(z.ptr) == 0) {
@@ -209,6 +287,10 @@ pub fn removeFile(path: []const u8) Error!void {
 
 /// Delete one empty directory.
 pub fn removeEmptyDir(path: []const u8) Error!void {
+    if (!on_windows) {
+        var name_buf: PathBuf = undefined;
+        return check(linux.rmdir(try ended(path, &name_buf)));
+    }
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     if (Win.RemoveDirectoryW(z.ptr) == 0) return lastError();
@@ -216,6 +298,12 @@ pub fn removeEmptyDir(path: []const u8) Error!void {
 
 /// An environment variable as UTF-8, or null when unset or too long.
 pub fn env(comptime name: []const u8, out: []u8) ?[]const u8 {
+    if (!on_windows) {
+        const found = std.mem.span(std.c.getenv(std.fmt.comptimePrint("{s}", .{name})) orelse return null);
+        if (found.len == 0 or found.len > out.len) return null;
+        @memcpy(out[0..found.len], found);
+        return out[0..found.len];
+    }
     var buf: [path_max]u16 = undefined;
     const n = Win.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(name), &buf, buf.len);
     if (n == 0 or n >= buf.len) return null;
@@ -227,6 +315,12 @@ pub fn env(comptime name: []const u8, out: []u8) ?[]const u8 {
 }
 
 pub fn tempDir(out: []u8) Error![]const u8 {
+    if (!on_windows) {
+        if (env("TMPDIR", out)) |found| return std.mem.trimEnd(u8, found, ends);
+        if (out.len < 4) return error.PathTooLong;
+        out[0..4].* = "/tmp".*;
+        return out[0..4];
+    }
     var buf: [path_max]u16 = undefined;
     const n = Win.GetTempPathW(buf.len, &buf);
     if (n == 0 or n >= buf.len or @as(usize, n) * 3 > out.len) return error.PathTooLong;
@@ -357,6 +451,7 @@ pub fn moveFile(from: []const u8, to: []const u8) FileError!void {
 const testing = std.testing;
 
 test "sys: native paths" {
+    if (!on_windows) return error.SkipZigTest;
     var buf: PathBuf = undefined;
     try testing.expectEqualStrings("C:\\a\\b", try native("C:/a/b", &buf));
     var long: [300]u8 = @splat('x');
@@ -366,7 +461,34 @@ test "sys: native paths" {
     try testing.expectError(error.InvalidPath, native("", &buf));
 }
 
+test "sys: files and folders of Linux" {
+    if (on_windows) return error.SkipZigTest;
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/m/a.gguf", try join(&buf, "/m/", "a.gguf"));
+    try testing.expectEqualStrings("a\\b", baseName("/m/a\\b"));
+    const base = try tempDir(&buf);
+    var folder_buf: [path_max]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&folder_buf, "{s}/sys-{x}", .{ base, randomU64() });
+    var file_buf: [path_max]u8 = undefined;
+    const file = try join(&file_buf, folder, "x");
+    try testing.expectError(error.NotFound, stat(file));
+    try makeDirs(folder);
+    try makeDirs(folder);
+    try writeFileAtomic(file, "one");
+    try writeFileAtomic(file, "two2");
+    var text: [8]u8 = undefined;
+    try testing.expectEqualStrings("two2", try readFile(file, &text));
+    const info = try stat(file);
+    try testing.expect(info.size == 4 and !info.directory and (try stat(folder)).directory);
+    try testing.expect(@abs(unixMs() - info.modified_ms) < 60_000);
+    try removeFile(file);
+    try removeFile(file);
+    try removeEmptyDir(folder);
+    try testing.expect(!exists(folder));
+}
+
 test "sys: join, base and dir names" {
+    if (!on_windows) return error.SkipZigTest;
     var buf: [path_max]u8 = undefined;
     try testing.expectEqualStrings("C:\\m\\a.gguf", try join(&buf, "C:\\m\\", "a.gguf"));
     try testing.expectEqualStrings("a.gguf", baseName("C:\\m/a.gguf"));

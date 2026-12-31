@@ -290,6 +290,8 @@ pub fn Server(comptime config: Config) type {
             /// What a browser may do with the answer; only a page of the
             /// server's own needs more.
             policy: []const u8 = "default-src 'none'; frame-ancestors 'none'",
+            /// Seconds after which a refused client (429, 503) may ask again.
+            retry_after: u32 = 1,
             /// The body goes here, and nothing to the client: for a request
             /// that one handler puts to another.
             hold: ?*text.Builder = null,
@@ -359,7 +361,11 @@ pub fn Server(comptime config: Config) type {
                 } else try b.put("Transfer-Encoding: chunked\r\n");
                 try b.put(self.extra);
                 if (self.status == 401) try b.put("WWW-Authenticate: Bearer\r\n");
-                if (self.status == 503 or self.status == 429) try b.put("Retry-After: 1\r\n");
+                if (self.status == 503 or self.status == 429) {
+                    try b.put("Retry-After: ");
+                    try b.number(self.retry_after);
+                    try b.put("\r\n");
+                }
                 try b.put(if (self.keep_alive) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n");
             }
 

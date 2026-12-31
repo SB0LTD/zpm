@@ -1,5 +1,7 @@
 //! Network and storage services for a native studio: one build module, no
-//! heap, Windows. See each file for its own rules.
+//! heap, Windows. See each file for its own rules. What a server without a
+//! window needs (sys, big, hashing, net_socket, http_stream, http_server,
+//! tls_serve, api_keys, text) also works on Linux with libc.
 pub const sys = @import("sys.sig");
 pub const big = @import("big.sig");
 pub const text = @import("text.sig");

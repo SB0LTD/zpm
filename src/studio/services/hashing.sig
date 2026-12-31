@@ -1,25 +1,54 @@
 //! SHA-256 and SHA-1 through Windows CNG, which uses the processor's SHA
 //! instructions when it has them: a 50 GB model is checked in about half a
-//! minute, where portable code needs several.
+//! minute, where portable code needs several. Elsewhere the portable code.
 const std = @import("std");
+const on_windows = @import("builtin").os.tag == .windows;
 const w32 = @import("win32");
 
 pub const Algorithm = enum { sha256, sha1 };
 
 /// Streaming hash. Call `deinit` when abandoned before `final`.
-pub const Hasher = struct {
+pub const Hasher = if (on_windows) SystemHasher else PortableHasher;
+const PortableHasher = union(Algorithm) {
+    sha256: std.crypto.hash.sha2.Sha256,
+    sha1: std.crypto.hash.Sha1,
+
+    pub fn init(algorithm: Algorithm) error{HashFailed}!PortableHasher {
+        return switch (algorithm) {
+            .sha256 => .{ .sha256 = .init(.{}) },
+            .sha1 => .{ .sha1 = .init(.{}) },
+        };
+    }
+    pub fn update(self: *PortableHasher, bytes: []const u8) error{HashFailed}!void {
+        switch (self.*) {
+            inline else => |*h| h.update(bytes),
+        }
+    }
+    pub fn final(self: *PortableHasher, out: *[32]u8) error{HashFailed}![]const u8 {
+        switch (self.*) {
+            .sha256 => |*h| h.final(out),
+            .sha1 => |*h| {
+                h.final(out[0..20]);
+                return out[0..20];
+            },
+        }
+        return out;
+    }
+    pub fn deinit(_: *PortableHasher) void {}
+};
+const SystemHasher = struct {
     handle: w32.BCRYPT_HASH_HANDLE = null,
     algorithm: Algorithm = .sha256,
 
-    pub fn init(algorithm: Algorithm) error{HashFailed}!Hasher {
-        var self: Hasher = .{ .algorithm = algorithm };
+    pub fn init(algorithm: Algorithm) error{HashFailed}!SystemHasher {
+        var self: SystemHasher = .{ .algorithm = algorithm };
         // CNG pseudo handles (Windows 10 and later): BCRYPT_SHA256_ALG_HANDLE, BCRYPT_SHA1_ALG_HANDLE.
         const provider: w32.BCRYPT_ALG_HANDLE = @ptrFromInt(@as(usize, if (algorithm == .sha256) 0x41 else 0x31));
         if (w32.BCryptCreateHash(provider, &self.handle, null, 0, null, 0, 0) != 0) return error.HashFailed;
         return self;
     }
 
-    pub fn update(self: *Hasher, bytes: []const u8) error{HashFailed}!void {
+    pub fn update(self: *SystemHasher, bytes: []const u8) error{HashFailed}!void {
         var rest = bytes;
         while (rest.len > 0) {
             const n = @min(rest.len, 1 << 30);
@@ -29,14 +58,14 @@ pub const Hasher = struct {
     }
 
     /// The digest: 32 bytes for SHA-256, 20 for SHA-1. Releases the hash.
-    pub fn final(self: *Hasher, out: *[32]u8) error{HashFailed}![]const u8 {
+    pub fn final(self: *SystemHasher, out: *[32]u8) error{HashFailed}![]const u8 {
         const len: usize = if (self.algorithm == .sha256) 32 else 20;
         defer self.deinit();
         if (w32.BCryptFinishHash(self.handle, out, @intCast(len), 0) != 0) return error.HashFailed;
         return out[0..len];
     }
 
-    pub fn deinit(self: *Hasher) void {
+    pub fn deinit(self: *SystemHasher) void {
         if (self.handle != null) _ = w32.BCryptDestroyHash(self.handle);
         self.handle = null;
     }
