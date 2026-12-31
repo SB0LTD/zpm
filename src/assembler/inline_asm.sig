@@ -383,7 +383,7 @@ const Expander = struct {
                 }
                 // Without a modifier all of the register, whatever the size of the value.
                 const letter: u8 = if (m == 0) (if (vec) 'v' else 'x') else m;
-                const known: []const u8 = if (vec) "bhsdq" else "wx";
+                const known: []const u8 = if (vec) "bhsdqz" else "wx";
                 if (m != 0 and std.mem.indexOfScalar(u8, known, m) == null) return x.fail("'{s}' has no modifier '{c}'", .{ name, m });
                 try x.print("{c}{d}", .{ letter, n });
             },
@@ -528,6 +528,8 @@ const Expander = struct {
                 const n = @import("mips.sig").register(name, wide) orelse return x.fail("'{s}' is not a register", .{name});
                 switch (m) {
                     0, 'z' => try x.put(name),
+                    // The register of MSA whose first half it is.
+                    'w' => if (n < 32) return x.fail("the modifier 'w' needs a register for floats", .{}) else try x.print("$w{d}", .{n - 32}),
                     // The parts of a number in two registers.
                     'D' => try x.print("${d}", .{n + 1}),
                     'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.arch.isBig())}),
@@ -602,6 +604,11 @@ const Expander = struct {
                     const n = @import("s390x.sig").register(name) orelse return x.fail("the modifier 'N' needs a register", .{});
                     try x.print("%{c}{d}", .{ name[0], n + 1 });
                 },
+                // The register for vectors that a float is in.
+                'v' => {
+                    if (name.len < 2 or (name[0] != 'f' and name[0] != 'v')) return x.fail("the modifier 'v' needs a register for vectors", .{});
+                    try x.print("%v{s}", .{name[1..]});
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -635,6 +642,12 @@ const Expander = struct {
             .reg => |name| switch (m) {
                 0, 'z' => try x.put(name),
                 'i' => {},
+                // The register of LSX and of LASX whose first part it is.
+                'w', 'u' => {
+                    const n = @import("loongarch.sig").dwarf(name) orelse 0;
+                    if (n < 32 or n > 63) return x.fail("the modifier '{c}' needs a register for floats", .{m});
+                    try x.print("${c}r{d}", .{ @as(u8, if (m == 'w') 'v' else 'x'), n - 32 });
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -967,6 +980,14 @@ test "values in two registers" {
         .{ .s390x, "r4", "mlgr %0,%N0", "mlgr %r4,%r5" },
         .{ .sparc, "o0", "%H0 %L0 %R0", "%o0 %o1 %o1" },
         .{ .m68k, "d2", "%0:%R0", "%d2:%d3" },
+        // The same register for a float and for a vector.
+        .{ .aarch64, "v4", "%z0.s %q0", "z4.s q4" },
+        .{ .loongarch64, "$f4", "%0 %w0 %u0", "$f4 $vr4 $xr4" },
+        .{ .mips64el, "$f4", "%0 %w0", "$f4 $w4" },
+        .{ .s390x, "f4", "%0 %v0", "%f4 %v4" },
+        .{ .s390x, "v20", "%0 %v0", "%v20 %v20" },
+        .{ .x86_64, "zmm20", "%x0 %t0 %g0", "%xmm20 %ymm20 %zmm20" },
+        .{ .x86_64, "k3", "%{%0%}", "{%k3}" },
     }) |c| try expectText(c[3], c[2], &.{.{ .value = .{ .reg = c[1] }, .size = 8 }}, .{ .target = .{ .arch = c[0], .format = .elf } });
 }
 

@@ -2384,6 +2384,10 @@ test "inline assembly that is wrong or not supported" {
     try refused("int main() { const int x = 1; __asm__(\"nop\" : \"=r\"(x)); return x; }", "const");
     try refused("int main() { int x = 1; __asm__(\"nop\" : \"r\"(x)); return x; }", "begins with");
     try refused("int main() { long v[3] = {}; __asm__(\"nop\" : : \"a\"(1), \"a\"(2)); return 0; }", "one register");
+    try refused("int main() { __int128 x = 0; __asm__(\"\" : : \"k\"(x)); return 0; }", "values of 1, 2, 4 or 8 bytes");
+    try refused("int main() { register int x asm(\"k1\") = 1; __asm__(\"\" : : \"r\"(x)); return 0; }", "a variable in this register");
+    try refused("int main() { register int x asm(\"k0\") = 1; __asm__(\"\" : : \"Yk\"(x)); return 0; }", "a variable in this register");
+    try refused("typedef int v __attribute__((vector_size(32))); int main() { register v x asm(\"ymm3\") = {}; __asm__(\"\" : : \"x\"(x) : \"xmm3\"); return 0; }", "more operands than registers");
     try refused("register long x asm(\"r12\"); int main() { return x; }", "outside of functions");
 }
 

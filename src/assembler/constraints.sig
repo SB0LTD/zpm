@@ -88,6 +88,8 @@ pub const Alternative = struct {
     symbol: bool = false,
     /// PowerPC: one of the 32 registers for vectors of 16 bytes.
     wide: bool = false,
+    /// Registers for vectors that have no bit in `registers`: all of RISC-V's, v16 to v31 of z/Architecture.
+    beside: u32 = 0,
     /// `?` and `!`: better not.
     cost: u8 = 0,
 };
@@ -367,6 +369,17 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'f' => a.registers.vector |= 0xffff_ffff,
         'A' => a.memory = true,
+        'v' => {
+            // A register for vectors: any one, not v0, or v0 as the mask.
+            if (t.len < 2) return 0;
+            a.beside |= switch (t[1]) {
+                'r' => 0xffff_ffff,
+                'd' => 0xffff_fffe,
+                'm' => 1,
+                else => return 0,
+            };
+            return 2;
+        },
         // An even register and the next one.
         'R' => a.registers.general |= 0xffff_ffe2,
         'c' => {
@@ -497,6 +510,11 @@ fn zLetter(a: *Alternative, t: []const u8) usize {
         'a' => a.registers.general |= 0x7ffe,
         'd' => a.registers.general |= 0x7fff,
         'f' => a.registers.vector |= 0xffff,
+        // The first half of them has the registers for floats in it.
+        'v' => {
+            a.registers.vector |= 0xffff;
+            a.beside |= 0xffff_0000;
+        },
         'Q', 'R', 'S', 'T' => a.memory = true,
         'I' => a.immediate = range(0, 255),
         'J' => a.immediate = range(0, 4095),
@@ -766,6 +784,9 @@ test "letters" {
     try testing.expect((try parse("I", .thumb, &diag)).buffer[0].immediate.?.fits(0xff00ff));
     try testing.expectEqual(@as(u32, 1 << 7), (try parse("{r7}", .thumb, &diag)).buffer[0].registers.general);
     try testing.expectEqual(@as(u32, 1 << 9), (try parse("{d9}", .arm, &diag)).buffer[0].registers.vector);
+    try testing.expectEqual(@as(u32, 1), (try parse("vm", .riscv64, &diag)).buffer[0].beside);
+    try testing.expectEqual(@as(u32, 0xffff_0000), (try parse("=v", .s390x, &diag)).buffer[0].beside);
+    try testing.expectError(error.Invalid, parse("v", .riscv64, &diag));
     try testing.expectError(error.Invalid, parse("h", .x86_64, &diag));
     try testing.expectError(error.Invalid, parse("{rax", .x86_64, &diag));
 }
