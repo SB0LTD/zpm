@@ -13,6 +13,7 @@ pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
+pub const ubsan = @import("ubsan.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
@@ -143,6 +144,7 @@ test {
     _ = mem2reg;
     _ = simplify;
     _ = sanitize;
+    _ = ubsan;
     _ = loops;
     _ = switches;
     _ = vector;
