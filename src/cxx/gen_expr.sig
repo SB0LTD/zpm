@@ -27,9 +27,11 @@ const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const bindings = @import("bindings.sig");
+const recipes = @import("recipes.sig");
 const ubsan = @import("ubsan.sig");
 const cpu = @import("cpu.sig");
 
@@ -586,6 +588,7 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const ta = u.tree(x.a).ty;
     const tb = u.tree(x.b).ty;
     const a = try l.expr(x.a);
+    if (t.kind(ta) == .vector) if (try x86_vectors.shift(l, k, a.at, ta, x.b)) |v| return v;
     const b = try l.expr(x.b);
     if (x.loc != 0) l.loc = x.loc;
     if (vectors.isWide(t, ta) or vectors.isWide(t, tb)) return vectors.binaryCode(l, k, ta, a, tb, b, x.ty);
@@ -751,7 +754,8 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         // The variable may change before the value is used.
         if (v == .at) {
             const own = try l.tempFor(from);
-            try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), try l.sizeOf(from));
+            const size = try l.sizeOf(from);
+            if (!try recipes.copy(l, from, own, v.at, size)) try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), size);
             v = .{ .at = own };
         }
         return convertTo(l, i, v, from, x.ty, kind);
@@ -945,6 +949,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
         if (try immediate(l, i, f, into)) |v| return v;
+        if (recipes.of(u, f)) |r| return recipes.call(l, i, f, r, x.b, into);
     } else if (c.op == .member and u.decl(c.b).kind == .function) {
         f = c.b;
         if (try immediate(l, i, f, into)) |v| return v;
@@ -977,6 +982,8 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (f != none) {
         fty = u.decl(f).ty;
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
+        if (try x86_vectors.library(l, i, x, f)) |v| return v;
+        try x86_vectors.checkCall(l, x.loc, f);
         if (u.memberOf(f) == null and returnsTwice(u, f)) {
             if (l.m.arch == .wasm32) return l.no(i, "functions that return twice, like setjmp, are not supported on WebAssembly");
             if (l.g.what == .coroutine) return l.no(i, "functions that return twice, like setjmp, are not supported in coroutines");
@@ -1165,6 +1172,8 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_coro_resume, .__builtin_coro_destroy, .__builtin_coro_done, .__builtin_coro_promise, .__builtin_coro_noop, .__builtin_coro_frame, .__builtin_coro_size => return gen_coroutine.builtin(l, i, x),
         .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, i, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
+        .ia32_function => return x86_vectors.builtin(l, i, x),
+        .general_function => return x86_vectors.generalCode(l, i, x),
         else => return if (builtins.has(b)) builtins.code(l, i, x, b) else try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }
 }

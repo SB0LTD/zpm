@@ -68,6 +68,16 @@
 //!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
 //!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
 //!                                                is shorter and enough to know whether any or all are set)
+//!   machine          x         y        z        one instruction of the processor that no other operation
+//!                                                means, mostly on vectors. imm: which one, an index of the
+//!                                                processor's table (ARM64: arm64_vector.sig); scale: the
+//!                                                number it carries (a lane, a shift). It reads its operands
+//!                                                and gives `ty`, nothing else: no memory, no flags. Vectors
+//!                                                of 8 bytes are f64, those of 16 v16i8, single elements f32
+//!                                                or f64. Front ends make it, mostly by machine.sig
+//!   x86              x         y        z        one machine instruction of an x86 with operands in registers,
+//!                                                some of which may be absent. aux: which (x86_vector.sig), imm: its
+//!                                                immediate, ty: of the result, and the only thing the passes know
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -301,9 +311,12 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    machine,
     bits,
     // control
     invoke,
+    // one instruction of an x86 (x86_vector.sig)
+    x86,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {

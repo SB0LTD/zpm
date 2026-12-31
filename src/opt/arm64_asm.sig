@@ -3,6 +3,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const Ty = ir.Ty;
+pub const vector = @import("arm64_vector.sig");
 const none = ir.none;
 
 /// Register numbers: 0-30 general, 31 the stack pointer or zero (as the instruction has it),
@@ -156,6 +157,7 @@ pub const Op = enum(u8) {
     zero,
     cnt, // bits set in each of 8 bytes
     addv, // the sum of 8 bytes
+    machine, // imm: an index of arm64_vector.sig, shift: its number, a, b, c: its operands
 };
 
 pub const Cond = enum(u4) { eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al, nv };
@@ -467,6 +469,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .zero => 0x6f00e400 | d,
         .cnt => 0x0e205800 | a | d,
         .addv => 0x0e31b800 | a | d,
+        .machine => vector.encode(m.imm, d, m.a & 31, m.b & 31, m.c & 31, m.shift),
     };
 }
 

@@ -547,7 +547,7 @@ const Cpu = struct {
         const ty = i.ty;
         switch (i.op) {
             .ldr, .str, .vadd, .vsub, .vmul, .vfma, .vneg, .vabs => if (!ty.isVec()) return false,
-            .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge, .vzero, .vdup, .vdup_lane, .vget, .vword => {},
+            .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge, .vzero, .vdup, .vdup_lane, .vget, .vword, .machine => {},
             else => return false,
         }
         if (!conf.neon) return error.Unsupported;
@@ -556,6 +556,25 @@ const Cpu = struct {
             .ldr => (try c.vectorOf(i.d)).* = try c.m.load(try c.get(i.a), ty),
             .str => try c.m.store(try c.get(i.a), ty, (try c.vectorOf(i.d)).*),
             .vzero => (try c.vectorOf(i.d)).* = testing.zero,
+            .machine => {
+                const what = arm32.vector.describe(i.imm);
+                var x: [3][2]u64 = @splat(.{ 0, 0 });
+                if (arm32.vector.rowOf(i.imm).form == .zip) {
+                    // In place: its operands are there already.
+                    for (x[0..2], 0..) |*o, k| o[0] = (try c.vectorOf(i.d))[k];
+                } else for (&x, [_]u8{ i.a, i.b, i.c }, what.args) |*o, g, k| {
+                    if (k == .none) continue;
+                    if (g >= as.quad) o.* = (try c.vectorOf(g))[0..2].* else o[0] = if (g >= as.vec) (try c.eightOf(g, false)).* else try c.get(g);
+                }
+                if (what.tied and i.a != i.d) return error.BadRegister;
+                const y = try testing.machineOp(i.imm, i.shift, x);
+                switch (what.result) {
+                    .w => try c.set(i.d, @truncate(y[0])),
+                    .q => (try c.vectorOf(i.d)).* = .{ y[0], y[1], 0, 0 },
+                    // A lane alone is in all lanes of the 8 bytes; only the lowest one counts.
+                    else => (try c.eightOf(i.d, false)).* = y[0],
+                }
+            },
             .vdup => {
                 const x = try c.get(i.a);
                 const d = try c.vectorOf(i.d);
@@ -904,7 +923,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: arm32.Config, abi: Abi,
             },
             .vrint, .mrc_tp, .tpoff => return error.Unsupported,
             // Done above.
-            .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge, .vzero, .vdup, .vdup_lane, .vget, .vword => unreachable,
+            .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge, .vzero, .vdup, .vdup_lane, .vget, .vword, .machine => unreachable,
         }
     }
 }
@@ -953,6 +972,17 @@ fn travel(f: *ir.Func, abi: Abi) void {
             else => {},
         };
     }
+}
+
+/// `f`, that nothing but the passes has seen, as machine code with NEON: it does what `want` says.
+pub fn checkNeon(f: *ir.Func, s: *ir.Scratch, thumb: bool, in: Inputs, want: Outcome) !void {
+    f.halves = &with_neon;
+    travel(f, .whole);
+    const conf: arm32.Config = .{ .thumb = thumb, .v7 = true, .hdiv = true, .vfp3 = true, .fma = true, .round = true, .fpu = .double, .neon = true };
+    var p: Program = try .init(s, .{ .thumb = thumb }, 64, 4000, 64);
+    try arm32.generate(f, s, conf, &p);
+    try p.words.finish();
+    try std.testing.expectEqual(want, try simulate(&p, s, conf, .whole, in, 100_000));
 }
 
 /// The machine's half of one seed.

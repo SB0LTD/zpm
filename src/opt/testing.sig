@@ -5,6 +5,12 @@ const std = @import("std");
 const opt = @import("opt.sig");
 const ir = opt.ir;
 const emit = opt.emit;
+pub const vector_sim = @import("arm64_vector_sim.sig");
+const vector_sim32 = @import("arm32_vector_sim.sig");
+/// What `op.machine` does, of ARM64 or of 32-bit ARM.
+pub fn machineOp(i: i64, n: u32, x: [3][2]u64) vector_sim.Error![2]u64 {
+    return if (opt.arm32.vector.known(i)) vector_sim32.run(i, n, x) else vector_sim.run(i, n, x);
+}
 const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
@@ -380,6 +386,10 @@ pub fn interpretLogged(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u3
                 .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
+                .machine => {
+                    const x = try machineOp(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* });
+                    r = .{ x[0], x[1], 0, 0 };
+                },
                 .bits => r = bitsOf(i.from, a, i.imm != 0),
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
@@ -1884,12 +1894,20 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                 }, ty, c.r[i.a], y, zero));
             },
             .frint => return error.Unsupported,
+            .machine => {
+                var x: [3][2]u64 = undefined;
+                for (&x, [_]u8{ i.a, i.b, i.c }) |*o, g| o.* = if (g < 32) .{ c.x(g, .i64)[0], 0 } else c.r[g][0..2].*;
+                const kind = as.vector.describe(i.imm);
+                if (kind.tied and i.a != i.d) return error.BadRegister;
+                const y = try vector_sim.run(i.imm, i.shift, x);
+                if (kind.result == .w or kind.result == .x) try c.set(i.d, ty, y[0]) else try c.setV(i.d, ty, .{ y[0], y[1], 0, 0 });
+            },
         }
     }
 }
 
-/// The rest of `check` for ARM64.
-fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
+/// The rest of the way of a function to ARM64, against what it did before.
+pub fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const Outcome, stats: *Stats, verbose: ?*std.Io.Writer, r: std.Random) !void {
     const conf: opt.arm64.Config = .{ .lse = r.boolean(), .varargs = r.uintLessThan(u32, 4) == 0, .adjacent = r.boolean(), .landing = r.boolean(), .twice = r.boolean(), .sign = r.enumValue(@FieldType(opt.arm64.Config, "sign")), .key_b = r.boolean() };
     var p: Program64 = .{
         .code = try s.take(as.M, 100000),

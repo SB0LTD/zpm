@@ -1163,7 +1163,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
         },
         .real => |r| {
             const bits: u128 = switch (p.u.types.kind(ty)) {
-                .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
+                .fp16, .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
                 .float => @as(u32, @bitCast(@as(f32, @floatCast(r)))),
                 .double => @as(u64, @bitCast(@as(f64, @floatCast(r)))),
                 else => return p.failAt(where, "a long double as a template argument is not supported", none),
@@ -1221,7 +1221,7 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
         .value => {
             if (u.types.isFloat(a.ty)) {
                 const r: f128 = switch (u.types.kind(a.ty)) {
-                    .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
+                    .fp16, .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
                     .float => @as(f32, @bitCast(@as(u32, @truncate(a.lo)))),
                     else => @as(f64, @bitCast(a.lo)),
                 };

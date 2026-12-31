@@ -7,6 +7,7 @@ const ir = @import("ir.sig");
 const ra = @import("regalloc.sig");
 const select = @import("select.sig");
 const variables = @import("variables.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -113,6 +114,7 @@ pub const Op = enum(u8) {
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
     zero,
+    bytes, // instructions as `M.bytes`, which is there only during the call; aux names them (x86_vector.Which)
 };
 
 pub const Mem = struct { base: u8 = ra.no_reg, index: u8 = ra.no_reg, scale: u8 = 0, disp: i32 = 0 };
@@ -131,6 +133,7 @@ pub const M = struct {
     imm: i64 = 0,
     aux: u32 = none,
     loc: u32 = 0,
+    bytes: ?*const x86_vector.Bytes = null,
 };
 
 pub const Frame = struct {
@@ -676,6 +679,12 @@ fn E(comptime Sink: type) type {
                     try e.places(f.rets(v), ra.rbp, 16);
                     try e.flush();
                     try e.out(.{ .op = .ret, .imm = i.imm, .aux = if (i.imm == 1) i.info else none, .a = if (i.imm == 2) ra.scratch_gp else ra.no_reg });
+                },
+                .x86 => {
+                    var o: x86_vector.Bytes = .{};
+                    const r: x86_vector.Regs = .{ .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .c = try e.reg(i.c) };
+                    try x86_vector.write(&o, .of(i.aux), i.imm, r, .{ .vex = e.conf.feat.avx, .long = true, .s1 = ra.scratch_sse, .s2 = ra.scratch_mem });
+                    if (o.n != 0) try e.out(.{ .op = .bytes, .ty = i.ty, .d = d, .aux = i.aux, .bytes = &o });
                 },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),

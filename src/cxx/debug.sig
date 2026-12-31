@@ -987,6 +987,8 @@ pub fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.E
             .int128 => "__int128",
             .uint128 => "unsigned __int128",
             .float16 => "_Float16",
+            .fp16 => "__fp16",
+            .bf16 => "__bf16",
             .float => "float",
             .double => "double",
             .ldouble => "long double",

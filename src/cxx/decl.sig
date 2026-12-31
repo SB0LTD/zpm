@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
 
 const none = base.none;
@@ -46,9 +47,11 @@ pub const Attributes = struct {
     alignment: u32 = 0,
     abi_tag: Sym = none,
     asm_name: Sym = none,
-    /// Of `vector_size` the bytes, of `ext_vector_type` the elements, or the tree that says how many
+    /// The text of `target("...")`, on an x86.
+    target: Sym = none,
+    /// Of `vector_size` the bytes, of `ext_vector_type` and those of NEON the elements, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
-    vector: enum { none, bytes, elements, dependent, dependent_bytes } = .none,
+    vector: enum { none, bytes, elements, dependent, dependent_bytes, neon, polynomial } = .none,
     vector_n: u32 = 0,
     /// Of `mode`: the name of the machine's type.
     mode: Sym = none,
@@ -66,6 +69,7 @@ pub const Attributes = struct {
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
+        if (b.target != none) a.target = b.target;
         if (b.visibility != .none) a.visibility = b.visibility;
         if (!b.links) return;
         a.links = true;
@@ -243,6 +247,13 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         }
         return p.expect(.r_paren);
     }
+    if (open and (eql(u8, n, "neon_vector_type") or eql(u8, n, "neon_polyvector_type"))) {
+        if (!a.takes_vector or a.vector != .none) return p.failAt(where, "the attribute '{s}' is not supported here", word);
+        p.next();
+        a.vector_n = @intCast(@min(try constant.unsigned(p, try exprs.constantExpression(p)), 1 << 16));
+        a.vector = if (eql(u8, n, "neon_vector_type")) .neon else .polynomial;
+        return p.expect(.r_paren);
+    }
     if (open and eql(u8, n, "mode")) {
         if (!a.takes_vector) return p.failAt(where, "the attribute '{s}' is not supported here", word);
         p.next();
@@ -250,6 +261,10 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.mode = p.token().sym;
         p.next();
         return p.expect(.r_paren);
+    }
+    if (open and eql(u8, n, "target")) {
+        a.target = try x86_vectors.readTarget(p);
+        return;
     }
     if (open and eql(u8, n, "abi_tag")) {
         p.next();
@@ -475,6 +490,17 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
     a.vector = .none;
     const n = a.vector_n;
     var r: Type = undefined;
+    if (how == .neon or how == .polynomial) {
+        const z = t.scalarSize(ty);
+        const good = z != null and !t.isDependent(ty) and switch (t.kind(ty)) {
+            .schar, .uchar, .short, .ushort, .int, .uint, .long, .ulong, .llong, .ullong => how == .neon or !t.isSigned(ty) or t.scalarSize(ty).?.size == 8 or p.u.target.arch != .aarch64,
+            .fp16, .float16, .bf16, .float, .double => how == .neon,
+            else => false,
+        };
+        if (!good or (z.?.size * n != 8 and z.?.size * n != 16)) return p.failAt(where, "there are no vectors of NEON of this type and length", none);
+        r = try t.neonVector(ty, n, if (how == .neon) .vector else .polynomial);
+        return t.withCv(r, ty.is_const, ty.is_volatile);
+    }
     if (how == .dependent_bytes or (how == .bytes and t.isDependent(ty))) {
         // As many elements as fit: the size divided by theirs.
         const size = if (how == .bytes) try exprs.integer(p, where, n, t.sizeType()) else n;
@@ -485,7 +511,7 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
         r = if (how == .dependent) try t.vectorByExpr(ty, n, p.isOpen(n), true) else try t.vector(ty, n, true);
     } else {
         const k = t.kind(ty);
-        const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16;
+        const possible = (t.isInteger(ty) and k != .bitint and (k != .bool or how == .elements)) or k == .float or k == .double or k == .float16 or k == .fp16 or k == .bf16;
         if (!possible) return p.failAt(where, "there are no vectors of this type", none);
         const size = t.scalarSize(ty).?.size;
         if (how == .bytes and n % size != 0) return p.failAt(where, "vector_size must be a multiple of the size of an element", none);
@@ -540,7 +566,7 @@ const Basic = struct {
 /// Whether a token can only begin a type or a declaration.
 fn isSpecifier(k: Kind) bool {
     return switch (k) {
-        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___attribute__, .kw_alignas => true,
+        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___fp16, .kw___bf16, .kw___attribute__, .kw_alignas => true,
         else => false,
     };
 }
@@ -642,7 +668,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
             .kw_short => b.short = true,
             .kw_long => b.long += 1,
             .kw___complex__ => b.complex = true,
-            .kw_void, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_wchar_t, .kw_int, .kw_float, .kw_double, .kw___int128, .kw___float128, .kw__Float16 => {
+            .kw_void, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_wchar_t, .kw_int, .kw_float, .kw_double, .kw___int128, .kw___float128, .kw__Float16, .kw___fp16, .kw___bf16 => {
                 if (b.kind != null or s.ty != types.no_type) return p.fail("two types in one declaration");
                 if (k == .kw___int128 and !p.u.target.hasInt128()) return p.fail("__int128 is not supported on this processor");
                 b.kind = switch (k) {
@@ -658,6 +684,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     .kw_double => .double,
                     .kw___int128 => .int128,
                     .kw___float128 => .float128,
+                    .kw___fp16 => .fp16,
+                    .kw___bf16 => .bf16,
                     else => .float16,
                 };
             },
@@ -1572,6 +1600,7 @@ pub fn pragma(p: *Parser) Error!void {
         // Visibility and the like say nothing about what the program does.
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
         if (!known) return p.unsupported("this pragma is not supported yet");
+        if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
         return p.next();
     }
     var it = std.mem.tokenizeAny(u8, text[4..], "(), \t");
@@ -1802,7 +1831,8 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.used = a.used;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
-    f.no_inline = a.no_inline;
+    // Nobody puts it where its instructions are not allowed.
+    f.no_inline = a.no_inline or (a.target != none and !a.always_inline);
     f.c_linkage = p.c_linkage;
     f.internal = p.u.decl(p.u.scope(p.u.namespaceAround(p.scope)).decl).flags.internal;
     return f;
@@ -2079,6 +2109,11 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
         const o = u.funcOf(old);
+        const own_target = if (s.attributes.target != none) s.attributes.target else if (o.target == none) x86_vectors.regionOf(p) else none;
+        if (own_target != none) {
+            o.target = own_target;
+            x.flags.no_inline = x.flags.no_inline or !x.flags.always_inline;
+        }
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
             // The body names the parameters it was written with: a friend declaration in a class that is
             // completed in the middle of it, for one.
@@ -2097,7 +2132,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (n.qualified and !n.global and detached == none) return p.failAt(d.loc, "'{s}' is not declared there with these parameters", name);
     if (n.global and detached == none) scope = unit.Unit.global;
 
+    const wants = if (s.attributes.target != none) s.attributes.target else x86_vectors.regionOf(p);
     var flags = flagsOf(p, s);
+    if (wants != none and !flags.always_inline) flags.no_inline = true;
     flags.access = access;
     flags.@"extern" = false;
     if (class == none and flags.static) flags.internal = true;
@@ -2133,6 +2170,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .virtual = s.virtual,
         .explicit = s.explicit,
         .excluded = s.attributes.excluded,
+        .target = wants,
         .explicit_this = part.explicit_this,
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,

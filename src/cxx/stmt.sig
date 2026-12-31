@@ -191,7 +191,7 @@ pub fn atDeclaration(p: *Parser) Error!bool {
     // Over the type.
     var words = false;
     while (true) switch (p.kind()) {
-        .kw_unsigned, .kw_signed, .kw_short, .kw_long, .kw_int, .kw_char, .kw_double, .kw_const, .kw_volatile, .kw_auto, .kw_void, .kw_bool, .kw_float, .kw_wchar_t, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw___int128, .kw___float128, .kw__Float16, .kw___complex__ => {
+        .kw_unsigned, .kw_signed, .kw_short, .kw_long, .kw_int, .kw_char, .kw_double, .kw_const, .kw_volatile, .kw_auto, .kw_void, .kw_bool, .kw_float, .kw_wchar_t, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw___int128, .kw___float128, .kw__Float16, .kw___fp16, .kw___bf16, .kw___complex__ => {
             words = true;
             p.next();
         },

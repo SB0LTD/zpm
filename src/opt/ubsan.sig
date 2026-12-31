@@ -595,10 +595,11 @@ pub fn argument(l: anytype, v: V, n: u32, at: Place, size: V) !void {
     if (!on(l, .nonnull_attribute) or isThere(l, v)) return;
     var bad = try l.cmpc(.eq, l.ptr, v, 0);
     if (size != ir.none) {
-        const i = l.f.insts[size];
-        if (i.op != .iconst) {
-            bad = try l.bin(.@"and", .i8, bad, try l.cmpc(.ne, l.f.typeOf(size), size, 0));
-        } else if (i.imm == 0) return;
+        // Nothing has been folded yet: 0 as an `int` that became a `size_t` is 0 too.
+        var i = l.f.insts[size];
+        while (i.op == .zext or i.op == .sext or i.op == .trunc) i = l.f.insts[i.a];
+        if (i.op == .iconst and i.imm == 0) return;
+        if (l.f.insts[size].op != .iconst) bad = try l.bin(.@"and", .i8, bad, try l.cmpc(.ne, l.f.typeOf(size), size, 0));
     }
     try report(l, .nonnull_attribute, bad, "nonnull_arg", &.{}, &.{ .{ .place = at }, .{ .long = n } }, &.{});
 }

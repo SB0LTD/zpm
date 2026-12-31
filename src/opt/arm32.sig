@@ -18,6 +18,7 @@ const split64 = @import("split64.sig");
 pub const softfloat = @import("softfloat32.sig");
 pub const as = @import("arm32_asm.sig");
 pub const thumb1 = @import("arm32_thumb1.sig");
+pub const vector = @import("arm32_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -115,10 +116,14 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     if (conf.neon) try unaligned(f, s);
     const ns = f.ns;
     const r = try ra.For(Target).run(f, s, conf);
-    // Vectors on the stack: aligned as the stack is, or every function that spills one had to
-    // align it further.
-    for (f.slots[ns..f.ns]) |*x| x.log2_align = @min(x.log2_align, 3);
+    spilled(f, ns);
     try run(f, s, conf, &r, sink);
+}
+
+/// Vectors on the stack, in the slots from `ns` on that the register allocator made: aligned as the
+/// stack is, or every function that spills one had to align it further.
+pub fn spilled(f: *Func, ns: u32) void {
+    for (f.slots[ns..f.ns]) |*x| x.log2_align = @min(x.log2_align, 3);
 }
 
 /// Slots that nothing names any more (the vectorizer's) ask for nothing.
@@ -355,6 +360,7 @@ pub const Target = struct {
             .fma => k <= 1,
             .fmin, .fmax => f.insts[v].ty.isVec() and k <= 1,
             .blend => k >= 1,
+            .machine => k >= 1 and vector.isTied(f.insts[v].imm),
             .call => k == 0,
             // The target of a jump to another function, whose arguments are in place by then.
             .ret => f.insts[v].imm == 2 and k + 1 == f.rets(v).len / 2,
@@ -390,6 +396,7 @@ pub const Target = struct {
                         tie(r, v, i.c, w);
                     },
                     .fma => tie(r, v, i.c, w),
+                    .machine => if (vector.isTied(i.imm)) tie(r, v, i.a, w),
                     .ret => if (i.imm == 2) for (0..4) |g| r.hold(@intCast(g), .{ .start = r.pos[v] + ra.late, .end = r.pos[v] + ra.late, .next = 0 }),
                     .memcpy, .memmove, .memset => return error.Unsupported,
                     else => {},
@@ -625,6 +632,7 @@ fn expand(f: *Func, conf: Conf) Error!void {
                     if (conf.fpu == .none or (conf.fpu == .single and (i.ty == .f64 or i.from == .f64))) return error.Unsupported;
                 },
                 .fround => if (!conf.round) return error.Unsupported,
+                .machine => if (!conf.neon or !vector.known(i.imm)) return error.Unsupported,
                 else => {},
             }
             const ty = f.typeOf(v);
@@ -1419,6 +1427,36 @@ fn E(comptime Sink: type) type {
             const straight = as.fits(i.imm, e.conf.thumb);
             try e.out(.{ .op = if (add == straight) .adc else .sbc, .s = s, .d = d, .a = try e.reg(i.a), .imm = if (straight) i.imm else ~i.imm });
         }
+        /// An instruction of arm32_vector.sig.
+        fn vectorOp(e: *Self, i: *const ir.Inst, d: u8) !void {
+            if (!vector.known(i.imm)) return error.Unsupported;
+            const form = vector.rowOf(i.imm).form;
+            var x: [3]u8 = @splat(as.no);
+            for ([_]V{ i.a, i.b, i.c }, &x) |o, *g| g.* = try e.reg(o);
+            if (vector.isTied(i.imm)) {
+                if (x[1] == d or (i.c != none and x[2] == d)) return error.Unsupported;
+                try e.copy(i.ty, d, x[0]);
+                x[0] = d;
+            }
+            // 8 bytes from half to half: `imm` as `vword` has it, 1 the upper one of d, 2 that of a.
+            const n: i64 = i.scale;
+            switch (form) {
+                .halves, .zip => {
+                    try e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 0 });
+                    try e.out(.{ .op = .vword, .d = d, .a = x[1], .imm = 1 });
+                    if (form == .halves) return;
+                },
+                .copy_d => return e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 2 * n }),
+                .copy_q => {
+                    // The half that is read comes last: it may be one of these.
+                    try e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = (1 - n) | (2 * n) });
+                    return e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 3 * n });
+                },
+                .put_d => return e.out(.{ .op = .vword, .d = d, .a = x[1], .imm = (n & 1) | (2 * (n >> 4)) }),
+                else => {},
+            }
+            try e.out(.{ .op = .machine, .ty = i.ty, .d = d, .a = x[0], .b = x[1], .c = x[2], .imm = i.imm, .shift = i.scale });
+        }
         fn barrier(e: *Self) !void {
             if (e.conf.v7) return e.out(.{ .op = .dmb });
             try e.movImm(t0, 0);
@@ -1650,6 +1688,7 @@ fn E(comptime Sink: type) type {
                     // The lower half of the register that comes out is all that counts.
                     try e.out(.{ .op = .vdup_lane, .ty = ty, .d = d, .a = a, .imm = i.imm });
                 },
+                .machine => try e.vectorOp(i, d),
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);

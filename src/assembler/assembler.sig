@@ -65,6 +65,7 @@ test {
     _ = @import("x86.sig");
     _ = @import("arm64.sig");
     _ = @import("arm64_simd.sig");
+    _ = @import("arm64_vector_test.sig");
     _ = @import("arm.sig");
     _ = @import("arm_simd.sig");
     _ = arm_attributes;

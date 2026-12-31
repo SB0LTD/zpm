@@ -48,6 +48,7 @@ const debug_ = @import("debug.sig");
 const ubsan = @import("ubsan.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const recipes = @import("recipes.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -314,6 +315,9 @@ pub const Caps = struct {
 pub const Config = struct {
     o: Options = .{},
     features: opt.select.Features = .{},
+    /// x86: all the features of the processor, for its built-in functions and vectors in registers;
+    /// `features` has to say the same. Without them vectors stay in memory.
+    x86: opt.x86_lower.Set = .{},
     lse: bool = false,
     /// What the optimizer's user knows about the other processors than x86-64 and ARM64.
     cpu: ?*const cpu_.Cpu = null,
@@ -344,6 +348,9 @@ pub const Module = struct {
     format: Format,
     abi: opt.cabi.Abi,
     features: opt.select.Features,
+    /// x86: the features of the function at hand, and those of the command line.
+    x86: opt.x86_lower.Set = .{},
+    x86_all: opt.x86_lower.Set = .{},
     lse: bool,
     cpu: ?*const cpu_.Cpu = null,
     protect: ?opt.protect.Source = null,
@@ -428,6 +435,8 @@ pub const Module = struct {
                 .windows => .win_arm64,
             },
             .features = c.features,
+            .x86 = c.x86,
+            .x86_all = c.x86,
             .lse = c.lse,
             .cpu = c.cpu,
             .protect = c.protect,
@@ -642,6 +651,7 @@ pub const Module = struct {
         if (m.known.get(key)) |g| return m.globals.at(g);
         const x = m.u.decl(d).*;
         if (m.u.funcOf(d).deleted) return m.fail(x.loc, "the deleted function '{s}' is needed", x.name);
+        if (recipes.of(m.u, d) != null) return m.fail(x.loc, "'{s}' has no address: it is no function but instructions", x.name);
         const alias = m.aliasOf(d);
         const has = alias != null or try m.hasBody(d);
         const binding = try m.bindingOf(d);
@@ -1287,7 +1297,7 @@ pub const Module = struct {
     /// The bytes of a floating point number of type `ty`; at least 16.
     pub fn realBytes(m: *const Module, to: []u8, ty: Type, v: f128) void {
         const bits: u32 = switch (m.u.types.kind(ty)) {
-            .float16 => 16,
+            .bf16, .fp16, .float16 => 16,
             .float => 32,
             .double => 64,
             .ldouble => m.u.target.longDoubleBits(),
