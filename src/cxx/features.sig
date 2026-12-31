@@ -418,15 +418,8 @@ pub const Elementwise = struct {
 };
 const elementwise_names = [_][]const u8{
     "abs popcount ceil floor trunc round roundeven rint nearbyint sqrt sin cos tan asin acos atan sinh cosh tanh exp exp2 log log2 log10",
-    "max min pow atan2 fmod copysign",
-    "fma",
-};
-
-/// Those that x86_vectors.sig alone knows.
-const elementwise_x86 = [_][]const u8{
-    "",
-    "maxnum minnum add_sat sub_sat clzg ctzg",
-    "fshl fshr",
+    "max min pow atan2 fmod copysign maxnum minnum add_sat sub_sat clzg ctzg",
+    "fma fshl fshr",
 };
 
 /// Where `name` stands in the lists: how many arguments it has.
@@ -448,7 +441,7 @@ pub fn elementwise(full: []const u8) ?Elementwise {
 /// it with whole vectors.
 pub fn elementwiseArguments(text: []const u8) ?usize {
     const name = std.mem.cutPrefix(u8, text, "elementwise_") orelse return null;
-    return argumentsIn(&elementwise_names, name) orelse argumentsIn(&elementwise_x86, name);
+    return argumentsIn(&elementwise_names, name);
 }
 
 /// `target("...")` is carried out on an x86 only.

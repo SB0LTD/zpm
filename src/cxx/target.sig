@@ -17,6 +17,9 @@ pub const Target = struct {
     long_double: u8 = 0,
     /// -fshort-wchar: wchar_t is an unsigned short.
     short_wchar: bool = false,
+    /// The oldest macOS the program is for: major, minor and patch, 8 bits for each of the last two. 0: not
+    /// known, and then nothing is newer.
+    oldest: u32 = 0,
     /// SPARC V8: nothing changes memory at once that several threads share. The library has locks.
     locks: bool = false,
 

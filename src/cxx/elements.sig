@@ -114,6 +114,7 @@ pub fn assign(p: *Parser, x: *const Tree, k: Kind) Error!?Tree {
     var i = x.a;
     while (u.tree(i).op == .paren) i = u.tree(i).a;
     const left = u.tree(i).*;
+    if (left.op == .index and t.kind(left.ty) == .bool and t.kind(u.tree(left.a).ty) == .vector) return try assignBit(p, x, k, i);
     if (left.op != .statement_expr or left.sub != 1) return null;
     // The hidden variable of `named`, which holds the value of the vector.
     const own = u.list(u.tree(u.list(left.b)[0]).b)[0];
@@ -160,6 +161,55 @@ pub fn assign(p: *Parser, x: *const Tree, k: Kind) Error!?Tree {
     return try comparisons.withVariables(p, &ds, e, where);
 }
 
+/// `m[i] = w` and `m[i] |= w` for a vector of bool, whose elements are bits: `e` is `m[i]`. The value is
+/// that of the element.
+fn assignBit(p: *Parser, x: *const Tree, k: Kind, e: u32) Error!Tree {
+    const u = p.u;
+    const t = &u.types;
+    const where = x.loc;
+    const left = u.tree(e).*;
+    // The value of the vector, read from the variable.
+    const read = u.tree(left.a).*;
+    if (read.op != .cast) return p.failAt(where, "this is no variable that can be changed", none);
+    const v = read.a;
+    try check.mustChange(p, v);
+    const saved = p.scope;
+    defer p.scope = saved;
+    p.scope = try u.newScope(.block, saved, none);
+    const number = u.tree(left.b).ty.bare();
+    const byte_ty = try t.withCv(.basic(.uchar), false, u.tree(v).ty.is_volatile);
+    const place = try comparisons.hidden(p, try t.lref(u.tree(v).ty), v, where);
+    const n = try comparisons.hidden(p, number, left.b, where);
+    // The byte with it.
+    const address = try prefix(p, .amp, try check.nameOf(p, place, where), where);
+    const bytes = try p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = address, .ty = try t.pointer(byte_ty), .loc = where });
+    try check.settle(p, bytes);
+    const which = try comparisons.infix(p, .greater_greater, try check.nameOf(p, n, where), try exprs.integer(p, where, 3, .basic(.int)), where);
+    const byte = try comparisons.hidden(p, try t.lref(byte_ty), try prefix(p, .star, try comparisons.infix(p, .plus, bytes, which, where), where), where);
+    var given = x.b;
+    if (vectors.plainOf(k)) |plain| {
+        const now = try p.make(.{ .op = .index, .a = try check.nameOf(p, place, where), .b = try check.nameOf(p, n, where), .loc = where });
+        try check.settle(p, now);
+        given = try comparisons.infix(p, plain, now, x.b, where);
+    }
+    const value = try comparisons.hidden(p, .basic(.bool), try check.convert(p, given, .basic(.bool)), where);
+    var low = try comparisons.infix(p, .amp, try check.nameOf(p, n, where), try exprs.integer(p, where, 7, .basic(.int)), where);
+    if (u.target.isBig()) low = try comparisons.infix(p, .caret, low, try exprs.integer(p, where, 7, .basic(.int)), where);
+    const bit = try comparisons.infix(p, .less_less, try exprs.integer(p, where, 1, .basic(.int)), low, where);
+    const own = try check.nameOf(p, byte, where);
+    const with = try comparisons.infix(p, .pipe, own, bit, where);
+    const without = try comparisons.infix(p, .amp, own, try prefix(p, .tilde, bit, where), where);
+    const all = try comparisons.either(p, try check.nameOf(p, value, where), with, without, where);
+    const store = try p.make(.{ .op = .assign, .sub = @backingInt(Kind.equal), .a = own, .b = all, .loc = where });
+    try check.settle(p, store);
+    return comparisons.withVariables(p, &.{ place, n, byte, value }, try comparisons.infix(p, .comma, store, try comparisons.value(p, try check.nameOf(p, value, where)), where), where);
+}
+fn prefix(p: *Parser, k: Kind, e: u32, where: u32) Error!u32 {
+    const y = try p.make(.{ .op = .unary, .sub = @backingInt(k), .a = e, .loc = where });
+    try check.settle(p, y);
+    return y;
+}
+
 /// A hidden variable with the value of `e`.
 fn keep(p: *Parser, e: u32, where: u32) Error!u32 {
     const v = try comparisons.value(p, e);
@@ -179,7 +229,9 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
     const u = p.u;
     const t = &u.types;
     const f = features.elementwise(u.text(name)) orelse return null;
-    if (args.len != f.args) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
+    // How many zeros a number without a bit has can be left out.
+    const zeros = std.mem.eql(u8, f.name, "clzg") or std.mem.eql(u8, f.name, "ctzg");
+    if (args.len != f.args and !(zeros and args.len == 1)) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
     const saved = p.scope;
     defer p.scope = saved;
     p.scope = try u.newScope(.block, saved, none);
@@ -226,7 +278,24 @@ fn one(p: *Parser, what: []const u8, es: []const u32, of: Type, name: base.Sym, 
         const plain = try check.convert(p, es[0], try t.makeUnsigned(of));
         return settled(p, try builtins.check(p, &x, .__builtin_popcountg, &.{plain}));
     }
+    const leading = std.mem.eql(u8, what, "clzg");
+    if (leading or std.mem.eql(u8, what, "ctzg")) {
+        if (float) return p.failAt(where, "'{s}' takes integers", name);
+        const plain = try check.convert(p, es[0], try t.makeUnsigned(of));
+        return settled(p, try builtins.check(p, &x, if (leading) .__builtin_clzg else .__builtin_ctzg, if (es.len == 1) &.{plain} else &.{ plain, es[1] }));
+    }
+    const adds = std.mem.eql(u8, what, "add_sat");
+    if (adds or std.mem.eql(u8, what, "sub_sat")) {
+        if (float) return p.failAt(where, "'{s}' takes integers", name);
+        return saturated(p, es[0], es[1], adds, of, where);
+    }
+    const left = std.mem.eql(u8, what, "fshl");
+    if (left or std.mem.eql(u8, what, "fshr")) {
+        if (float) return p.failAt(where, "'{s}' takes integers", name);
+        return funnel(p, es, left, of, where);
+    }
     if (!float) return p.failAt(where, "'{s}' takes floating point numbers", name);
+    if (std.mem.eql(u8, what, "maxnum") or std.mem.eql(u8, what, "minnum")) return larger(p, es[0], es[1], what[1] == 'a', where);
     // Of the C library.
     var buf: [48]u8 = undefined;
     const stem = if (std.mem.eql(u8, what, "abs")) "fabs" else what;
@@ -237,6 +306,49 @@ fn one(p: *Parser, what: []const u8, es: []const u32, of: Type, name: base.Sym, 
     };
     const full = std.fmt.bufPrint(&buf, "__builtin_{s}{s}", .{ stem, suffix }) catch return error.NoSpace;
     return settled(p, try builtins.libraryCall(p, &x, try u.symbols.intern(full), es) orelse return p.failAt(where, "'{s}' is not supported yet", name));
+}
+
+/// The sum or the difference of two integers, or the nearest number that the type has. Nothing in it
+/// overflows.
+fn saturated(p: *Parser, a: u32, b: u32, adds: bool, of: Type, where: u32) Error!u32 {
+    const t = &p.u.types;
+    const signed = t.isSigned(of);
+    const high = try exprs.integer(p, where, exprs.maskOf(t.intBits(of) - @intFromBool(signed)), of);
+    const result = try comparisons.infix(p, if (adds) .plus else .minus, a, b, where);
+    const zero = try exprs.integer(p, where, 0, of);
+    if (!signed) {
+        if (!adds) return comparisons.either(p, try comparisons.infix(p, .less, a, b, where), zero, result, where);
+        return comparisons.either(p, try comparisons.infix(p, .greater, a, try comparisons.infix(p, .minus, high, b, where), where), high, result, where);
+    }
+    const one_ = try exprs.integer(p, where, 1, of);
+    const low = try comparisons.infix(p, .minus, try comparisons.infix(p, .minus, zero, high, where), one_, where);
+    // Towards the end of the numbers: `a > high - b`, or `a > high + b` for a negative `b`.
+    const back: Kind = if (adds) .minus else .plus;
+    const over = try comparisons.either(p, try comparisons.infix(p, .greater, a, try comparisons.infix(p, back, high, b, where), where), high, result, where);
+    const under = try comparisons.either(p, try comparisons.infix(p, .less, a, try comparisons.infix(p, back, low, b, where), where), low, result, where);
+    const up = try comparisons.infix(p, if (adds) .greater else .less, b, zero, where);
+    return comparisons.either(p, up, over, under, where);
+}
+
+/// The upper or, for a shift to the right, the lower half of two numbers side by side that are shifted
+/// together.
+fn funnel(p: *Parser, es: []const u32, left: bool, of: Type, where: u32) Error!u32 {
+    const t = &p.u.types;
+    const bits = t.intBits(of);
+    const own = try t.makeUnsigned(of);
+    // An `unsigned short` would become an `int`, which has a sign.
+    const wide: Type = if (bits < 32) .basic(.uint) else own;
+    var xs: [2]u32 = undefined;
+    for (es[0..2], &xs) |e, *o| o.* = try check.convert(p, try check.convert(p, e, own), wide);
+    const width = try exprs.integer(p, where, bits, own);
+    const last = try exprs.integer(p, where, bits - 1, own);
+    const one_ = try exprs.integer(p, where, 1, own);
+    const n = try comparisons.infix(p, .percent, try check.convert(p, es[2], own), width, where);
+    // By all bits in two steps, since `n` can be 0.
+    const rest = try comparisons.infix(p, .minus, last, n, where);
+    const a = if (left) try comparisons.infix(p, .less_less, xs[0], n, where) else try comparisons.infix(p, .less_less, try comparisons.infix(p, .less_less, xs[0], one_, where), rest, where);
+    const b = if (left) try comparisons.infix(p, .greater_greater, try comparisons.infix(p, .greater_greater, xs[1], one_, where), rest, where) else try comparisons.infix(p, .greater_greater, xs[1], n, where);
+    return check.convert(p, try check.convert(p, try comparisons.infix(p, .pipe, a, b, where), own), of);
 }
 
 fn settled(p: *Parser, x: Tree) Error!u32 {

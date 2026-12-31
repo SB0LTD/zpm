@@ -84,7 +84,8 @@ pub fn conversion(p: *Parser, from: Type, to: Type) Error!convert_.Rank {
     const a = t.kind(from);
     const b = t.kind(to);
     if (b == .complex) return if (a == .complex or isNumber(p, from)) .conversion else .bad;
-    if (a == .complex) return if (b == .bool) .conversion else .bad;
+    // In C the imaginary part is left out.
+    if (a == .complex) return if (b == .bool or (p.u.options.c and isNumber(p, to))) .conversion else .bad;
     // Every element gets the number.
     if (a != .vector) return if (t.isExt(to) and isNumber(p, from)) .conversion else .bad;
     if (b != .vector) return .bad;
@@ -322,7 +323,7 @@ pub fn choose(p: *Parser, x: *const Tree) Error!Tree {
     return y;
 }
 
-/// `v[i]`: a variable if `v` is one. The bits of a mask are only read.
+/// `v[i]`: a variable if `v` is one. The bits of a mask are only read: elements.sig assigns to them.
 pub fn index(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;

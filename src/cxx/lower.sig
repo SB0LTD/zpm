@@ -476,6 +476,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         .initializer => try gen_object.initializer(&l, g.decl),
         .destroyer => try gen_object.destroyer(&l, g.decl, g.n, g.ty),
         .start => try gen_object.start(&l),
+        .at_exit => try gen_object.registerEnd(&l, g.decl),
         .invoker => try gen_object.invoker(&l, g.decl),
         // Nobody can pass on arguments whose number is not known: such a thunk is the function once more.
         .thunk => if (m.u.target.msvc()) try ms_gen.thunk(&l) else if (m.u.types.node(m.u.decl(g.decl).ty).flags.variadic) {

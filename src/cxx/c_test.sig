@@ -135,7 +135,6 @@ test "C: pointers and numbers without a cast, sides without a value, strings wit
     , &.{});
     // The two conversions and the comparison.
     try std.testing.expectEqual(3, t.warned());
-    try refused("char a[2] = \"abc\"; int main(void) { return 0; }", "does not fit");
 }
 
 test "C: a function that ends without its result" {
@@ -296,6 +295,96 @@ test "C: compound literals" {
     , &.{});
 }
 
+test "C: a body for copies and the function itself" {
+    try runs(
+        \\extern inline __attribute__((gnu_inline)) int one(int a) { return a + 100; }
+        \\int one(int a);
+        \\int one(int a) { return a + 1; }
+        \\inline int two(int a) { return a + 2; }
+        \\extern int two(int a);
+        \\inline int three(int a);
+        \\int three(int a) { return a + 3; }
+        \\static int four(int);
+        \\inline int four(int a) { return a + 4; }
+        \\int main(void) { return one(1) != 2 || two(1) != 3 || three(1) != 4 || four(1) != 5; }
+    , &.{});
+    try refused("inline int f(void) { return 1; } int f(void) { return 2; } int main(void) { return 0; }", "defined twice");
+    try refused("int f(void) { return 1; } int f(void) { return 2; } int main(void) { return 0; }", "defined twice");
+}
+
+test "C: members that declare nothing" {
+    const src =
+        \\typedef struct { int a, b; } T;
+        \\struct U { char c; union { int d; float e; }; };
+        \\int;
+    ;
+    try t.runsIn(c17, src ++
+        \\
+        \\struct S { int first; T; struct U; struct V; int; };
+        \\struct V { int x; };
+        \\int main(void) { struct S s = { 7 }; return sizeof s != 4 || s.first != 7; }
+    , &.{});
+    var ms = c17;
+    ms.ms_extensions = true;
+    try t.runsIn(ms, src ++
+        \\
+        \\struct S { int first; T; struct U; };
+        \\struct R { struct S; char last; };
+        \\static struct S whole = { 1, { 2, 3 }, { 4, { 5 } } };
+        \\static struct R named = { .b = 8, .d = 9, .last = 1 };
+        \\_Static_assert(__builtin_offsetof(struct S, b) == 8 && __builtin_offsetof(struct R, d) == 16, "");
+        \\int main(void) {
+        \\  T t = { 10, 11 }; struct U u = { 12, { 13 } }; struct S *p = &whole; struct R r = named;
+        \\  if (t.b != 11 || u.d != 13 || u.c != 12) return 1;
+        \\  if (p->a != 2 || p->b != 3 || p->c != 4 || p->d != 5 || whole.first != 1) return 2;
+        \\  p->b = 6; r.a = 7; r.d++;
+        \\  return whole.b != 6 || r.a != 7 || r.b != 8 || r.d != 10 || r.last != 1 || named.d != 9;
+        \\}
+    , &.{});
+}
+
+test "C: arrays whose length is said later or never" {
+    try runs(
+        \\static const unsigned char tab[];
+        \\static const int rows[][2];
+        \\int never[];
+        \\static struct Later later;
+        \\static int sum(void) { return tab[2] + rows[1][1]; }
+        \\static const unsigned char tab[] = { 1, 2, 3 };
+        \\static const int rows[][2] = { { 1, 2 }, { 3, 4 } };
+        \\struct Later { int x, y; };
+        \\_Static_assert(sizeof tab == 3 && sizeof rows == 16, "");
+        \\struct match { struct match *next; char name[]; };
+        \\static struct match first = { .next = 0 };
+        \\int main(void) {
+        \\  struct match head = { .next = &first }, other = { &head, {} };
+        \\  never[0] = 5;
+        \\  return sum() != 7 || never[0] != 5 || later.y || head.next->next || other.next != &head;
+        \\}
+    , &.{});
+    try refused("struct S { int n; char s[]; }; int main(void) { struct S x = { 1, \"abc\" }; return x.n; }", "without a length");
+    try refused("struct S { int n; char s[]; }; struct T { struct S s; } x = { { 1, \"abc\" } }; int main(void) { return x.s.n; }", "without a length");
+    try refused("int main(void) { int a[]; return 0; }", "length");
+}
+
+test "C: qualifiers of both, and what is left of a complex number" {
+    try runs(
+        \\#define CMPLX(x, y) ((union { _Complex double z; double xy[2]; }){ .xy = { (x), (y) } }.z)
+        \\static double given(double x) { return x; }
+        \\int main(void) {
+        \\  static const int c = 1; static int v = 2; volatile int w = 3; int a[2] = { 4, 5 };
+        \\  const int *p = v ? &c : &v;
+        \\  const volatile int *q = v ? &c : &w;
+        \\  _Static_assert(_Generic(1 ? &c : &v, const int *: 1, default: 0), "");
+        \\  _Static_assert(_Generic(1 ? a : &c, const int *: 1, default: 0), "");
+        \\  _Complex double z = CMPLX(3, 4), y = CMPLX(z, 5);
+        \\  double d = z; int i = z;
+        \\  return *p != 1 || *q != 1 || d != 3 || i != 3 || given(z) != 3 || __real__ y != 3 || __imag__ y != 5;
+        \\}
+    , &.{});
+    try std.testing.expectEqual(0, t.warned());
+}
+
 test "C: _Generic" {
     try runs(
         \\#define kind(x) _Generic((x), int: 1, char *: 2, const char *: 3, double: 4, default: 5)
@@ -304,4 +393,122 @@ test "C: _Generic" {
         \\  return !(kind(c) == 1 && kind(a) == 2 && kind(s) == 3 && kind(1.0) == 4 && kind(1.0f) == 5 && kind('a') == 1);
         \\}
     , &.{});
+}
+
+test "C: a function as the operand of inline assembly" {
+    try runs(
+        \\int one(int); int one(int a);
+        \\__attribute__((noinline)) int one(int a) { return a; }
+        \\int main(void) { __asm__ volatile ("" :: "i" (one)); __asm__ volatile ("" :: "i" (&one), "r" (one)); return one(0); }
+    , &.{});
+}
+
+test "C: elements of a vector of bool are assigned to" {
+    try runs(
+        \\typedef _Bool b4 __attribute__((ext_vector_type(4)));
+        \\typedef _Bool b128 __attribute__((ext_vector_type(128)));
+        \\int main(void) {
+        \\  b4 r = { 1, 0, 1, 1 }; b128 m = { 1 }; int i = 99;
+        \\  r[3] = r[1]; r[1] = 5;
+        \\  if ((r[0] = 0) || !r[1] || !r[2] || r[3]) return 1;
+        \\  m[++i] = 1; m[i + 1] = m[0]; m[0] ^= 1; m[7] |= 1;
+        \\  return i != 100 || !m[100] || !m[101] || m[102] || m[0] || !m[7] || m[8];
+        \\}
+    , &.{});
+    try refused("typedef _Bool b4 __attribute__((ext_vector_type(4))); int main(void) { const b4 r = { 1 }; r[0] = 0; return 0; }", "const");
+}
+
+test "C: values for the array at the end of a static object" {
+    try runs(
+        \\struct S { short n; char s[]; };
+        \\struct P { int n; const char *names[]; };
+        \\static struct S text = { 3, "abc" };
+        \\struct S other = { .s = { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .n = 9 };
+        \\static const struct P list = { 2, { "one", "two", 0 } };
+        \\int main(void) {
+        \\  static struct S inner = { .s = "xy" };
+        \\  if (sizeof text != 2 || text.n != 3 || text.s[2] != 'c' || text.s[3]) return 1;
+        \\  if (other.n != 9 || other.s[0] != 1 || other.s[8] != 9) return 2;
+        \\  return list.names[1][0] != 't' || list.names[2] || inner.n || inner.s[1] != 'y';
+        \\}
+    , &.{});
+}
+
+test "C: values behind a member that was named inside of another, and more than there is room for" {
+    try runs(
+        \\struct In { int a, b, c; };
+        \\struct Out { int first; struct In in; int v[3]; struct In two[2]; int last; };
+        \\static struct Out g = { .in.b = 1, 2, 3, 4, 5, .two[0].c = 6, 7, 8, 9, 10, .v[1] = 11 };
+        \\int main(void) {
+        \\  struct Out o = { .in.a = 1, .in.c = 3, .v[2] = 4, { 5 } };
+        \\  if (g.in.a || g.in.b != 1 || g.in.c != 2 || g.v[0] != 3 || g.v[1] != 11 || g.v[2] != 5) return 1;
+        \\  if (g.two[0].c != 6 || g.two[1].a != 7 || g.two[1].c != 9 || g.last != 10) return 2;
+        \\  return o.in.a != 1 || o.in.b || o.in.c != 3 || o.v[2] != 4 || o.two[0].a != 5;
+        \\}
+    , &.{});
+    try runs(
+        \\int main(void) {
+        \\  int a[2] = { 1, 2, 3, 4 }; struct { int x, y; } s = { 1, 2, 3 }; char t[2] = "abc";
+        \\  return a[1] != 2 || s.y != 2 || t[1] != 'b' || sizeof t != 2;
+        \\}
+    , &.{});
+    try std.testing.expectEqual(3, t.warned());
+}
+
+test "C: what is only a warning" {
+    try runs(
+        \\int one(int x) { return x; }
+        \\int main(void) {
+        \\  int i = 7, n = { 3, 4 }; long l = 5; void *v = &i; int (*f)() = one; int (*g)(int) = one;
+        \\  int *p = &i; long *q = &l;
+        \\  *v;
+        \\  if (p == q || *(int *)(i ? p : q) != 7) return 1;
+        \\  return n != 3 || f != g || '\d' != 'd' || "\."[0] != '.';
+        \\}
+    , &.{});
+    try std.testing.expectEqual(6, t.warned());
+}
+
+test "C: types by the name of a mode" {
+    try runs(
+        \\typedef float _Complex big __attribute__((__mode__(__TC__)));
+        \\typedef float _Complex two __attribute__((mode(DC)));
+        \\typedef float quad __attribute__((mode(TF)));
+        \\_Static_assert(sizeof(big) == 32 && sizeof(two) == 16 && sizeof(quad) == 16, "");
+        \\int main(void) { two z = 3; return __real__ z != 3; }
+    , &.{});
+    try refused("typedef float bad __attribute__((mode(DC))); int main(void) { return 0; }", "does not fit");
+}
+
+test "C: sums that stop at the end, and shifts of two numbers" {
+    try runs(
+        \\typedef signed char c16 __attribute__((vector_size(16)));
+        \\#define add __builtin_elementwise_add_sat
+        \\#define sub __builtin_elementwise_sub_sat
+        \\int main(void) {
+        \\  int a = 0x7ffffff0; unsigned u = 5; signed char c = -100; unsigned short s = 0x8001, z = 0; long long q = -0x7fffffffffffffff;
+        \\  if (add(a, 100) != 0x7fffffff || add(a, 1) != 0x7ffffff1 || sub(-a, a) != -0x7fffffff - 1 || sub(a, -100) != 0x7fffffff || add(-a, -3) != -a - 3) return 1;
+        \\  if (sub(u, 7u) != 0 || sub(u, 3u) != 2 || add(u, 0xfffffffdu) != 0xffffffffu || add(u, 1u) != 6) return 2;
+        \\  if (add(c, c) != -128 || sub(c, (signed char)100) != -128 || sub((signed char)100, c) != 127 || add(q, q) != -0x7fffffffffffffff - 1) return 3;
+        \\  c16 v = { 100, -100, 3 }; v = add(v, v);
+        \\  if (v[0] != 127 || v[1] != -128 || v[2] != 6) return 4;
+        \\  if (__builtin_elementwise_fshl(s, z, (unsigned short)17) != 2 || __builtin_elementwise_fshl(z, s, (unsigned short)4) != 8 || __builtin_elementwise_fshr(s, z, (unsigned short)1) != 0x8000) return 5;
+        \\  if (__builtin_elementwise_fshl(1u, 2u, 0u) != 1 || __builtin_elementwise_fshr(1u, 2u, 32u) != 2) return 6;
+        \\  return __builtin_elementwise_clzg(s, z) != 0 || __builtin_elementwise_ctzg(z, s) != s || __builtin_elementwise_maxnum(1.5, 2.0) != 2;
+        \\}
+    , &.{});
+}
+
+test "C for macOS: before and after main, and what the system may not have" {
+    try t.runsOnApple(c17,
+        \\void note(int);
+        \\__attribute__((destructor)) static void last(void) { note(5); }
+        \\__attribute__((destructor(200))) static void later(void) { note(7); }
+        \\__attribute__((destructor(101))) static void latest(void) { note(8); }
+        \\__attribute__((constructor)) static void third(void) { note(3); }
+        \\__attribute__((constructor(200))) static void second(void) { note(2); }
+        \\__attribute__((constructor(101))) static void first(void) { note(1); }
+        \\int newer(void) __attribute__((availability(macos,introduced=10.15.4,deprecated=11)));
+        \\int main(void) { note(4); return 0; }
+    , &.{ 1, 2, 3, 4, 5, 7, 8 });
 }

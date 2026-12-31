@@ -669,6 +669,25 @@ test "C for Windows" {
     , arm_coff);
 }
 
+test "unwind information of ARM64 for a function with many ways out" {
+    const out = try whole(
+        "f:\n.seh_proc f\nstp x29, x30, [sp, #-16]!\n.seh_save_fplr_x 16\n.seh_endprologue\n" ++
+            ".seh_startepilogue\nldp x29, x30, [sp], #16\n.seh_save_fplr_x 16\n.seh_endepilogue\nret\n" ** 40 ++
+            ".seh_endproc\n",
+        arm_coff,
+    );
+    for (out.sections) |s| {
+        if (!std.mem.eql(u8, s.name, ".xdata")) continue;
+        try testing.expectEqual(@as(usize, 4 * (2 + 40 + 1)), s.bytes.len);
+        // The length; both numbers in a word of their own; then where each begins, all with the codes of
+        // the prologue.
+        for ([_]u32{ 1 + 2 * 40, 40 | (1 << 16), 1, 3 }, 0..) |want, k| try testing.expectEqual(want, std.mem.readInt(u32, s.bytes[4 * k ..][0..4], .little));
+        try testing.expectEqualSlices(u8, "\x81\xe4\xe3\xe3", s.bytes[s.bytes.len - 4 ..]);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "C for the Mac" {
     const data =
         \\.section __TEXT,__text,regular,pure_instructions

@@ -474,7 +474,9 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
         if (lower.needsDestroying(u, x.ty)) l.m.cleanups.at(l.m.cleanups.len - 1).behind = true;
         return;
     }
-    const slot = try l.marked(try l.newSlot(z.size, @max(x.alignment, z.alignment)), x.ty);
+    // The kernel lets nothing be read across its alignment, and byte by byte takes long.
+    const least: u32 = if (l.inKernel() and z.size >= 16) 8 else 1;
+    const slot = try l.marked(try l.newSlot(z.size, @max(least, x.alignment, z.alignment)), x.ty);
     try l.setLocal(d, .{ .slot = slot });
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
         // Its value is known as bytes.

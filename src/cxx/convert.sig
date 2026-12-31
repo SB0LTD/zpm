@@ -1132,8 +1132,16 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
     // In C the zero at the end may be left out.
     const nul = @intFromBool(!u.options.c);
-    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + nul) return p.failAt(where, "the string does not fit the array", none);
-    return e;
+    if (t.node(ty).flags.unknown) return e;
+    const size = (try layout.sizeOf(u, a, where)).size;
+    const len = t.arrayLen(ty);
+    if (len >= x.b / size + nul) return e;
+    if (!u.options.c) return p.failAt(where, "the string does not fit the array", none);
+    u.log.note(.warning, where, "the string does not fit the array: its end is left out", none);
+    var y = x.*;
+    y.b = @intCast(len * size);
+    y.ty = try t.array(t.node(x.ty).a, len);
+    return p.make(y);
 }
 
 pub fn isCharacter(p: *const Parser, t: Type) bool {
@@ -1187,7 +1195,10 @@ pub fn rvalue(p: *Parser, e: u32) Error!u32 {
     const x = u.tree(e).*;
     if (x.flags.dependent) return e;
     const k = u.types.kind(x.ty);
-    if (k == .overloaded) return p.failAt(x.loc, "it is not clear which function is meant", none);
+    if (k == .overloaded) {
+        if (isOneFunction(p, e)) return rvalue(p, try check.single(p, e));
+        return p.failAt(x.loc, "it is not clear which function is meant", none);
+    }
     if (k == .bound_member) return p.failAt(x.loc, "a member function can only be called", none);
     if (k == .array or k == .func) return implicit(p, e, try u.types.decay(x.ty));
     if (k == .atomic) return implicit(p, e, u.types.unatomic(x.ty).bare());
@@ -1280,7 +1291,9 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     }
     if (vectors.isWide(t, r)) return vectors.fromList(p, r, xs, x.loc);
     if (xs.len == 0) return zero(p, r, x.loc);
-    if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
+    if (xs.len > 1 and u.options.c) {
+        u.log.note(.warning, x.loc, "there are more initializers than members: the others are left out", none);
+    } else if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
     try refuseNarrowing(p, xs[0], r);
     return into(p, xs[0], r, .{});
 }

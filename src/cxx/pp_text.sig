@@ -202,7 +202,7 @@ test "text that is no C" {
         \\#line 2 "more.h"
         \\int gone;
         \\#line 4 "main.cc"
-        \\100 ICON "a""b"
+        \\100 ICON "a""b" // x
         \\#line 5 "main.cc"
         \\#pragma code_page(65001)
         \\#line 7 "main.cc"

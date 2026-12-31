@@ -332,7 +332,11 @@ pub const Runner = struct {
         switch (t.kind(ty)) {
             .array => {
                 const of = t.node(ty).a;
-                if (t.node(ty).flags.unknown) return p.failAt(where, "an array of unknown length in a constant", none);
+                if (t.node(ty).flags.unknown) {
+                    // A flexible array member: rules.sig refuses values for it.
+                    if (u.options.c) return;
+                    return p.failAt(where, "an array of unknown length in a constant", none);
+                }
                 const len = t.arrayLen(ty);
                 const size = (try layout.sizeOf(u, of, where)).size;
                 if (len > 1 << 24) return p.failAt(where, "this object is too large for a constant", none);
@@ -823,6 +827,7 @@ pub const Runner = struct {
         const ty = wide.valueType(&u.types, whole_);
         switch (u.types.kind(ty)) {
             .array => {
+                if (u.types.node(ty).flags.unknown) return;
                 const of = u.types.node(ty).a;
                 const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
                 for (0..@intCast(u.types.arrayLen(ty))) |k| try r.clear(i, at.plus(k * size), of);
@@ -1251,7 +1256,8 @@ pub const Runner = struct {
     pub fn whole(r: *Runner, i: u32, ty: Type, x: i128) Error!Value {
         const y = wrap(r.p, ty, x);
         const v = check.valueType(r.p, ty);
-        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4) return r.fail(i, "this overflows");
+        // In C it is only a bad idea: the value is what the processor gives.
+        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4 and !r.p.u.options.c) return r.fail(i, "this overflows");
         return .{ .int = y };
     }
 

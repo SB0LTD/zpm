@@ -52,6 +52,7 @@ const Word = enum {
     interrupt_handler,
     signal,
     symver,
+    availability,
     common,
     nocommon,
     weak_import,
@@ -123,6 +124,13 @@ pub fn word(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) E
             }
             try p.expect(.r_paren);
         },
+        .availability => {
+            if (!open) return p.fail("'(' is expected here");
+            if (!try isNewer(p)) return true;
+            // The system the program runs on may not have it: its address is 0 then.
+            x.weak_import = true;
+            a.objc.weak_import = true;
+        },
         .common => x.common = true,
         .nocommon => x.common = false,
         .weak_import => x.weak_import = true,
@@ -164,6 +172,41 @@ pub fn word(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) E
     if (open and p.at(.l_paren)) try p.skipBalanced();
     a.links = true;
     return true;
+}
+
+/// At `(macos, introduced=11.0, ...)`, which it steps over: whether this came after the oldest system
+/// that the program is for.
+fn isNewer(p: *Parser) Error!bool {
+    const u = p.u;
+    p.next();
+    const system = if (p.at(.ident)) u.text(p.token().sym) else "";
+    const here = u.target.oldest != 0 and (eql(u8, system, "macos") or eql(u8, system, "macosx"));
+    var newer = false;
+    var depth: u32 = 0;
+    while (depth != 0 or !p.at(.r_paren)) {
+        if (p.at(.eof)) return p.fail("')' is expected here");
+        if (p.at(.l_paren)) depth += 1;
+        if (p.at(.r_paren)) depth -= 1;
+        const introduced = depth == 0 and p.at(.ident) and eql(u8, u.text(p.token().sym), "introduced");
+        p.next();
+        if (!introduced or !p.eat(.equal) or !p.at(.number)) continue;
+        // `10.15.4` is one number to the preprocessor, `10_15` too.
+        var parts: [3]u32 = .{ 0, 0, 0 };
+        var k: usize = 0;
+        for (u.text(p.token().sym)) |c| switch (c) {
+            '0'...'9' => parts[k] = parts[k] *| 10 +| (c - '0'),
+            '.', '_' => {
+                k += 1;
+                if (k == parts.len) return p.fail("a version has three numbers at most");
+            },
+            else => return p.fail("a version is expected here"),
+        };
+        p.next();
+        const version = (@min(parts[0], 0xffff) << 16) | (@min(parts[1], 0xff) << 8) | @min(parts[2], 0xff);
+        if (here and version > u.target.oldest) newer = true;
+    }
+    p.next();
+    return newer;
 }
 
 /// A string in quotes, stepped over.
