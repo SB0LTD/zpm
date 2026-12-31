@@ -11,6 +11,7 @@ const types = @import("types.sig");
 const core = @import("core.sig");
 const directives = @import("directives.sig");
 const simd = @import("arm_simd.sig");
+const more_ = @import("arm_more.sig");
 pub const attributes = @import("arm_attributes.sig");
 
 const Asm = core.Asm;
@@ -37,6 +38,9 @@ pub const State = struct {
     it_left: u32 = 0,
     it_at: u32 = 0,
     it: [4]u32 = @splat(14),
+    /// The same for a block of `vpt` (MVE), and whether each has the opposite, the last at bit 0.
+    vpt_left: u32 = 0,
+    vpt: u32 = 0,
     // The function between .fnstart and .fnend.
     start: u32 = none,
     cantunwind: bool = false,
@@ -56,8 +60,8 @@ pub const State = struct {
 
 // -------------------------------------------------------------------- registers
 
-const RegKind = enum { r, s, d, q, c, p };
-const Reg = struct { kind: RegKind, n: u32 };
+pub const RegKind = enum { r, s, d, q, c, p };
+pub const Reg = struct { kind: RegKind, n: u32 };
 
 fn lower(w: []const u8, buf: *[32]u8) []const u8 {
     if (w.len > buf.len) return "";
@@ -95,7 +99,7 @@ fn byName(w: []const u8) ?Reg {
         else => return null,
     }
 }
-fn register(a: *Asm, word: []const u8) ?Reg {
+pub fn register(a: *Asm, word: []const u8) ?Reg {
     if (word.len == 0) return null;
     var buf: [32]u8 = undefined;
     if (byName(lower(word, &buf))) |r| return r;
@@ -568,7 +572,7 @@ fn takesS(r: Row) bool {
         else => false,
     };
 }
-fn condition(w: []const u8) ?u32 {
+pub fn condition(w: []const u8) ?u32 {
     const all = [_][]const u8{ "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al" };
     for (all, 0..) |x, k| if (eql(u8, x, w)) return @intCast(k);
     if (eql(u8, w, "hs")) return 2;
@@ -2145,12 +2149,18 @@ pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
     defer s.code = false;
     try mark(a);
     var buf: [32]u8 = undefined;
-    const all = lower(w, &buf);
-    if (isIt(all)) return itBlock(a, all, l);
+    const given = lower(w, &buf);
+    if (isIt(given)) return itBlock(a, given, l);
+    var room: [40]u8 = undefined;
+    const all = try more_.begin(a, given, l, &room) orelse return;
+    if (try more_.instruction(a, all, l)) return;
     if (try simd.instruction(a, all, l)) return;
 
     const dot = std.mem.indexOfScalar(u8, all, '.') orelse all.len;
-    const p = parse(all[0..dot]) orelse return a.unsupported("unknown instruction '{s}'", .{w});
+    const p = parse(all[0..dot]) orelse {
+        if (more_.find(all).len != 0) return a.fail("'{s}' does not exist with these operands", .{w});
+        return a.unsupported("unknown instruction '{s}'", .{w});
+    };
     const r = p.row;
     var i: Inst = .{ .a = a, .l = l, .thumb = s.thumb, .name = r[0], .cc = p.cc, .s = p.s };
     if (dot < all.len) {
@@ -2291,13 +2301,13 @@ pub fn known(a: *Asm, kind: Fix, s: *const core.Sym) bool {
     if (s.kind == .ifunc) return false;
     if (s.kind == .func) switch (kind) {
         .m_b24 => if (s.in_thumb or a.aux_now == 2) return false,
-        .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz => if (!s.in_thumb or a.aux_now == 2) return false,
+        .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_loop => if (!s.in_thumb or a.aux_now == 2) return false,
         .p32, .m_movw_rel, .m_movt_rel, .t_movw_rel, .t_movt_rel => if (s.in_thumb) return false,
         else => {},
     };
     return s.binding == .local or switch (kind) {
         // There are no relocations for these.
-        .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_cbz => s.binding != .weak,
+        .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_cbz, .t_loop => s.binding != .weak,
         else => false,
     };
 }
@@ -2319,7 +2329,7 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod, how: u8) Error!Asm.Relocation {
         .t_movw_rel => if (mod == .lower16) 49 else null,
         .t_movt_rel => if (mod == .upper16) 50 else null,
         .m_prel31 => return .{ .kind = 42 },
-        .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_cbz => return a.fail("the label must be in this section", .{}),
+        .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_cbz, .t_loop => return a.fail("the label must be in this section", .{}),
         else => null,
     };
     // The linker looks at the symbol to see which instruction set it is in; and an addend has
@@ -2451,6 +2461,7 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x0: i64, mod: Mod) Error!void {
             putT32(b[0..4], longJump(t, x) orelse return a.fail(far, .{}));
         },
         .t_b20 => putT32(b[0..4], conditionalJump(t, x) orelse return a.fail(far, .{})),
+        .t_loop => putT32(b[0..4], t | (more_.loop(x, f.aux != 0) orelse return a.fail(far, .{}))),
         .t_ldr12 => {
             if (size > 0xfff) return a.fail(far, .{});
             putT32(b[0..4], t | plus | size);

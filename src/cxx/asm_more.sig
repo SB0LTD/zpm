@@ -164,17 +164,165 @@ pub fn moveText(a: Arch, to: u32, from: u32, size: u32, buf: *[160]u8) error{Uns
     } catch error.Unsupported;
 }
 
-/// Values of more bytes than the code generator puts into a register: `long double` of m68k, and
-/// the vectors of PowerPC. Text next to the `asm` moves them, from or to the address in `p`.
-pub fn wideText(a: Arch, n: u32, p: u32, store: bool, buf: *[160]u8) error{Unsupported}![]const u8 {
-    var name: [8]u8 = undefined;
-    const at = try regName(a, p, &name);
-    return switch (a) {
-        .m68k => if (store) std.fmt.bufPrint(buf, "\tfmove.x %fp{d}, (%{s})\n", .{ n, at }) else std.fmt.bufPrint(buf, "\tfmove.x (%{s}), %fp{d}\n", .{ at, n }),
-        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {d}, 0, {s}\n", .{ if (store) "stvx" else "lvx", n, at }),
-        .x86_64, .x86 => if (store) std.fmt.bufPrint(buf, "\tmovq %mm{d}, (%{s})\n", .{ n, at }) else std.fmt.bufPrint(buf, "\tmovq (%{s}), %mm{d}\n", .{ at, n }),
-        else => return error.Unsupported,
-    } catch error.Unsupported;
+/// Registers that the code generator puts nothing into, or nothing of that size.
+pub const File = enum {
+    /// x86: MMX, the masks of AVX-512, vectors of 32 and 64 bytes and everything in xmm16 to xmm31.
+    mmx,
+    mask,
+    avx,
+    /// The vectors of PowerPC, RISC-V, z/Architecture, LoongArch (LSX, LASX) and MIPS (MSA).
+    altivec,
+    rvv,
+    zvector,
+    lsx,
+    msa,
+    /// `long double` of m68k.
+    extended,
+};
+/// One of them by its name, where no register of the code generator is a part of it.
+pub const Outside = struct { file: File, n: u5 };
+pub fn outside(a: Arch, name: []const u8) ?Outside {
+    const list: []const struct { []const u8, File, u32, u32 } = switch (a) {
+        .x86_64 => &.{ .{ "mm", .mmx, 0, 8 }, .{ "k", .mask, 0, 8 }, .{ "xmm", .avx, 16, 32 }, .{ "ymm", .avx, 16, 32 }, .{ "zmm", .avx, 16, 32 } },
+        .x86 => &.{ .{ "mm", .mmx, 0, 8 }, .{ "k", .mask, 0, 8 } },
+        .powerpc, .powerpc64, .powerpc64le => &.{.{ "v", .altivec, 0, 20 }},
+        .riscv64, .riscv32 => &.{.{ "v", .rvv, 0, 32 }},
+        .s390x => &.{.{ "v", .zvector, 16, 32 }},
+        else => return null,
+    };
+    for (list) |x| if (std.mem.cutPrefix(u8, name, x[0])) |rest| if (number(rest, x[3])) |n| if (n >= x[2]) return .{ .file = x[1], .n = @intCast(n) };
+    return null;
+}
+
+/// What an operand asks for.
+pub const Asked = struct {
+    size: u32,
+    kind: enum { vector, extended, other } = .other,
+    /// As in `Letters`.
+    gp: u32 = 0,
+    sse: u32 = 0,
+    wide: bool = false,
+    mask: u32 = 0,
+    beside: u32 = 0,
+    /// The register that the variable is in.
+    pin: ?Outside = null,
+};
+pub const Choice = struct {
+    file: File,
+    /// Those the operand may be in, and which of them only if no other is free.
+    set: u32,
+    last: u32 = 0,
+    /// The first ones have a register of the code generator in them: `Loc.sse` of the same number.
+    shared: u8 = 0,
+};
+/// Null: the operand is not in such a register.
+pub fn choice(a: Arch, q: Asked) ?Choice {
+    const z = q.size;
+    const power = z != 0 and std.math.isPowerOfTwo(z);
+    const vector = q.kind == .vector;
+    var c: Choice = switch (a) {
+        .x86_64, .x86 => if (q.wide and z == 8)
+            .{ .file = .mmx, .set = 0xff }
+        else if (q.mask != 0 and q.gp == 0 and z <= 8 and power)
+            // k0 cannot say which elements an instruction changes.
+            .{ .file = .mask, .set = q.mask, .last = 1 }
+        else if (q.pin != null and power and z >= 4 and z <= 64)
+            .{ .file = .avx, .set = q.beside }
+        else if (vector and (z == 32 or z == 64) and q.sse != 0)
+            // Of those behind the first 16 there are 32 bytes only with one more extension.
+            .{ .file = .avx, .set = q.sse | if (z == 64) q.beside else 0, .last = 0xffff, .shared = 16 }
+        else
+            return null,
+        .powerpc, .powerpc64, .powerpc64le => if (q.wide and z == 16) .{ .file = .altivec, .set = 0xf_ffff } else return null,
+        .riscv64, .riscv32 => if (vector and q.beside != 0 and q.sse == 0 and z <= 16 and power) .{ .file = .rvv, .set = q.beside, .last = 1 } else return null,
+        // `long double` too.
+        .s390x => if (q.beside != 0 and z == 16) .{ .file = .zvector, .set = q.beside, .shared = 16 } else return null,
+        .loongarch64 => if (vector and q.sse != 0 and (z == 16 or z == 32)) .{ .file = .lsx, .set = q.sse, .shared = 32 } else return null,
+        .mips, .mipsel, .mips64, .mips64el => if (vector and q.sse != 0 and z == 16) .{ .file = .msa, .set = q.sse, .shared = 32 } else return null,
+        .m68k => if (q.kind == .extended and q.sse != 0) .{ .file = .extended, .set = q.sse, .shared = 8 } else return null,
+        else => return null,
+    };
+    if (q.pin) |p| {
+        c.set &= @as(u32, 1) << p.n;
+        if (p.file != c.file or c.set == 0) return null;
+    }
+    return c;
+}
+
+/// An operand that is in one of them.
+pub const Wide = struct { file: File, n: u32, size: u32 };
+
+/// The register as an operand has it.
+pub fn wideName(w: Wide, buf: *[8]u8) error{Unsupported}![]const u8 {
+    return switch (w.file) {
+        .mmx => print(buf, "mm{d}", .{w.n}),
+        .mask => print(buf, "k{d}", .{w.n}),
+        .avx => print(buf, "{c}mm{d}", .{ @as(u8, if (w.size == 64) 'z' else if (w.size == 32) 'y' else 'x'), w.n }),
+        .altivec, .rvv, .zvector => print(buf, "v{d}", .{w.n}),
+        // As the register for floats in it: `%w0` is the whole one.
+        .lsx, .msa => print(buf, "$f{d}", .{w.n}),
+        .extended => print(buf, "fp{d}", .{w.n}),
+    };
+}
+/// Text next to the `asm` that moves such a value from the address in `p`, or there.
+pub fn wideText(a: Arch, w: Wide, p: u32, store: bool, buf: *[160]u8) error{Unsupported}![]const u8 {
+    var names: [2][8]u8 = undefined;
+    const at = try regName(a, p, &names[0]);
+    const r = try wideName(w, &names[1]);
+    const n = w.n;
+    switch (w.file) {
+        .mmx, .mask, .avx => {
+            const op = switch (w.file) {
+                .mmx => "movq",
+                .mask => if (w.size <= 2) "kmovw" else if (w.size == 4) "kmovd" else "kmovq",
+                // Only EVEX has the numbers from 16 on.
+                else => if (w.size == 4) "vmovss" else if (w.size == 8) "vmovsd" else if (w.size == 64 or n >= 16) "vmovdqu64" else "vmovups",
+            };
+            return (if (store) std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ op, r, at }) else std.fmt.bufPrint(buf, "\t{s} (%{s}), %{s}\n", .{ op, at, r })) catch error.Unsupported;
+        },
+        .extended => return (if (store) std.fmt.bufPrint(buf, "\tfmove.x %{s}, (%{s})\n", .{ r, at }) else std.fmt.bufPrint(buf, "\tfmove.x (%{s}), %{s}\n", .{ at, r })) catch error.Unsupported,
+        .altivec => return std.fmt.bufPrint(buf, "\t{s} {d}, 0, {s}\n", .{ if (store) "stvx" else "lvx", n, at }) catch error.Unsupported,
+        // The text of an asm has to say itself how many elements it wants.
+        .rvv => return std.fmt.bufPrint(buf, "\tvsetivli zero, {d}, e8, m1, ta, ma\n\t{s} {s}, ({s})\n", .{ w.size, if (store) "vse8.v" else "vle8.v", r, at }) catch error.Unsupported,
+        .zvector => return std.fmt.bufPrint(buf, "\t{s} %{s}, 0(%{s})\n", .{ if (store) "vst" else "vl", r, at }) catch error.Unsupported,
+        .lsx => return std.fmt.bufPrint(buf, "\t{s}{s} ${s}{d}, {s}, 0\n", .{ if (w.size == 32) "xv" else "v", if (store) "st" else "ld", if (w.size == 32) "xr" else "vr", n, at }) catch error.Unsupported,
+        .msa => return std.fmt.bufPrint(buf, "\t{s} $w{d}, 0({s})\n", .{ if (store) "st.b" else "ld.b", n, at }) catch error.Unsupported,
+    }
+}
+test choice {
+    const v: Asked = .{ .size = 64, .kind = .vector, .sse = 0x1fff, .beside = 0xffff_0000 };
+    try std.testing.expectEqual(@as(u32, 0xffff_1fff), choice(.x86_64, v).?.set);
+    try std.testing.expectEqual(@as(u32, 0x1fff), choice(.x86_64, .{ .size = 32, .kind = .vector, .sse = 0x1fff, .beside = 0xffff_0000 }).?.set);
+    try std.testing.expectEqual(null, choice(.x86_64, .{ .size = 16, .kind = .vector, .sse = 0x1fff }));
+    try std.testing.expectEqual(null, choice(.x86_64, .{ .size = 4, .gp = 1, .mask = 0xff }));
+    try std.testing.expectEqual(@as(u32, 1 << 20), choice(.x86_64, .{ .size = 4, .sse = 0x1fff, .beside = 0xffff_0000, .pin = outside(.x86_64, "xmm20") }).?.set);
+    // `x` does not reach that one, and k0 is not for `Yk`.
+    try std.testing.expectEqual(null, choice(.x86_64, .{ .size = 4, .sse = 0x1fff, .pin = outside(.x86_64, "xmm20") }));
+    try std.testing.expectEqual(null, choice(.x86_64, .{ .size = 2, .mask = 0xfe, .pin = outside(.x86_64, "k0") }));
+    try std.testing.expectEqual(File.zvector, choice(.s390x, .{ .size = 16, .sse = 0xfffd, .beside = 0xffff_0000 }).?.file);
+    try std.testing.expectEqual(null, choice(.s390x, .{ .size = 8, .sse = 0xfffd, .beside = 0xffff_0000 }));
+    try std.testing.expectEqual(null, choice(.loongarch64, .{ .size = 16, .sse = 0xff }));
+    try std.testing.expectEqual(File.lsx, choice(.loongarch64, .{ .size = 32, .sse = 0xff, .kind = .vector }).?.file);
+    try std.testing.expectEqual(null, outside(.x86_64, "xmm3"));
+    try std.testing.expectEqual(null, outside(.riscv64, "vl"));
+}
+test wideText {
+    var buf: [160]u8 = undefined;
+    for ([_]struct { Arch, Wide, bool, []const u8 }{
+        .{ .powerpc64le, .{ .file = .altivec, .n = 3, .size = 16 }, false, "\tlvx 3, 0, 2\n" },
+        .{ .x86_64, .{ .file = .mmx, .n = 2, .size = 8 }, true, "\tmovq %mm2, (%rdx)\n" },
+        .{ .x86_64, .{ .file = .mask, .n = 1, .size = 1 }, false, "\tkmovw (%rdx), %k1\n" },
+        .{ .x86, .{ .file = .mask, .n = 1, .size = 8 }, true, "\tkmovq %k1, (%edx)\n" },
+        .{ .x86_64, .{ .file = .avx, .n = 17, .size = 64 }, true, "\tvmovdqu64 %zmm17, (%rdx)\n" },
+        .{ .x86_64, .{ .file = .avx, .n = 7, .size = 32 }, false, "\tvmovups (%rdx), %ymm7\n" },
+        .{ .x86_64, .{ .file = .avx, .n = 16, .size = 8 }, false, "\tvmovsd (%rdx), %xmm16\n" },
+        .{ .m68k, .{ .file = .extended, .n = 2, .size = 12 }, true, "\tfmove.x %fp2, (%d2)\n" },
+        .{ .riscv64, .{ .file = .rvv, .n = 8, .size = 16 }, true, "\tvsetivli zero, 16, e8, m1, ta, ma\n\tvse8.v v8, (x2)\n" },
+        .{ .s390x, .{ .file = .zvector, .n = 16, .size = 16 }, false, "\tvl %v16, 0(%r2)\n" },
+        .{ .loongarch64, .{ .file = .lsx, .n = 4, .size = 32 }, true, "\txvst $xr4, $r2, 0\n" },
+        .{ .loongarch64, .{ .file = .lsx, .n = 4, .size = 16 }, false, "\tvld $vr4, $r2, 0\n" },
+        .{ .mips64el, .{ .file = .msa, .n = 4, .size = 16 }, false, "\tld.b $w4, 0($2)\n" },
+    }) |x| try std.testing.expectEqualStrings(x[3], try wideText(x[0], x[1], Loc.gp(2), x[2], &buf));
 }
 
 /// A value in two registers.
@@ -222,9 +370,19 @@ pub fn pointers(a: Arch) struct { frame: u32, stack: u32 } {
     };
 }
 
-/// The register of `pointers(a).frame` to the word `off` bytes above the stack pointer, or back from there: around
-/// a text that uses it for something else. Null: there is no such text for this processor yet.
-pub fn frameText(a: Arch, store: bool, off: u32, buf: *[160]u8) ?[]const u8 {
+/// The register of `pointers(a).frame` to `Loc.stack(off)`, or back from there: around a text that uses it for
+/// something else. Null: there is no such text for this processor.
+pub fn frameText(a: Arch, store: bool, off0: u32, buf: *[160]u8) ?[]const u8 {
+    // What lies between the stack pointer and the arguments: see `Config.header` and `area` in src/opt.
+    const off = off0 + @as(u32, switch (a) {
+        .powerpc => 8,
+        .powerpc64, .powerpc64le => 32,
+        .s390x => 160,
+        .sparc => 92,
+        // The stack pointer is 2047 less than it means.
+        .sparc64 => 2047 + 176,
+        else => 0,
+    });
     const r, const st, const ld = switch (a) {
         .x86_64 => .{ "rbp", "movq", "movq" },
         .x86 => .{ "rbp", "movl", "movl" },
@@ -233,6 +391,15 @@ pub fn frameText(a: Arch, store: bool, off: u32, buf: *[160]u8) ?[]const u8 {
         .thumb => .{ "r7", "str", "ldr" },
         .riscv64 => .{ "s0", "sd", "ld" },
         .riscv32 => .{ "s0", "sw", "lw" },
+        .loongarch64 => .{ "$r22", "st.d", "ld.d" },
+        .mips, .mipsel => .{ "$30", "sw", "lw" },
+        .mips64, .mips64el => .{ "$30", "sd", "ld" },
+        .powerpc => .{ "31", "stw", "lwz" },
+        .powerpc64, .powerpc64le => .{ "31", "std", "ld" },
+        .s390x => .{ "%r11", "stg", "lg" },
+        .sparc => .{ "%i6", "st", "ld" },
+        .sparc64 => .{ "%i6", "stx", "ldx" },
+        .m68k => .{ "%a6", "move.l", "move.l" },
         else => return null,
     };
     const op = if (store) st else ld;
@@ -242,6 +409,18 @@ pub fn frameText(a: Arch, store: bool, off: u32, buf: *[160]u8) ?[]const u8 {
         else
             std.fmt.bufPrint(buf, "\t{s} {d}(%rsp), %{s}\n", .{ op, off, r }) catch null,
         .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(sp)\n", .{ op, r, off }) catch null,
+        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, $r3, {d}\n", .{ op, r, off }) catch null,
+        .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {d}($29)\n", .{ op, r, off }) catch null,
+        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(1)\n", .{ op, r, off }) catch null,
+        .s390x => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(%r15)\n", .{ op, r, off }) catch null,
+        .sparc, .sparc64 => if (store)
+            std.fmt.bufPrint(buf, "\t{s} {s}, [%o6+{d}]\n", .{ op, r, off }) catch null
+        else
+            std.fmt.bufPrint(buf, "\t{s} [%o6+{d}], {s}\n", .{ op, off, r }) catch null,
+        .m68k => if (store)
+            std.fmt.bufPrint(buf, "\t{s} {s}, ({d},%sp)\n", .{ op, r, off }) catch null
+        else
+            std.fmt.bufPrint(buf, "\t{s} ({d},%sp), {s}\n", .{ op, off, r }) catch null,
         else => std.fmt.bufPrint(buf, "\t{s} {s}, [sp, #{d}]\n", .{ op, r, off }) catch null,
     };
 }
@@ -251,7 +430,15 @@ test frameText {
     try std.testing.expectEqualStrings("\tmovl 0(%rsp), %rbp\n", frameText(.x86, false, 0, &buf).?);
     try std.testing.expectEqualStrings("\tldr r7, [sp, #4]\n", frameText(.thumb, false, 4, &buf).?);
     try std.testing.expectEqualStrings("\tsw s0, 12(sp)\n", frameText(.riscv32, true, 12, &buf).?);
-    try std.testing.expect(frameText(.s390x, true, 0, &buf) == null);
+    try std.testing.expectEqualStrings("\tst.d $r22, $r3, 8\n", frameText(.loongarch64, true, 8, &buf).?);
+    try std.testing.expectEqualStrings("\tlw $30, 4($29)\n", frameText(.mips, false, 4, &buf).?);
+    try std.testing.expectEqualStrings("\tstd 31, 40(1)\n", frameText(.powerpc64le, true, 8, &buf).?);
+    try std.testing.expectEqualStrings("\tlwz 31, 8(1)\n", frameText(.powerpc, false, 0, &buf).?);
+    try std.testing.expectEqualStrings("\tstg %r11, 160(%r15)\n", frameText(.s390x, true, 0, &buf).?);
+    try std.testing.expectEqualStrings("\tldx [%o6+2223], %i6\n", frameText(.sparc64, false, 0, &buf).?);
+    try std.testing.expectEqualStrings("\tst %i6, [%o6+96]\n", frameText(.sparc, true, 4, &buf).?);
+    try std.testing.expectEqualStrings("\tmove.l (4,%sp), %a6\n", frameText(.m68k, false, 4, &buf).?);
+    try std.testing.expect(frameText(.avr, true, 0, &buf) == null);
 }
 
 /// Registers the code generator changes between instructions: no value may be there when the text
@@ -343,6 +530,8 @@ pub fn named(a: Arch, name: []const u8) ?Named {
     }
     if (a.isMips()) {
         for ([_][]const u8{ "hi", "lo", "fcc", "fcr", "ac", "cc" }) |x| if (std.mem.startsWith(u8, bare, x)) return .nothing;
+        // The registers of MSA have those for floats as their first halves.
+        if (bare.len > 1 and bare[0] == 'w') return .{ .loc = Loc.sse((number(bare[1..], 32) orelse return null) & ~@as(u32, @intFromBool(a.word() == 4))) };
     }
     // The number alone, as GCC counts them.
     if (a.isPpc() or a == .s390x) if (number(name, 64)) |n| {
@@ -427,6 +616,10 @@ pub const Letters = struct {
     any_st: bool = false,
     /// PowerPC: a register for vectors; x86: one of MMX.
     wide: bool = false,
+    /// x86: a mask of AVX-512.
+    mask: u32 = 0,
+    /// Registers for vectors that no float is in: see `Alternative` in constraints.sig.
+    beside: u32 = 0,
 };
 /// Or null for one that is not supported.
 pub fn letters(a: Arch, text: []const u8) ?Letters {
@@ -436,7 +629,6 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
     if (c.flag.len != 0 or c.named.len != 0) return null;
     const x = c.alternatives()[0];
     const r = x.registers;
-    if (r.mask != 0) return null;
     var w: Letters = .{
         .gp = if (@popCount(r.general) > 1) r.general & general(a) else r.general,
         .sse = if (@popCount(r.vector) > 1) r.vector & vectors(a) else r.vector,
@@ -450,6 +642,8 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
         .st = if (r.x87 == 1) 0 else if (r.x87 == 2) 1 else null,
         .any_st = r.x87 > 2,
         .wide = x.wide or r.mmx != 0,
+        .mask = r.mask,
+        .beside = x.beside,
     };
     switch (w.form) {
         .range => |y| {
@@ -508,8 +702,6 @@ test "registers of the other processors" {
     try testing.expectEqualStrings("\tmove.l %d2, %d1\n", try moveText(.m68k, Loc.gp(1), Loc.gp(2), 4, &text));
     try testing.expectEqualStrings("\tfmovs %f2, %f0\n\tfmovs %f3, %f1\n", try moveText(.sparc, Loc.sse(0), Loc.sse(1), 8, &text));
     try testing.expectEqualStrings("\tmov x9, sp\n", try moveText(.aarch64, Loc.gp(9), Loc.gp(31), 8, &text));
-    try testing.expectEqualStrings("\tlvx 3, 0, 14\n", try wideText(.powerpc64le, 3, Loc.gp(14), false, &text));
-    try testing.expectEqualStrings("\tmovq %mm2, (%rcx)\n", try wideText(.x86_64, 2, Loc.gp(1), true, &text));
     for ([_][]const u8{ "v0", "v31", "vl", "vxrm" }) |x| try testing.expectEqual(Named{ .nothing = {} }, named(.riscv64, x).?);
     try testing.expectEqual(null, named(.riscv64, "v32"));
     try testing.expectEqual(Named{ .loc = Loc.gp(12) }, named(.powerpc64, "12").?);
@@ -526,7 +718,9 @@ test "letters of the other processors" {
     try testing.expectEqual(@as(?u3, 1), letters(.x86, "u").?.st);
     try testing.expect(letters(.x86, "fm").?.any_st and letters(.x86, "fm").?.mem);
     try testing.expect(letters(.x86, "y").?.wide and !letters(.x86, "x").?.wide);
-    try testing.expectEqual(null, letters(.x86, "k"));
+    try testing.expect(letters(.x86, "=Yk").?.mask == 0xfe and letters(.x86, "=Yk").?.gp == 0);
+    try testing.expect(letters(.riscv64, "=vr").?.beside == 0xffff_ffff and letters(.riscv64, "vr").?.sse == 0);
+    try testing.expect(letters(.s390x, "v").?.sse == 0xfffd and letters(.s390x, "v").?.beside == 0xffff_0000);
     try testing.expect(letters(.powerpc64le, "=wa").?.wide and letters(.powerpc64, "v").?.sse == 0);
     const i = letters(.riscv64, "rI").?;
     try testing.expect(i.imm and i.gp == 0xffff_fc00);

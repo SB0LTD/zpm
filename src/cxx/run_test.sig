@@ -906,6 +906,8 @@ const Asm = struct {
             std.debug.print("a jump to nowhere, or something is left on the x87 stack: {s}\n", .{text});
             return error.Unsupported;
         }
+        // The text may use the frame pointer if it gives that its value back.
+        if (!m.arm and x.gp[5] == 0xdead_beef_dead_beef) x.wrote_gp &= ~@as(u32, 1 << 5);
         if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
             std.debug.print("a register is written that the code does not name: {s}\n", .{text});
             return error.BadRegister;
@@ -2368,7 +2370,7 @@ test "asm that chooses, and registers with a meaning of their own" {
     try runsOn(
         \\long long all(long long a) {
         \\  register long long p asm("rbp") = a; long long r, q;
-        \\  asm("leaq (%%rdi,%%rsi), %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
+        \\  asm("movq %%rdi, %%rax; addq %%rsi, %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
         \\    : "=a"(r) : "D"(1ll), "S"(2ll), "d"(3ll), "c"(4ll), "b"(5ll), "r"(p) : "r8", "r9", "r11", "r12", "r13", "r14", "r15");
         \\  asm("addq $7, %0" : "+r"(p));
         \\  asm("movq $3, %%rbp; movq %%rbp, %0" : "=r"(q) : : "rbp");
@@ -2386,6 +2388,10 @@ test "inline assembly that is wrong or not supported" {
     try refused("int main() { const int x = 1; __asm__(\"nop\" : \"=r\"(x)); return x; }", "const");
     try refused("int main() { int x = 1; __asm__(\"nop\" : \"r\"(x)); return x; }", "begins with");
     try refused("int main() { long v[3] = {}; __asm__(\"nop\" : : \"a\"(1), \"a\"(2)); return 0; }", "one register");
+    try refused("int main() { __int128 x = 0; __asm__(\"\" : : \"k\"(x)); return 0; }", "values of 1, 2, 4 or 8 bytes");
+    try refused("int main() { register int x asm(\"k1\") = 1; __asm__(\"\" : : \"r\"(x)); return 0; }", "a variable in this register");
+    try refused("int main() { register int x asm(\"k0\") = 1; __asm__(\"\" : : \"Yk\"(x)); return 0; }", "a variable in this register");
+    try refused("typedef int v __attribute__((vector_size(32))); int main() { register v x asm(\"ymm3\") = {}; __asm__(\"\" : : \"x\"(x) : \"xmm3\"); return 0; }", "more operands than registers");
     try refused("register long x asm(\"r12\"); int main() { return x; }", "outside of functions");
 }
 

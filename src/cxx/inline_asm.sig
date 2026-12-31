@@ -10,9 +10,11 @@
 //! register, and the code after the `asm` looks at that. So what the text writes is there on all ways,
 //! and what the blocks in between have to destroy is destroyed.
 //!
-//! Not done, with an error at its place: flags as outputs (`=@cc`) are only here for x86 and ARM64,
-//! operands in masks (`k`) and in the vector registers of RISC-V, z/Architecture and LoongArch nowhere: the
-//! assembler has no instructions for those. There is no `asm goto` on WebAssembly and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! Masks and vectors of a size that the code generator has no registers for go in and out through memory: text
+//! next to that of the `asm` moves them (`choice` and `wideText` in asm_more.sig).
+//!
+//! Not done, with an error at its place: flags as outputs (`=@cc`) are only here for x86 and ARM64, and there is
+//! no `asm goto` on WebAssembly and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -181,6 +183,10 @@ const Want = struct {
     pair: bool = false,
     /// PowerPC: a register for vectors of 16 bytes; x86: one of MMX.
     wide: bool = false,
+    /// x86: a mask; vectors in registers where no float is. See `Asked` in asm_more.sig.
+    mask: u32 = 0,
+    beside: u32 = 0,
+    pin: ?more.Outside = null,
     /// BPF: see asm_more.sig.
     half: bool = false,
     /// `=@ccz`: not a register of the text, but whether this condition holds behind it.
@@ -204,7 +210,7 @@ const Item = struct {
     /// the text the value is in these.
     via: [2]?u32 = .{ null, null },
     /// Text next to the asm moves it from memory and back: see `wideText` in asm_more.sig.
-    wide: ?u32 = null,
+    wide: ?more.Wide = null,
     /// Its address is in `reg`.
     mem: bool = false,
     /// Its value is that far above the stack pointer: no register was left for an address.
@@ -263,9 +269,13 @@ fn moveText(l: *Lower, to: u32, from: u32, size: u32) lower.Error![]const u8 {
     var buf: [160]u8 = undefined;
     return l.format("{s}", .{try more.moveText(l.m.arch, to, from, size, &buf)});
 }
-fn wideText(l: *Lower, n: u32, p: u32, store: bool) lower.Error![]const u8 {
+fn wideText(l: *Lower, w: more.Wide, p: u32, store: bool) lower.Error![]const u8 {
     var buf: [160]u8 = undefined;
-    return l.format("{s}", .{try more.wideText(l.m.arch, n, p, store, &buf)});
+    return l.format("{s}", .{try more.wideText(l.m.arch, w, p, store, &buf)});
+}
+fn wideName(l: *Lower, w: more.Wide) lower.Error![]const u8 {
+    var buf: [8]u8 = undefined;
+    return l.format("{s}", .{try more.wideName(w, &buf)});
 }
 
 const Named = union(enum) { loc: u32, nothing };
@@ -354,7 +364,7 @@ fn alternative(l: *Lower, list: []const u32, count: usize) lower.Error!u32 {
         for (list[0]..count) |i| {
             const o = list[3 + 3 * i ..][0..3];
             const w = try parse(l, o[1], @intCast(k));
-            if (w.tied != null or w.gp != 0 or w.sse != 0 or w.mem or w.st != null or w.any_st or w.wide) continue;
+            if (w.tied != null or w.gp != 0 or w.sse != 0 or w.mem or w.st != null or w.any_st or w.wide or w.mask != 0 or w.beside != 0) continue;
             const it: Item = .{ .tree = o[2], .want = w, .ty = l.u.tree(o[2]).ty.bare() };
             if (!w.imm or try constantOf(l, &it) == null) continue :search;
         }
@@ -383,7 +393,7 @@ fn parse(l: *Lower, i: u32, which: u32) lower.Error!Want {
     const both = all.len != 0 and all[0] == '+';
     if (!hasOwn(l)) {
         const c = more.letters(l.m.arch, text) orelse return l.no(i, unknown);
-        return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = both, .tied = c.tied, .half = c.half, .pair = c.pair, .st = c.st, .any_st = c.any_st, .wide = c.wide };
+        return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = both, .tied = c.tied, .half = c.half, .pair = c.pair, .st = c.st, .any_st = c.any_st, .wide = c.wide, .mask = c.mask, .beside = c.beside };
     }
     var w: Want = .{ .both = both };
     var k: usize = 0;
@@ -428,7 +438,12 @@ fn parse(l: *Lower, i: u32, which: u32) lower.Error!Want {
             'D' => w.gp |= 1 << 7,
             'Q' => w.gp |= 0xf,
             'q', 'R', 'l' => w.gp |= general(l),
-            'x', 'v' => w.sse |= vectors(l),
+            'x' => w.sse |= vectors(l),
+            'v' => {
+                w.sse |= vectors(l);
+                w.beside |= 0xffff_0000;
+            },
+            'k' => w.mask |= 0xff,
             'e' => range(&w, std.math.minInt(i32), std.math.maxInt(i32)),
             'Z' => range(&w, 0, std.math.maxInt(u32)),
             'I' => range(&w, 0, 31),
@@ -452,6 +467,7 @@ fn parse(l: *Lower, i: u32, which: u32) lower.Error!Want {
                     'z' => w.sse |= 1,
                     'i', '2', 't' => w.sse |= vectors(l),
                     'm' => w.wide = true,
+                    'k' => w.mask |= 0xfe,
                     else => return l.no(i, unknown),
                 }
             },
@@ -538,6 +554,7 @@ const Pin = union(enum) {
     loc: u32,
     /// Of the system or of the function: the stack pointer, that of the thread.
     kept: u32,
+    outside: more.Outside,
 };
 
 /// `register long x asm("r10")`: only in such a statement is the register certain.
@@ -548,7 +565,9 @@ fn pinned(l: *Lower, i: u32) lower.Error!?Pin {
     if (x.op != .name) return null;
     const d = u.decl(x.a);
     if (d.kind != .variable or d.asm_name == none or !lower.isAutomatic(u, x.a)) return null;
-    const n = named(l, std.mem.trimStart(u8, u.text(d.asm_name), "\x01")) orelse return l.no(i, "this register is not known");
+    const own = std.mem.trimStart(u8, u.text(d.asm_name), "\x01");
+    if (more.outside(l.m.arch, std.mem.trimStart(u8, own, "%"))) |o| return .{ .outside = o };
+    const n = named(l, own) orelse return l.no(i, "this register is not known");
     switch (n) {
         .loc => |loc| {
             const r: Loc = @bitCast(loc);
@@ -749,22 +768,81 @@ fn occupy(l: *Lower, s: *State, it: *const Item) lower.Error!void {
     if (it.out and it.want.both) s.in[k] |= own;
 }
 
-/// PowerPC: which of the registers for vectors the text changes; x86: of those of MMX.
-fn wideClobbers(l: *const Lower, list: []const u32, count: usize) lower.Error!u32 {
+/// Which registers of the file the text changes.
+fn wideClobbers(l: *const Lower, list: []const u32, count: usize, file: more.File) u32 {
     var set: u32 = 0;
     for (list[3 + 3 * count ..][0..list[2]]) |c| {
-        const name = std.mem.trimStart(u8, textOf(l.u, c), "%");
-        const own: []const u8 = if (l.m.arch == .x86_64 or l.m.arch == .x86) "mm" else "v";
-        const n = std.fmt.parseInt(u5, std.mem.cutPrefix(u8, name, own) orelse continue, 10) catch continue;
-        set |= @as(u32, 1) << n;
+        const o = more.outside(l.m.arch, std.mem.trimStart(u8, textOf(l.u, c), "%")) orelse continue;
+        if (o.file == file) set |= @as(u32, 1) << o.n;
     }
     return set;
 }
-/// The value in memory whose address is a multiple of 16.
-fn aligned(l: *Lower, it: *const Item, v: Value) lower.Error!Ref {
-    const t = try l.temp(16, 16);
+/// What the constraint and the type of an operand ask for.
+fn askedOf(l: *const Lower, it: *const Item) more.Asked {
+    const w = &it.want;
+    const own = l.u.types.unatomic(it.ty).bare();
+    return .{
+        .size = it.size,
+        .kind = if (l.u.types.kind(own) == .vector) .vector else if (l.repOf(own) == .x87) .extended else .other,
+        .gp = w.gp,
+        .sse = w.sse,
+        .wide = w.wide,
+        .mask = w.mask,
+        .beside = w.beside,
+        .pin = w.pin,
+    };
+}
+/// The registers of the file, and of the code generator's in it, that some operand has to be in.
+fn fixedOf(items: []const Item, c: more.Choice) u32 {
+    var set: u32 = 0;
+    for (items) |*it| {
+        if (it.want.pin) |p| if (p.file == c.file) {
+            set |= @as(u32, 1) << p.n;
+        };
+        if (it.want.fixed and it.want.tied == null) set |= it.want.sse & lowOf(c);
+    }
+    return set;
+}
+/// Those registers of the file that have one of the code generator in them.
+fn lowOf(c: more.Choice) u32 {
+    return @intCast((@as(u64, 1) << @intCast(c.shared)) - 1);
+}
+/// The register for it. `used`: by inputs and by outputs, of those that are only in this file. `fixed`: those that
+/// belong to other operands if this one has a choice.
+fn wideOf(l: *Lower, s: *State, it: *const Item, c: more.Choice, used: *[2]u32, clobbered: u32, fixed: u32) lower.Error!more.Wide {
+    const w = &it.want;
+    const low = lowOf(c);
+    // An input and an output may name the same one.
+    const alone = @popCount(c.set) == 1;
+    var taken = clobbered | (s.clobber[1] & low);
+    if (!alone) taken |= fixed;
+    if (!alone or it.out) taken |= used[1] | (s.out[1] & low);
+    if (!alone or !it.out or w.both) taken |= used[0] | (s.in[1] & low);
+    const free = c.set & ~taken;
+    if (free == 0) return l.no(it.tree, too_many);
+    const n: u32 = @ctz(if (free & ~c.last != 0) free & ~c.last else free);
+    const bit = @as(u32, 1) << @intCast(n);
+    const outer = bit & ~low;
+    if (it.out) {
+        s.out[1] |= bit & low;
+        used[1] |= outer;
+    }
+    if (!it.out or w.both) {
+        s.in[1] |= bit & low;
+        used[0] |= outer;
+    }
+    return .{ .file = c.file, .n = n, .size = it.size };
+}
+/// The value in memory, at an address with the alignment that `wideText` needs.
+fn wideRef(l: *Lower, it: *const Item, w: more.Wide, v: Value) lower.Error!Ref {
+    const t = try wideTemp(l, w);
+    // The least that is read of a mask are 2 bytes.
+    if (w.file == .mask and w.size == 1) try l.store(.i32, t, try l.con(.i32, 0), false);
     try l.write(it.ty.bare(), t, v);
     return t;
+}
+fn wideTemp(l: *Lower, w: more.Wide) lower.Error!Ref {
+    return l.temp(@max(16, w.size), @max(16, w.size));
 }
 
 /// Gives the number that says which label of `asm goto` it jumps to, from 1, or 0 for none of them; `none`
@@ -846,8 +924,15 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (!it.out and w.mem and w.gp == 0 and w.sse == 0 and !w.imm) it.ty = u.tree(objectOf(l, it.tree)).ty.bare();
         it.size = if (u.types.kind(it.ty) == .func) 1 else std.math.cast(u32, try l.sizeOf(it.ty)) orelse return error.Unsupported;
         if (try inRegister(l, it)) continue;
-        if (w.gp != 0 or w.sse != 0) if (try pinned(l, it.tree)) |pin| switch (pin) {
+        if (w.gp != 0 or w.sse != 0 or w.wide or w.mask != 0 or w.beside != 0) if (try pinned(l, it.tree)) |pin| switch (pin) {
+            .outside => |o_| {
+                w.gp = 0;
+                w.pin = o_;
+            },
             .loc => |loc| {
+                if (State.index(loc) == 1 and w.beside != 0) w.beside = State.bit(loc);
+                w.wide = false;
+                w.mask = 0;
                 w.gp = 0;
                 w.sse = 0;
                 w.pair = false;
@@ -890,7 +975,9 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     };
 
     // Constants, and what must be in memory.
-    var wide_used: u32 = 0;
+    var wide_used: std.enums.EnumArray(more.File, [2]u32) = .initFill(.{ 0, 0 });
+    // What the text around the asm fills besides.
+    var filled_sse: u32 = 0;
     for (items) |*it| {
         const w = &it.want;
         if (it.imm != null or it.reg != null) continue;
@@ -906,22 +993,15 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             if (x87Size(l, it) == null) return l.no(it.tree, "only a floating point number can be on the x87 stack");
             continue;
         }
-        const mmx = l.m.arch == .x86_64 or l.m.arch == .x86;
-        if ((w.wide and it.size == @as(u32, if (mmx) 8 else 16)) or (l.m.arch == .m68k and w.sse != 0 and l.repOf(it.ty) == .x87)) {
-            if (mmx and l.m.o.general_only) return l.no(it.tree, "an operand in a register of MMX, and the target or the options allow only general ones");
-            // PowerPC: v0 to v19 are nobody's between two instructions, and those of MMX neither.
-            const taken = if (l.m.arch == .m68k) s.clobber[1] | s.in[1] | s.out[1] else try wideClobbers(l, list, count);
-            const free = (if (l.m.arch == .m68k) w.sse else @as(@TypeOf(w.sse), if (mmx) 0xff else 0xf_ffff)) & ~(taken | wide_used);
-            if (free == 0) return l.no(it.tree, too_many);
-            const n: u32 = @ctz(free);
-            wide_used |= @as(u32, 1) << @intCast(n);
-            it.wide = n;
-            if (l.m.arch == .m68k) {
-                if (it.out) s.out[1] |= @as(u32, 1) << @intCast(n);
-                if (!it.out or w.both) s.in[1] |= @as(u32, 1) << @intCast(n);
-            }
+        const x86 = l.m.arch == .x86_64 or l.m.arch == .x86;
+        if (more.choice(l.m.arch, askedOf(l, it))) |c| {
+            if (x86 and l.m.o.general_only) return l.no(it.tree, "an operand in a register for vectors or a mask, and the target or the options allow only general ones");
+            const w_ = try wideOf(l, &s, it, c, wide_used.getPtr(c.file), wideClobbers(l, list, count, c.file), fixedOf(items, c));
+            it.wide = w_;
+            if (w_.n < c.shared) filled_sse |= @as(u32, 1) << @intCast(w_.n);
             continue;
         }
+        if (w.pin != null) return l.no(it.tree, "a variable in this register is not supported");
         if (w.pair and it.size == 2 * l.word()) {
             // Not a choice of two, but both.
             it.reg = Loc.gp(0);
@@ -931,7 +1011,16 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             continue;
         }
         if (w.gp != 0 or w.sse != 0) continue;
-        if (!w.mem) return l.no(it.tree, if (w.wide) (if (mmx) "this constraint is only for values of 8 bytes" else "this constraint is only for vectors of 16 bytes") else "this operand must be a constant");
+        if (!w.mem) return l.no(it.tree, if (w.mask != 0)
+            "this constraint is only for values of 1, 2, 4 or 8 bytes"
+        else if (w.wide and x86)
+            "this constraint is only for values of 8 bytes"
+        else if (w.wide)
+            "this constraint is only for vectors of 16 bytes"
+        else if (w.beside != 0)
+            "this constraint is only for vectors of at most 16 bytes"
+        else
+            "this operand must be a constant");
         it.mem = true;
     }
     // Those with a single choice, then the others.
@@ -1033,7 +1122,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             const v = if (it.out) try l.get(it.lval) else try l.expr(it.tree);
             const p = s.pickPointer(l) orelse return l.no(it.tree, too_many);
             s.in[0] |= State.bit(p);
-            args[n] = .{ try l.addr(try aligned(l, it, v)), p };
+            args[n] = .{ try l.addr(try wideRef(l, it, w, v)), p };
             n += 1;
             before = try l.format("{s}{s}", .{ before, try wideText(l, w, p, false) });
             continue;
@@ -1140,7 +1229,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         above += l.word();
     }
     // What comes out: two in registers the code generator knows, the others through memory.
-    var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1], .stack = std.mem.alignForward(u32, above, 16) };
+    var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] | filled_sse, .stack = std.mem.alignForward(u32, above, 16) };
     if (movesFrame(l)) o.gp &= ~(@as(u32, 1) << @intCast(special.frame));
     var nret: usize = 0;
     var ways: []const u8 = "";
@@ -1180,7 +1269,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (it.wide) |w| {
             const p = s.pickPointer(l) orelse return l.no(it.tree, too_many);
             s.in[0] |= State.bit(p);
-            const t = try l.temp(16, 16);
+            const t = try wideTemp(l, w);
             k.* = t;
             args[n] = .{ try l.addr(t), p };
             n += 1;
@@ -1223,15 +1312,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var ops: [2 * max_operands + max_labels]expansion.Operand = undefined;
     for (ops[0..count], items) |*to, *it| to.* = .{
         .name = it.name,
-        .size = if (it.want.st != null) 0 else if (tiedTo(items, it).want.pair and tiedTo(items, it).second != null) @intCast(it.half) else @intCast(@min(it.size, 16)),
+        .size = if (it.want.st != null) 0 else if (tiedTo(items, it).want.pair and tiedTo(items, it).second != null) @intCast(it.half) else if (it.size <= 64) @intCast(it.size) else 0,
         .value = if (it.imm) |v| v else if (tiedTo(items, it).want.st) |k|
             .{ .reg = if (k == 0) "st" else try l.format("st({d})", .{k}) }
-        else if (tiedTo(items, it).wide) |n_|
-            .{ .reg = try l.format("{s}{d}", .{ @as([]const u8, switch (l.m.arch) {
-                .m68k => "fp",
-                .x86_64, .x86 => "mm",
-                else => "v",
-            }), n_ }) }
+        else if (tiedTo(items, it).wide) |w|
+            .{ .reg = try wideName(l, w) }
         else if (it.pushed) |off|
             .{ .mem = .{ .base = try regName(l, Loc.gp(more.pointers(l.m.arch).stack)), .disp = off } }
         else if (it.mem)

@@ -1,10 +1,11 @@
 //! Instructions of LoongArch, 64 bits: the base integer and floating-point sets with the usual
-//! short names (`la.global`, `li.d`, `move`, `jr`, ...), no vectors. Nothing is left for the
-//! linker to relax, so distances inside of a section are final.
+//! short names (`la.global`, `li.d`, `move`, `jr`, ...); the vectors are in loongarch_more.sig.
+//! Nothing is left for the linker to relax, so distances inside of a section are final.
 
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
+const beyond = @import("loongarch_more.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -43,6 +44,9 @@ fn named(w: []const u8) ?u32 {
     return if (w.len > 1 and w[0] == '$') register(w) else null;
 }
 pub fn dwarf(w: []const u8) ?u32 {
+    // The registers for floats are the lower parts of those for vectors.
+    const plain = if (w.len != 0 and w[0] == '$') w[1..] else w;
+    if (beyond.number(plain, false) orelse beyond.number(plain, true)) |n| return 32 + n;
     const n = register(w) orelse return null;
     return if (n < 64) n else null;
 }
@@ -255,19 +259,19 @@ const conditions = [_]struct { []const u8, u32 }{
 
 const Bank = enum { general, float, flag };
 
-const Inst = struct {
+pub const Inst = struct {
     a: *Asm,
     l: *Lex,
     first: bool = true,
 
-    fn comma(i: *Inst) Error!void {
+    pub fn comma(i: *Inst) Error!void {
         if (i.first) {
             i.first = false;
             return;
         }
         if (!i.l.eat(',')) return i.a.fail("an operand is missing", .{});
     }
-    fn reg(i: *Inst, bank: Bank) Error!u32 {
+    pub fn reg(i: *Inst, bank: Bank) Error!u32 {
         try i.comma();
         const w = i.l.word();
         const n = named(w) orelse return i.a.fail("not a register: '{s}'", .{w});
@@ -275,10 +279,10 @@ const Inst = struct {
         if (is != bank) return i.a.fail("a register of the wrong kind: '{s}'", .{w});
         return n & 31;
     }
-    fn g(i: *Inst) Error!u32 {
+    pub fn g(i: *Inst) Error!u32 {
         return i.reg(.general);
     }
-    fn f(i: *Inst) Error!u32 {
+    pub fn f(i: *Inst) Error!u32 {
         return i.reg(.float);
     }
     fn fcsr(i: *Inst) Error!u32 {
@@ -288,14 +292,14 @@ const Inst = struct {
         const n = named(w) orelse 99;
         return if (n < 4) n else i.a.fail("not a control register: '{s}'", .{w});
     }
-    fn number(i: *Inst, min: i64, max: i64) Error!u32 {
+    pub fn number(i: *Inst, min: i64, max: i64) Error!u32 {
         try i.comma();
         const v = try i.a.absolute(i.l);
         if (v < min or v > max) return i.a.fail("{d} is not between {d} and {d}", .{ v, min, max });
         return @truncate(@as(u64, @bitCast(v)));
     }
     /// `%pc_lo12(symbol)` or an expression.
-    fn expr(i: *Inst) Error!u32 {
+    pub fn expr(i: *Inst) Error!u32 {
         try i.comma();
         const a = i.a;
         const l = i.l;
@@ -307,11 +311,11 @@ const Inst = struct {
         if (!l.eat(')')) return a.fail("missing ')' after %{s}", .{w});
         return if (m == .none) e else a.node(.{ .op = .wrap, .a = e, .mod = m });
     }
-    fn put(i: *Inst, w: u32) Error!void {
+    pub fn put(i: *Inst, w: u32) Error!void {
         try i.a.word32(w);
     }
     /// Twelve bits from bit 10 on.
-    fn low(i: *Inst, w: u32, e: u32, signed: bool) Error!void {
+    pub fn low(i: *Inst, w: u32, e: u32, signed: bool) Error!void {
         const v = try i.a.eval(e);
         if (v.isConst()) {
             const min: i64 = if (signed) -2048 else 0;
@@ -414,8 +418,12 @@ pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
     }
     const r = for (&rows) |*r| {
         if (eql(u8, r[0], w)) break r;
+    } else null;
+    if (r) |known| {
+        try one(&i, known);
+    } else if (beyond.find(w)) |more| {
+        try beyond.instruction(&i, more);
     } else return a.unsupported("unknown instruction '{s}'", .{w});
-    try one(&i, r);
     if (!l.done()) return a.fail("unexpected '{s}' after the operands", .{l.rest()});
 }
 

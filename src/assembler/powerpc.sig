@@ -1,12 +1,13 @@
 //! Instructions of PowerPC, of 32 and of 64 bits and with either order of bytes: the user's part
-//! of the architecture without its decimal numbers, a small part of its vectors, and the usual
-//! simplified names. Registers are r3 or %r3, or only a number.
+//! of the architecture and the usual simplified names; the vectors, decimal numbers and what is
+//! rare are in powerpc_more.sig. Registers are r3 or %r3, or only a number.
 //!
 //! An operator belongs to the whole expression in front of it: `.TOC.-1b@ha`.
 
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
+const beyond = @import("powerpc_more.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -18,7 +19,7 @@ const none = types.none;
 const eql = std.mem.eql;
 
 /// `w` is `prefix` and a number below `n`.
-fn numbered(w: []const u8, prefix: []const u8, n: u32) ?u32 {
+pub fn numbered(w: []const u8, prefix: []const u8, n: u32) ?u32 {
     if (!std.mem.startsWith(u8, w, prefix)) return null;
     const d = w[prefix.len..];
     if (d.len == 0 or d.len > 2 or (d.len == 2 and d[0] == '0')) return null;
@@ -26,12 +27,12 @@ fn numbered(w: []const u8, prefix: []const u8, n: u32) ?u32 {
     const x = std.fmt.parseInt(u32, d, 10) catch return null;
     return if (x < n) x else null;
 }
-fn general(w: []const u8) ?u32 {
+pub fn general(w: []const u8) ?u32 {
     if (eql(u8, w, "sp")) return 1;
     if (eql(u8, w, "toc") or eql(u8, w, "rtoc")) return 2;
     return numbered(w, "r", 32);
 }
-fn float(w: []const u8) ?u32 {
+pub fn float(w: []const u8) ?u32 {
     return numbered(w, "f", 32) orelse numbered(w, "fr", 32);
 }
 
@@ -68,6 +69,7 @@ const operators = std.StaticStringMap(Mod).initComptime(.{
     .{ "got@tlsld@h", .p_got_tlsld_h },   .{ "got@tlsld@ha", .p_got_tlsld_ha }, .{ "tls", .p_tls },
     .{ "tlsgd", .p_tlsgd },               .{ "tlsld", .p_tlsld },               .{ "plt", .plt },
     .{ "local", .p_local },               .{ "notoc", .p_notoc },               .{ "dtpmod", .p_dtpmod },
+    .{ "pcrel", .p_pcrel },               .{ "got@pcrel", .p_got_pcrel },
     .{ "tocbase", .p_tocbase },
 });
 
@@ -201,10 +203,10 @@ const rows = [_]Row{
     .{ "lbarx", p(31, 52), "DAB!", 0 },       .{ "lharx", p(31, 116), "DAB!", 0 },      .{ "lwarx", p(31, 20), "DAB!", 0 },
     .{ "ldarx", p(31, 84), "DAB!", 2 },    .{ "lqarx", p(31, 276), "DAB!", 2 },   .{ "stbcx.", p(31, 694) | 1, "DAB", 0 },
     .{ "sthcx.", p(31, 726) | 1, "DAB", 0 },  .{ "stwcx.", p(31, 150) | 1, "DAB", 0 },  .{ "stdcx.", p(31, 214) | 1, "DAB", 2 },
-    .{ "stqcx.", p(31, 182) | 1, "DAB", 2 }, .{ "sync", p(31, 598), "", 0 },         .{ "hwsync", p(31, 598), "", 0 },
+    .{ "stqcx.", p(31, 182) | 1, "DAB", 2 }, .{ "hwsync", p(31, 598), "", 0 },
     .{ "msync", p(31, 598), "", 0 },          .{ "lwsync", p(31, 598) | (1 << 21), "", 0 }, .{ "ptesync", p(31, 598) | (2 << 21), "", 0 },
-    .{ "eieio", p(31, 854), "", 0 },          .{ "isync", p(19, 150), "", 0 },          .{ "dcbt", p(31, 278), "AB", 0 },
-    .{ "dcbtst", p(31, 246), "AB", 0 },       .{ "dcbst", p(31, 54), "AB", 0 },         .{ "dcbf", p(31, 86), "AB", 0 },
+    .{ "eieio", p(31, 854), "", 0 },          .{ "isync", p(19, 150), "", 0 },
+    .{ "dcbst", p(31, 54), "AB", 0 },
     .{ "dcbi", p(31, 470), "AB", 0 },         .{ "dcbz", p(31, 1014), "AB", 0 },        .{ "icbi", p(31, 982), "AB", 0 },
     // The rest
     .{ "sc", 0x4400_0002, "", 0 },            .{ "nop", p(24, 0), "", 0 },              .{ "trap", p(31, 4) | (31 << 21), "", 0 },
@@ -270,38 +272,45 @@ const rows = [_]Row{
 };
 
 const special = [_]struct { []const u8, u32 }{
-    .{ "xer", 1 },      .{ "dscr", 3 },     .{ "lr", 8 },       .{ "ctr", 9 },      .{ "dsisr", 18 },   .{ "dar", 19 },
+    .{ "xer", 1 },      .{ "dscr", 17 },    .{ "lr", 8 },       .{ "ctr", 9 },      .{ "dsisr", 18 },   .{ "dar", 19 },
     .{ "dec", 22 },     .{ "srr0", 26 },    .{ "srr1", 27 },    .{ "vrsave", 256 }, .{ "tb", 268 },     .{ "tbl", 268 },
     .{ "tbu", 269 },    .{ "sprg0", 272 },  .{ "sprg1", 273 },  .{ "sprg2", 274 },  .{ "sprg3", 275 },  .{ "pvr", 287 },
-    .{ "ppr", 896 },    .{ "tar", 815 },
+    .{ "ppr", 896 },    .{ "tar", 815 },    .{ "udscr", 3 },    .{ "uamr", 13 },    .{ "amr", 29 },     .{ "sdr1", 25 },
+    .{ "cfar", 28 },    .{ "pid", 48 },     .{ "pidr", 48 },    .{ "asr", 280 },    .{ "sprg4", 276 },  .{ "sprg5", 277 },
+    .{ "sprg6", 278 },  .{ "sprg7", 279 },  .{ "spefscr", 512 }, .{ "rtcu", 4 },    .{ "rtcl", 5 },     .{ "hsrr0", 314 },
+    .{ "hsrr1", 315 },  .{ "lpcr", 318 },   .{ "csrr0", 58 },   .{ "csrr1", 59 },   .{ "esr", 980 },    .{ "dear", 981 },
+    .{ "tcr", 986 },    .{ "tbhi", 988 },   .{ "tblo", 989 },   .{ "srr2", 990 },   .{ "srr3", 991 },   .{ "dccr", 1018 },
+    .{ "iccr", 1019 },
 };
 fn specialRegister(w: []const u8) ?u32 {
     for (special) |s| if (eql(u8, s[0], w)) return ((s[1] & 31) << 16) | ((s[1] >> 5) << 11);
     return null;
 }
 
-const Inst = struct {
+pub const Inst = struct {
     a: *Asm,
     l: *Lex,
     first: bool = true,
     word: u32,
+    /// The word in front of it, of instructions that have one.
+    prefix: u32 = 0,
     /// What the linker or the layout puts in: into the lower half, or as a jump.
     fix: ?struct { kind: Fix, e: u32 } = null,
     /// A second one that only says what the instruction is for.
     hint: u32 = none,
 
-    fn comma(i: *Inst) Error!void {
+    pub fn comma(i: *Inst) Error!void {
         if (i.first) {
             i.first = false;
             return;
         }
         if (!i.l.eat(',')) return i.a.fail("an operand is missing", .{});
     }
-    fn more(i: *Inst) bool {
+    pub fn more(i: *Inst) bool {
         return if (i.first) !i.l.done() else i.l.peek() == ',';
     }
     /// A register by its name or number, without a comma.
-    fn named(i: *Inst, comptime find: fn ([]const u8) ?u32, max: i64, what: []const u8) Error!u32 {
+    pub fn named(i: *Inst, comptime find: fn ([]const u8) ?u32, max: i64, what: []const u8) Error!u32 {
         const l = i.l;
         const c = l.peek();
         if ((c >= '0' and c <= '9') or c == '(') {
@@ -313,13 +322,13 @@ const Inst = struct {
         const w = l.word();
         return find(w) orelse return i.a.fail("not a {s}: '{s}'", .{ what, w });
     }
-    fn number(i: *Inst, min: i64, max: i64) Error!u32 {
+    pub fn number(i: *Inst, min: i64, max: i64) Error!u32 {
         const v = try i.a.absolute(i.l);
         if (v < min or v > max) return i.a.fail("{d} is not between {d} and {d}", .{ v, min, max });
         return @truncate(@as(u64, @bitCast(v)));
     }
     /// A bit of the conditions: 2, eq, 4*cr1+eq
-    fn condition(i: *Inst) Error!u32 {
+    pub fn condition(i: *Inst) Error!u32 {
         const l = i.l;
         var n: u32 = 0;
         while (true) {
@@ -350,7 +359,7 @@ const Inst = struct {
         if (n > 31) return i.a.fail("there is no condition {d}", .{n});
         return n;
     }
-    fn lower(i: *Inst, e: u32, kind: Fix, min: i64, max: i64) Error!void {
+    pub fn lower(i: *Inst, e: u32, kind: Fix, min: i64, max: i64) Error!void {
         const v = try i.a.eval(e);
         if (v.plus == none and v.minus == none) {
             const x = if (v.mod == .none) v.off else part(v.off, v.mod) orelse return i.a.fail("the operator needs a symbol", .{});
@@ -362,7 +371,7 @@ const Inst = struct {
         i.fix = .{ .kind = kind, .e = e };
     }
     /// 8(r1), x@l(r3), (r3)
-    fn address(i: *Inst, kind: Fix) Error!void {
+    pub fn address(i: *Inst, kind: Fix) Error!void {
         const l = i.l;
         if (l.peek() == '(') {
             const save = l.i;
@@ -533,21 +542,26 @@ const Inst = struct {
 
     fn emit(i: *Inst) Error!void {
         const a = i.a;
+        if (i.prefix != 0) {
+            // The two may not be on different sides of a boundary of 64 bytes.
+            try a.alignTo(64, null, 1, 4);
+            try a.word32(i.prefix);
+        }
         try a.word32(i.word);
         // A half counts from where it is itself.
         const half: u32 = if (a.arch().isBig()) 2 else 4;
-        if (i.fix) |x| try a.fixup(x.kind, if (x.kind == .p_b24 or x.kind == .p_b14) 4 else half, x.e, 0, 0);
+        if (i.fix) |x| try a.fixup(x.kind, if (x.kind == .p_r34) 8 else if (x.kind == .p_b24 or x.kind == .p_b14) 4 else half, x.e, 0, 0);
         if (i.hint != none) try a.fixup(.p_mark, 4, i.hint, 0, 0);
     }
 };
-fn vector(w: []const u8) ?u32 {
+pub fn vector(w: []const u8) ?u32 {
     return numbered(w, "v", 32);
 }
-fn scalar(w: []const u8) ?u32 {
+pub fn scalar(w: []const u8) ?u32 {
     if (numbered(w, "v", 32)) |n| return 32 + n;
     return numbered(w, "vs", 64) orelse float(w);
 }
-fn conditions(w: []const u8) ?u32 {
+pub fn conditions(w: []const u8) ?u32 {
     return numbered(w, "cr", 8);
 }
 fn sh6(n: u32) u32 {
@@ -728,10 +742,16 @@ fn one(i: *Inst, w: []const u8) Error!bool {
         try shift(i, x);
         return true;
     }
+    if (beyond.find(w)) |r| {
+        try beyond.instruction(i, r);
+        return true;
+    }
     if (w[0] == 'b' and w.len > 0) return branch(i, w);
     // mflr, mtctr
     if (w.len > 2 and w[0] == 'm' and (w[1] == 'f' or w[1] == 't')) if (specialRegister(w[2..])) |s| {
         i.word = p(31, if (w[1] == 'f') 339 else 467) | s;
+        // These four are read by other numbers than they are written: 260 for 276.
+        if (w[1] == 'f' and w.len == 7 and std.mem.startsWith(u8, w[2..], "sprg") and w[6] >= '4') i.word ^= 16 << 16;
         try i.operand('D');
         return true;
     };
@@ -837,6 +857,11 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod) Error!Asm.Relocation {
             else => 0,
         },
         .p_b14 => if (mod == .none) 11 else 0,
+        .p_r34 => switch (mod) {
+            .p_pcrel => 132,
+            .p_got_pcrel => 133,
+            else => 0,
+        },
         .p_r16 => switch (mod) {
             .none => 249,
             .p_l => 250,
@@ -914,6 +939,14 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x: i64, mod: Mod) Error!void {
             if (f.kind == .p_ds16 and y & 3 != 0) return a.fail("{d} is no multiple of 4", .{y});
             const w = std.mem.readInt(u16, b[0..2], order);
             std.mem.writeInt(u16, b[0..2], w | @as(u16, @truncate(@as(u64, @bitCast(y)))), order);
+        },
+        .p_r34 => {
+            if (mod != .p_pcrel or x < -(1 << 33) or x >= (1 << 33)) return a.fail("the value cannot be put here", .{});
+            const u: u64 = @bitCast(x);
+            const w = std.mem.readInt(u32, b[0..4], order);
+            std.mem.writeInt(u32, b[0..4], w | @as(u32, @truncate((u >> 16) & 0x3ffff)), order);
+            const y = std.mem.readInt(u32, b[4..8], order);
+            std.mem.writeInt(u32, b[4..8], y | @as(u32, @truncate(u & 0xffff)), order);
         },
         else => return a.fail("the value cannot be put here", .{}),
     }
