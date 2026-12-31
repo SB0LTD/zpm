@@ -87,6 +87,8 @@ pub const Conv = struct {
     room: u32 = 0,
     /// Such a number begins at an even one.
     even: bool = false,
+    /// The caller makes numbers of 32 bits with a sign those of a whole register of 64.
+    extend: bool = false,
     /// The processor computes with f32 itself, so only f64 is to go: where a function takes an f32
     /// and gives one back.
     single: ?struct {
@@ -332,7 +334,8 @@ fn one(f: *Func, v: V, conv: Conv, libs: anytype) !void {
                 .i64 => .__floatdisf,
                 else => return error.Unsupported,
             };
-            try call(f, v, conv, try libs.symbol(try l.of(i.ty)), i.ty, &.{i.a});
+            const x = if (conv.extend and i.from == .i32) try f.before(v, .{ .op = .sext, .ty = .i64, .from = .i32, .a = i.a }) else i.a;
+            try call(f, v, conv, try libs.symbol(try l.of(i.ty)), i.ty, &.{x});
         },
         .fptosi => {
             const l: Lib = switch (i.ty) {
@@ -389,6 +392,33 @@ test "registers of one byte" {
     try testing.expectEqual(@as(u32, @backingInt(Lib.__ltsf2)), f.insts[c].aux);
     try testing.expectEqual(Loc.gp(24), f.call(c).ret[0]);
     try testing.expectEqual(Loc.gp(18), f.args(c)[3]);
+}
+
+test "integers that fill a register" {
+    // double f(int x) { return x; }, as on z/Architecture.
+    const Loc = ir.Loc;
+    const Libs = struct {
+        pub fn symbol(_: @This(), l: Lib) Error!u32 {
+            return @backingInt(l);
+        }
+    };
+    const testing = std.testing;
+    var mem: [1 << 16]u8 align(16) = undefined;
+    var s: ir.Scratch = .{ .mem = &mem };
+    var f: Func = try .init(&s, .{ .insts = 100, .blocks = 4, .extra = 100, .slots = 4 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i32, .aux = Loc.gp(2) });
+    const y = try f.append(b, .{ .op = .sitofp, .ty = .f64, .from = .i32, .a = x });
+    const at = try f.newExtra(3);
+    f.extra[at..][0..3].* = .{ 1, y, Loc.gp(2) };
+    _ = try f.append(b, .{ .op = .ret, .aux = at });
+    try @import("cfg.sig").analyze(&f, &s);
+    try run(&f, .{ .args = .{ Loc.gp(2), Loc.gp(3), Loc.gp(4) }, .ret = Loc.gp(2), .gp_clobber = 0x403f, .extend = true }, Libs{});
+    try testing.expectEqual(@as(u32, @backingInt(Lib.__floatsidf)), f.insts[y].aux);
+    const z = f.args(y)[0];
+    try testing.expectEqual(ir.Op.sext, f.insts[z].op);
+    try testing.expectEqual(Ty.i64, f.insts[z].ty);
+    try testing.expectEqual(x, f.insts[z].a);
 }
 
 test "a processor with registers for f32 alone" {
