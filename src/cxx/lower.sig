@@ -1829,6 +1829,10 @@ pub const Lower = struct {
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {
         const m = l.m;
         try m.need(g);
+        if (m.o.emulated_tls) {
+            const about = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symOf(g) });
+            return (try l.callNamed("__emutls_get_address", l.ptrRep(), &.{.{ .v = about }}, &.{l.ptrRep()})).v;
+        }
         const name = try m.quoted(g.link);
         if (m.cpu) |c| {
             const model: cpu_.Model = if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec;
