@@ -50,6 +50,7 @@ pub const constraints = @import("constraints.sig");
 pub const bindings = @import("bindings.sig");
 pub const vectors = @import("vectors.sig");
 pub const inline_asm = @import("inline_asm.sig");
+pub const lto = @import("lto.sig");
 pub const dealloc = @import("dealloc.sig");
 pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
@@ -106,6 +107,7 @@ test {
     _ = bindings;
     _ = vectors;
     _ = inline_asm;
+    _ = lto;
     _ = coroutine;
     _ = gen_coroutine;
     _ = @import("pp_test.sig");

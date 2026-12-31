@@ -16,6 +16,7 @@ const opt = @import("opt");
 const base = @import("base.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
+const lto_ = @import("lto.sig");
 
 const ir = opt.ir;
 const whole = opt.whole;
@@ -73,7 +74,7 @@ pub fn throws(l: *Lower, sym: u32) void {
     if (x.throwing.len < x.throwing.items.len) _ = x.throwing.add(sym) catch unreachable;
 }
 
-fn globalOf(m: *Module, sym: u32) ?*Global {
+pub fn globalOf(m: *Module, sym: u32) ?*Global {
     if (sym >= m.syms.len) return null;
     const s = m.syms.at(sym);
     if (s.kind == .blob) return null;
@@ -82,7 +83,7 @@ fn globalOf(m: *Module, sym: u32) ?*Global {
 }
 
 /// Whether the function that runs is this one, and may be copied.
-fn isEligible(m: *Module, g: *const Global) bool {
+pub fn isEligible(m: *Module, g: *const Global) bool {
     if (g.kind != .function or !g.defined or g.alias != null or g.noreturn_) return false;
     switch (g.what) {
         .function => {
@@ -223,11 +224,17 @@ const Host = struct {
 
     pub fn find(h: *Host, sym: u32) ir.Error!?*const whole.Kept {
         const m = h.l.m;
-        const g = globalOf(m, sym) orelse return null;
+        const g = globalOf(m, sym) orelse return h.outside(sym, null);
+        if (!g.defined) return h.outside(sym, g);
         if (g.kept == none) return null;
         const k = &m.inl.fns.at(g.kept).kept;
         if (!m.o.inlining and k.wish != .always) return null;
         return if (k.body.insts.len == 0) null else k;
+    }
+    fn outside(h: *Host, sym: u32, g: ?*const Global) ?*const whole.Kept {
+        const m = h.l.m;
+        const k = lto_.find(m, sym, g) orelse return null;
+        return if (!m.o.inlining and k.wish != .always) null else k;
     }
     pub fn isQuiet(h: *Host, sym: u32) bool {
         return isSilent(h.l.m, sym, 0);
@@ -235,11 +242,12 @@ const Host = struct {
     pub fn symbols(h: *Host, k: *const whole.Kept) ir.Error![]const u32 {
         const m = h.l.m;
         const x = &m.inl;
-        for (x.changed) |y| x.same[y.sym] = y.sym;
-        x.changed = &.{};
+        if (lto_.isForeign(m, k)) return lto_.numbers(m, k) catch |e| switch (e) {
+            error.Invalid => error.Unsupported,
+            else => |y| y,
+        };
+        _ = numbersOfAll(m);
         const known = m.syms.len;
-        for (x.nsame..known) |i| x.same[i] = @intCast(i);
-        x.nsame = @max(x.nsame, known);
         const list = m.inl.fns.at(m.globals.at(k.id).kept).blobs;
         x.changed = list;
         for (list) |y| x.same[y.sym] = m.blob(y.text) catch return error.NoSpace;
@@ -251,9 +259,21 @@ const Host = struct {
         // A debugger wants to know the function, whose variables the copies do not name. There is
         // room for every global in the queue.
         const m = h.l.m;
+        if (lto_.isForeign(m, k)) return;
         if (m.debug != null) m.need(m.globals.at(k.id)) catch {};
     }
 };
+
+/// Every symbol's own number.
+pub fn numbersOfAll(m: *Module) []const u32 {
+    const x = &m.inl;
+    for (x.changed) |y| x.same[y.sym] = y.sym;
+    x.changed = &.{};
+    const known = m.syms.len;
+    for (x.nsame..@max(x.nsame, known)) |i| x.same[i] = @intCast(i);
+    x.nsame = @max(x.nsame, known);
+    return x.same[0..known];
+}
 
 /// No exception leaves the function `sym`.
 fn isSilent(m: *Module, sym: u32, depth: u32) bool {

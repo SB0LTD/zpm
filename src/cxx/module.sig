@@ -48,6 +48,7 @@ const debug_ = @import("debug.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const inline_ = @import("inline.sig");
+const lto_ = @import("lto.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -316,6 +317,7 @@ pub const Config = struct {
     /// For functions that are copied to where they are called; empty: none are. 64 MB is plenty,
     /// and less only means fewer copies.
     inlining: []align(16) u8 = &.{},
+    lto: lto_.Config = .{},
 };
 
 pub const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
@@ -384,6 +386,7 @@ pub const Module = struct {
     chain: base.List(u32),
     work: base.Arena,
     inl: inline_.State = .{},
+    lto: lto_.State = .{},
 
     pub fn init(a: *base.Arena, p: *parser.Parser, c: Config) Error!Module {
         const t = p.u.target;
@@ -442,6 +445,7 @@ pub const Module = struct {
             .chain = try .init(a, k.locals * 2),
             .work = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, k.work / 16)) },
             .inl = if (c.o.optimize) try .init(a, c.inlining, k.globals, k.syms, k.locals) else .{},
+            .lto = .{ .config = c.lto },
         };
     }
 
@@ -969,6 +973,7 @@ pub const Module = struct {
         m.roots() catch |e| if (e != error.Invalid) return e else {
             m.failed = true;
         };
+        try lto_.open(m);
         var i: u32 = 0;
         while (true) {
             while (i < m.queue.len) : (i += 1) {
@@ -1005,6 +1010,7 @@ pub const Module = struct {
             }
         }
         if (m.failed or m.u.log.errors != 0) return error.Invalid;
+        try lto_.end(m);
         for (m.pool.slice()) |*c| {
             try backend.object(m, &Object{ .g = null, .link = c.link, .size = c.bytes.len, .kind = .rodata, .alignment = c.alignment, .bytes = c.bytes });
         }
