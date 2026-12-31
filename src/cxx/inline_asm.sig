@@ -12,8 +12,8 @@
 //! and what the blocks in between have to destroy is destroyed.
 //!
 //! Not done, with an error at its place: flags as outputs (`=@cc`), the x87 stack (`t`, `u`, `f`)
-//! and two registers for one value (`A`) are only here for x86-64 (flags for ARM64 too), `asm goto`
-//! for x86-64, ARM64 and RISC-V. The processors besides x86-64 and ARM64 are in asm_more.sig.
+//! and two registers for one value (`A`) are only here for x86-64 (flags for ARM64 too). There is no
+//! `asm goto` on WebAssembly and BPF. The processors besides x86-64 and ARM64 are in asm_more.sig.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -36,6 +36,7 @@ const Ty = opt.ir.Ty;
 const Loc = opt.ir.Loc;
 const none = base.none;
 const Error = base.Error;
+const Arch = @import("target.sig").Target.Arch;
 const Type = types.Type;
 const Parser = parser.Parser;
 const Lower = lower.Lower;
@@ -178,6 +179,8 @@ const Want = struct {
     any_st: bool = false,
     /// rax and rdx: together for 16 bytes, one of them for less.
     pair: bool = false,
+    /// BPF: see asm_more.sig.
+    half: bool = false,
     /// `=@ccz`: not a register of the text, but whether this condition holds behind it.
     flag: []const u8 = "",
 };
@@ -213,7 +216,7 @@ fn hasOwn(l: *const Lower) bool {
 }
 /// The most bytes in one register.
 fn most(l: *const Lower, is_vector: bool) u32 {
-    if (!is_vector) return l.word();
+    if (!is_vector) return if (l.m.arch == .avr) 8 else l.word();
     return if (hasOwn(l) or l.m.arch == .x86) 16 else 8;
 }
 
@@ -237,7 +240,7 @@ fn sizedName(l: *Lower, loc: u32, size: u32) lower.Error![]const u8 {
 /// A register to memory whose address is in another.
 fn storeText(l: *Lower, loc: u32, size: u32, to: u32) lower.Error![]const u8 {
     if (!hasOwn(l)) {
-        var buf: [48]u8 = undefined;
+        var buf: [160]u8 = undefined;
         return l.format("{s}", .{try more.storeText(l.m.arch, loc, size, to, &buf)});
     }
     const is_vector = State.index(loc) == 1;
@@ -314,7 +317,7 @@ fn parse(l: *Lower, i: u32) lower.Error!Want {
     const unknown = "this constraint is not supported yet";
     if (!hasOwn(l)) {
         const c = more.letters(l.m.arch, text) orelse return l.no(i, unknown);
-        return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = c.both, .tied = c.tied };
+        return .{ .gp = c.gp, .sse = c.sse, .mem = c.mem, .imm = c.imm, .form = c.form, .lo = c.lo, .hi = c.hi, .both = c.both, .tied = c.tied, .half = c.half };
     }
     var w: Want = .{};
     if (std.mem.cutPrefix(u8, text, "=@cc")) |c| {
@@ -504,6 +507,9 @@ fn constantOf(l: *Lower, it: *const Item) lower.Error!?expansion.Operand.Value {
     }
 }
 
+/// AVR: r0, r1 and Y belong to the code around the text.
+const not_there: u32 = 0x3000_0003;
+
 const State = struct {
     /// Taken by an input, by an output, by the text.
     in: [2]u32 = .{ 0, 0 },
@@ -515,6 +521,33 @@ const State = struct {
     }
     fn bit(loc: u32) u32 {
         return @as(u32, 1) << @intCast(@as(Loc, @bitCast(loc)).n);
+    }
+    /// The registers `size` bytes take from this one on: AVR has one for each byte.
+    fn span(arch: Arch, loc: u32, size: u32) u32 {
+        if (arch != .avr or size <= 1) return bit(loc);
+        // More than that is no operand in registers.
+        if (size > 8) return std.math.maxInt(u32);
+        const n = std.math.ceilPowerOfTwoAssert(u32, size);
+        return @truncate(((@as(u64, 1) << @intCast(n)) - 1) << @intCast(@as(Loc, @bitCast(loc)).n));
+    }
+    /// AVR: from an even register on if there are more than one. `mask`: the letter's registers, of
+    /// pointers only the lower one of each. Constants go to the upper half, so those come first.
+    fn pickSpan(s: *const State, mask: u32, size0: u32) ?u32 {
+        const size = std.math.ceilPowerOfTwoAssert(u32, @max(1, size0));
+        const used = s.in[0] | s.out[0] | s.clobber[0] | not_there;
+        const ways: u32 = if (size == 1) 2 else 1;
+        for ([_]u8{ 24, 22, 20, 18, 30, 26, 16, 14, 12, 10, 8, 6, 4, 2 }) |g| for (0..ways) |k| {
+            const n = g + @as(u32, @intCast(k));
+            if (n + size > 32) continue;
+            const m = span(.avr, Loc.gp(n), size);
+            if (m & used != 0 or (mask >> @intCast(n)) & 1 == 0) continue;
+            if ((m & mask) == m or (size == 2 and ((mask >> @intCast(n)) & 3) == 1)) return Loc.gp(n);
+        };
+        return null;
+    }
+    /// A register for the address of an operand in memory.
+    fn pickPointer(s: *const State, l: *const Lower) ?u32 {
+        return if (l.m.arch == .avr) s.pickSpan(0x4400_0000, 2) else s.pick(.{ general(l), 0 });
     }
     fn pick(s: *const State, mask: [2]u32) ?u32 {
         for (0..2) |k| {
@@ -544,6 +577,8 @@ fn plainBits(l: *Lower, it: *const Item, v: Value, is_vector: bool, ty: Ty) lowe
         .none => return error.Unsupported,
         .v => |x| {
             const from = l.f.typeOf(x);
+            // The registers have no more bytes than the value.
+            if (l.m.arch == .avr) return if (from.isFloat()) l.conv(.bitcast, ty, from, x) else x;
             if (from.isSse() != is_vector) return l.conv(.bitcast, ty, from, x);
             if (is_vector or from.size() >= 4) return x;
             return l.conv(if (l.isSigned(it.ty)) .sext else .zext, .i32, from, x);
@@ -551,6 +586,7 @@ fn plainBits(l: *Lower, it: *const Item, v: Value, is_vector: bool, ty: Ty) lowe
         .at => |r| {
             if (!std.math.isPowerOfTwo(it.size)) return l.no(it.tree, "an operand of this size in a register is not supported");
             const x = try l.load(ty, r, false);
+            if (l.m.arch == .avr) return x;
             return if (ty.isInt() and ty.size() < 4) l.conv(.zext, .i32, ty, x) else x;
         },
         .pair => |p| {
@@ -594,8 +630,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     const nout = list[0];
     const count = nout + list[1];
     const labels = labelsOf(list);
-    if (labels.len != 0 and !hasOwn(l) and l.m.arch != .riscv64) return l.no(i, "asm goto is not supported yet on this processor");
-    if (l.m.arch == .wasm32) {
+    if (labels.len != 0 and (l.m.arch.isWasm() or l.m.arch.isBpf())) return l.no(i, "asm goto is not supported yet on this processor");
+    if (l.m.arch.isWasm()) {
         try stackMachine(l, i, x.loc, template, list);
         return none;
     }
@@ -618,7 +654,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
                 const is_gp = State.index(loc) == 0;
-                if (is_gp and n == special.frame) return l.no(c, "asm that overwrites the frame pointer is not supported");
+                if (is_gp and (n == special.frame or (l.m.arch == .avr and n == 29))) return l.no(c, "asm that overwrites the frame pointer is not supported");
                 // The stack pointer is as it was afterwards.
                 if (is_gp and n == special.stack) continue;
                 if ((l.m.arch == .sparc64 or l.m.arch == .sparc) and is_gp and n == 31) return l.no(c, "asm that overwrites the return address is not supported");
@@ -649,6 +685,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             w.gp = 0;
             w.sse = 0;
             if (State.index(loc) == 0) w.gp = State.bit(loc) else w.sse = State.bit(loc);
+            if (l.m.arch == .avr and State.span(.avr, loc, it.size) & not_there != 0) return l.no(it.tree, "a variable in this register is not supported");
         };
         w.fixed = @popCount(w.gp) + @popCount(w.sse) == 1;
         if (w.tied) |t| if (it.out or t >= nout) return l.no(o[1], "this is not the number of an output");
@@ -705,9 +742,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (more.passing(l.m.arch, loc)) return l.no(it.tree, "an operand in this register is not supported yet");
         if (it.size > most(l, k == 1)) return l.no(it.tree, "an operand of more than one register is not supported yet");
         const side = if (it.out) &s.out[k] else &s.in[k];
-        if (side.* & State.bit(loc) != 0) return l.no(it.tree, "two operands of the asm are in one register");
-        side.* |= State.bit(loc);
-        if (it.out and it.want.both) s.in[k] |= State.bit(loc);
+        const own = State.span(l.m.arch, loc, it.size);
+        if (l.m.arch == .avr and own & not_there != 0) return l.no(it.tree, "an operand in r0, r1 or Y is not supported");
+        if (side.* & own != 0) return l.no(it.tree, "two operands of the asm are in one register");
+        side.* |= own;
+        if (it.out and it.want.both) s.in[k] |= own;
         it.reg = loc;
     };
     for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and !it.want.fixed and !it.isApart()) {
@@ -716,15 +755,16 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         const fits = it.size <= most(l, is_vector) and it.size != 0;
         // Of esi and edi there is no byte.
         const gps = if (l.m.arch == .x86 and it.size == 1) it.want.gp & 0xf else it.want.gp;
-        const loc = if (!fits) null else s.pick(if (is_vector) .{ 0, it.want.sse } else .{ gps, 0 });
+        const loc = if (!fits) null else if (l.m.arch == .avr) s.pickSpan(gps, it.size) else s.pick(if (is_vector) .{ 0, it.want.sse } else .{ gps, 0 });
         it.reg = loc orelse {
             if (!it.want.mem) return l.no(it.tree, if (fits) too_many else "an operand of more than one register is not supported yet");
             it.mem = true;
             continue;
         };
         const k = State.index(it.reg.?);
-        if (it.out) s.out[k] |= State.bit(it.reg.?);
-        if (!it.out or it.want.both) s.in[k] |= State.bit(it.reg.?);
+        const own = State.span(l.m.arch, it.reg.?, it.size);
+        if (it.out) s.out[k] |= own;
+        if (!it.out or it.want.both) s.in[k] |= own;
     };
 
     // What goes in.
@@ -772,8 +812,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
                 if (p.bits != null) return l.no(it.tree, "a bit-field here is not supported");
                 break :blk p.ref;
             };
-            const loc = s.pick(.{ general(l), 0 }) orelse return l.no(it.tree, too_many);
-            s.in[0] |= State.bit(loc);
+            const loc = s.pickPointer(l) orelse return l.no(it.tree, too_many);
+            s.in[0] |= State.span(l.m.arch, loc, 2);
             it.reg = loc;
             args[n] = .{ try l.addr(r), loc };
             n += 1;
@@ -792,9 +832,10 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
                 continue;
             }
             if (it.size > most(l, State.index(to.reg.?) == 1)) return l.no(it.tree, "an operand of more than one register is not supported yet");
+            if (l.m.arch == .avr and it.size > to.size) return l.no(it.tree, "this input has another size than its output");
         }
         const loc = it.reg.?;
-        s.in[State.index(loc)] |= State.bit(loc);
+        s.in[State.index(loc)] |= State.span(l.m.arch, loc, it.size);
         args[n] = .{ try bitsOf(l, it, v, State.index(loc) == 1), loc };
         n += 1;
     }
@@ -811,10 +852,15 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var nret: usize = 0;
     var ways: []const u8 = "";
     if (labels.len != 0) {
-        const loc = s.pick(.{ general(l), 0 }) orelse return l.no(i, too_many);
+        const loc = (switch (l.m.arch) {
+            // `ldi` and `move.l #` are not for every register.
+            .avr => s.pickSpan(general(l) & 0xffff_0000, 1),
+            .m68k => s.pick(.{ general(l) & 0xff, 0 }),
+            else => s.pick(.{ general(l), 0 }),
+        }) orelse return l.no(i, too_many);
         s.out[0] |= State.bit(loc);
         o.gp |= State.bit(loc);
-        o.ret[0] = .{ .ty = .i32, .loc = loc };
+        o.ret[0] = .{ .ty = if (l.m.arch == .avr) .i8 else .i32, .loc = loc };
         nret = 1;
         ways = try waysText(l, @intCast(labels.len), try regName(l, loc));
     }
@@ -849,8 +895,9 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             nret += 1;
             continue;
         }
-        const p = s.pick(.{ general(l), 0 }) orelse return l.no(it.tree, too_many);
-        s.in[0] |= State.bit(p);
+        // Only Z has an offset for each byte.
+        const p = (if (l.m.arch == .avr) s.pickSpan(0x4000_0000, 2) else s.pick(.{ general(l), 0 })) orelse return l.no(it.tree, too_many);
+        s.in[0] |= State.span(l.m.arch, p, 2);
         const t = try l.temp(16, 16);
         k.* = t;
         args[n] = .{ try l.addr(t), p };
@@ -873,7 +920,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             .{ .reg = if (k == 0) "st" else try l.format("st({d})", .{k}) }
         else if (tiedTo(items, it).isPair())
             .{ .reg = "rax" }
-        else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
+        else if (it.mem) .{ .mem = .{ .base = try regName(l, it.reg.?) } } else if (tiedTo(items, it).want.half) .{ .reg = try l.format("w{d}", .{@as(Loc, @bitCast(it.reg.?)).n}) } else .{ .reg = try sizedName(l, it.reg.?, it.size) },
     };
     var total = count;
     if (labels.len != 0) {
@@ -983,14 +1030,31 @@ fn waysText(l: *Lower, n: u32, r: []const u8) lower.Error![]const u8 {
         if (k != 0) s = try l.format("{s}{d}:\n", .{ s, first_label + k - 1 });
         s = switch (l.m.arch) {
             .x86_64 => try l.format("{s}\tmovq ${d}, %{s}\n", .{ s, k, r }),
-            .aarch64 => try l.format("{s}\tmov {s}, #{d}\n", .{ s, r, k }),
-            else => try l.format("{s}\tli {s}, {d}\n", .{ s, r, k }),
+            .x86 => try l.format("{s}\tmovl ${d}, %{s}\n", .{ s, k, r }),
+            .aarch64, .arm => try l.format("{s}\tmov {s}, #{d}\n", .{ s, r, k }),
+            .thumb => try l.format("{s}\tmovs {s}, #{d}\n", .{ s, r, k }),
+            .riscv64, .riscv32, .powerpc, .powerpc64, .powerpc64le => try l.format("{s}\tli {s}, {d}\n", .{ s, r, k }),
+            .loongarch64 => try l.format("{s}\taddi.w {s}, $zero, {d}\n", .{ s, r, k }),
+            .mips, .mipsel, .mips64, .mips64el => try l.format("{s}\taddiu {s}, $0, {d}\n", .{ s, r, k }),
+            .sparc, .sparc64 => try l.format("{s}\tmov {d}, %{s}\n", .{ s, k, r }),
+            .s390x => try l.format("{s}\tlghi %{s}, {d}\n", .{ s, r, k }),
+            .m68k => try l.format("{s}\tmove.l #{d}, %{s}\n", .{ s, k, r }),
+            .avr => try l.format("{s}\tldi {s}, {d}\n", .{ s, r, k }),
+            .wasm32, .wasm64, .bpfel, .bpfeb => return error.Unsupported,
         };
-        if (k != n) s = try l.format("{s}\t{s} {d}f\n", .{ s, switch (l.m.arch) {
-            .x86_64 => "jmp",
-            .aarch64 => "b",
-            else => "j",
-        }, end });
+        if (k != n) s = try l.format("{s}\t{s} {d}f\n{s}", .{
+            s, switch (l.m.arch) {
+                .x86_64, .x86 => "jmp",
+                .riscv64, .riscv32, .s390x => "j",
+                .sparc, .sparc64 => "ba",
+                .m68k => "bra",
+                .avr => "rjmp",
+                else => "b",
+            },
+            // Behind a jump there is one more instruction.
+            end,
+            if (l.m.arch.isMips() or l.m.arch == .sparc or l.m.arch == .sparc64) "\tnop\n" else "",
+        });
     }
     return l.format("{s}{d}:\n", .{ s, end });
 }
@@ -1085,7 +1149,7 @@ fn stackMachine(l: *Lower, i: u32, loc: u32, template: []const u8, list: []const
     var diag: assembler.Diag = .{};
     const w = &l.m.work;
     const text = expansion.expand(template, ops[0..count], .{
-        .target = .{ .arch = .wasm32, .format = .elf },
+        .target = .{ .arch = more.archOf(l.m.arch) orelse return error.Unsupported, .format = .elf },
         .unique = l.m.number,
     }, w.mem[w.pos..], &diag) catch |e| switch (e) {
         error.NoSpace => return error.NoSpace,

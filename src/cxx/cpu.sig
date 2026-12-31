@@ -49,6 +49,12 @@ pub const Cpu = struct {
     extends_zero: bool = false,
     /// A function with `alloca` keeps the stack pointer it began with in a register: this puts it back.
     has_base: bool,
+    /// BPF: a function has five registers for arguments, and those behind them in memory of the
+    /// caller whose address is the fifth. See `inArea` in lower.sig.
+    area: bool = false,
+    /// BPF in the kernel: a constant that is `volatile` is what the program is given when it is
+    /// loaded, and which it only reads.
+    kernel: bool = false,
     /// The stack pointer to the first register; `@OUT@` in `allocate`: see `Lower.allocate`.
     get_stack: []const u8,
     /// The first register to the stack pointer.
@@ -83,7 +89,9 @@ pub const Wasm = struct {
 pub fn landing(a: Arch) [2]u8 {
     return switch (a) {
         .x86_64, .x86 => .{ 0, 2 },
-        .aarch64, .arm, .thumb, .m68k, .wasm32 => .{ 0, 1 },
+        .aarch64, .arm, .thumb, .m68k, .wasm32, .wasm64 => .{ 0, 1 },
+        // No unwinder comes there.
+        .avr, .bpfel, .bpfeb => .{ 0, 1 },
         .riscv64, .riscv32 => .{ 10, 11 },
         .loongarch64, .mips, .mipsel, .mips64, .mips64el => .{ 4, 5 },
         .powerpc, .powerpc64, .powerpc64le => .{ 3, 4 },

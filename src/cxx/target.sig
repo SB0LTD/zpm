@@ -4,12 +4,17 @@ const std = @import("std");
 const features = @import("features.sig");
 const language = @import("language.sig");
 const more = @import("target_more.sig");
+const systems = @import("systems.sig");
 
 pub const Target = struct {
     arch: Arch = .x86_64,
     os: Os = .linux,
     /// Of Linux the library. On Windows `msvc` asks for Microsoft's C++ ABI instead of MinGW's.
     libc: Libc = .gnu,
+    /// Which one of the family that `os` names.
+    system: systems.System = .usual,
+    /// The bits long double means, where a system has another one than its processor's usual one.
+    long_double: u8 = 0,
 
     pub const Arch = enum {
         x86_64,
@@ -32,7 +37,17 @@ pub const Target = struct {
         sparc,
         sparc64,
         m68k,
+        wasm64,
+        bpfel,
+        bpfeb,
+        avr,
 
+        pub fn isWasm(a: Arch) bool {
+            return a == .wasm32 or a == .wasm64;
+        }
+        pub fn isBpf(a: Arch) bool {
+            return a == .bpfel or a == .bpfeb;
+        }
         pub fn isArm(a: Arch) bool {
             return a == .arm or a == .thumb;
         }
@@ -44,7 +59,7 @@ pub const Target = struct {
         }
         pub fn isBig(a: Arch) bool {
             return switch (a) {
-                .mips, .mips64, .powerpc, .powerpc64, .s390x, .sparc, .sparc64, .m68k => true,
+                .mips, .mips64, .powerpc, .powerpc64, .s390x, .sparc, .sparc64, .m68k, .bpfeb => true,
                 else => false,
             };
         }
@@ -52,6 +67,7 @@ pub const Target = struct {
         pub fn word(a: Arch) u32 {
             return switch (a) {
                 .x86, .arm, .thumb, .riscv32, .wasm32, .mips, .mipsel, .powerpc, .sparc, .m68k => 4,
+                .avr => 2,
                 else => 8,
             };
         }
@@ -71,16 +87,29 @@ pub const Target = struct {
     pub fn isBig(t: Target) bool {
         return t.arch.isBig();
     }
+    /// The assembler has an underscore in front of every name of C that the front end does not put
+    /// there itself.
+    pub fn isPrefixed(t: Target) bool {
+        return t.os == .macos or (t.os == .windows and t.arch == .x86 and !t.msvc());
+    }
     /// Bytes of a pointer, of `size_t` and of a pointer to a member that is no function.
     pub fn word(t: Target) u32 {
         return t.arch.word();
     }
     pub fn longSize(t: Target) u32 {
-        return if (t.os == .windows) 4 else t.word();
+        return if (t.os == .windows) 4 else @max(4, t.word());
+    }
+    /// Bytes of `int`; what is smaller becomes one in calculations.
+    pub fn intSize(t: Target) u32 {
+        return if (t.arch == .avr) 2 else 4;
+    }
+    pub fn doubleSize(t: Target) u32 {
+        return if (t.arch == .avr) 4 else 8;
     }
     /// The most that a number or a pointer is aligned by because of its type.
     pub fn plainAlign(t: Target) u32 {
         return switch (t.arch) {
+            .avr => 1,
             .m68k => 2,
             .s390x, .sparc => 8,
             else => 16,
@@ -89,26 +118,28 @@ pub const Target = struct {
     pub const Word = enum { int, long, llong };
     /// Which type `size_t` and `ptrdiff_t` are.
     pub fn sizeWord(t: Target) Word {
-        if (t.word() == 4) return if (t.arch == .wasm32) .long else .int;
+        if (t.word() < 8) return if (t.arch == .wasm32 or systems.longWords(t)) .long else .int;
         return if (t.os == .windows) .llong else .long;
     }
     /// `long long` and `double`; the others are aligned by their size.
     pub fn wideAlign(t: Target) u32 {
         return switch (t.arch) {
             .x86 => if (t.os == .windows) 8 else 4,
+            .avr => 1,
             .m68k => 2,
             else => 8,
         };
     }
     pub fn hasInt128(t: Target) bool {
-        return t.word() == 8 or t.arch == .wasm32;
+        return t.word() == 8 or t.arch.isWasm();
     }
     /// The largest alignment a vector has because of its type.
     pub fn vectorAlign(t: Target) u32 {
-        return if (t.arch.isArm()) 8 else 1 << 15;
+        return if (t.arch.isArm()) 8 else if (t.arch == .avr) 1 else 1 << 15;
     }
     /// The largest number of bytes for which _Atomic asks for an alignment by the size.
     pub fn atomicAlign(t: Target) u32 {
+        if (t.arch == .avr) return 0;
         return if (t.word() == 8 or t.arch == .riscv32) 16 else 8;
     }
     /// Of _BitInt with more than 64 bits, and the most for the smaller ones.
@@ -116,6 +147,7 @@ pub const Target = struct {
         return switch (t.arch) {
             .x86_64 => .{ 8, 8 },
             .x86 => .{ 4, 4 },
+            .avr => .{ 1, 1 },
             .aarch64, .riscv64, .loongarch64 => .{ 16, 8 },
             else => .{ 8, 8 },
         };
@@ -130,17 +162,18 @@ pub const Target = struct {
     }
     /// The variable that guards a static one has 32 bits, of which the lowest counts.
     pub fn armGuards(t: Target) bool {
-        return t.arch.isArm() or t.arch == .wasm32;
+        return t.arch.isArm() or t.arch.isWasm();
     }
     /// A pointer to a member function has its "virtual" bit in the adjustment, not in the address.
     pub fn armMembers(t: Target) bool {
-        return t.arch == .aarch64 or t.arch.isArm() or t.arch.isMips() or t.arch == .wasm32;
+        return t.arch == .aarch64 or t.arch.isArm() or t.arch.isMips() or t.arch.isWasm();
     }
     pub fn wcharSize(t: Target) u32 {
-        return if (t.os == .windows) 2 else 4;
+        return if (t.os == .windows or t.system == .playstation or t.arch == .avr) 2 else 4;
     }
     /// wchar_t has a sign.
     pub fn wcharSigned(t: Target) bool {
+        if (systems.wcharSigned(t)) |x| return x;
         return t.os == .macos or (t.os == .linux and t.arch != .aarch64 and !t.arch.isArm());
     }
     pub fn charSigned(t: Target) bool {
@@ -153,7 +186,9 @@ pub const Target = struct {
     /// The bits long double means: 64, 80 or 128.
     pub fn longDoubleBits(t: Target) u32 {
         if (t.msvc()) return 64;
+        if (t.long_double != 0) return t.long_double;
         return switch (t.arch) {
+            .avr => 32,
             .x86_64, .x86, .m68k => 80,
             .arm, .thumb, .mips, .mipsel, .powerpc, .powerpc64, .powerpc64le => 64,
             else => if (t.os == .linux) 128 else 64,
@@ -162,8 +197,9 @@ pub const Target = struct {
     /// The bytes it takes, and its alignment.
     pub fn longDoubleSize(t: Target) struct { size: u32, alignment: u32 } {
         if (t.msvc()) return .{ .size = 8, .alignment = 8 };
-        if (t.arch == .x86) return .{ .size = 12, .alignment = 4 };
-        if (t.arch == .m68k) return .{ .size = 12, .alignment = 2 };
+        if (t.arch == .avr) return .{ .size = 4, .alignment = 1 };
+        if (t.arch == .x86 and t.longDoubleBits() == 80) return .{ .size = 12, .alignment = 4 };
+        if (t.arch == .m68k and t.longDoubleBits() == 80) return .{ .size = 12, .alignment = 2 };
         return if (t.longDoubleBits() == 64) .{ .size = 8, .alignment = t.wideAlign() } else .{ .size = 16, .alignment = t.plainAlign() };
     }
     /// Bit-fields as Microsoft lays them out; GCC for Windows does so too.
@@ -245,12 +281,9 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __FINITE_MATH_ONLY__ 0
         \\#define __FLT_EVAL_METHOD__ 0
         \\#define __SIZEOF_SHORT__ 2
-        \\#define __SIZEOF_INT__ 4
         \\#define __SIZEOF_LONG_LONG__ 8
         \\#define __SIZEOF_FLOAT__ 4
-        \\#define __SIZEOF_DOUBLE__ 8
         \\#define __BITINT_MAXWIDTH__ 128
-        \\#define __REGISTER_PREFIX__
         \\#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
         \\#define __GCC_HAVE_DWARF2_CFI_ASM 1
         \\#define __GCC_DESTRUCTIVE_SIZE 64
@@ -277,7 +310,10 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __GNUC_GNU_INLINE__ 1
         \\#define __STDC__ 1
         \\
-    );
+    ) else if (t.system == .uefi) try w.writeAll("#define __STDC__ 1\n");
+    try defineInt(w, "__SIZEOF_INT__", t.intSize());
+    try defineInt(w, "__SIZEOF_DOUBLE__", t.doubleSize());
+    if (t.arch != .m68k and t.arch != .avr and !t.arch.isWasm()) try w.writeAll("#define __REGISTER_PREFIX__\n");
     try define(w, "__cplusplus", standardValue(o));
     if (o.c) try w.writeAll("#undef __cplusplus\n#undef __GNUG__\n#undef __DEPRECATED\n#undef __GXX_WEAK__\n#undef __GNUC_GNU_INLINE__\n#define __GNUC_STDC_INLINE__ 1\n#undef __STDCPP_THREADS__\n");
     for ([_][]const u8{ "BOOL", "CHAR", "CHAR8_T", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |n| {
@@ -305,18 +341,18 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         .long => .{ "long unsigned int", "UL" },
         .llong => .{ "long long unsigned int", "ULL" },
     };
-    const wide_long = long == 8;
+    const wide_long = long == 8 and !systems.longLongs(t);
     const l = if (wide_long) "L" else "LL";
     const ul = if (wide_long) "UL" else "ULL";
     try w.print("#define __STDCPP_DEFAULT_NEW_ALIGNMENT__ {d}{s}\n", .{ more.newAlign(t), uword[1] });
     try defineInt(w, "__SIZEOF_LONG__", long);
     try defineInt(w, "__SIZEOF_WCHAR_T__", t.wcharSize());
-    try defineInt(w, "__SIZEOF_WINT_T__", t.wcharSize());
+    try defineInt(w, "__SIZEOF_WINT_T__", if (win or t.arch == .avr) 2 else 4);
     try defineInt(w, "__SCHAR_MAX__", 127);
     try defineInt(w, "__SHRT_MAX__", 32767);
     try defineInt(w, "__SHRT_WIDTH__", 16);
-    try defineInt(w, "__INT_MAX__", 2147483647);
-    try defineInt(w, "__INT_WIDTH__", 32);
+    try defineInt(w, "__INT_MAX__", if (t.intSize() == 2) 32767 else 2147483647);
+    try defineInt(w, "__INT_WIDTH__", t.intSize() * 8);
     try define(w, "__LONG_MAX__", if (long == 8) "9223372036854775807L" else "2147483647L");
     try defineInt(w, "__LONG_WIDTH__", long * 8);
     try define(w, "__LONG_LONG_MAX__", "9223372036854775807LL");
@@ -329,28 +365,27 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try intType(w, "UINTMAX", if (wide_long) "long unsigned int" else "long long unsigned int", 8, false, ul);
     try define(w, "__INTMAX_C_SUFFIX__", l);
     try define(w, "__UINTMAX_C_SUFFIX__", ul);
+    const wide_sign = t.wcharSigned();
+    try intType(w, "WCHAR", if (wide_sign) "int" else if (t.wcharSize() == 2) "unsigned short" else "unsigned int", t.wcharSize(), wide_sign, "");
+    const has_sign = !win and systems.wintSigned(t);
     if (win) {
-        try intType(w, "WCHAR", "unsigned short", 2, false, "");
         try intType(w, "WINT", "unsigned short", 2, false, "");
-    } else {
-        try intType(w, "WCHAR", if (t.wcharSigned()) "int" else "unsigned int", 4, t.wcharSigned(), "");
-        const has_sign = mac or t.arch == .wasm32;
-        try intType(w, "WINT", if (has_sign) "int" else "unsigned int", 4, has_sign, if (has_sign) "" else "U");
-    }
-    if (!t.wcharSigned()) try defineInt(w, "__WCHAR_UNSIGNED__", 1);
-    if (!mac and t.arch != .wasm32) try defineInt(w, "__WINT_UNSIGNED__", 1);
-    if (t.arch == .wasm32) try intType(w, "SIG_ATOMIC", "long int", 4, true, "L") else try intType(w, "SIG_ATOMIC", "int", 4, true, "");
+    } else try intType(w, "WINT", if (has_sign) "int" else "unsigned int", t.intSize(), has_sign, if (has_sign) "" else "U");
+    if (!wide_sign) try defineInt(w, "__WCHAR_UNSIGNED__", 1);
+    if (!has_sign) try defineInt(w, "__WINT_UNSIGNED__", 1);
+    if (t.arch.isWasm()) try intType(w, "SIG_ATOMIC", "long int", long, true, "L") else if (t.arch == .avr) try intType(w, "SIG_ATOMIC", "signed char", 1, true, "") else try intType(w, "SIG_ATOMIC", "int", 4, true, "");
     // Clang uses long long for 64 bits on Apple's systems, and long where long has 64 bits elsewhere.
     const twice = mac or !wide_long;
     const s64 = if (twice) "long long int" else "long int";
     const U64 = if (twice) "long long unsigned int" else "long unsigned int";
     const s64s = if (twice) "LL" else "L";
     const u64s = if (twice) "ULL" else "UL";
+    const small_int = t.intSize() == 2;
     const Sized = struct { []const u8, u32, []const u8, []const u8, []const u8, []const u8 };
     for ([_]Sized{
         .{ "8", 1, "signed char", "unsigned char", "", "" },
-        .{ "16", 2, "short", "unsigned short", "", "" },
-        .{ "32", 4, "int", "unsigned int", "", "U" },
+        if (small_int) .{ "16", 2, "int", "unsigned int", "", "U" } else .{ "16", 2, "short", "unsigned short", "", "" },
+        if (small_int) .{ "32", 4, "long int", "long unsigned int", "L", "UL" } else .{ "32", 4, "int", "unsigned int", "", "U" },
         .{ "64", 8, s64, U64, s64s, u64s },
     }) |x| {
         inline for (.{ "", "_LEAST", "_FAST" }) |kind| {
@@ -364,7 +399,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     }
 
     try floatType(w, "FLT", "F", 32);
-    try floatType(w, "DBL", "", 64);
+    try floatType(w, "DBL", "", t.doubleSize() * 8);
     const ldbl = t.longDoubleBits();
     try floatType(w, "LDBL", "L", ldbl);
     try defineInt(w, "__SIZEOF_LONG_DOUBLE__", t.longDoubleSize().size);
@@ -391,9 +426,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try w.writeAll(if (mac or (win and p_size == 4)) "#define __USER_LABEL_PREFIX__ _\n" else "#define __USER_LABEL_PREFIX__\n");
     switch (t.os) {
         // An engine is no system: whoever knows one adds its macros.
-        .linux => if (t.arch != .wasm32) {
-            try w.writeAll("#define __linux 1\n#define __linux__ 1\n#define linux 1\n#define __gnu_linux__ 1\n#define __unix 1\n#define __unix__ 1\n#define unix 1\n#define __ELF__ 1\n#define _GNU_SOURCE 1\n");
-        },
+        .linux => if (!t.arch.isWasm()) try systems.predefined(t, w),
         .macos => {
             try w.writeAll("#define __APPLE__ 1\n#define __APPLE_CC__ 6000\n#define __MACH__ 1\n#define __apple_build_version__ 21000000\n#define __STDC_NO_THREADS__ 1\n#define __DYNAMIC__ 1\n#define __strong\n#define __unsafe_unretained\n#define __weak __attribute__((objc_gc(weak)))\n");
         },
@@ -401,17 +434,17 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
             try w.writeAll("#define _WIN32 1\n#define __WIN32 1\n#define __WIN32__ 1\n#define WIN32 1\n#define __MINGW32__ 1\n#define __MSVCRT__ 1\n#define WINNT 1\n#define __WINNT 1\n#define __WINNT__ 1\n#define _GNU_SOURCE 1\n#define __declspec(a) __attribute__((a))\n");
             // There is one convention on the processors with 64 bits.
             if (p_size == 8) {
-                try w.writeAll("#define _WIN64 1\n#define __WIN64 1\n#define __WIN64__ 1\n#define WIN64 1\n#define __MINGW64__ 1\n#define __SEH__ 1\n#define _cdecl\n#define __cdecl\n#define _stdcall\n#define __stdcall\n#define _fastcall\n#define __fastcall\n#define _thiscall\n#define __thiscall\n");
+                try w.writeAll("#define _WIN64 1\n#define __WIN64 1\n#define __WIN64__ 1\n#define WIN64 1\n#define __MINGW64__ 1\n#define __SEH__ 1\n#define __USE_MINGW_SETJMP_NON_SEH 1\n#define _cdecl\n#define __cdecl\n#define _stdcall\n#define __stdcall\n#define _fastcall\n#define __fastcall\n#define _thiscall\n#define __thiscall\n");
             } else {
                 try w.writeAll("#define _X86_ 1\n");
                 inline for (.{ "cdecl", "stdcall", "fastcall", "thiscall" }) |n| try w.writeAll("#define _" ++ n ++ " __attribute__((__" ++ n ++ "__))\n#define __" ++ n ++ " __attribute__((__" ++ n ++ "__))\n");
             }
         },
     }
-    if (!win) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
+    if (!win and p_size != 2) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
     if (long == 8) try w.writeAll("#define _LP64 1\n#define __LP64__ 1\n");
     if (p_size == 4 and !t.msvc()) try w.writeAll("#define _ILP32 1\n#define __ILP32__ 1\n");
-    try define(w, "__clang_wide_literal_encoding__", if (win) "\"UTF-16\"" else "\"UTF-32\"");
+    try define(w, "__clang_wide_literal_encoding__", if (t.wcharSize() == 2) "\"UTF-16\"" else "\"UTF-32\"");
 
     if (o.c or o.objc or o.blocks) try language.predefined(&o, mac, mac and t.arch == .x86_64, w);
     if (o.c) return if (o.exceptions) w.writeAll("#define __EXCEPTIONS 1\n");

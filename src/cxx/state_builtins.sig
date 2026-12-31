@@ -20,7 +20,7 @@ const Value = lower.Value;
 
 /// Something like setjmp is about to be called.
 pub fn twice(l: *Lower, i: u32) Error!void {
-    if (l.m.arch == .wasm32) return l.no(i, "functions that return twice, like setjmp, are not supported on WebAssembly");
+    if (l.m.arch.isWasm() or l.m.arch.isBpf()) return l.no(i, "functions that return twice, like setjmp, are not supported on this processor");
     if (l.g.what == .coroutine) return l.no(i, "functions that return twice, like setjmp, are not supported in coroutines");
     l.twice = true;
 }
@@ -61,7 +61,7 @@ pub fn longJump(l: *Lower, i: u32, arg: u32) Error!Value {
 pub fn frameOf(l: *Lower, i: u32, level: i128, back: bool) Error!V {
     if (level < 0 or level > 64) return l.no(i, "this level is not supported");
     const a = l.m.arch;
-    if (a.isMips() or a == .sparc or a == .sparc64 or a == .wasm32) return l.no(i, "the frame of a caller is not supported on this processor");
+    if (a.isMips() or a == .sparc or a == .sparc64 or a.isWasm() or a.isBpf() or a == .avr) return l.no(i, "the frame of a caller is not supported on this processor");
     var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
     // The frame pointer the caller had and the return address: at the frame pointer and behind it,
     // or, on RISC-V and LoongArch, below it the other way round.
@@ -75,7 +75,8 @@ pub fn frameOf(l: *Lower, i: u32, level: i128, back: bool) Error!V {
 }
 /// What the unwinder calls the frame: where the stack pointer was before the call.
 pub fn frameStart(l: *Lower, i: u32) Error!Value {
-    if (l.m.arch == .wasm32) return l.no(i, "this built-in function is not supported on this processor");
+    if (l.m.arch.isWasm() or l.m.arch.isBpf()) return l.no(i, "this built-in function is not supported on this processor");
+    if (l.m.arch == .avr) return .{ .v = try l.incoming() };
     const p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
     if (l.m.arch.isPpc() or l.m.arch == .sparc or l.m.arch == .sparc64) return .{ .v = p };
     return .{ .v = try l.binc(.add, l.ptr, p, variadic.stackArguments(l, l.va.on)) };
@@ -123,7 +124,8 @@ pub fn rounding(l: *Lower, i: u32) Error!Value {
             break :blk .{ try l.binc(.@"and", t, try l.load(t, .{ .p = place.p, .off = place.off + if (l.isBig()) @as(i64, 4) else 0 }, false), 3), usual };
         },
         // There is no other direction.
-        .wasm32 => return .{ .v = try l.con(t, 1) },
+        .wasm32, .wasm64, .avr => return .{ .v = try l.con(t, 1) },
+        .bpfel, .bpfeb => return l.no(i, "there are no floating point numbers on this processor"),
         .sparc, .sparc64, .m68k => return l.no(i, "the direction of rounding is not supported on this processor"),
     };
     const r = try l.binc(.@"and", t, try l.bin(.shr, t, try l.con(t, how[1]), try l.binc(.shl, t, how[0], 1)), 3);

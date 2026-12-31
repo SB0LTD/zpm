@@ -157,7 +157,8 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .arm, .thumb => if (variadic) 8 + 16 else 8,
         .riscv64, .loongarch64, .mips64, .mips64el => if (variadic) 64 else 0,
         .riscv32 => if (variadic) 32 else 0,
-        .mips, .mipsel, .wasm32 => 0,
+        // AVR: `Lower.incoming` is right there. BPF: every one of them is a parameter.
+        .mips, .mipsel, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => 0,
         // Behind the caller's own words.
         .powerpc => 8,
         .powerpc64, .powerpc64le => 32,
@@ -184,7 +185,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         // The caller has all of them in memory, and the last parameter says where.
-        .wasm32 => {
+        .wasm32, .wasm64 => {
             l.va.area = try l.newSlot(8, 8);
             const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = Loc.gp(s.gp) });
             try l.store(l.ptr, try l.slotRef(l.va.area), v, false);
@@ -232,7 +233,8 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         // No argument is in a register.
-        .x86, .m68k => return,
+        .x86, .m68k, .avr => return,
+        .bpfel, .bpfeb => return l.fail("a function with variable arguments ('...') is not supported on this processor"),
     }
     const abi = l.foreign orelse l.abi;
     switch (abi) {
@@ -300,7 +302,7 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
     if (!va.on) return l.no(i, "va_start in a function without variable arguments");
     if (l.foreign) |f| if (f == .win64 or f == .sysv) return l.no(i, "va_start in a function that is called as on another system: __builtin_ms_va_start is for 'ms_abi'");
     const p = try listOf(l, e);
-    if (l.abi == .wasm32) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
+    if (l.m.arch.isWasm()) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
     const stack = try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + va.stack);
     switch (l.abi) {
         .sysv => {
@@ -361,19 +363,20 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     if (kind == .ppc32) return ofPpc(l, i, ty, p, &pass, t);
     if (l.m.cpu != null) {
         // One pointer over words, the first of which came in registers.
-        const w = l.word();
         const by_ref = pass.kind == .pointer;
+        // Nothing is rounded up on AVR, and WebAssembly counts in fours whatever an address has.
+        const w: u32 = if (l.m.arch == .avr) 1 else if (l.m.arch.isWasm()) 4 else l.word();
         var alignment = w;
         if (l.m.arch == .x86) {
             for (t.leaves) |y| if (y.size == 16 and y.kind != .int) {
                 alignment = 16;
             };
-        } else if (l.m.arch == .wasm32) {
-            if (!by_ref) alignment = @max(w, t.alignment);
-        } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+        } else if (l.m.arch.isWasm()) {
+            alignment = @max(w, if (by_ref) l.word() else t.alignment);
+        } else if (l.m.arch != .avr and !by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
         var cur = try l.load(l.ptr, p, false);
         if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
-        const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
+        const size = if (by_ref) l.word() else std.mem.alignForward(u32, t.size, w);
         try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
         if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
         const inset: i64 = if (l.isBig() and !by_ref) cabi.State.inset(l.abi, t) else 0;

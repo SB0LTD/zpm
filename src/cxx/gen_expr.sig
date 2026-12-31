@@ -64,6 +64,7 @@ const LVal = lower.LVal;
 const Arg = lower.Arg;
 const at = lower.at;
 const i32_rep = lower.i32_rep;
+const bpf_calls = @import("bpf_calls.sig");
 
 fn enterTree(l: *Lower, i: u32) Error!Tree {
     const x = l.u.tree(i).*;
@@ -1007,7 +1008,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var e = x.a;
     while (u.tree(e).op == .paren) e = u.tree(e).a;
     const c = u.tree(e).*;
-    if (c.op == .nothing) return builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))), into);
+    if (c.op == .nothing) return fitted(l, try builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))), into), x.ty);
     var f: u32 = none;
     var self: ?V = null;
     var target: lower.Target = undefined;
@@ -1051,6 +1052,9 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         self = (try l.expr(e)).v;
         target = .{ .ptr = try gen_block.invokeOf(l, self.?) };
         fty = of;
+    } else if (try bpf_calls.numberOf(l, e)) |n| {
+        target = .{ .ptr = try l.con(l.ptr, n) };
+        if (u.types.kind(c.ty) == .pointer) fty = u.types.pointee(c.ty);
     } else if (u.types.kind(c.ty) == .pointer) {
         target = .{ .ptr = (try l.expr(e)).v };
         fty = u.types.pointee(c.ty);
@@ -1193,6 +1197,15 @@ fn boundFunction(l: *Lower, o: V, m: Ref) Error![2]V {
 
 // ---- built-in functions ----
 
+/// Those that give an `int` have it with 32 bits, which it has nearly everywhere.
+fn fitted(l: *Lower, v: Value, ty: Type) Error!Value {
+    if (l.m.arch != .avr or v != .v) return v;
+    const from = l.f.typeOf(v.v);
+    const rep = l.repOf(ty);
+    if (rep != .int or !from.isInt() or from == rep.int.ty) return v;
+    return .{ .v = try l.resize(v.v, .{ .ty = from, .bits = @intCast(from.bits()), .signed = true }, rep.int.ty) };
+}
+
 /// `into`: where an object goes that it gives.
 fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) Error!Value {
     const u = l.u;
@@ -1257,6 +1270,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
             if (level != .int) return l.no(i, "the level must be a constant");
             if (level.int != 0) return .{ .v = try state.frameOf(l, i, level.int, b == .__builtin_return_address) };
+            if (b == .__builtin_return_address and l.m.arch.isBpf()) return l.no(i, "no function knows its return address on this processor");
             const v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) });
             if (b == .__builtin_frame_address or !l.m.o.signed_returns) return .{ .v = v };
             // The signature is between bit 48 and the top, but for bit 55, which says what all of

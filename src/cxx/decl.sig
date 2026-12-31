@@ -443,12 +443,12 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
             switch (which) {
                 // They say nothing to the others.
                 inline .import_module, .import_name, .export_name => |k| {
-                    links = p.u.target.arch == .wasm32;
+                    links = p.u.target.arch.isWasm();
                     if (links) @field(x, @tagName(k)) = try p.u.symbols.intern(text);
                 },
                 .alias => x.alias = try p.u.symbols.intern(text),
                 .ifunc => {
-                    if (p.u.target.os != .linux or p.u.target.arch == .wasm32) return p.failAt(where, "'ifunc' is not possible on this system", none);
+                    if (p.u.target.os != .linux or p.u.target.arch.isWasm() or p.u.target.arch.isBpf() or p.u.target.arch == .avr) return p.failAt(where, "'ifunc' is not possible on this system", none);
                     x.alias = try p.u.symbols.intern(text);
                     x.ifunc = true;
                 },
@@ -650,9 +650,9 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
 fn asmName(p: *Parser, a: *Attributes) Error!void {
     if (!p.eat(.kw_asm)) return;
     try p.expect(.l_paren);
-    // Neighbours are one string. `\x01`: as it stands, without the underscore of Mach-O.
+    // Neighbours are one string. `\x01`: as it stands, without the underscore in front.
     var buf: [1024]u8 = undefined;
-    const mac = p.u.target.os == .macos;
+    const mac = p.u.target.isPrefixed();
     buf[0] = 1;
     var n: usize = @intFromBool(mac);
     if (!p.at(.string_lit)) return p.fail("a name in quotes is expected here");
@@ -2052,7 +2052,7 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
     _ = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
     // Memory behind a pointer is read as its type says.
     if (own_alignment != 0 and !u.types.isDependent(t) and own_alignment < (try layout.sizeOf(u, t, where)).alignment) switch (u.target.arch) {
-        .x86, .x86_64, .aarch64, .wasm32, .s390x, .powerpc64, .powerpc64le => {},
+        .x86, .x86_64, .aarch64, .wasm32, .wasm64, .avr, .s390x, .powerpc64, .powerpc64le => {},
         else => return p.failAt(where, "a type with a smaller alignment is not supported for this processor", none),
     };
     // typedef struct { } S; gives the class its name for linkage.

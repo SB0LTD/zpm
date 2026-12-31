@@ -878,7 +878,7 @@ pub fn newName(l: *const Lower, array: bool) []const u8 {
     if (l.u.target.msvc()) return ms_gen.memoryName(l, .new, array, false);
     // The letter is that of size_t.
     if (l.m.format == .coff and l.ptr == .i64) return if (array) "_Znay" else "_Znwy";
-    if (l.ptr == .i64 or l.m.arch == .wasm32) return if (array) "_Znam" else "_Znwm";
+    if (l.u.types.kind(l.u.types.sizeType()) == .ulong) return if (array) "_Znam" else "_Znwm";
     return if (array) "_Znaj" else "_Znwj";
 }
 
@@ -1090,7 +1090,7 @@ fn fillValues(l: *Lower, e: u32, to: Ref, ty: Type, n: V) Error!void {
     const left = try gen_expr.times(l, try l.binc(.sub, l.ptr, n, @intCast(count)), size);
     if (x.c == none) {
         if (!hasMemberPointer(l, y.of)) {
-            _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(.i32, 0) }, .{ .v = left } }, &.{ l.ptrRep(), i32_rep, l.ptrRep() });
+            _ = try l.callNamed("memset", .none, &.{ .{ .v = rest }, .{ .v = try l.con(l.intRep().int.ty, 0) }, .{ .v = left } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
             return;
         }
     } else if (isNothing(l, x.c)) return;
@@ -1116,7 +1116,7 @@ fn fill(l: *Lower, x: *const Tree, to: Ref, ty: Type, n: V, cookie: u64) Error!v
     const bytes = try gen_expr.times(l, total, size);
     if (u.classType(y.of) == null and !hasMemberPointer(l, y.of)) {
         // The only initializer of such an array is `()`.
-        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(.i32, 0) }, .{ .v = bytes } }, &.{ l.ptrRep(), i32_rep, l.ptrRep() });
+        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(l.intRep().int.ty, 0) }, .{ .v = bytes } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
         return;
     }
     const first = try l.addr(to);
@@ -1248,7 +1248,7 @@ fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
     const m = l.m;
     const in_thread = l.u.decl(d).flags.thread_local and m.hasThreads();
     // The destructor gives something back on WebAssembly: that is another type than the library calls.
-    const whole = l.u.types.kind(ty) == .array or (m.format == .coff and (!in_thread or l.u.target.msvc())) or m.arch == .wasm32;
+    const whole = l.u.types.kind(ty) == .array or (m.format == .coff and (!in_thread or l.u.target.msvc())) or m.arch.isWasm();
     const g = if (whole) try m.destroyerOf(d, n, ty) else try m.functionOf(try m.special(l.u.classType(ty).?, .destructor, l.loc), .complete);
     const f = try l.addr(try l.global(g));
     if (in_thread and m.format == .macho) {
@@ -1277,7 +1277,7 @@ fn atExit(l: *Lower, d: u32, n: u32, ty: Type, r: Ref) Error!void {
 /// The function `atExit` names where a destructor alone does not do.
 pub fn destroyer(l: *Lower, d: u32, n: u32, ty: Type) Error!void {
     const g = if (n == 0) try l.m.variableOf(d) else try l.m.temporaryOf(d, n - 1, ty);
-    if (l.m.arch == .wasm32) {
+    if (l.m.arch.isWasm()) {
         // The library gives the object's address, and the engine wants to see that it is taken.
         var s = l.newState(false);
         _ = try l.pointerParameter(&s);

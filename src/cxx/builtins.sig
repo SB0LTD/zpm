@@ -175,14 +175,14 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
     if (args.len != n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     switch (b) {
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
-            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (!u.target.arch.isWasm()) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
             if (try constant.unsigned(p, args[0]) != 0) return p.failAt(x.loc, "there is only the memory 0", none);
             const word = try checks.sizeType(p);
             if (b == .__builtin_wasm_memory_size) return checks.builtinCall(p, x, b, &.{args[0]}, word);
             return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], word) }, word);
         },
         .__builtin_wasm_throw => {
-            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (!u.target.arch.isWasm()) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
             if (try constant.unsigned(p, args[0]) > 1) return p.failAt(x.loc, "there are only the exceptions 0, of C++, and 1, of longjmp", none);
             return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], try t.pointer(.basic(.void))) }, .basic(.void));
         },
@@ -383,7 +383,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
             const grows = b == .__builtin_wasm_memory_grow;
             var list: [1][2]u32 = undefined;
             if (grows) list[0] = .{ (try l.expr(args[1])).v, opt.ir.Loc.gp(0) };
-            const r = try l.blob(if (grows) "\tmemory.grow 0\n" else "\tmemory.size 0\n", list[0..@intFromBool(grows)], .{ .ret = .{ .{ .ty = .i32, .loc = opt.ir.Loc.gp(0) }, .{} } });
+            const r = try l.blob(if (grows) "\tmemory.grow 0\n" else "\tmemory.size 0\n", list[0..@intFromBool(grows)], .{ .ret = .{ .{ .ty = l.ptr, .loc = opt.ir.Loc.gp(0) }, .{} } });
             return .{ .v = r[0] };
         },
         .__builtin_wasm_throw => {
@@ -437,10 +437,11 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
             const usual = try l.bin(.@"or", .i8, try holds(l, .greater_equal, own, v, least), try holds(l, .less_equal, own, v, -least));
             const infinite = try either(l, own, v, std.math.inf(f128));
             const nan = try l.compare(.bang_equal, l.repOf(own), v, v);
-            var r = try l.sel(.i32, usual, names[2], names[3]);
-            r = try l.sel(.i32, zero, names[4], r);
-            r = try l.sel(.i32, infinite, names[1], r);
-            return .{ .v = try l.sel(.i32, nan, names[0], r) };
+            const int = l.intRep().int.ty;
+            var r = try l.sel(int, usual, names[2], names[3]);
+            r = try l.sel(int, zero, names[4], r);
+            r = try l.sel(int, infinite, names[1], r);
+            return .{ .v = try l.sel(int, nan, names[0], r) };
         },
         else => {},
     }
@@ -509,7 +510,7 @@ fn countCode(l: *Lower, b: Builtin, args: []const u32) lower.Error!Value {
         },
         else => return error.Unsupported,
     }
-    return .{ .v = if (other) |o| try l.sel(.i32, zero, o, n) else n };
+    return .{ .v = if (other) |o| try l.sel(.i32, zero, try l.resize(o, l.intRep().int, .i32), n) else n };
 }
 
 pub fn asInt(l: *Lower, v: V) lower.Error!Value {

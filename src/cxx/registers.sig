@@ -156,18 +156,20 @@ pub fn writeNaked(m: *Module, g: *const Global) Error!void {
     try m.readBody(d);
     m.work.pos = 0;
     // Nothing here makes code.
-    var l: Lower = .{ .m = m, .p = m.p, .u = u, .f = undefined, .ptr = if (m.wordSize() == 8) .i64 else .i32, .g = g, .abi = m.abi, .loc = loc };
+    var l: Lower = .{ .m = m, .p = m.p, .u = u, .f = undefined, .ptr = .int(m.wordSize()), .g = g, .abi = m.abi, .loc = loc };
     const name = try m.quoted(g.link);
     try m.linkage(g, name);
     try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
     try m.alignTo(@max(g.alignment, @as(u32, switch (m.arch) {
         .x86_64, .x86 => 16,
+        .bpfel, .bpfeb => 8,
+        .avr => 2,
         else => 4,
     })));
     if (m.format == .elf) try m.print("\t.type {s},{c}function\n", .{ name, m.sigil() });
     if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
     try m.print("{s}:\n", .{name});
-    const wasm = m.arch == .wasm32;
+    const wasm = m.arch.isWasm();
     if (wasm) {
         const s = try wasm_calls.defineNaked(m, g);
         try m.print("\t.functype {s} (", .{name});

@@ -70,7 +70,7 @@ pub const Guard = struct { action: u32, pad: B };
 /// Whether exceptions exist at all. On WebAssembly the engine has to know them, and only the
 /// option for that says so: without it a `throw` calls the library, and no handler is entered.
 pub fn on(l: *const Lower) bool {
-    return l.u.options.exceptions and (l.m.arch != .wasm32 or l.u.options.wasm_exceptions);
+    return l.u.options.exceptions and (!l.m.arch.isWasm() or l.u.options.wasm_exceptions);
 }
 
 /// Functions of the library that throw. The others are asked for without looking.
@@ -92,7 +92,7 @@ pub fn guard(l: *Lower) Error!?Guard {
     const m = l.m;
     // On 32-bit x86 a function puts itself into a list for them; nothing here writes that yet.
     if (withoutTables(l)) return if (under(l, m.cleanups.len) == 0 and !l.quiet) null else l.fail(not_yet);
-    const gaps = l.quiet and m.format != .coff and m.arch != .wasm32;
+    const gaps = l.quiet and m.format != .coff and !m.arch.isWasm();
     const first = m.chain.len;
     if (l.unwinding) {
         if (gaps) {
@@ -201,7 +201,7 @@ fn landing(l: *Lower, to: B, action: ?u32) Error!B {
     const b = try l.newBlock();
     l.cur = b;
     if (l.pad_symbol == none) l.pad_symbol = try l.m.blob("");
-    if (l.m.arch == .wasm32) {
+    if (l.m.arch.isWasm()) {
         const e = (try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(0) }, .{} } }))[0];
         try l.store(l.ptr, try l.slotRef(l.exception_slot), e, false);
         try l.store(.i32, try l.slotRef(l.selector_slot), if (action) |k| try choose(l, e, k) else try l.con(.i32, 0), false);
@@ -324,7 +324,7 @@ fn resumeBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.resume_block = try l.newBlock();
     l.cur = l.resume_block;
-    if (l.m.arch == .wasm32) {
+    if (l.m.arch.isWasm()) {
         _ = try l.blob("\tthrow __cpp_exception\n", &.{.{ try exception(l), Loc.gp(0) }}, .{ .noreturn_ = true });
         return l.resume_block;
     }

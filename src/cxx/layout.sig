@@ -269,7 +269,7 @@ fn placeBits(s: *State, d: *unit.Decl, x: *unit.Field, is_union: bool) Error!voi
     }
     if (is_union) s.bits = 0;
     // It may not cross a border of its type.
-    if (s.bits % (@as(u64, a) * 8) + x.bits > tbits) s.bits = alignUp(s.bits, a * 8);
+    if (u.target.arch != .avr and s.bits % (@as(u64, a) * 8) + x.bits > tbits) s.bits = alignUp(s.bits, a * 8);
     const first = s.bits;
     // The unit it is read with: of its type's size and alignment, when that holds it.
     const u_at = (first / 8) / z.alignment * z.alignment;

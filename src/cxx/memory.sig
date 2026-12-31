@@ -497,7 +497,7 @@ const Bits = struct {
         const n: u32 = switch (u.types.kind(ty)) {
             .fp16, .float16 => 16,
             .float => 32,
-            .double => 64,
+            .double => 8 * u.target.doubleSize(),
             .ldouble => u.target.longDoubleBits(),
             else => 128,
         };

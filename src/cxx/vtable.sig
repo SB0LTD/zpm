@@ -285,7 +285,7 @@ fn resultAdjust(p: *Parser, f: u32, g: u32) Error!?Adjust {
 /// the vtable too. None: every file that needs the vtable makes it. One that becomes inline outside of
 /// the class still counts, but not where the rules of ARM hold.
 pub fn keyFunction(u: *const Unit, d: u32) u32 {
-    const late = u.target.eabi() or u.target.arch == .wasm32 or (u.target.arch == .aarch64 and u.target.os == .macos);
+    const late = u.target.eabi() or u.target.arch.isWasm() or (u.target.arch == .aarch64 and u.target.os == .macos);
     var f = u.scope(u.decl(d).inner).first;
     while (f != none) : (f = u.decl(f).sibling) {
         if (u.decl(f).kind != .function) continue;

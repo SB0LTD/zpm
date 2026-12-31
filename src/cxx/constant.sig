@@ -1220,8 +1220,9 @@ pub const Runner = struct {
         return switch (r.p.u.types.kind(ty)) {
             .fp16, .float16 => @floatCast(@as(f16, @floatCast(x))),
             .float => @floatCast(@as(f32, @floatCast(x))),
-            .double => @floatCast(@as(f64, @floatCast(x))),
+            .double => if (r.p.u.target.doubleSize() == 4) @floatCast(@as(f32, @floatCast(x))) else @floatCast(@as(f64, @floatCast(x))),
             .ldouble => switch (r.p.u.target.longDoubleBits()) {
+                32 => @floatCast(@as(f32, @floatCast(x))),
                 64 => @floatCast(@as(f64, @floatCast(x))),
                 80 => @floatCast(@as(f80, @floatCast(x))),
                 else => x,

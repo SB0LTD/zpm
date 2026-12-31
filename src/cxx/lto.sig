@@ -104,7 +104,7 @@ fn list(m: *Module) Error!void {
     var names: Table = try .init(a, functions);
     for ([_][]const u8{ c.packages, c.archived }, [_]bool{ false, true }) |bytes, archived| {
         // An object without a type for the name cannot ask for the member.
-        if (archived and m.arch == .wasm32) continue;
+        if (archived and m.arch.isWasm()) continue;
         var in: format.In = .{ .bytes = bytes };
         while (format.Package.next(&in) catch return wrong(m)) |p| {
             if (!std.mem.eql(u8, &p.key, &c.key)) continue;
@@ -154,7 +154,7 @@ fn make(m: *Module, e: *Entry, id: u32) bool {
     const mark = a.pos;
     // The body is made where it stays: what is only for a moment is in front of it and small.
     var s: ir.Scratch = .{ .mem = @alignCast(a.mem[std.mem.alignForward(usize, a.pos, 16)..]) };
-    const b = format.decode(e.body.body, &s, if (m.wordSize() == 8) .i64 else .i32, p.kinds) catch return false;
+    const b = format.decode(e.body.body, &s, .int(m.wordSize()), p.kinds) catch return false;
     a.pos = std.mem.alignForward(usize, mark, 16) + s.pos;
     const n: u32 = @intCast(p.symbols.len);
     for (@constCast(b.insts)) |*i| if ((i.op == .call or i.op == .sym) and i.aux != none) {
@@ -166,7 +166,7 @@ fn make(m: *Module, e: *Entry, id: u32) bool {
                     a.pos = mark;
                     return false;
                 }
-            } else if (m.arch == .wasm32) {
+            } else if (m.arch.isWasm()) {
                 // Its type is not known.
                 a.pos = mark;
                 return false;
@@ -281,7 +281,7 @@ fn write(m: *Module) Error!void {
     try w.b.finish(m.lto.config.key, &out);
     switch (m.format) {
         // Linkers leave these out of what they make.
-        .elf => if (m.arch == .wasm32) try m.print("\t.section .sig_lto,\"\",@\n", .{}) else try m.print("\t.section .sig_lto,\"e\",{c}progbits\n", .{m.sigil()}),
+        .elf => if (m.arch.isWasm()) try m.print("\t.section .sig_lto,\"\",@\n", .{}) else try m.print("\t.section .sig_lto,\"e\",{c}progbits\n", .{m.sigil()}),
         .coff => try m.print("\t.section .sig_lto,\"yn\"\n", .{}),
         .macho => try m.print("\t.section __DWARF,__sig_lto,regular,debug\n", .{}),
     }
@@ -346,7 +346,7 @@ fn share(m: *Module, w: *Writer, g: *const Global, k: *const whole.Kept) Error!v
     f.nb = @intCast(b.blocks.len);
     f.ne = @intCast(b.extra.len);
     f.ns = @intCast(b.slots.len);
-    f.ptr = if (m.wordSize() == 8) .i64 else .i32;
+    f.ptr = .int(m.wordSize());
     f.big = m.arch.isBig();
     f.has_call = true;
     var host: Host = .{ .m = m };
@@ -355,7 +355,7 @@ fn share(m: *Module, w: *Writer, g: *const Global, k: *const whole.Kept) Error!v
     const table = try s.fill(u32, 2 * @as(usize, n), none);
     for (f.insts[0..f.n]) |*i| {
         // The type of a call by address has a number of this file.
-        if (i.op == .call and i.block != none and i.aux == none and m.arch == .wasm32) return error.Unsupported;
+        if (i.op == .call and i.block != none and i.aux == none and m.arch.isWasm()) return error.Unsupported;
         if ((i.op != .call and i.op != .sym) or i.aux == none or i.block == none) continue;
         const is_address = i.op == .sym;
         table[i.aux + if (is_address) n else 0] = try symbolOf(m, w, i.aux, is_address);

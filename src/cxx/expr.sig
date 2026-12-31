@@ -1275,7 +1275,7 @@ fn characterType(u: *const unit.Unit, e: literal.Encoding) Type {
     if (u.options.c) return .basic(switch (e) {
         .char => .char,
         .utf8 => if (standard >= 23) .uchar else .char,
-        .wide => if (u.target.wcharSize() == 2) .ushort else if (u.target.wcharSigned()) .int else .uint,
+        .wide => if (u.target.wcharSize() < u.target.intSize()) .ushort else if (u.target.wcharSigned()) .int else .uint,
         .utf16 => .ushort,
         .utf32 => .uint,
     });

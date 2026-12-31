@@ -127,7 +127,7 @@ pub fn checkTransparent(p: *Parser, class: u32, where: u32) Error!void {
     if (u.classOf(class).key != .@"union") return p.failAt(where, "'transparent_union' is for unions", none);
     // There a union travels in another way than its members.
     switch (u.target.arch) {
-        .powerpc, .sparc, .wasm32 => return p.failAt(where, "'transparent_union' is not supported for this processor", none),
+        .powerpc, .sparc, .wasm32, .wasm64 => return p.failAt(where, "'transparent_union' is not supported for this processor", none),
         else => {},
     }
 }
@@ -708,14 +708,16 @@ pub fn code(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
                 .s390x => "\t.short 1\n",
                 .sparc64, .sparc => "\tta 1\n",
                 .m68k => "\ttrap #15\n",
-                .wasm32 => "\tunreachable\n",
+                .wasm32, .wasm64 => "\tunreachable\n",
+                .avr => "\tbreak\n",
+                .bpfel, .bpfeb => return l.no(i, "there is no instruction for debuggers on this processor"),
             }, &.{}, .{});
             return .none;
         },
         .__clear_cache => {
             switch (l.m.arch) {
                 // They look themselves.
-                .x86_64, .x86, .wasm32 => {
+                .x86_64, .x86, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => {
                     for (args) |a| try l.discard(a);
                     return .none;
                 },

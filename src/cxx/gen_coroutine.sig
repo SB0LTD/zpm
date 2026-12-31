@@ -462,7 +462,9 @@ fn jump(l: *Lower, frame: V) Error!void {
         .sparc, .sparc64 => Loc.gp(opt.sparc64.target),
         .m68k => Loc.gp(9),
         // A table of functions has no jump without the extension for tail calls.
-        .wasm32 => null,
+        .wasm32, .wasm64 => null,
+        // No jump to an address that is not known when the code is made.
+        .avr, .bpfel, .bpfeb => null,
     };
     if (register) |r| {
         var s = l.newState(false);
