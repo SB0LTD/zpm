@@ -86,8 +86,8 @@ pub const Options = struct {
     }
     /// `-f[no-]sanitize-recover=`; behind these two nothing is left to go on with.
     pub fn turnRecover(o: *Options, s: Set, yes: bool) void {
-        const never: Set = .of(&.{ .@"unreachable", .@"return" });
-        o.stop = if (yes) o.stop.without(s.without(never)) else o.stop.with(s);
+        const apart: Set = .of(&.{ .@"unreachable", .@"return" });
+        o.stop = if (yes) o.stop.without(s.without(apart)) else o.stop.with(s);
     }
 };
 

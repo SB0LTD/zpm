@@ -2756,8 +2756,8 @@ pub const Asm = struct {
     }
 
     /// Whether symbol `i` stands for one that this file does not have.
-    fn isOutside(a: *Asm, i0: u32) bool {
-        var i = i0;
+    fn isOutside(a: *Asm, first: u32) bool {
+        var i = first;
         for (0..100) |_| {
             const s = a.symbols.at(i);
             if (s.state != .value) return s.state == .undefined;
