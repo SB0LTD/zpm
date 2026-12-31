@@ -640,7 +640,7 @@ fn bitsOf(t: Ty, x: f64) u64 {
     return if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(x)))) else @bitCast(x);
 }
 /// A `float` or `double` becomes an integer `to` of up to 128 bits: its whole part has to fit.
-pub fn floatToInt(l: anytype, x: V, t: Ty, to: anytype, tys: *const [2]Of(@TypeOf(l)).SanType) !void {
+pub fn floatToInt(l: anytype, x: V, t: Ty, said: Of(@TypeOf(l)).Operand, to: anytype, tys: *const [2]Of(@TypeOf(l)).SanType) !void {
     if (!on(l, .float_cast_overflow)) return;
     const n: u32 = if (to.signed) to.bits - 1 else to.bits;
     const below = try l.cmp(.ult, t, x, try l.floatCon(t, power(t, n)));
@@ -651,7 +651,7 @@ pub fn floatToInt(l: anytype, x: V, t: Ty, to: anytype, tys: *const [2]Of(@TypeO
     else
         try l.cmp(.uge, t, x, try l.floatCon(t, power(t, n) | (if (t == .f32) @as(u64, 1) << 31 else @as(u64, 1) << 63)));
     const bad = try l.binc(.xor, .i8, try l.bin(.@"and", .i8, above, below), 1);
-    try report(l, .float_cast_overflow, bad, "float_cast_overflow", tys, &.{}, &.{.{ .x = .{ .v = x }, .rep = .{ .flt = t } }});
+    try report(l, .float_cast_overflow, bad, "float_cast_overflow", tys, &.{}, &.{said});
 }
 /// The same for a `long double`. `how`: the front end's names of `>`, `>=`, `<` and `-`.
 pub fn longToInt(l: anytype, x: Of(@TypeOf(l)).Operand, to: anytype, how: anytype, tys: *const [2]Of(@TypeOf(l)).SanType) !void {

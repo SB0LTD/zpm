@@ -15,6 +15,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
+const half16 = @import("half.sig");
 const debug = @import("debug.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const layout = @import("layout.sig");
@@ -458,7 +459,8 @@ pub fn conversion(l: *Lower, x: Value, rf: Rep, rt: Rep, from: Type, to: Type) E
     };
     const tys = [2]Type{ from, to };
     switch (rf) {
-        .flt => |t| try checks.floatToInt(l, x.v, t, i, &tys),
+        .flt => |t| try checks.floatToInt(l, x.v, t, .{ .x = x, .rep = rf }, i, &tys),
+        .half => try checks.floatToInt(l, try half16.widen(l, x.v), .f32, .{ .x = x, .rep = rf }, i, &tys),
         .x87, .quad => try checks.longToInt(l, .{ .x = x, .rep = rf }, i, .{ .gt = Kind.greater, .ge = Kind.greater_equal, .lt = Kind.less, .minus = Kind.minus }, &tys),
         else => {},
     }
