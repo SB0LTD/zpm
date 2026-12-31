@@ -16,6 +16,7 @@ const constant = @import("constant.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 const trace = @import("trace.sig");
+const warnings = @import("warnings.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -118,6 +119,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     } else if (p.left_out != none) return p.failAt(p.left_out, "whether the function is a coroutine depends on a branch that is not taken: this is not supported yet", none);
     if (y.deduce_result) try check.setResult(p, f, .basic(.void));
     y.body = body;
+    if (!made) warnings.body(p, f, inits, range);
 }
 
 /// `({ ... })` at the brace: statements, and the value of the last one.

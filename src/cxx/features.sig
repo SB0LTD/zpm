@@ -3,6 +3,7 @@
 //! the libraries take another way when the answer is no.
 
 const std = @import("std");
+const diagnostic = @import("diagnostic.sig");
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -13,6 +14,8 @@ pub const Options = struct {
     thread_sanitizer: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// The -W flags.
+    warnings: diagnostic.Set = .{},
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.

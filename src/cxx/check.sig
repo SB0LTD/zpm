@@ -33,6 +33,7 @@ const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
+const warnings = @import("warnings.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 const elements = @import("elements.sig");
@@ -2377,6 +2378,7 @@ pub fn memberInitializers(p: *Parser, f: u32, end: u32) Error!u32 {
         if (e != none) given = true;
         try pushInit(p, d, e);
     }
+    warnings.order(p, u.stack.items[mark..written], u.stack.items[virtuals..u.stack.len]);
     const l = try u.makeList(u.stack.items[virtuals..u.stack.len]);
     u.stack.len = mark;
     return l;

@@ -7,6 +7,7 @@ pub const base = @import("base.sig");
 pub const lex = @import("lex.sig");
 pub const literal = @import("literal.sig");
 pub const features = @import("features.sig");
+pub const diagnostic = @import("diagnostic.sig");
 pub const target = @import("target.sig");
 pub const pp = @import("pp.sig");
 pub const types = @import("types.sig");
@@ -107,6 +108,9 @@ test {
     _ = @import("elements.sig");
     _ = @import("spell.sig");
     _ = @import("trace.sig");
+    _ = diagnostic;
+    _ = @import("warnings.sig");
+    _ = @import("warnings_test.sig");
     _ = inline_asm;
     _ = coroutine;
     _ = gen_coroutine;

@@ -92,6 +92,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `diagnostic.sig` | which warnings are on: the `-W` flags, `#pragma GCC diagnostic` |
+| `warnings.sig` | the warnings, from the finished tree and the tokens of a function |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -106,7 +108,7 @@ Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.ini
 no raw strings, literal suffixes of the program, `<=>`, `->*`, `::`, alternative words. To change that means
 most of its 6600 lines. `pp.sig` and `lex.sig` are 2100, and give the parser a plain array of tokens, which
 going back and templates need. Macros, `__has_*`, `_Pragma`, `push_macro`, `#pragma pack` and
-`system_header` are there; diagnostics pragmas are skipped.
+`system_header` are there; `#pragma GCC diagnostic` changes the warnings from its place on.
 
 **Going back.** Where C++ is ambiguous the parser reads one way with messages off, looks at what it got, and
 returns to a saved place (`Parser.mark`, `back`). What can be a declaration is one, what can be a function
@@ -232,6 +234,16 @@ Differences without an error at the place:
 - macOS: the function of a thread_local variable keeps no more registers than others. Clang's callers in other files
   expect that it does (`cxx_fast_tlscc`), so a thread_local variable with code cannot be shared with their objects.
 - Instances nest 400 deep, which needs a thread with a large stack.
+
+**Warnings**: `features.Options.warnings.flag("-Wall")` takes the flags one by one, and `Unit.warnings` must point to
+`Preprocessor.warnings`; without that there are none. On without a flag: `return-type`, `switch`, `format`,
+`format-security`, `division-by-zero`, `unused-value`, `unused-comparison`, `parentheses` (assignments as conditions, comparisons
+next to `&`), `delete-abstract-non-virtual-dtor`. `-Wall` adds the brackets around `&&` and `&`,
+`delete-non-virtual-dtor`, `unused-variable`, `uninitialized`, `self-assign`, `reorder`; `-Wextra` adds `sign-compare` and
+`unused-parameter`; `-Wshadow` stands alone. Other names are not known: `flag` says so. They look at functions that are no text of
+system headers, and are silent when not sure: `uninitialized` finds only a value that is read before anything else happens to
+the variable, not one that is missing on some ways; `return-type` says nothing where there are labels or `asm`; `unused-variable`
+is about numbers and pointers; `format` knows the `printf` family by its names, not the attribute, and not `scanf`.
 
 ## What is left
 

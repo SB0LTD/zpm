@@ -8,6 +8,7 @@ const lex = @import("lex.sig");
 const pp = @import("pp.sig");
 const types = @import("types.sig");
 const features = @import("features.sig");
+const diagnostic = @import("diagnostic.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
 
@@ -615,6 +616,8 @@ pub const Unit = struct {
     target: Target,
     options: features.Options,
     tokens: []const pp.Token,
+    /// `Preprocessor.warnings`; without it nothing is warned about (warnings.sig).
+    warnings: ?*const diagnostic.State = null,
     types: types.Types,
     decls: List(Decl),
     scopes: List(Scope),
