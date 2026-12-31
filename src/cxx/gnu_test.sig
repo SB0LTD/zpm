@@ -253,6 +253,39 @@ test "C++: typedefs with a smaller alignment, where every access has to be align
     , &.{});
 }
 
+test "GNU C: overflow and switch with integers of 128 bits" {
+    try t.runs(
+        \\typedef __int128 q; typedef unsigned __int128 uq;
+        \\#define top ((q)1 << 126)
+        \\#define least (-top - top)
+        \\static volatile q half = top;
+        \\template <class A, class B, class R> int check(char op, A a, B b, R want, bool over) {
+        \\  volatile A x = a; volatile B y = b; R r;
+        \\  bool o = op == '+' ? __builtin_add_overflow(x, y, &r) : op == '-' ? __builtin_sub_overflow(x, y, &r) : __builtin_mul_overflow(x, y, &r);
+        \\  return r != want || o != over;
+        \\}
+        \\int kind(q x) { switch (x) { case 1: return 5; case -7 ... -3: return 6; case (q)1 << 100: return 7; case least: return 8; case ((q)1 << 100) + 1 ... ((q)1 << 100) + 9: return 9; default: return 0; } }
+        \\int plain(uq x) { switch (x) { case ~(uq)0: return 1; case 0 ... 5: return 2; case (uq)1 << 127: return 3; } return 0; }
+        \\int main() {
+        \\  if (check('+', (q)-1, 1ul, (uq)0, false)) return 1;
+        \\  if (check('+', (q)-2, 1ul, (uq)-1, true)) return 2;
+        \\  if (check('-', 5, (uq)6, (q)-1, false)) return 3;
+        \\  if (check('-', (uq)5, 6, (uq)-1, true)) return 4;
+        \\  if (check('*', (q)1 << 32, -(1l << 31), (long)(1ul << 63), false)) return 5;
+        \\  if (check('*', (q)1 << 32, 1l << 31, (long)(1ul << 63), true)) return 6;
+        \\  if (check('*', least, 1u, least, false) || check('*', least, -1, least, true)) return 7;
+        \\  if (check('*', least, -1, (uq)1 << 127, false)) return 8;
+        \\  if (check('+', ~(uq)0, -1, ~(uq)0 - 1, false) || check('+', ~(uq)0, 1, (uq)0, true)) return 9;
+        \\  if (check('+', ~(uq)0, least, (q)(((uq)1 << 127) - 1), false)) return 10;
+        \\  if (check('*', 0, least, 0u, false) || check('-', least, least, (unsigned char)0, false)) return 11;
+        \\  if (check('*', ~0ul, ~0ul, (uq)~0ul * ~0ul, false) || check('*', ~0ul, ~0ul, (q)((uq)~0ul * ~0ul), true)) return 12;
+        \\  if (check('-', 3, (q)300, (signed char)-41, true) || check('-', 3, (q)100, (signed char)-97, false)) return 13;
+        \\  if (kind(1) != 5 || kind(-7) != 6 || kind(-3) != 6 || kind(-8) || kind(-2) || kind(half >> 26) != 7 || kind(-half - half) != 8 || kind((half >> 26) + 9) != 9 || kind((half >> 26) + 10) || kind(((q)1 << 64) + 1)) return 14;
+        \\  return plain(-1) != 1 || plain(5) != 2 || plain(6) || plain((uq)half * 2) != 3;
+        \\}
+    , &.{});
+}
+
 test "always_inline without the optimizer" {
     const src =
         \\static inline __attribute__((always_inline)) int two(int x) { return x + 2; }

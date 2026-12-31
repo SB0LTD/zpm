@@ -41,7 +41,7 @@ pub fn item(p: *Parser) Error!void {
     const u = p.u;
     const where = p.loc();
     if (u.lines == null) return p.fail("a value is expected here");
-    const n = u.symbols.list.at(p.token().sym).macro;
+    const n = u.symbols.list.at(p.token().sym).file;
     p.next();
     // `std::array` may not have its members yet.
     if (p.list_type != types.no_type and !u.types.isDependent(p.list_type)) _ = try convert.needClass(p, p.list_type, where);

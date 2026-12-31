@@ -148,7 +148,8 @@ pub const Symbols = struct {
         hash: u32,
         /// `ident`, or the keyword or operator this word is.
         kind: Kind = .ident,
-        /// pp.sig: the macro of this name; the loaded file of this path.
+        /// pp.sig: the macro of this name; the loaded file of this path, or the
+        /// number of the table that a token `table` is.
         macro: u32 = none,
         file: u32 = none,
     };

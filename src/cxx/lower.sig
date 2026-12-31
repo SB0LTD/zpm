@@ -216,7 +216,8 @@ pub const Cleanup = struct {
     };
 };
 
-pub const Case = struct { lo: i64, hi: i64, block: B };
+/// The numbers as their type has them, extended to 128 bits.
+pub const Case = struct { lo: i128, hi: i128, block: B };
 pub const Exit = struct { block: B, depth: u32 };
 /// The switch around: its cases from `first` on in `Module.cases`.
 pub const Switch = struct { int: Int, first: u32, default: B = none, depth: u32 };

@@ -1422,7 +1422,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
         .__builtin_coro_resume, .__builtin_coro_destroy, .__builtin_coro_done, .__builtin_coro_promise, .__builtin_coro_noop, .__builtin_coro_frame, .__builtin_coro_size => return gen_coroutine.builtin(l, i, x),
-        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, i, x, b),
+        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
         .ia32_function => return x86_vectors.builtin(l, i, x),
         .general_function => return x86_vectors.generalCode(l, i, x),
