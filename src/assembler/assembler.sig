@@ -59,6 +59,7 @@ test {
     _ = @import("directives.sig");
     _ = @import("cfi.sig");
     _ = @import("lines.sig");
+    _ = @import("codeview.sig");
     _ = @import("x86.sig");
     _ = @import("arm64.sig");
     _ = @import("arm64_simd.sig");

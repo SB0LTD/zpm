@@ -25,6 +25,7 @@ const powerpc = @import("powerpc.sig");
 const sparc64 = @import("sparc64.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
+const codeview = @import("codeview.sig");
 
 pub const none = types.none;
 pub const Error = types.Error;
@@ -489,6 +490,8 @@ pub const FragKind = enum(u8) {
     jump,
     uleb,
     sleb,
+    /// Bytes that come after the layout of the other sections (codeview.sig).
+    later,
 };
 pub const Frag = struct {
     kind: FragKind,
@@ -697,6 +700,7 @@ pub const Asm = struct {
     seh_ops: Pool(cfi.SehOp, 4) = .{},
     rows: Pool(LineRow, 5) = .{},
     files: Pool(SourceFile, 3) = .{},
+    cv: codeview.State = .{},
     aliases: Pool(struct { name: []const u8, text: []const u8, gone: bool = false }, 2) = .{},
 
     /// The current chain and the one before it.
@@ -961,6 +965,11 @@ pub const Asm = struct {
             r.off = a.frags.at(r.frag).len;
             _ = try a.rows.add(&a.arena, r);
             a.pending_line = null;
+        }
+        if (a.cv.pending != null) {
+            _ = try a.room(1);
+            const f = a.chains.at(a.cur).last;
+            try codeview.placed(a, f, a.frags.at(f).len);
         }
         switch (a.arch()) {
             .x86_64, .x86 => try x86.instruction(a, w, l),
@@ -1834,6 +1843,9 @@ pub const Asm = struct {
         c.last = i;
         return i;
     }
+    pub fn laterFrag(a: *Asm) Error!u32 {
+        return a.addFrag(.{ .kind = .later, .chain = a.cur });
+    }
     /// The last fragment, which holds bytes.
     pub fn dataFrag(a: *Asm) Error!u32 {
         const c = a.chains.at(a.cur);
@@ -2035,7 +2047,7 @@ pub const Asm = struct {
     /// The size of a fragment at its address.
     fn measure(a: *Asm, f: *Frag) Error!u64 {
         switch (f.kind) {
-            .data => return f.len,
+            .data, .later => return f.len,
             .@"align" => {
                 const pad = (0 -% f.addr) & (f.value - 1);
                 return if (f.max != 0 and pad > f.max) 0 else pad;
@@ -2121,7 +2133,7 @@ pub const Asm = struct {
             if (round == 0) changed = true else for (0..a.frags.len) |i| {
                 const fr = a.frags.at(@intCast(i));
                 switch (fr.kind) {
-                    .data, .@"align", .org => continue,
+                    .data, .later, .@"align", .org => continue,
                     else => {},
                 }
                 if (a.sections.at(a.chains.at(fr.chain).section).synthetic != synthetic) continue;
@@ -2147,7 +2159,7 @@ pub const Asm = struct {
                         }
                         a.line = fr.line;
                         switch (fr.kind) {
-                            .data, .@"align", .org => {
+                            .data, .later, .@"align", .org => {
                                 const size = if (round == 0 and fr.kind == .org) 0 else try a.measure(fr);
                                 if (size != fr.size) {
                                     fr.size = size;
@@ -2193,6 +2205,7 @@ pub const Asm = struct {
         try cfi.write(a);
         try cfi.checkSeh(a);
         try lines.write(a);
+        try codeview.write(a);
         a.line = line;
         for (0..a.sections.len) |i| if (a.sections.at(@intCast(i)).synthetic) {
             try a.layout(true);
@@ -2292,7 +2305,7 @@ pub const Asm = struct {
                 const b = out[@intCast(f.addr)..][0..@intCast(f.size)];
                 a.line = f.line;
                 switch (f.kind) {
-                    .data => @memcpy(b, f.ptr[0..f.len]),
+                    .data, .later => @memcpy(b, f.ptr[0..f.len]),
                     .@"align" => if (f.flag) switch (a.arch()) {
                         .x86_64, .x86 => x86.nops(b),
                         .aarch64 => arm64.nops(b),
