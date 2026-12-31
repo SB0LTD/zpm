@@ -1454,8 +1454,9 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.out(.{ .op = .blr, .a = lr }) else try e.out(.{ .op = .bl, .aux = i.aux });
                     if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .hint, .imm = as.Hint.bti_j });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
+                    var q = i.next;
+                    while (q != none and f.insts[q].op == .callres) : (q = f.insts[q].next) {
+                        if (e.place(q)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[q].imm)))) }, emit.spillTy(f.insts[q].ty));
                     }
                     try e.flush();
                 },

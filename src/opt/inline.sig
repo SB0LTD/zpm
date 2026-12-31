@@ -58,11 +58,19 @@ fn argument(f: *const Func, call: V, loc: u32) ?V {
     return null;
 }
 
+/// The call, and the instructions that name its other results.
+fn resultsOf(f: *const Func, call: V) [4]V {
+    var out: [4]V = .{ call, none, none, none };
+    var v = f.insts[call].next;
+    while (v != none and f.insts[v].op == .callres) : (v = f.insts[v].next) out[1 + @as(usize, @intCast(f.insts[v].imm))] = v;
+    return out;
+}
+
 /// Whether `expand` can do it. Nothing is changed.
 pub fn possible(f: *const Func, call: V, g: Body) bool {
     const c = f.call(call);
     if (c.noreturn_ != 0) return false;
-    const second = f.insts[call].next;
+    const results = resultsOf(f, call);
     for (g.insts) |*i| switch (i.op) {
         .param => {
             const x = argument(f, call, i.aux) orelse return false;
@@ -71,9 +79,10 @@ pub fn possible(f: *const Func, call: V, g: Body) bool {
         .ret => {
             if (i.imm != 0) return false;
             const n = g.extra[i.aux];
-            for (c.ret, 0..) |loc, r| {
-                if (loc == none) continue;
-                const want = if (r == 0) f.insts[call].ty else if (second != none and f.insts[second].op == .callres) f.insts[second].ty else continue;
+            for (results, 0..) |x0, r| {
+                const loc = c.place(r);
+                if (loc == none or x0 == none) continue;
+                const want = f.insts[x0].ty;
                 for (0..n) |k| {
                     if (g.extra[i.aux + 2 + 2 * k] != loc) continue;
                     const x = &g.insts[g.extra[i.aux + 1 + 2 * k]];
@@ -134,7 +143,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
     const rest = try f.newBlock();
     f.blocks[rest].succ = f.blocks[b].succ;
     f.blocks[rest].hint = f.blocks[b].hint;
-    const second: V = if (f.insts[call].next != none and f.insts[f.insts[call].next].op == .callres) f.insts[call].next else none;
+    const results = resultsOf(f, call);
     {
         const first = f.insts[call].next;
         f.blocks[rest].first = first;
@@ -148,13 +157,11 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
 
     // The results travel through slots, like everything between blocks.
     const c = f.call(call).*;
-    var out: [2]u32 = .{ none, none };
-    var want: [2]Ty = .{ f.insts[call].ty, if (second != none) f.insts[second].ty else .void };
-    for (&out, c.ret, &want, 0..) |*o, l, *ty, r| {
-        if (l == none or (r == 1 and second == none)) {
-            ty.* = .void;
-            continue;
-        }
+    var out: [4]u32 = @splat(none);
+    var want: [4]Ty = @splat(.void);
+    for (&out, &want, results, 0..) |*o, *ty, x, r| {
+        if (x == none or c.place(r) == none) continue;
+        ty.* = f.insts[x].ty;
         o.* = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
     }
 
@@ -188,10 +195,10 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
             .ret => {
                 const at = i.aux + es;
                 const pairs = f.extra[at];
-                for (0..2) |r| {
+                for (0..4) |r| {
                     if (out[r] == none) continue;
                     for (0..pairs) |k| {
-                        if (f.extra[at + 2 + 2 * k] != c.ret[r]) continue;
+                        if (f.extra[at + 2 + 2 * k] != c.place(r)) continue;
                         const g_value = f.extra[at + 1 + 2 * k];
                         // Its own type is decided by the original: the copy may not be renumbered yet.
                         const o = &g.insts[g_value];
@@ -216,11 +223,12 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
         }
     }
 
-    // The call and its second result become loads.
+    // The call and its other results become loads.
     f.unlink(call);
-    for ([_]V{ second, call }, [_]usize{ 1, 0 }) |v, r| {
+    for ([_]usize{ 3, 2, 1, 0 }) |r| {
+        const v = results[r];
         if (v == none) continue;
-        if (r == 1) f.unlink(v);
+        if (r != 0) f.unlink(v);
         if (out[r] == none) {
             f.insts[v].op = .nop;
             continue;

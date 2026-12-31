@@ -32,7 +32,8 @@
 //!                                                variable arguments has stored right below those on the
 //!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
-//!   callres          call      -        -        the call's second result
+//!   callres          call      -        -        the call's second result; imm 1, 2: the third, the fourth (only
+//!                                                ARM64), in their order right behind the call
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
@@ -581,9 +582,17 @@ pub const Call = struct {
     /// what a function with variable arguments is told, 1: no float is in a register, 2: some are.
     /// SPARC of 32 bits: the size of the result in memory, which stands behind the call.
     pop: u32 = 0,
+    /// Where the third and the fourth result are. Only ARM64 has them: equal floats of a structure.
+    more: [2]u32 = .{ none, none },
+    /// The last word: `args` looks for it there.
     nargs: u32,
 
-    pub const words = 8;
+    pub const words = 10;
+
+    /// Where result `r` is.
+    pub fn place(c: *const Call, r: usize) u32 {
+        return if (r < 2) c.ret[r] else c.more[r - 2];
+    }
 };
 
 /// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).

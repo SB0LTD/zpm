@@ -387,7 +387,7 @@ fn conventions(comptime T: type, r: *Ra) void {
                 },
                 .callres => {
                     const c = f.call(i.a);
-                    r.addTie(v, none, regOf(T, c.ret[1]), w);
+                    r.addTie(v, none, regOf(T, c.place(1 + @as(usize, @intCast(i.imm)))), w);
                 },
                 .ret => {
                     const ar = f.rets(v);
@@ -779,11 +779,12 @@ pub fn For(comptime T: type) type {
             f.insts[v] = .{ .op = .nop, .ty = ty };
             short[d] = true;
             var after = d;
-            if (f.insts[d].op == .call) {
-                // The second result stays right behind its call.
-                if (nx != none and f.insts[nx].op == .callres) {
-                    f.insts[nx].a = d;
-                    after = nx;
+            if (f.insts[d].op == .call or f.insts[d].op == .callres) {
+                // The other results stay right behind their call.
+                var q = nx;
+                while (q != none and f.insts[q].op == .callres) : (q = f.insts[q].next) {
+                    if (f.insts[d].op == .call) f.insts[q].a = d;
+                    after = q;
                 }
             }
             const st = try f.make(.{ .op = .spill, .ty = ty, .a = d, .aux = v, .loc = f.insts[d].loc });

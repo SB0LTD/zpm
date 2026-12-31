@@ -79,7 +79,7 @@ const Front = struct {
             const at: ir.Loc = @bitCast(r.loc);
             if (at.kind == .gp) gp |= @as(u32, 1) << @intCast(at.n) else sse |= @as(u32, 1) << @intCast(at.n);
         };
-        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, 0, 0, 0, n };
+        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, 0, 0, 0, ir.none, ir.none, n };
         for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
         const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = none, .aux = 2, .info = info });
         return .{ v, if (o.ret[1].loc == none) none else try l.add(.{ .op = .callres, .ty = o.ret[1].ty, .a = v }) };

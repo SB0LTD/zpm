@@ -847,7 +847,7 @@ pub const Lower = struct {
             const t = l.f.blocks[b].last;
             if (t == none or l.f.insts[t].op != .ret) continue;
             const info = try l.f.newExtra(ir.Call.words);
-            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, 0 };
+            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, none, none, 0 };
             _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
         }
         return sym;
@@ -2064,7 +2064,7 @@ pub const Lower = struct {
                 if (l.ptr == .i32 and r.ty.size() == 8) gp |= @as(u32, 1) << @intCast(if (l.m.arch == .x86) 2 else x.n + 1);
             } else sse |= floatBit(x);
         };
-        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), o.pop, n };
+        l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_ and guard == null), o.pop, none, none, n };
         for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
         l.f.has_call = true;
         const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = target, .aux = sym, .info = info });

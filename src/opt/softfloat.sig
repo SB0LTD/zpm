@@ -133,7 +133,7 @@ pub fn hasFloats(f: *const Func) bool {
                 .param => if (isVector(i.aux)) return true else continue,
                 .call => c: {
                     const c = f.call(v);
-                    if (isVector(c.ret[0]) or isVector(c.ret[1])) return true;
+                    for (0..4) |r| if (isVector(c.place(r))) return true;
                     break :c f.args(v);
                 },
                 .ret => f.rets(v),
