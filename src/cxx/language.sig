@@ -71,6 +71,8 @@ pub fn hasFeature(o: *const Options, name: []const u8) ?bool {
 /// The macros that differ from those of C++. `mac_x86`: `BOOL` is a character there.
 pub fn predefined(o: *const Options, mac: bool, mac_x86: bool, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (o.c and o.old != .c90) try w.print("#define __STDC_VERSION__ {s}\n", .{if (o.standard >= 23) "202311L" else if (o.standard >= 17) "201710L" else if (o.old == .c99) "199901L" else "201112L"});
+    // Where they stand is where they are read: C has no default arguments.
+    if (o.c) try w.writeAll("#define __builtin_LINE() __LINE__\n#define __builtin_FILE() __FILE__\n#define __builtin_FUNCTION() __func__\n");
     if (o.blocks) try w.writeAll("#define __BLOCKS__ 1\n#define __block __attribute__((__blocks__(byref)))\n");
     // Attributes say who owns an object; decl.sig reads them.
     if (o.arc) {

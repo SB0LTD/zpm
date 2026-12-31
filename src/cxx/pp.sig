@@ -15,6 +15,7 @@ const literal = @import("literal.sig");
 const features = @import("features.sig");
 const diagnostic = @import("diagnostic.sig");
 const language = @import("language.sig");
+const gnu_names = @import("gnu_names.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -889,7 +890,7 @@ pub const Preprocessor = struct {
                 const w = p.symbols.text(word.sym);
                 const o = &p.options.features;
                 return try p.numberToken(name, switch (s) {
-                    .has_builtin => @intFromBool(features.hasBuiltin(w) or features.hasVectorBuiltin(o, w)),
+                    .has_builtin => @intFromBool(features.hasBuiltin(w) or features.hasVectorBuiltin(o, w) or (o.c and gnu_names.hasOfC(w))),
                     .has_feature => @intFromBool(features.hasFeature(o, w)),
                     .has_extension => @intFromBool(features.hasExtension(o, w)),
                     .has_attribute => if (features.hasTarget(o, w)) 1 else features.hasAttribute("gnu", w),

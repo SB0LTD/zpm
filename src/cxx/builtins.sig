@@ -22,6 +22,7 @@ const convert_ = @import("convert.sig");
 const checks = @import("check.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const gnu = @import("gnu.sig");
 
 const V = opt.ir.V;
 const Ty = opt.ir.Ty;
@@ -92,7 +93,7 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
 }
 
 /// Of field `f` in `class`, also when it is in a base or an unnamed union.
-fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
+pub fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
     const u = p.u;
     const own = u.memberOf(f).?;
     const at = u.fieldOf(f).offset;
@@ -113,7 +114,7 @@ fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
 // ---- checks ----
 
 /// The type that a letter of `features.LibraryFunction` stands for.
-fn typeOf(p: *Parser, f: *const features.LibraryFunction, letter: u8) base.Error!Type {
+pub fn typeOf(p: *Parser, f: *const features.LibraryFunction, letter: u8) base.Error!Type {
     const t = &p.u.types;
     const own: Type = .basic(switch (f.real) {
         .double => .double,
@@ -151,7 +152,7 @@ pub fn libraryCall(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32
 }
 
 /// A floating point number; integers become double.
-fn number(p: *Parser, e: u32) base.Error!u32 {
+pub fn number(p: *Parser, e: u32) base.Error!u32 {
     const v = try convert_.rvalue(p, e);
     const x = p.u.tree(v).*;
     if (p.u.types.isFloat(x.ty)) return v;
@@ -167,7 +168,7 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
         .__builtin_clzg, .__builtin_ctzg => if (args.len == 2) 2 else 1,
         .__builtin_isgreater, .__builtin_isgreaterequal, .__builtin_isless, .__builtin_islessequal, .__builtin_islessgreater, .__builtin_isunordered, .__builtin_verbose_trap => 2,
         .__builtin_fpclassify => 6,
-        .library_function => return p.failAt(x.loc, "this function is not declared", none),
+        .library_function, .gnu_function => return p.failAt(x.loc, "this function is not declared", none),
         .__builtin_wasm_memory_grow, .__builtin_wasm_throw => 2,
         else => 1,
     };
@@ -234,7 +235,7 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
 // ---- constants ----
 
 /// The smallest number of the type that is kept with all its digits.
-fn smallest(p: *const Parser, ty: Type) f128 {
+pub fn smallest(p: *const Parser, ty: Type) f128 {
     return switch (p.u.types.kind(ty)) {
         .fp16, .float16 => std.math.floatMin(f16),
         .float => std.math.floatMin(f32),
@@ -258,6 +259,7 @@ fn intOf(r: *Runner, i: u32, e: u32) base.Error!i128 {
 pub fn value(r: *Runner, i: u32, t: *const Tree, b: Builtin) base.Error!constant.Value {
     const u = r.p.u;
     const args = u.list(t.b);
+    if (b == .gnu_function) return gnu.value(r, i, t);
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryValue(r, i, t, args),
@@ -373,6 +375,7 @@ fn libraryValue(r: *Runner, i: u32, t: *const Tree, args: []const u32) base.Erro
 pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
     const u = l.u;
     const args = u.list(x.b);
+    if (b == .gnu_function) return gnu.code(l, i, x);
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryCode(l, x, args),
@@ -509,11 +512,11 @@ fn countCode(l: *Lower, b: Builtin, args: []const u32) lower.Error!Value {
     return .{ .v = if (other) |o| try l.sel(.i32, zero, o, n) else n };
 }
 
-fn asInt(l: *Lower, v: V) lower.Error!Value {
+pub fn asInt(l: *Lower, v: V) lower.Error!Value {
     return .{ .v = try l.conv(.zext, .i32, .i8, v) };
 }
 /// 0 or 1 in 8 bits.
-fn holds(l: *Lower, op: lex.Kind, ty: Type, v: Value, limit: f128) lower.Error!V {
+pub fn holds(l: *Lower, op: lex.Kind, ty: Type, v: Value, limit: f128) lower.Error!V {
     return l.compare(op, l.repOf(ty), v, try gen_expr.real(l, ty, limit));
 }
 /// Whether `v` is `x` or -`x`.

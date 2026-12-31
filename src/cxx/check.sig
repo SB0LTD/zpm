@@ -31,6 +31,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
+const gnu = @import("gnu.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
@@ -1307,6 +1308,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     if (u.stack.len == mark) {
         if (std.meta.stringToEnum(features.Builtin, u.text(f.c))) |b| return builtin(p, x, b, args);
         if (try builtins.libraryCall(p, x, f.c, args)) |y| return y;
+        if (try gnu.call(p, x, f.c, args)) |y| return y;
         // On an x86 with whole registers; what is not for it, elements.sig does.
         if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
@@ -1321,7 +1323,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
 
 // ---- built-in functions ----
 
-fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) Error!Tree {
+pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) Error!Tree {
     const u = p.u;
     const t = &u.types;
     const Of = struct {
@@ -1357,7 +1359,10 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         .__builtin_assume_dereferenceable => Of.make(.basic(.void), &.{ const_void_ptr, size }),
         .__builtin_bswap16 => Of.make(.basic(.ushort), &.{.basic(.ushort)}),
         .__builtin_bswap32 => Of.make(.basic(.uint), &.{.basic(.uint)}),
-        .__builtin_bswap64 => Of.make(try t.makeUnsigned(differenceType(p)), &.{size}),
+        .__builtin_bswap64 => blk: {
+            const wide = if (t.intBits(size) == 64) size else Type.basic(.ullong);
+            break :blk Of.make(wide, &.{wide});
+        },
         .__builtin_clz, .__builtin_ctz, .__builtin_popcount, .__builtin_parity => Of.make(int, &.{.basic(.uint)}),
         .__builtin_clzl, .__builtin_ctzl, .__builtin_popcountl, .__builtin_parityl => Of.make(int, &.{.basic(.ulong)}),
         .__builtin_clzll, .__builtin_ctzll, .__builtin_popcountll, .__builtin_parityll => Of.make(int, &.{.basic(.ullong)}),

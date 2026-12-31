@@ -26,6 +26,7 @@ pub const check = @import("check.sig");
 pub const convert = @import("convert.sig");
 pub const rules = @import("rules.sig");
 pub const old_c = @import("old_c.sig");
+pub const gnu = @import("gnu.sig");
 pub const blocks = @import("blocks.sig");
 pub const objc = @import("objc.sig");
 pub const encode = @import("encode.sig");
@@ -108,6 +109,8 @@ test {
     _ = convert;
     _ = rules;
     _ = old_c;
+    _ = gnu;
+    _ = @import("gnu_names.sig");
     _ = blocks;
     _ = objc;
     _ = encode;

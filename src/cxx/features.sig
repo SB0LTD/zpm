@@ -6,6 +6,7 @@ const std = @import("std");
 const diagnostic = @import("diagnostic.sig");
 const x86 = @import("opt").x86_lower;
 const language = @import("language.sig");
+const gnu_names = @import("gnu_names.sig");
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -303,6 +304,8 @@ pub const Builtin = enum(u8) {
     // builtins.sig
     /// One of `libraryFunction`.
     library_function,
+    /// One of gnu_names.sig with code of its own; the name stands in the tree of the callee.
+    gnu_function,
     __builtin_bswap128,
     __builtin_bswapg,
     __builtin_clzg,
@@ -460,8 +463,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
-    if (libraryFunction(name) != null or elementwise(name) != null) return true;
-    return false;
+    return libraryFunction(name) != null or elementwise(name) != null or gnu_names.has(name);
 }
 
 fn isIn(name: []const u8, list: []const []const u8) bool {

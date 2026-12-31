@@ -20,6 +20,7 @@ const check = @import("check.sig");
 const constant = @import("constant.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
+const gnu = @import("gnu.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const elements = @import("elements.sig");
@@ -790,6 +791,7 @@ fn readPrimary(p: *Parser) Error!u32 {
         },
         .ident => {
             if (try ms_syntax.primary(p)) |e| return e;
+            if (u.options.c) if (try gnu.primary(p)) |e| return e;
             if (std.meta.stringToEnum(features.Trait, u.text(p.token().sym))) |t| {
                 if (p.peek(1) == .l_paren and !t.givesType()) return traits.traitValue(p, t);
             }
