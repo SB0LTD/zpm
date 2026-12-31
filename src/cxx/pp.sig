@@ -231,6 +231,8 @@ pub const Preprocessor = struct {
     counter: u32 = 0,
     /// Inside a directive's line.
     in_directive: bool = false,
+    /// `##` is carried out for an object-like macro: what is no token is only wrong where the macro is used.
+    defining: bool = false,
     y: Names,
 
     const Names = struct {
@@ -506,6 +508,10 @@ pub const Preprocessor = struct {
     fn expanded(p: *Preprocessor) Error!Token {
         while (true) {
             var t = try p.raw();
+            if (t.kind == .other and t.flags.raw) {
+                try p.noToken(t);
+                continue;
+            }
             if (t.kind != .ident or t.flags.no_expand) return t;
             const m = p.symbols.list.at(t.sym).macro;
             if (m == none) return t;
@@ -733,13 +739,45 @@ pub const Preprocessor = struct {
         const text = p.text_buf[0..n];
         var l: lex.Lexer = .init(text);
         const r = l.next();
-        if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) return p.log.fail(name.loc, "'##' makes '{s}', which is no token", try p.symbols.intern(text));
+        if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) {
+            // `raw` tells it from a character of the text that is no token either.
+            const bad: Token = .{ .kind = .other, .flags = .{ .space = a.flags.space, .raw = true }, .sym = try p.symbols.intern(text), .loc = name.loc };
+            if (p.defining or p.makesComment(bad)) return bad;
+            return p.log.fail(name.loc, "'##' makes '{s}', which is no token", bad.sym);
+        }
         var t: Token = .{ .kind = r.kind, .flags = .{ .space = a.flags.space } };
         if (!r.kind.isPunct()) {
             t.sym = try p.symbols.intern(text);
             if (t.kind == .ident) t.kind = operatorWord(p.symbols.list.at(t.sym).kind);
         }
         return t;
+    }
+
+    /// `/##/`, as wtypes.h has it.
+    fn makesComment(p: *const Preprocessor, t: Token) bool {
+        const o = &p.options.features;
+        return (o.msvc or o.ms_extensions) and std.mem.eql(u8, p.symbols.text(t.sym), "//");
+    }
+
+    /// What `##` made is no token: an error, or with Microsoft's extensions a comment to the end of the line that
+    /// the macro stands in.
+    fn noToken(p: *Preprocessor, t: Token) Error!void {
+        if (!p.makesComment(t)) return p.log.fail(t.loc, "'##' makes '{s}', which is no token", t.sym);
+        while (p.contexts.len != 0) {
+            if (p.contexts.at(p.contexts.len - 1).stop) return p.log.fail(t.loc, "a comment that '##' makes cannot begin inside the arguments of a macro", none);
+            p.pop();
+        }
+        const o = p.top();
+        while (true) {
+            const before = o.lexer;
+            const r = o.lexer.next();
+            if (r.kind == .eof or r.kind == .newline or r.bol) {
+                o.lexer = before;
+                return;
+            }
+            // Nothing in a comment is wrong.
+            o.lexer.problem = .none;
+        }
     }
 
     // ---- macros the preprocessor knows ----
@@ -1310,6 +1348,8 @@ pub const Preprocessor = struct {
         const at = p.work.len;
         defer p.work.len = at;
         const argv: [max_args]Arg = undefined;
+        p.defining = true;
+        defer p.defining = false;
         try p.replace(p.bodies.items[m.body..][0..m.body_len], &argv, 0, .{ .kind = .ident, .sym = name, .loc = m.loc });
         const r = p.work.from(at);
         @memcpy(p.bodies.items[m.body..][0..r.len], r);

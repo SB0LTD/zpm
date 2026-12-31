@@ -432,6 +432,41 @@ test "constraints of auto parameters can name other parameters" {
     , &.{});
 }
 
+test "what asks quietly about members that are private" {
+    // In a list of bases names wait for the class; the answer of a trait does not.
+    try runs(
+        \\template <bool B> struct Is { static constexpr bool value = B; };
+        \\template <class T> struct CanAssign : Is<__is_nothrow_assignable(T &, const T &)> {}; template <class T> struct CanMake : Is<__is_constructible(T, int)> {};
+        \\template <class A, class B> struct Goes : Is<__is_convertible(A, B)> {}; template <class T> struct Has : Is<requires(T t) { t.x; }> {};
+        \\class P { P(int); P &operator=(const P &); int x; friend struct F; public: P(); }; class Q : P { public: int x; Q &operator=(const Q &) noexcept; };
+        \\struct F { static bool own() { return !__is_constructible(P, int) && !__is_assignable(P &, const P &); } };
+        \\int main() {
+        \\  if (CanAssign<P>::value || !CanAssign<Q>::value || CanMake<P>::value || Goes<Q *, P *>::value || !Goes<P *, void *>::value) return 1;
+        \\  return !Has<P>::value && Has<Q>::value && F::own() ? 0 : 2;
+        \\}
+    , &.{});
+}
+
+test "using_if_exists" {
+    try runs(
+        \\int there(); struct type { int a; };
+        \\namespace n { using ::there __attribute__((__using_if_exists__)); using ::missing __attribute__((using_if_exists)); using ::type [[clang::using_if_exists]]; }
+        \\#if !__has_attribute(__using_if_exists__)
+        \\#error it is known
+        \\#endif
+        \\int there() { return 4; } int main() { n::type t{3}; return n::there() + t.a == 7 ? 0 : 1; }
+    , &.{});
+    try refused("namespace n { using ::missing __attribute__((using_if_exists)); } int main() { return n::missing(); }", "missing");
+    try refused("namespace n { using ::missing; } int main() {}", "is not declared there");
+}
+
+test "parentheses behind the constraint of a header" {
+    try runs(
+        \\template <class T> concept Int = __is_same(T, int);
+        \\int main() { auto f = []<class U> requires Int<U> (auto x) requires Int<decltype(x)> { return x; }; return f.template operator()<int>(3) == 3 ? 0 : 1; }
+    , &.{});
+}
+
 test "a constrained friend is another function for every instance" {
     try runs(
         \\template <class T> concept Any = sizeof(T) != 0;

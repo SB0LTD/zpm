@@ -49,6 +49,8 @@ pub const Attributes = struct {
     no_inline: bool = false,
     gnu_inline: bool = false,
     no_unique_address: bool = false,
+    /// Of a using-declaration: there may be nothing of that name.
+    if_exists: bool = false,
     is_packed: bool = false,
     excluded: bool = false,
     marks: Marks = .{},
@@ -359,6 +361,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "gnu_inline", "gnu_inline" },
         .{ "no_unique_address", "no_unique_address" },
         .{ "packed", "is_packed" },
+        .{ "using_if_exists", "if_exists" },
     }) |f| if (eql(u8, n, f[0])) {
         @field(a, f[1]) = true;
         return;
@@ -1908,18 +1911,23 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
     _ = p.eat(.kw_typename);
     const n = try p.name(.{});
     if (!n.qualified) return p.failAt(n.loc, "a using-declaration needs a name with '::'", none);
+    const end = p.pos;
+    var a: Attributes = .{};
+    try attributes(p, &a);
     // While packs are being counted there may be nothing to find yet.
     if (n.dependent(u) or p.pack.counting) return;
     const flags: unit.DeclFlags = .{ .access = c.access };
     // The constructors of a base.
     if (n.scope != none and u.scope(n.scope).kind == .class and u.classType(n.qualifier) != null) {
         // `using Base = A<int>; using Base::Base;`: the name of the alias once more.
-        const again = p.pos >= 3 and u.tokens[p.pos - 1].kind == .ident and namedBefore(u, p.pos - 2, n.sym);
+        const again = end >= 3 and u.tokens[end - 1].kind == .ident and namedBefore(u, end - 2, n.sym);
         if ((n.decl != none and n.decl == u.scope(n.scope).decl) or (again and n.special == .plain)) {
             if (p.class == none) return p.failAt(n.loc, "constructors can only be inherited in a class", none);
             return classes.inheritConstructors(p, u.scope(n.scope).decl, n.loc);
         }
     }
+    // Whoever uses the name is told that nobody declared it.
+    if (!n.found() and a.if_exists) return;
     if (!n.found()) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
     // Types were asked about when the name was read; of functions every one is named.
     const one = [1]u32{n.decl};

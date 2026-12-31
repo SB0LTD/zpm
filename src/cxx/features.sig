@@ -24,6 +24,8 @@ pub const Options = struct {
     warnings: diagnostic.Set = .{},
     /// The target is Microsoft's (`Target.msvc`): what the preprocessor has to know.
     msvc: bool = false,
+    /// -fms-extensions, which Microsoft's targets have anyway: `##` can make the beginning of a comment.
+    ms_extensions: bool = false,
     /// Of Microsoft's ABI: the compiler's version the headers ask for (`_MSC_VER`), and whether the
     /// C library is a DLL.
     msc_version: u32 = 1944,
@@ -610,6 +612,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "try_acquire_shared_capability",
         "type_visibility",
         "uninitialized",
+        "using_if_exists",
     });
     return @intFromBool(both or clang);
 }

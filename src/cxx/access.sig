@@ -3,11 +3,13 @@
 //! member of the class it was named in, and the place that names it by the classes and functions
 //! around it and by their friends.
 //!
-//! Three times:
+//! Four ways:
 //!  - `now`: an error at once. Behind `requires`, `decltype` in a signature and partial
 //!    specializations it is one nobody hears, [temp.deduct]: the member is no answer there.
 //!  - `later`: in front of a declarator nobody knows yet whose declaration it is
 //!    (`A::Hidden A::f()`): the questions wait in `Parser.pending` for `settle`.
+//!  - `nobody`: at once, by somebody who has nothing to do with any class: the built-in traits,
+//!    [meta.unary.prop].
 //!  - `off`: explicit specializations and instantiations may name everything, [temp.spec].
 //! What is read with unbound parameters is not judged at all: its instances are.
 //!
@@ -29,7 +31,7 @@ const Unit = unit.Unit;
 const Access = unit.Access;
 const Parser = parser.Parser;
 
-pub const Mode = enum { now, later, off };
+pub const Mode = enum { now, later, nobody, off };
 
 pub const What = enum { member, constructor, base_constructor, destructor, variable, base_destructor, up, down };
 
@@ -70,7 +72,16 @@ pub fn ask(p: *Parser, question: Question) Error!void {
         _ = try p.pending.add(q);
         return;
     }
+    if (p.access == .nobody) return judge(p, &q, .{ .scope = none });
     return judge(p, &q, .{ .scope = p.scope, .who = p.who });
+}
+
+/// For what gives another answer when a member cannot be named: that cannot wait for a declarator. Returns
+/// what `Parser.access` has to be again behind it.
+pub fn atOnce(p: *Parser) Mode {
+    const before = p.access;
+    if (before == .later) p.access = .now;
+    return before;
 }
 
 /// What tree `value` of a name keeps of the class it was looked up in. The lowest bit is not used.

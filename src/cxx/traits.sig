@@ -17,6 +17,7 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert = @import("convert.sig");
 const check = @import("check.sig");
+const access = @import("access.sig");
 const constraints = @import("constraints.sig");
 const written_ = @import("written.sig");
 
@@ -355,6 +356,9 @@ fn quietly(p: *Parser, e: u32, to: Type, how: convert.How) Error!?u32 {
     const u = p.u;
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
+    const before = p.access;
+    p.access = .nobody;
+    defer p.access = before;
     const refused = u.log.refused;
     return convert.into(p, e, to, how) catch |err| {
         if (err == error.NoSpace) return err;
@@ -363,10 +367,13 @@ fn quietly(p: *Parser, e: u32, to: Type, how: convert.How) Error!?u32 {
     };
 }
 
-pub fn settles(p: *Parser, e: u32) Error!bool {
+fn settles(p: *Parser, e: u32) Error!bool {
     const u = p.u;
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
+    const before = p.access;
+    p.access = .nobody;
+    defer p.access = before;
     const refused = u.log.refused;
     check.settle(p, e) catch |err| {
         if (err == error.NoSpace) return err;
@@ -608,7 +615,7 @@ fn atom(p: *Parser, end: u32) Error!bool {
     }
     u.log.quiet += 1;
     const refused = u.log.refused;
-    const r = value(p);
+    const r = value(p, end);
     u.log.quiet -= 1;
     const v = r catch |e| {
         if (e == error.NoSpace) return e;
@@ -619,12 +626,29 @@ fn atom(p: *Parser, end: u32) Error!bool {
     return v;
 }
 
-fn value(p: *Parser) Error!bool {
-    const e = try exprs.readBinary(p, exprs.above_and);
+fn value(p: *Parser, end: u32) Error!bool {
+    const e = try nameAlone(p, end) orelse try exprs.readBinary(p, exprs.above_and);
     try check.settle(p, e);
     if (p.isDependentTree(e)) return p.fail("this constraint has no value");
     if (p.u.types.kind(p.u.tree(e).ty) != .bool) return p.fail("a constraint is a bool");
     return constant.truth(p, e);
+}
+
+/// `<class U> requires C<U> (auto x)`: the parentheses behind the constraint belong to the function. The
+/// tree of a name that goes to the end, if parentheses follow; otherwise nothing is read.
+fn nameAlone(p: *Parser, end: u32) Error!?u32 {
+    const u = p.u;
+    if (u.tokens[end].kind != .l_paren or (!p.at(.ident) and !p.at(.colon_colon))) return null;
+    const m = p.mark();
+    const refused = u.log.refused;
+    if (p.name(.{})) |n| {
+        if (p.pos == end) return try exprs.nameTree(p, &n, false);
+    } else |e| {
+        if (e == error.NoSpace) return e;
+        u.log.refused = refused;
+    }
+    p.back(m);
+    return null;
 }
 
 /// Of `C auto N` the concept is about the type.
@@ -814,6 +838,8 @@ pub fn requiresExpression(p: *Parser) Error!u32 {
     }
     if (p.unbound != 0 or dependentAround(p)) return p.make(.{ .op = .requires, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
     p.unevaluated += 1;
+    // The caller's is back with the rest of the parser.
+    _ = access.atOnce(p);
     var yes = true;
     const refused = u.log.refused;
     u.log.quiet += 1;
