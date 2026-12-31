@@ -118,3 +118,30 @@ test "ARM64: SVE, SVE2, SME and the rest of the table" {
         \\1f2003d542000174e1ffff54 nop; 1: cbgt w2, w1, 2f; b.ne 1b; 2:
     , elf, "");
 }
+
+test "PowerPC: AltiVec, VSX, the matrix unit, decimal numbers, prefixes" {
+    const elf: Target = .{ .arch = .powerpc64, .format = .elf };
+    const little: Target = .{ .arch = .powerpc64le, .format = .elf };
+    try check(@import("vectors_powerpc.sig").known, elf, "");
+    try check(
+        \\00000004000064e4 pld 3, 0(4), 0
+        \\0000000608006438 pla 3, 8(4)
+        \\0000100605006038 paddi 3, 0, 5, 1
+    , little, "");
+    for ([_][]const u8{
+        "vaddfp 1, 2",         "vaddfp 1, 2, 32",       "xvadddp 1, 2, 64",      "lxv 1, 8(3)",         "lxvp 33, 0(3)",     "paddi 3, 4, 5, 1",
+        "pld 3, 5(4), 1",      "xxspltiw 1",            "dadd 1, 2",             "daddq 1, 2, 4",       "vspltb 1, 2, 16",   "hashst 3, 8(1)",
+        "vaddfp. 1, 2, 3",     "xvi8ger4 8, 1, 2",      "pld 3, x",
+    }) |x| try refused(x, elf);
+    // At 60 it would lie over a boundary of 64 bytes: an instruction that does nothing comes first.
+    var diag: types.Diag = .{};
+    const out = try entry.assemble(".skip 60; pld 3, there@pcrel(0), 1; pld 4, there@got@pcrel(0), 1", .{ .target = little }, &Room.mem, &diag);
+    const b = out.sections[0].bytes;
+    try testing.expectEqual(80, b.len);
+    try testing.expectEqual(0x6000_0000, std.mem.readInt(u32, b[60..64], .little));
+    try testing.expectEqual(0x0410_0000, std.mem.readInt(u32, b[64..68], .little));
+    try testing.expectEqual(2, out.relocs.len);
+    try testing.expectEqual(132, out.relocs[0].kind);
+    try testing.expectEqual(64, out.relocs[0].offset);
+    try testing.expectEqual(133, out.relocs[1].kind);
+}
