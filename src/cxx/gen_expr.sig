@@ -1026,7 +1026,7 @@ pub fn passed(l: *Lower, ty: Type, r: Ref) Error!Arg {
     const t = try l.abiType(ty, false);
     if (t.size == 0) return .{ .x = .none, .t = t };
     // An empty class that takes a register is a byte of any value.
-    if (l.u.types.kind(ty) == .record and t.leaves.len == 1 and !t.aggregate) return .{ .x = .{ .v = try l.con(.i8, 0) }, .t = t };
+    if (l.u.types.kind(ty) == .record and t.leaves.len == 1 and !t.aggregate and t.vector == .none) return .{ .x = .{ .v = try l.con(.i8, 0) }, .t = t };
     return .{ .x = try l.read(ty.bare(), r), .ty = ty, .t = t };
 }
 
