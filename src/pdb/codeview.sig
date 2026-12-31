@@ -772,12 +772,12 @@ test "functions, blocks, variables and types" {
     // Every record is whole and only names those before it.
     var buf: [16 << 10]u8 = undefined;
     const records = try bytesOf(w.buffered(), ".debug$T", &buf);
-    var at: usize = 4;
+    var pos: usize = 4;
     var index: u32 = cv.first_index;
     var classes: u32 = 0;
     var fields: u32 = 0;
-    while (at < records.len) : (index += 1) {
-        const record = records[at..][0 .. @as(usize, cv.get(u16, records, at)) + 2];
+    while (pos < records.len) : (index += 1) {
+        const record = records[pos..][0 .. @as(usize, cv.get(u16, records, pos)) + 2];
         const Before = struct {
             record: []const u8,
             index: u32,
@@ -799,9 +799,9 @@ test "functions, blocks, variables and types" {
             cv.LF.fieldlist => fields += 1,
             else => {},
         }
-        at += record.len;
+        pos += record.len;
     }
-    try expectEqual(records.len, at);
+    try expectEqual(records.len, pos);
     try expectEqual(1, classes);
     try expectEqual(3, fields);
 }

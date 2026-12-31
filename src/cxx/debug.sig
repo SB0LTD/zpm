@@ -240,7 +240,7 @@ pub const Debug = struct {
     const Ranges = struct {
         to: *base.List(pdb.model.Range),
 
-        fn add(x: Ranges, r: pdb.model.Range) Error!void {
+        pub fn add(x: Ranges, r: pdb.model.Range) Error!void {
             _ = try x.to.add(r);
         }
     };

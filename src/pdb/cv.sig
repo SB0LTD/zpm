@@ -1049,7 +1049,7 @@ pub fn aggregate(o: *Out, x: Udt) Error!void {
     }
     // Both have to fit.
     const most = max_name / 2;
-    try o.str(x.name[0..@min(x.name.len, if (x.unique.len != 0) most else max_name)]);
+    try o.str(x.name[0..@min(x.name.len, @as(usize, if (x.unique.len != 0) most else max_name))]);
     if (x.unique.len != 0) try o.str(x.unique[0..@min(x.unique.len, most)]);
     try endType(o, r);
 }
