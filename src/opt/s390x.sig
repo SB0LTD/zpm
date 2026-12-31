@@ -1381,8 +1381,9 @@ fn E(comptime Sink: type) type {
                     if (late) try e.two(.lgr, t1, lr);
                     if (i.a != none) try e.two(.basr, lr, lr) else try e.out(.{ .op = .call, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, whole64(ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, whole64(f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, whole64(f.insts[other].ty));
                     }
                     try e.flush();
                 },

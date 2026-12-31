@@ -32,8 +32,8 @@
 //!                                                variable arguments has stored right below those on the
 //!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
-//!   callres          call      -        -        the call's second result; imm 1, 2: the third, the fourth (only
-//!                                                ARM64), in their order right behind the call
+//!   callres          call      -        -        the call's second result; imm 1, 2..: the third, the fourth..,
+//!                                                in their order right behind the call
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
@@ -582,12 +582,14 @@ pub const Call = struct {
     /// what a function with variable arguments is told, 1: no float is in a register, 2: some are.
     /// SPARC of 32 bits: the size of the result in memory, which stands behind the call.
     pop: u32 = 0,
-    /// Where the third and the fourth result are. Only ARM64 has them: equal floats of a structure.
-    more: [2]u32 = .{ none, none },
+    /// Where the third result and those behind it are: equal floats of a structure, or the elements of
+    /// a vector. None of them is an integer of 64 bits where registers have 32.
+    more: [max_results - 2]u32 = @splat(none),
     /// The last word: `args` looks for it there.
     nargs: u32,
 
-    pub const words = 10;
+    pub const max_results = 8;
+    pub const words = 8 + max_results - 2;
 
     /// Where result `r` is.
     pub fn place(c: *const Call, r: usize) u32 {

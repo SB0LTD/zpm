@@ -847,7 +847,7 @@ pub const Lower = struct {
             const t = l.f.blocks[b].last;
             if (t == none or l.f.insts[t].op != .ret) continue;
             const info = try l.f.newExtra(ir.Call.words);
-            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, none, none, 0 };
+            l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, none, none, none, none, none, none, 0 };
             _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
         }
         return sym;

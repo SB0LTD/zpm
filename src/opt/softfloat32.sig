@@ -272,7 +272,7 @@ const Soft = struct {
                 if (i.op == .call) try p.sent(v, f.args(v));
                 const t = to orelse return;
                 const c = f.call(if (i.op == .call) v else i.a);
-                const loc: Loc = @bitCast(c.ret[if (i.op == .call) 0 else 1]);
+                const loc: Loc = @bitCast(c.place(if (i.op == .call) 0 else 1 + @as(usize, @intCast(i.imm))));
                 if (loc.kind != .sse) {
                     f.insts[v].ty = t;
                     return;
@@ -282,8 +282,7 @@ const Soft = struct {
                 const x = try f.make(.{ .op = .bitcast, .ty = t, .from = i.ty, .a = v, .loc = i.loc });
                 p.rename(v, x);
                 var after = v;
-                const nx = f.insts[v].next;
-                if (i.op == .call and nx != none and f.insts[nx].op == .callres) after = nx;
+                while (f.insts[after].next != none and f.insts[f.insts[after].next].op == .callres) after = f.insts[after].next;
                 f.linkAfter(after, x);
             },
             .ret => try p.sent(v, f.rets(v)),

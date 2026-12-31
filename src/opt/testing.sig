@@ -2878,7 +2878,7 @@ fn dynamicFunc(s: *ir.Scratch, call_gp: u32, call_sse: u32) !ir.Func {
     const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(1) });
     const slot = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(32, 4) });
     const info = try f.newExtra(ir.Call.words + 4);
-    f.extra[info..][0..ir.Call.words].* = .{ call_gp, call_sse, ir.none, ir.none, 0, 0, 0, ir.none, ir.none, 2 };
+    f.extra[info..][0..ir.Call.words].* = .{ call_gp, call_sse, ir.none, ir.none, 0, 0, 0, ir.none, ir.none, ir.none, ir.none, ir.none, ir.none, 2 };
     f.extra[info + ir.Call.words ..][0..4].* = .{ slot, ir.Loc.gp(1), x, ir.Loc.gp(2) };
     _ = try f.append(b, .{ .op = .call, .aux = 0, .info = info });
     f.has_call = true;

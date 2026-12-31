@@ -1424,8 +1424,9 @@ fn E(comptime Sink: type) type {
             if (to) |p| {
                 try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(i.ty));
             } else if (c.ret[0] == top) try e.out(.{ .op = .fstp });
-            if (i.next != none and f.insts[i.next].op == .callres) {
-                if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
+            var other = i.next;
+            while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, emit.spillTy(f.insts[other].ty));
             }
             try e.flush();
         }
