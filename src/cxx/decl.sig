@@ -630,10 +630,30 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     const t = &p.u.types;
     var n = p.u.text(mode);
     if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
-    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF };
+    // V4SF: so many of the mode behind the number.
+    var count: u32 = 0;
+    if (n.len > 3 and n[0] == 'V' and std.ascii.isDigit(n[1])) {
+        const end = std.mem.indexOfNonePos(u8, n, 1, "0123456789") orelse n.len;
+        count = std.fmt.parseInt(u16, n[1..end], 10) catch 0;
+        n = n[end..];
+        if (count == 0 or !std.math.isPowerOfTwo(count) or n.len != 2) n = "";
+    }
+    // In front of `mode(SC)` and the like is `_Complex float`, or any other complex type.
+    const complex = n.len == 2 and n[1] == 'C' and count == 0;
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, BF, HF, SF, DF, XF, TF, KF, HC, SC, DC, XC, TC, KC };
     const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
-    const real = m == .SF or m == .DF;
-    if (t.isDependent(ty) or !(if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    if (count != 0) switch (m) {
+        .QI, .HI, .SI, .DI, .TI, .BF, .HF, .SF, .DF => {},
+        else => return p.failAt(where, "the mode '{s}' is not supported", mode),
+    };
+    const real = @backingInt(m) >= @backingInt(Machine.BF) and !complex;
+    if (t.isDependent(ty)) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    // The elements of a vector may be asked for with any number.
+    const good = if (complex) t.kind(ty) == .complex and t.isFloat(t.node(ty).a) else if (count != 0) t.isInteger(ty) or t.isFloat(ty) else if (real) t.isFloat(ty) else t.isInteger(ty);
+    if (!good) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    const bits = p.u.target.longDoubleBits();
+    if ((m == .XF or m == .XC) and bits != 80) return p.failAt(where, "the mode '{s}' is for processors with floats of 80 bits", mode);
+    if (m == .TI and !p.u.target.hasInt128()) return p.failAt(where, "the mode '{s}' is not supported on this processor", mode);
     const long = p.u.target.longSize() == 8;
     const k: types.Kind = switch (m) {
         .QI, .byte => .schar,
@@ -643,10 +663,18 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         // As wide as a pointer.
         .word, .pointer, .unwind_word => if (p.u.target.word() < 8) .int else if (long) .long else .llong,
         .TI => .int128,
-        .SF => .float,
-        .DF => .double,
+        .BF => .bf16,
+        .HF, .HC => .float16,
+        .SF, .SC => .float,
+        .DF, .DC => .double,
+        .XF, .XC => .ldouble,
+        // long double where that is one.
+        .TF, .TC => if (bits == 128) .ldouble else .float128,
+        .KF, .KC => .float128,
     };
-    const r: Type = if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    var r: Type = if (real or complex or t.isSigned(ty) or t.isFloat(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    if (complex) r = try t.complex(r);
+    if (count != 0) r = try t.vector(r, count, false);
     return t.withCv(r, ty.is_const, ty.is_volatile);
 }
 
