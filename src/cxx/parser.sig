@@ -80,7 +80,7 @@ pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending:
 
 /// The tokens between `#pragma clang attribute push` and `pop`, and the text of `target("...")` for
 /// the functions declared there. Templates are read again at the same place.
-pub const Region = struct { start: u32, end: u32 = none, target: Sym };
+pub const Region = struct { start: u32, end: u32 = none, target: Sym, name: Sym = none };
 
 /// Whether an argument stands for any number of them: `T...` of a pack that is not known.
 pub fn isExpansion(u: *const Unit, a: types.Arg) bool {

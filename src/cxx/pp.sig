@@ -221,8 +221,8 @@ pub const Preprocessor = struct {
     out: List(Token),
     /// Saved by push_macro: (name, macro).
     saved: List([2]u32),
-    /// Libraries named by `#pragma comment(lib, ...)`.
-    libs: List(Sym),
+    /// Visual C++: options for the linker, from `#pragma comment(lib, ...)` and the like.
+    for_linker: List(Sym),
     /// Somewhere a pragma forbids `a * b + c` in one step; it holds for the whole file here.
     no_contract: bool = false,
     /// Which warnings are on, and where that changes. For `Unit.warnings`.
@@ -260,7 +260,7 @@ pub const Preprocessor = struct {
             .open = try a.take(Open, max_include_depth),
             .out = try .init(a, caps.out),
             .saved = try .init(a, 256),
-            .libs = try .init(a, 64),
+            .for_linker = try .init(a, 512),
             .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
             .y = .{
@@ -1223,7 +1223,11 @@ pub const Preprocessor = struct {
             },
             .pragma => {
                 const text = std.mem.trim(u8, o.lexer.restOfLine(), " \t\r");
-                const s = try p.symbols.intern(text);
+                var words: lex.Lexer = .init(text);
+                const w = wordOf(&words);
+                // Macros count in those that are for the linker.
+                const macros = p.options.features.msvc and (std.mem.eql(u8, w, "comment") or std.mem.eql(u8, w, "detect_mismatch"));
+                const s = if (macros) try p.restAsText() else try p.symbols.intern(text);
                 const t = try p.pragma(p.symbols.text(s), hash);
                 p.finishLine();
                 if (t) |x| try p.emit(x);
@@ -1422,12 +1426,8 @@ pub const Preprocessor = struct {
             if (eql(u8, wordOf(&l), "FP_CONTRACT") and !eql(u8, wordOf(&l), "ON")) p.no_contract = true;
             return null;
         }
-        if (eql(u8, first, "comment")) {
-            _ = l.next();
-            if (!eql(u8, wordOf(&l), "lib")) return null;
-            _ = l.next();
-            const s = l.next();
-            if (s.kind == .string_lit and s.end - s.start > 2) _ = try p.libs.add(try p.symbols.intern(text[s.start + 1 .. s.end - 1]));
+        if (eql(u8, first, "comment") or eql(u8, first, "detect_mismatch")) {
+            if (p.options.features.msvc) try p.linkerOption(&l, first[0] == 'd', at.loc);
             return null;
         }
         if (eql(u8, first, "pack")) return try p.pragmaToken(try p.packText(text), at);
@@ -1440,6 +1440,69 @@ pub const Preprocessor = struct {
         }
         // As the standard says, an unknown pragma does nothing.
         return null;
+    }
+
+    /// The rest of the line, expanded, as text.
+    fn restAsText(p: *Preprocessor) Error!Sym {
+        const at = p.args.len;
+        defer p.args.len = at;
+        try p.restExpanded(false);
+        var n: usize = 0;
+        for (p.args.from(at)) |t| {
+            if (n != 0) try p.put(&n, " ");
+            try p.put(&n, p.spelled(t));
+        }
+        return p.symbols.intern(p.text_buf[0..n]);
+    }
+
+    /// `(lib, "name")`, `(linker, "options")` and, if `mismatch`, `("name", "value")`: `l` is at the
+    /// parenthesis.
+    fn linkerOption(p: *Preprocessor, l: *lex.Lexer, mismatch: bool, loc: u32) Error!void {
+        if (l.next().kind != .l_paren) return p.log.fail(loc, "'(' is expected behind this pragma's name", none);
+        var n: usize = 0;
+        const quoted = mismatch or blk: {
+            const what = wordOf(l);
+            const lib = std.mem.eql(u8, what, "lib");
+            // The others are only for people who look into the file.
+            if (!lib and !std.mem.eql(u8, what, "linker")) return;
+            if (l.next().kind != .comma) return p.log.fail(loc, "#pragma comment needs a string here", none);
+            if (lib) try p.put(&n, "/DEFAULTLIB:");
+            break :blk lib;
+        };
+        if (mismatch) try p.put(&n, "/FAILIFMISMATCH:");
+        if (quoted) try p.put(&n, "\"");
+        const start = n;
+        const last = try p.joined(l, &n, loc);
+        if (mismatch) {
+            if (last != .comma) return p.log.fail(loc, "#pragma detect_mismatch needs two strings", none);
+            try p.put(&n, "=");
+            if (try p.joined(l, &n, loc) != .r_paren) return p.log.fail(loc, "')' is expected at the end of this pragma", none);
+        } else if (last != .r_paren) return p.log.fail(loc, "')' is expected at the end of this pragma", none);
+        if (n == start) return;
+        if (quoted) try p.put(&n, "\"");
+        const s = try p.symbols.intern(p.text_buf[0..n]);
+        for (p.for_linker.slice()) |x| if (x == s) return;
+        _ = try p.for_linker.add(s);
+    }
+
+    /// The strings here as one. Gives what follows them.
+    fn joined(p: *Preprocessor, l: *lex.Lexer, n: *usize, loc: u32) Error!lex.Kind {
+        var any = false;
+        while (true) {
+            const t = l.next();
+            if (t.kind != .string_lit or l.src[t.start] != '"' or l.problem != .none) {
+                if (!any) return p.log.fail(loc, "a string is expected in this pragma", none);
+                return t.kind;
+            }
+            any = true;
+            const s = l.src[t.start + 1 .. t.end - 1];
+            var i: usize = 0;
+            while (i < s.len) : (i += 1) {
+                // Single ones are often left in paths.
+                if (s[i] == '\\' and i + 1 < s.len and (s[i + 1] == '\\' or s[i + 1] == '"')) i += 1;
+                try p.put(n, s[i .. i + 1]);
+            }
+        }
     }
 
     /// The numbers in `pack(push, N)` can be macros.

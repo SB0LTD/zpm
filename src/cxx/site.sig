@@ -38,7 +38,7 @@ pub fn primary(p: *Parser) Error!?u32 {
     const site: Site = if (p.site.loc != none) p.site else .{ .loc = here, .function = p.function };
     const at = lines.where(site.loc);
     var buf: [4096]u8 = undefined;
-    const text = switch (what) {
+    const text: []const u8 = switch (what) {
         .__builtin_LINE => return try exprs.integer(p, here, at.line, .basic(.uint)),
         .__builtin_COLUMN => return try exprs.integer(p, here, at.column, .basic(.uint)),
         .__builtin_FILE => at.path,
