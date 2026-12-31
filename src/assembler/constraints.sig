@@ -566,6 +566,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         },
         .riscv64, .riscv32 => {
             const n = @import("riscv.sig").dwarf(name) orelse return null;
+            if (n > 63) return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
         },

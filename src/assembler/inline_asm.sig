@@ -299,6 +299,7 @@ const Expander = struct {
                         8 => "qword ptr ",
                         16 => "xmmword ptr ",
                         32 => "ymmword ptr ",
+                        64 => "zmmword ptr ",
                         else => "",
                     });
                     if (mem.segment.len > 0) try x.print("{s}:", .{mem.segment});
@@ -497,7 +498,7 @@ const Expander = struct {
                 'N' => {
                     const n = @import("riscv.sig").dwarf(name) orelse return x.fail("'{s}' is not a register", .{name});
                     if (n & 31 == 31) return x.fail("no register follows '{s}'", .{name});
-                    try x.print("{c}{d}", .{ @as(u8, if (n < 32) 'x' else 'f'), (n & 31) + 1 });
+                    try x.print("{c}{d}", .{ @as(u8, if (n < 32) 'x' else if (n < 64) 'f' else 'v'), (n & 31) + 1 });
                 },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
