@@ -179,6 +179,11 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .sparc64, .sparc => sparcLetter(a, text[i..]),
                 .avr => avrLetter(a, text[i..]),
                 .m68k => m68kLetter(a, text[i..]),
+                // The lower half of a register: `w1`.
+                .bpfel, .bpfeb => if (text[i] == 'w') blk: {
+                    a.registers.general |= allGeneral(arch);
+                    break :blk 1;
+                } else 0,
                 .wasm32, .wasm64 => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
@@ -227,6 +232,8 @@ fn allGeneral(arch: Arch) u32 {
         .avr => 0xcfff_fffc,
         // Not d1 and a1, which the compiler needs on the way, the frame and the stack.
         .m68k => m68k_general,
+        // r0 is where the compiler works, r10 the frame.
+        .bpfel, .bpfeb => 0x3fe,
         // Locals: as many as there are operands.
         .wasm32, .wasm64 => 0xffff_ffff,
     };
@@ -571,6 +578,10 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         .avr => {
             const s = @import("avr.sig");
             const n = s.register(name) orelse s.pointer(name) orelse return null;
+            return .{ .general = @as(u32, 1) << @intCast(n) };
+        },
+        .bpfel, .bpfeb => {
+            const n = @import("bpf.sig").register(name) orelse return null;
             return .{ .general = @as(u32, 1) << @intCast(n) };
         },
         .m68k => {
