@@ -162,6 +162,7 @@ test {
     _ = attr_more;
     _ = mem_calls;
     _ = interrupts;
+    _ = @import("arg_pack.sig");
     _ = diagnostic;
     _ = @import("warnings.sig");
     _ = @import("warnings_test.sig");

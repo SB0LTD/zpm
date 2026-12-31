@@ -20,6 +20,7 @@ const template = @import("template.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
 const gnu = @import("gnu.sig");
@@ -2358,6 +2359,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
         }
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
+    if (u.options.c) arg_pack.look(p, f, x.body_tokens);
     u.decl(f).flags.defined = true;
     if (p.exact_math) try pragmas.markExact(p, f);
     if (p.aside) {

@@ -260,6 +260,11 @@ pub const Func = struct {
     requires_tokens: Range = .{},
     /// Of `enable_if`: a list with three numbers for each, the tree, and where its tokens begin and end.
     conditions: u32 = none,
+    /// arg_pack.sig: the body, when it names the arguments behind its parameters; of a function made
+    /// for such a call the number of the parameters with names. `packed_as`: the next one made from it.
+    pack_tokens: Range = .{},
+    pack_from: u32 = none,
+    packed_as: u32 = none,
     /// The tree, once read.
     body: u32 = none,
     /// Member initializers: list in `extra`.

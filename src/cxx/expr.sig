@@ -19,6 +19,7 @@ const lambdas = @import("lambda.sig");
 const traits = @import("traits.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
 const gnu = @import("gnu.sig");
@@ -102,6 +103,7 @@ pub fn expressionList(p: *Parser, closer: Kind) Error!void {
     p.greater_closes = false;
     defer p.greater_closes = saved;
     while (!p.at(closer)) {
+        if (p.u.options.c) if (try arg_pack.spread(p)) break;
         try p.element({}, listItem, listOpen);
         if (!p.eat(.comma)) break;
     }

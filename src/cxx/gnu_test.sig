@@ -112,6 +112,18 @@ test "always_inline without the optimizer" {
     try t.copiedAway(c_test.c17, src, "four");
 }
 
+test "the arguments behind the parameters" {
+    try t.runsIn(c_test.c17,
+        \\static int sum(int n, ...) { __builtin_va_list a; __builtin_va_start(a, n); double r = 0; while (n--) r += __builtin_va_arg(a, double); __builtin_va_end(a); return r; }
+        \\extern inline __attribute__((always_inline, gnu_inline)) int all(int k, ...) {
+        \\  if (__builtin_va_arg_pack_len() == 0) return -k;
+        \\  return k * sum(__builtin_va_arg_pack_len(), __builtin_va_arg_pack());
+        \\}
+        \\int main(void) { float f = 1; return all(5) != -5 || all(2, f) != 2 || all(2, 1.0, 2.0) != 6 || all(3, 4.0) != 12; }
+    , &.{});
+    try t.refusedIn(c_test.c17, "int f(int, ...); int g(int a, ...) { return f(a, __builtin_va_arg_pack()); } int (*h)(int, ...) = g; int main(void) { return h(1); }", "only known in a function");
+}
+
 test "pragmas of others" {
     try t.runsIn(c_test.c17,
         \\#pragma once_upon a time

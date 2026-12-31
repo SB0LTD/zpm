@@ -16,6 +16,7 @@ const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const layout = @import("layout.sig");
 const constant = @import("constant.sig");
+const arg_pack = @import("arg_pack.sig");
 const convert_ = @import("convert.sig");
 const checks = @import("check.sig");
 const builtins = @import("builtins.sig");
@@ -46,7 +47,9 @@ pub fn primary(p: *Parser) Error!?u32 {
     const u = p.u;
     if (p.peek(1) != .l_paren) return null;
     const word = std.mem.cutPrefix(u8, u.text(p.token().sym), "__builtin_") orelse return null;
-    const which = std.meta.stringToEnum(enum { types_compatible_p, choose_expr, bitoffsetof }, word) orelse return null;
+    const which = std.meta.stringToEnum(enum { types_compatible_p, choose_expr, bitoffsetof, va_arg_pack, va_arg_pack_len }, word) orelse return null;
+    if (which == .va_arg_pack_len) return try arg_pack.count(p);
+    if (which == .va_arg_pack) return p.failAt(p.loc(), "'__builtin_va_arg_pack()' is the last argument of a call", none);
     if (which == .bitoffsetof) return try builtins.offsetOf(p, true);
     const where = p.loc();
     p.next();
