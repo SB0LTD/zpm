@@ -8,12 +8,12 @@ pub const Error = error{Unsupported};
 
 fn get(comptime T: type, v: u128, k: usize) T {
     const bits = @bitSizeOf(T);
-    const U = std.meta.Int(.unsigned, bits);
+    const U = @Int(.unsigned, bits);
     return @bitCast(@as(U, @truncate(v >> @intCast(k * bits))));
 }
 fn put(comptime T: type, v: *u128, k: usize, x: T) void {
     const bits = @bitSizeOf(T);
-    const U = std.meta.Int(.unsigned, bits);
+    const U = @Int(.unsigned, bits);
     const at: u7 = @intCast(k * bits);
     const ones: u128 = std.math.maxInt(U);
     v.* = (v.* & ~(ones << at)) | (@as(u128, @as(U, @bitCast(x))) << at);
@@ -22,7 +22,7 @@ fn lanes(comptime T: type) usize {
     return 128 / @bitSizeOf(T);
 }
 fn Signed(comptime T: type) type {
-    return std.meta.Int(.signed, @bitSizeOf(T));
+    return @Int(.signed, @bitSizeOf(T));
 }
 
 /// The rest of `name` behind `start`.
@@ -158,7 +158,7 @@ fn ints(comptime U: type, name: []const u8, at: u32, a: u128, b: u128, c: u128) 
         return r;
     }
     if (bits == 8 or bits == 16) if (after(name, "narrow_") != null) {
-        const Wide = std.meta.Int(.signed, 2 * bits);
+        const Wide = @Int(.signed, 2 * bits);
         for (0..n) |k| {
             const x: i64 = get(Wide, if (k < n / 2) a else b, k % (n / 2));
             if (signed) put(S, &r, k, saturate(S, x)) else put(U, &r, k, saturate(U, x));
@@ -170,7 +170,7 @@ fn ints(comptime U: type, name: []const u8, at: u32, a: u128, b: u128, c: u128) 
         return r;
     };
     if (bits > 8) {
-        const Half = std.meta.Int(.unsigned, bits / 2);
+        const Half = @Int(.unsigned, bits / 2);
         const half = struct {
             fn f(v: u128, k: usize, s: bool) i128 {
                 return if (s) get(Signed(Half), v, k) else get(Half, v, k);
@@ -230,7 +230,7 @@ fn least(comptime T: type, x: T, y: T, most: bool) T {
 }
 
 fn floats(comptime T: type, name: []const u8, at: u32, a: u128, b: u128, c: u128) Error!u128 {
-    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const U = @Int(.unsigned, @bitSizeOf(T));
     const n = comptime lanes(T);
     const eql = std.mem.eql;
     if (eql(u8, name, "splat") or eql(u8, name, "extract_lane") or eql(u8, name, "replace_lane")) return ints(U, name, at, a, b, c);
