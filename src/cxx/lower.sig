@@ -52,6 +52,7 @@ const ms_gen = @import("ms_gen.sig");
 const ms_eh = @import("ms_eh.sig");
 const recipes = @import("recipes.sig");
 const mem_calls = @import("mem_calls.sig");
+const sve_ = @import("sve.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -343,6 +344,17 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
         g.binding = own.binding;
         return interrupts.after(m, g, body);
     };
+    if (g.body.len != 0) {
+        g.link = g.body;
+        // Only this file calls the code itself. What every file may have, it has once like the entry.
+        if (g.binding != .once) g.binding = .local;
+        defer {
+            g.link = g.entry;
+            g.binding = g.own_binding;
+        }
+        try writeFunction(m, g, backend);
+    }
+    if (g.body.len != 0) return sve_.writeEntry(m, g);
     return writeFunction(m, g, backend);
 }
 fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
@@ -666,6 +678,8 @@ pub const Lower = struct {
     /// `no_sanitize("coverage")`
     no_coverage: bool = false,
     co: gen_coroutine.State = .{},
+    /// Scalable vectors: sve.sig.
+    sve: sve_.State = .{},
 
     // gen_unwind.sig
     /// This function must not throw.
@@ -1043,6 +1057,7 @@ pub const Lower = struct {
         return l.slotRef(try l.newSlot(size, @max(8, alignment)));
     }
     pub fn tempFor(l: *Lower, ty: Type) Error!Ref {
+        if (sve_.of(&l.u.types, ty)) |s| return sve_.temp(l, s);
         const z = try l.measure(ty);
         return l.slotRef(try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty));
     }
@@ -1204,9 +1219,12 @@ pub const Lower = struct {
     }
     pub fn measure(l: *Lower, ty: Type) Error!types.Types.Size {
         if (l.u.types.isRef(ty)) return .{ .size = l.word(), .alignment = l.word() };
+        // The room it takes here; its size has no number.
+        if (sve_.of(&l.u.types, ty)) |s| return sve_.measure(s);
         return layout.sizeOf(l.u, ty, l.loc);
     }
     pub fn sizeOf(l: *Lower, ty: Type) Error!u64 {
+        if (sve_.of(&l.u.types, ty) != null) return (try layout.sizeOf(l.u, ty, l.loc)).size;
         return (try l.measure(ty)).size;
     }
     pub fn isEmpty(l: *Lower, ty: Type) Error!bool {
@@ -1223,6 +1241,7 @@ pub const Lower = struct {
     pub fn write(l: *Lower, ty: Type, to: Ref, x: Value) Error!void {
         const r = if (ty.loose == .none) to else l.placed(to, ty.loose.bytes());
         const rep = l.repOf(ty);
+        if (sve_.of(&l.u.types, ty)) |s| return if (x == .at) sve_.copy(l, s, r, x.at) else error.Unsupported;
         if (rep == .mem and x == .at and try recipes.copy(l, ty, r, x.at, try l.sizeOf(ty))) return;
         if (rep == .mem and x == .at and l.m.o.strict_align) return l.copy(try l.objectAt(ty, r), try l.objectAt(ty, x.at), try l.sizeOf(ty));
         return l.writeRep(rep, r, x, ty.is_volatile, if (rep.isMem()) try l.sizeOf(ty) else 0);
@@ -1389,6 +1408,7 @@ pub const Lower = struct {
         // Integers and floats of 128 bits have rules of their own there.
         if (t.complex and l.abi == .sparcv8 and l.repOf(l.u.types.node(ty).a) != .flt) return l.fail("complex numbers other than of float and double as arguments or results are not supported on this processor");
         if (l.u.types.kind(ty) == .vector) {
+            if (sve_.passed(&l.u.types, ty) != null) return l.fail("a vector of SVE with a size is not supported as an argument or result here");
             t.aggregate = false;
             const leaf = try l.m.work.take(cabi.Leaf, 1);
             if (l.m.cpu) |c| return more_calls.vector(l, ty, t.size, t.alignment, is_result, c.vectors or (l.m.arch == .x86 and l.m.features.avx), leaf[0..1]);
@@ -1499,6 +1519,7 @@ pub const Lower = struct {
             },
             .atomic => return l.leaves(list, unaligned, off, u.types.node(ty).a, deep),
             .vector => {
+                if (sve_.passed(&u.types, ty) != null) return l.fail("a structure with vectors of SVE as an argument or result is not supported");
                 const size: u32 = @intCast(try l.sizeOf(ty));
                 try addLeaf(list, .{ .off = off, .size = size, .kind = if (size <= 4) .int else .vector, .deep = deep });
             },
@@ -1569,6 +1590,8 @@ pub const Lower = struct {
     }
     /// `is_method`: the function works on an object.
     pub fn resultFor(l: *Lower, ty: Type, is_method: bool) Error!Result {
+        // Not by the usual ways.
+        if (sve_.passed(&l.u.types, ty) != null) return .{ .rep = .mem, .t = try l.abiRep(.none, 0) };
         if (l.u.target.msvc()) {
             if (try ms_member.hiddenResult(l, ty, is_method)) |r| return r;
             return .{ .rep = l.repOf(ty), .t = try l.abiType(ty, true) };
@@ -1608,7 +1631,7 @@ pub const Lower = struct {
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
         try l.convention(ty, with_this);
-        if (l.how == .vector_pcs or l.how == .sve_pcs) return l.fail("the code of a function that keeps more registers than others is not supported yet");
+        try sve_.enter(l, ty, variadic);
         if (l.how.isForeign()) l.foreign = ms_member.abiFor(l.abi, l.how);
         var s = l.newState(variadic);
         l.how = .usual;
@@ -1617,6 +1640,7 @@ pub const Lower = struct {
         l.result = if (l.returnsThis(d, l.g.variant)) .{ .rep = l.ptrRep(), .t = try l.abiRep(l.ptrRep(), 0) } else try l.resultFor(l.ret_ty, with_this);
         // Its parts are used until the function ends.
         if (l.result.hidden != .second) try l.takeResult(&s);
+        try sve_.takeResult(l);
         if (with_this) {
             l.this_slot = try l.pointerParameter(&s);
             if (l.result.hidden == .second) try l.takeResult(&s);
@@ -1713,6 +1737,7 @@ pub const Lower = struct {
     }
     fn parameter(l: *Lower, s: *cabi.State, d: u32) Error!void {
         const ty = l.u.decl(d).ty;
+        if (try sve_.parameter(l, s, d)) return;
         const mark = l.m.work.pos;
         defer l.m.work.pos = mark;
         const t = try l.paramType(ty);
@@ -1833,7 +1858,9 @@ pub const Lower = struct {
             .ignore, .stack => {},
             .pointer => {
                 const p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
-                if (x != .none) try l.writeRep(l.result.rep, .{ .p = p }, x, false, l.result.t.size);
+                if (sve_.passed(&l.u.types, l.ret_ty)) |s| {
+                    if (x == .at) try sve_.copy(l, s, .{ .p = p }, x.at);
+                } else if (x != .none) try l.writeRep(l.result.rep, .{ .p = p }, x, false, l.result.t.size);
                 // x86-64 and Windows give the address back.
                 const back: ?u32 = switch (l.m.arch) {
                     .x86_64, .x86, .m68k => 0,
@@ -2037,22 +2064,32 @@ pub const Lower = struct {
         if (l.m.arch.isWasm()) return wasm_calls.call(l, target, vararg, rep, rt, args, noreturn_, into);
         const throws = !l.nothrow and gen_unwind.on(l);
         l.nothrow = false;
+        var scalable: sve_.Passing = .{ .next = l.sve.next };
+        l.sve.next = .{};
+        if (scalable.next.on and vararg) return l.fail("a call of a function with '...' that has scalable vectors is not supported");
         var s = l.newState(vararg);
         // The next one may be another; what an exception runs is called in between.
         l.how = .usual;
         const r = s.ret(rt);
         const w = l.word();
         // Two registers for each part at most, and a word for each of the stack.
-        var room: usize = 2;
+        var room: usize = 5;
         for (args) |a| room += 2 * cabi.max_parts + a.t.size / w + 4;
         var list: base.List([2]u32) = try .init(&l.m.work, room);
         var dst: Ref = undefined;
         const in_mem = r.kind == .pointer or r.kind == .x87 or (r.kind == .parts and !(rep == .int or rep == .flt or rep == .half or (rep == .wide and r.n == 2)));
         if (in_mem) dst = into orelse try l.temp(@max(16, rt.size), @min(16, rt.alignment));
+        if (scalable.next.result) |x| dst = into orelse try sve_.temp(l, x);
         if (r.kind == .pointer) _ = try list.add(.{ try l.addr(dst), r.parts[0].loc });
         var vrs: [12]more_calls.Vr = undefined;
         var nvrs: usize = 0;
-        for (args) |a| {
+        for (args) |a0| {
+            var a = a0;
+            switch (try scalable.add(l, &s, &a)) {
+                .no => {},
+                .done => continue,
+                .by => a = .{ .x = .{ .v = try l.addr(a.x.at) }, .t = try l.abiRep(l.ptrRep(), 0) },
+            }
             const p = s.arg(a.t, a.named);
             switch (p.kind) {
                 .ignore, .x87 => {},
@@ -2138,6 +2175,7 @@ pub const Lower = struct {
         // The callee stores its float registers, or not.
         if (l.m.arch == .powerpc and vararg) _ = try l.blob(if (s.sse != 0) "\tcrset 6\n" else "\tcrclr 6\n", &.{}, .{});
         if (r.kind == .parts and l.m.arch.isPpc() and (r.n > 2 or more_calls.vrOf(l, r.parts[0].loc) != null)) return more_calls.floatsPpc(l, sym, tgt, &r, list.slice(), o, dst, vrs[0..nvrs]);
+        if (r.kind == .parts and r.n > 2 and scalable.next.on) return l.fail("a call with scalable vectors that gives back more than two floats is not supported");
         if (r.kind == .parts and r.n > 2) return l.callManyFloats(sym, tgt, &r, rt, list.slice(), o, dst);
         if (r.kind == .parts) for (r.slice(), 0..) |part, i| {
             const loc: Loc = @bitCast(part.loc);
@@ -2153,7 +2191,22 @@ pub const Lower = struct {
             tgt = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym });
             sym = none;
         }
+        if (scalable.next.on) {
+            _ = try list.add(.{ try scalable.list(l, if (scalable.next.result != null) dst else null), Loc.gp(9) });
+            if (!scalable.next.inside) {
+                if (tgt != none) _ = try list.add(.{ tgt, Loc.gp(15) });
+                if (scalable.next.result != null) {
+                    // The callee gives x19 back; nothing else may be in it.
+                    o.gp |= 1 << 19;
+                    l.touched_gp |= 1 << 19;
+                    _ = try list.add(.{ try l.addr(dst), Loc.gp(19) });
+                }
+                sym = try scalable.text(l, if (sym != none) l.m.syms.at(sym).text else null);
+                tgt = none;
+            }
+        }
         var v = if (nvrs != 0) try more_calls.vectorsPpc(l, sym, tgt, list.slice(), o, vrs[0..nvrs]) else try l.rawCall(sym, tgt, list.slice(), o);
+        if (scalable.next.result != null) return .{ .at = dst };
         switch (r.kind) {
             .ignore, .stack => return .none,
             // A number whose callee wanted memory for it: __int128 on z/Architecture.
@@ -2462,6 +2515,7 @@ pub const Lower = struct {
     /// Begins a whole expression; `endFull` with the result ends it.
     pub fn beginFull(l: *Lower) Full {
         const old = l.full;
+        sve_.begin(l);
         l.full = .{ .mark = l.m.cleanups.len, .block = l.cur, .after = l.f.blocks[l.cur].last };
         return old;
     }
@@ -2479,6 +2533,7 @@ pub const Lower = struct {
         l.hole = hole;
         l.keepExtended(mark);
         l.full = old;
+        sve_.end(l);
     }
     /// Temporaries that live on are the block's now.
     pub fn keepExtended(l: *Lower, mark: u32) void {

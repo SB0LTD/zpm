@@ -24,6 +24,7 @@ const gen_expr = @import("gen_expr.sig");
 const recipes = @import("recipes.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const twin = @import("twin.sig");
+const sve = @import("sve.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -87,6 +88,8 @@ pub fn conversion(p: *Parser, from: Type, to: Type) Error!convert_.Rank {
     if (b == .complex) return if (a == .complex or isNumber(p, from)) .conversion else .bad;
     // In C the imaginary part is left out.
     if (a == .complex) return if (b == .bool or (p.u.options.c and isNumber(p, to))) .conversion else .bad;
+    // One of SVE and the same with a size.
+    if (a == .special or b == .special) return if (sve.same(p, from, to)) .conversion else .bad;
     // Every element gets the number.
     if (a != .vector) return if (t.isExt(to) and isNumber(p, from)) .conversion else .bad;
     if (b != .vector) return .bad;
@@ -755,6 +758,7 @@ pub fn convert(l: *Lower, x: Value, from: Type, to: Type, kind: unit.CastKind) l
     if (from.sameBare(to)) return x;
     const a = t.kind(from);
     const b = t.kind(to);
+    if (a == .special or b == .special) return l.read(to.bare(), try l.inMemory(from, x));
     if (b == .complex) {
         const of = t.node(to).a;
         const own = if (a == .complex) t.node(from).a else from;

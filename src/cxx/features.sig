@@ -36,6 +36,8 @@ pub const Options = struct {
     msvc_dll: bool = false,
     /// The processor is an x86: `__has_builtin` knows its functions.
     x86: bool = false,
+    /// -msve-vector-bits: how large the vectors of SVE are; 0: the machine says it.
+    sve_bits: u16 = 0,
     /// C instead of C++; `standard` is then 11, 17 or 23.
     c: bool = false,
     /// With `standard` 11: `__STDC_VERSION__` is that of C99, or there is none, and functions that
@@ -621,6 +623,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
     const clang = isIn(n, &.{
         "acquire_capability",
         "acquire_shared_capability",
+        "arm_sve_vector_bits",
         "capability",
         "exclude_from_explicit_instantiation",
         "ext_vector_type",

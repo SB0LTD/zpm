@@ -62,6 +62,7 @@ const ms_member = @import("ms_member.sig");
 const ms_vtable = @import("ms_vtable.sig");
 const ms_mangle = @import("ms_mangle.sig");
 const recipes = @import("recipes.sig");
+const sve = @import("sve.sig");
 
 const none = base.none;
 const Type = types.Type;
@@ -269,6 +270,11 @@ pub const Global = struct {
     /// inline.sig: its entry in `State.fns`; whether anybody has looked at it.
     kept: u32 = none,
     seen: bool = false,
+    /// Of a function whose code is under another name (sve.sig): that name, its own one and its binding,
+    /// which `link` and `binding` are not while the code is made.
+    body: []const u8 = "",
+    entry: []const u8 = "",
+    own_binding: Binding = .local,
 
     pub const Binding = enum { local, external, weak, once };
 
@@ -707,11 +713,17 @@ pub const Module = struct {
     }
     pub fn symOf(m: *Module, g: *Global) Error!u32 {
         if (!m.inl.later) try m.need(g);
+        if (g.body.len != 0) {
+            var x = g.*;
+            x.binding = g.own_binding;
+            return m.symNamed(g.entry, m.isIndirect(&x));
+        }
         return m.symNamed(g.link, m.isIndirect(g));
     }
     /// The same for a call: the linker makes a jump where one is needed.
     pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
         if (!m.inl.later) try m.need(g);
+        if (g.body.len != 0) return m.symNamed(if (g.own_binding == .weak) g.entry else g.body, false);
         return m.symNamed(g.link, false);
     }
     pub fn need(m: *Module, g: *Global) Error!void {
@@ -829,7 +841,10 @@ pub const Module = struct {
         if (m.arch.isWasm() and m.o.hosted and std.mem.eql(u8, g.link, "main") and m.u.types.params_of(x.ty).len == 2) g.link = "__main_argc_argv";
         // A function of this file only, and one with the same name elsewhere in it.
         if (g.binding == .local and m.links.get(try m.u.symbols.intern(g.link)) != null) g.link = try m.own(g.link);
-        return m.add(key, g);
+        try sve.name(m, &g);
+        const made = try m.add(key, g);
+        if (made.body.len != 0) try m.links.put(try m.u.symbols.intern(made.body), m.indexOf(made));
+        return made;
     }
     /// `weak_import`: what a system may not have.
     fn mayMiss(m: *const Module, d: u32) bool {
@@ -1878,7 +1893,7 @@ pub const Module = struct {
                 if (g.thread_local) return m.fail(loc, "the address of a thread_local variable is no constant", none);
                 if (m.isImported(g)) return m.fail(loc, "the address of a variable of a DLL is no constant", none);
                 try m.need(g);
-                return g.link;
+                return if (g.body.len != 0) g.entry else g.link;
             },
             .string => return m.syms.at(try m.string(a.x)).link,
             .type_info => {
@@ -2278,6 +2293,7 @@ pub const Module = struct {
                 if (g.binding == .weak) try m.print("\t{s} {s}\n", .{ if (m.format == .macho) ".weak_reference" else ".weak", name });
                 if (m.isShown(g.visibility) and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
                 if (g.kind == .function) try wasm_calls.declare(m, g, false);
+                if (g.what == .function and m.format == .elf and sve.isMarked(m, m.u.decl(g.decl).ty)) try m.print("\t.variant_pcs {s}\n", .{name});
             }
             if (m.arch.isWasm()) try m.aboutOutside(g, name);
             if (g.defined and (g.what == .function or g.what == .variable)) if (m.u.linkageOf(g.decl)) |k| {

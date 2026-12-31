@@ -33,6 +33,7 @@ const bindings = @import("bindings.sig");
 const access_ = @import("access.sig");
 const written = @import("written.sig");
 const x86_vectors = @import("x86_vectors.sig");
+const sve = @import("sve.sig");
 const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
 const pragmas = @import("pragmas.sig");
@@ -80,9 +81,9 @@ pub const Attributes = struct {
     asm_name: Sym = none,
     /// The text of `target("...")`, on an x86.
     target: Sym = none,
-    /// Of `vector_size` the bytes, of `ext_vector_type` and those of NEON the elements, or the tree that says how many
+    /// Of `vector_size` the bytes, of `ext_vector_type` and those of NEON the elements, of SVE the bits, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
-    vector: enum { none, bytes, elements, dependent, dependent_bytes, neon, polynomial } = .none,
+    vector: enum { none, bytes, elements, dependent, dependent_bytes, neon, polynomial, scalable } = .none,
     vector_n: u32 = 0,
     /// Of `mode`: the name of the machine's type.
     mode: Sym = none,
@@ -357,6 +358,13 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         p.next();
         a.vector_n = @intCast(@min(try constant.unsigned(p, try exprs.constantExpression(p)), 1 << 16));
         a.vector = if (eql(u8, n, "neon_vector_type")) .neon else .polynomial;
+        return p.expect(.r_paren);
+    }
+    if (open and eql(u8, n, "arm_sve_vector_bits")) {
+        if (!a.takes_vector or a.vector != .none) return p.failAt(where, "the attribute '{s}' is not supported here", word);
+        p.next();
+        a.vector_n = @intCast(@min(try constant.unsigned(p, try exprs.constantExpression(p)), 1 << 16));
+        a.vector = .scalable;
         return p.expect(.r_paren);
     }
     if (open and eql(u8, n, "mode")) {
@@ -703,6 +711,7 @@ pub fn vectorType(p: *Parser, a: *Attributes, given: Type, where: u32) Error!Typ
         r = try t.neonVector(ty, n, if (how == .neon) .vector else .polynomial);
         return t.withCv(r, ty.is_const, ty.is_volatile);
     }
+    if (how == .scalable) return t.withCv(try sve.fixed(p, ty, n, where), ty.is_const, ty.is_volatile);
     if (how == .dependent_bytes or (how == .bytes and t.isDependent(ty))) {
         // As many elements as fit: the size divided by theirs.
         const size = if (how == .bytes) try exprs.integer(p, where, n, t.sizeType()) else n;

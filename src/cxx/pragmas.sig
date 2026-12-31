@@ -80,6 +80,21 @@ pub fn markExact(p: *Parser, f: u32) Error!void {
     return decls.setLinkage(p, f, &.{ .links = true, .linkage = .{ .exact_math = true } });
 }
 
+/// Whether `GCC target("+sve", "arch=armv8-a+crc")` only asks for more than the processor has. On ARM64 that
+/// changes nothing: the functions of the headers and the assembler do not ask what there is.
+fn addsOnly(text: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, text[(std.mem.findScalar(u8, text, '(') orelse return false) + 1 ..], ",\" )");
+    var n: u32 = 0;
+    while (it.next()) |x| : (n += 1) {
+        if ((x[0] != '+' and !std.mem.startsWith(u8, x, "arch=")) or std.mem.indexOf(u8, x, "+no") != null) return false;
+    }
+    return n != 0;
+}
+test "options of ARM64 that only add" {
+    try std.testing.expect(addsOnly("GCC target(\"+sve\")") and addsOnly("GCC target (\"arch=armv8-a+crc\", \"+sve2\")"));
+    for ([_][]const u8{ "GCC target(\"+nosimd\")", "GCC target(\"general-regs-only\")", "GCC target()", "GCC target" }) |x| try std.testing.expect(!addsOnly(x));
+}
+
 /// The pragma at hand, outside of a function or inside one.
 pub fn take(p: *Parser) Error!void {
     const u = p.u;
@@ -107,7 +122,8 @@ pub fn take(p: *Parser) Error!void {
         if (std.meta.stringToEnum(Which, w.second)) |which| {
             // Without `target` the options are advice.
             const x86 = u.target.arch == .x86 or u.target.arch == .x86_64;
-            if (!x86 and which == .target) return p.unsupported("#pragma GCC target is not supported for this processor");
+            const more = u.target.arch == .aarch64 and addsOnly(text);
+            if (!x86 and which == .target and !more) return p.unsupported("#pragma GCC target is not supported for this processor");
             if (x86) switch (which) {
                 .push_options => try x86_vectors.addRegion(p, .push, x86_vectors.regionOf(p)),
                 .pop_options => x86_vectors.endOptions(p),
