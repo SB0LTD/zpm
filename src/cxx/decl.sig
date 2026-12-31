@@ -3014,6 +3014,8 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    // With a value it is the definition: `extern` only says that other files may see it.
+    if (form != .none and !inBlock(p)) d.flags.@"extern" = false;
     if (registers.isRegister(u, v)) return p.failAt(where, "a register of the whole file is given no value here", none);
     if (u.options.c and !inBlock(p)) {
         // `int x;` defines it only when nothing else in the file does: `outside` says so.
