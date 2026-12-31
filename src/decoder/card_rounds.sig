@@ -14,6 +14,17 @@ pub const Few = more.Few;
 const most_spans = 1024;
 /// Keys below which a query is not cut any further.
 const least_span = 1024;
+/// Blocks of a product for each processor of a card: some wait for memory
+/// while others work.
+const blocks_each = 6;
+/// Bytes for what the spans of a product leave, and the fewest numbers of one.
+const parts_room = 64 << 20;
+const least_part = 256;
+/// Bytes for the rows of a product as `narrow` leaves them.
+const packed_room = 24 << 20;
+
+/// CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+const attribute_processors = 16;
 
 pub const Rounds = struct {
     module: ?*anyopaque = null,
@@ -24,14 +35,21 @@ pub const Rounds = struct {
     few: u64 = 0,
     heat: u64 = 0,
     spans: u64 = 0,
+    /// What the spans of products leave.
+    parts: u64 = 0,
+    /// Blocks of a product that keep the whole card busy.
+    busy: usize = 0,
 
-    pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0 };
+    pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, parts: u64 = 0 };
     pub fn sizes(plan: decoder.Plan, lines: usize, last: bool) Sizes {
         if (!plan.serve) return .{};
-        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) 4 * lines else 0, .spans = 4 * more.gaze_room * most_spans };
+        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) 4 * lines else 0, .spans = 4 * more.gaze_room * most_spans, .parts = parts_room + packed_room };
     }
     pub fn open(r: *Rounds, c: *Card) card.Error!void {
         const d = &c.driver;
+        var processors: c_int = 0;
+        try c.check("cuDeviceGetAttribute", d.cuDeviceGetAttribute(&processors, attribute_processors, c.device));
+        r.busy = blocks_each * @as(usize, @intCast(@max(processors, 1)));
         try c.check("cuModuleLoadDataEx", d.cuModuleLoadDataEx(&r.module, @embedFile("card_serve.ptx"), 0, &.{}, &.{}));
         inline for (comptime std.enums.values(more.Kernel), &r.each) |k, *to| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(to, r.module, "decoder_" ++ @tagName(k)));
         inline for (comptime std.enums.values(more.Team), &r.team) |k, *to| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(to, r.module, "decoder_" ++ @tagName(k)));
@@ -50,33 +68,108 @@ pub const Rounds = struct {
         try c.start(@tagName(which), r.team[@backingInt(which)], blocks, kernels.threads, 0, a);
     }
     fn tileFor(size: usize, kind: kernels.Kind) more.Team {
+        @setEvalBranchQuota(100_000);
         return switch (kind) {
             inline else => |x| switch (size) {
-                0 => @field(more.Team, "tile8_" ++ @tagName(x)),
-                1 => @field(more.Team, "tile16_" ++ @tagName(x)),
-                2 => @field(more.Team, "tile32_" ++ @tagName(x)),
-                3 => @field(more.Team, "tile64_" ++ @tagName(x)),
+                inline 0...more.tiles.len - 1 => |i| @field(more.Team, std.fmt.comptimePrint("tile{d}_{s}", .{ more.tiles[i], @tagName(x) })),
                 else => unreachable,
             },
         };
+    }
+
+    /// One of the matrices that the same rows are multiplied with.
+    pub const Job = struct { w: u64, line: usize, in: usize, out: usize, bias: u64, to: u64, to_line: usize };
+    /// The products of the `rows` rows at `x` (bf16, `x_line` numbers apart)
+    /// with up to three matrices of one kind and inner size, in blocks that
+    /// suit the number of rows.
+    pub fn products(r: *const Rounds, c: *Card, kind: kernels.Kind, x: u64, x_line: usize, rows: usize, jobs: []const Job) card.Error!void {
+        const in = kernels.lineOf(jobs[0].in);
+        if (kind == .f16 or kind == .bf16 or r.parts == 0 or rows * in / 32 * 48 > packed_room) {
+            for (jobs) |j| {
+                var a: Args = .{};
+                a.p[0..4].* = .{ j.w, x, j.bias, j.to };
+                a.n[0..6].* = .{ @intCast(j.in), @intCast(j.out), @intCast(rows), @intCast(j.line), @intCast(x_line), @intCast(j.to_line) };
+                try r.product(c, kind, a);
+            }
+            return;
+        }
+        const narrowed = r.parts + parts_room;
+        const items = rows * in / 32;
+        var n: Args = .{};
+        n.p[0..2].* = .{ x, narrowed };
+        n.n[0..2].* = .{ @intCast(in), @intCast(x_line) };
+        try c.start("narrow", r.each[@backingInt(more.Kernel.narrow)], (items + kernels.block - 1) / kernels.block, kernels.block, items, n);
+        var done: usize = 0;
+        while (done < rows) {
+            const left = rows - done;
+            const now = if (left >= 64) left / 64 * 64 else left;
+            const size = more.tileOf(@min(now, 64)).?;
+            var a: Args = .{};
+            a.p[0] = narrowed + done * in / 32 * 48;
+            a.n[0..2].* = .{ @intCast(in), @intCast(now) };
+            var places: usize = 0;
+            for (jobs, 0..) |j, i| {
+                a.p[1 + 3 * i ..][0..3].* = .{ j.w, j.bias, j.to + 4 * done * j.to_line };
+                a.n[2 + i] = @intCast(j.out);
+                a.n[5 + i] = @intCast(j.line);
+                a.n[8 + i] = @intCast(j.to_line);
+                places += (j.out + more.whole_columns - 1) / more.whole_columns * ((now + more.tiles[size] - 1) / more.tiles[size]);
+            }
+            const each = 4 * more.whole_columns * more.tiles[size];
+            const cut = if (places > more.most_places) 1 else @max(1, @min((r.busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
+            a.n[11] = @intCast(partOf(in, cut));
+            a.f[1] = @bitCast(@as(u32, @intCast((a.p[0] - r.parts) / 256)));
+            try r.start(c, switch (kind) {
+                .f16, .bf16 => unreachable,
+                inline else => |q| switch (size) {
+                    inline 0...3 => |s| @field(more.Team, std.fmt.comptimePrint("whole{d}_{s}", .{ more.tiles[s], @tagName(q) })),
+                    else => unreachable,
+                },
+            }, a);
+            done += now;
+        }
     }
 
     /// A product as `Product` makes it (`a`: its p and n, without a list of
     /// lines), in blocks that suit the number of rows: whole ones of 128, and
     /// the smallest tile that holds the rest.
     pub fn product(r: *const Rounds, c: *Card, kind: kernels.Kind, a: Args) card.Error!void {
+        @setEvalBranchQuota(100_000);
         var b = a;
         var left = a.n[2];
         while (left > 0) {
             const now = if (left >= 128) left / 128 * 128 else left;
+            const size = more.tileOf(@min(now, 128)).?;
             b.n[2] = now;
-            if (more.tileOf(now)) |size| try r.start(c, tileFor(size, kind), b) else try c.team(switch (kind) {
-                inline else => |x| @field(kernels.Team, "product_" ++ @tagName(x)),
-            }, b);
+            const in = kernels.lineOf(a.n[0]);
+            const which = tileFor(size, kind);
+            const columns: usize = more.tile_columns;
+            const blocks = (a.n[1] + columns - 1) / columns * ((now + more.tiles[size] - 1) / more.tiles[size]);
+            const cut = r.cutOf(in, blocks, 4 * @as(usize, a.n[1]) * now);
+            b.n[7] = @intCast(cut);
+            b.n[8] = @intCast(partOf(in, cut));
+            b.p[5] = r.parts;
+            try r.start(c, which, b);
+            if (cut > 1) {
+                const items = @as(usize, a.n[1]) * now;
+                try c.start("gather", r.each[@backingInt(more.Kernel.gather)], (items + kernels.block - 1) / kernels.block, kernels.block, items, b);
+            }
             b.p[1] += 2 * @as(u64, now) * a.n[4];
             b.p[3] += 4 * @as(u64, now) * a.n[5];
             left -= now;
         }
+    }
+    /// Into how many spans lines of `in` numbers are cut, for a product of so
+    /// many blocks whose results need `bytes`.
+    fn cutOf(r: *const Rounds, in: usize, blocks: usize, bytes: usize) usize {
+        if (r.parts == 0) return 1;
+        const want = @min((r.busy + blocks - 1) / blocks, parts_room / bytes, in / least_part);
+        if (want < 2) return 1;
+        const part = partOf(in, want);
+        return (in + part - 1) / part;
+    }
+    fn partOf(in: usize, cut: usize) usize {
+        return std.mem.alignForward(usize, (in + cut - 1) / cut, least_part);
     }
 
     /// The attention of single queries (`a`: as for `Look`), when it is one
@@ -140,7 +233,7 @@ test "attention of single tokens is cut to what there is room for" {
 const Tried = struct {
     card: Card = .{},
     rounds: Rounds = .{},
-    const bytes = 32 << 20;
+    const bytes = 128 << 20;
 
     fn open(t: *Tried) !void {
         const driver = card.Driver.load() orelse return error.SkipZigTest;
@@ -150,6 +243,7 @@ const Tried = struct {
         try t.card.prepare();
         try t.rounds.open(&t.card);
         try t.card.check("cuMemAlloc", driver.cuMemAlloc_v2(&t.card.memory, bytes));
+        try t.card.check("cuMemsetD8", driver.cuMemsetD8_v2(t.card.memory, 0, bytes));
     }
     fn close(t: *Tried) void {
         t.rounds.close(&t.card.driver);
@@ -167,8 +261,8 @@ test "the tiles give what whole blocks give" {
     try tried.open();
     defer tried.close();
     const S = struct {
-        var w: [300 * 256]u16 = undefined;
-        var x: [140 * 256]u16 = undefined;
+        var w: [300 * 1024]u16 = undefined;
+        var x: [140 * 1024]u16 = undefined;
         var one: [140 * 320]f32 = undefined;
         var other: [140 * 320]f32 = undefined;
     };
@@ -178,18 +272,86 @@ test "the tiles give what whole blocks give" {
     const c = &tried.card;
     const x = c.memory + (1 << 20);
     const out = c.memory + (2 << 20);
+    // The lines are cut into four, and their sums need little of the room.
+    tried.rounds.parts = c.memory + (20 << 20);
     try c.put(c.memory, std.mem.sliceAsBytes(&S.w));
     try c.put(x, std.mem.sliceAsBytes(&S.x));
     for ([_]u32{ 1, 5, 8, 9, 16, 24, 32, 33, 64, 65, 128, 140 }) |rows| {
         var a: Args = .{};
         a.p[0..4].* = .{ c.memory, x, 0, out };
-        a.n[0..6].* = .{ 256, 300, rows, 512, 256, 320 };
+        a.n[0..6].* = .{ 1024, 300, rows, 2048, 1024, 320 };
         try c.team(.product_bf16, a);
         try c.get(std.mem.sliceAsBytes(&S.one), out);
         a.p[3] = out + (1 << 20);
         try tried.rounds.product(c, .bf16, a);
         try c.get(std.mem.sliceAsBytes(&S.other), a.p[3]);
-        for (0..rows) |row| for (S.one[row * 320 ..][0..300], S.other[row * 320 ..][0..300]) |p, q| try std.testing.expectApproxEqAbs(p, q, 1e-3);
+        for (0..rows) |row| for (S.one[row * 320 ..][0..300], S.other[row * 320 ..][0..300]) |p, q| try std.testing.expectApproxEqAbs(p, q, 4e-3);
+    }
+}
+test "products in whole numbers are close to those in bf16" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const in = 512;
+    const out = 200;
+    const S = struct {
+        var w: [out * 2 * 1024]u8 align(4) = undefined;
+        var x: [140 * in]u16 = undefined;
+        var one: [140 * out]f32 = undefined;
+        var other: [140 * out]f32 = undefined;
+    };
+    for (&S.x) |*to| to.* = @truncate(@as(u32, @bitCast(Tried.number() * Tried.number())) >> 16);
+    const c = &tried.card;
+    const x = c.memory + (1 << 20);
+    const to = c.memory + (2 << 20);
+    tried.rounds.parts = c.memory + (20 << 20);
+    try c.put(x, std.mem.sliceAsBytes(&S.x));
+    inline for (.{ .q4_0, .q8_0, .q4_k, .q5_k, .q6_k }) |kind| {
+        const line = kernels.lineBytes(kind, in);
+        for (S.w[0 .. out * line]) |*b| b.* = Tried.random.random().int(u8);
+        // Scales that are numbers.
+        const half: [2]u8 = @bitCast(@as(f16, 0.01));
+        for (0..out) |i| for (0..in / 32) |p| {
+            const l = S.w[i * line ..][0..line];
+            switch (kind) {
+                .q4_0 => l[in / 2 + p * 2 ..][0..2].* = half,
+                .q8_0 => l[in + p * 2 ..][0..2].* = half,
+                .q4_k => for (0..2) |h| {
+                    l[p / 8 * 144 + h * 2 ..][0..2].* = half;
+                },
+                .q5_k => for (0..2) |h| {
+                    l[p / 8 * 176 + h * 2 ..][0..2].* = half;
+                },
+                else => l[in / 4 * 3 + in / 16 + p / 8 * 2 ..][0..2].* = half,
+            }
+        };
+        try c.put(c.memory, S.w[0 .. out * line]);
+        for ([_]u32{ 1, 8, 13, 32, 50, 128, 140 }) |rows| {
+            var a: Args = .{};
+            a.p[0..4].* = .{ c.memory, x, 0, to };
+            a.n[0..6].* = .{ in, out, rows, @intCast(line), in, out };
+            try c.team(@field(kernels.Team, "product_" ++ @tagName(kind)), a);
+            try c.get(std.mem.sliceAsBytes(&S.one), to);
+            a.p[3] = to + (1 << 20);
+            // The same twice, as two matrices.
+            const job: Rounds.Job = .{ .w = a.p[0], .line = line, .in = in, .out = out, .bias = 0, .to = to + (1 << 20), .to_line = out };
+            var second = job;
+            second.to += 1 << 20;
+            try tried.rounds.products(c, kind, x, in, rows, &.{ job, second });
+            for (0..2) |_| try tried.rounds.products(c, kind, x, in, rows, &.{second});
+            try c.get(std.mem.sliceAsBytes(&S.other), a.p[3]);
+            var sum: f64 = 0;
+            var apart: f64 = 0;
+            for (S.one[0 .. rows * out], S.other[0 .. rows * out]) |p, q| {
+                sum += p * p;
+                apart += (p - q) * (p - q);
+            }
+            const share = @sqrt(apart / sum);
+            if (!(share < 0.008)) {
+                std.debug.print("{s}, {d} rows: {d:.4} apart\n", .{ @tagName(kind), rows, share });
+                return error.TooFarApart;
+            }
+        }
     }
 }
 test "attention in spans gives what one query and head at a time give" {

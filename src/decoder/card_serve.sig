@@ -42,8 +42,15 @@ pub const Few = extern struct {
     values: [tops]f32 = @splat(0),
 };
 /// Rows that a block of a `Tile` makes: the smallest that holds what is left
-/// is taken, and `Product` of card_kernels.sig for more.
-pub const tiles = [_]u32{ 8, 16, 32, 64 };
+/// is taken, and as many of the largest as more of them need.
+pub const tiles = [_]u32{ 8, 16, 32, 64, 128 };
+/// Columns of a block of a `Tile`.
+pub const tile_columns = 128;
+/// The same of a `Whole`, and how many of its places there may be.
+pub const whole_columns = 64;
+pub const most_places = 1 << 16;
+/// Added to a small number it leaves this as a whole one in the lowest bits.
+const lift: f32 = 12582912;
 /// The smallest of `tiles` for so many rows; null: they are too many.
 pub fn tileOf(rows: usize) ?usize {
     return for (tiles, 0..) |most, i| {
@@ -83,8 +90,107 @@ pub const list = struct {
         }
         k.store(a.n[8], a.p[3], @as(u64, query) * a.n[5] + head * a.n[6] + number, x / sum);
     }
+
+    /// Makes 32 numbers of x (bf16) bytes for `Whole`; an item is so many of a
+    /// row. p: x, out: 32 bytes, their scale, the sums of both halves and of
+    /// all. n: inner size, length of a line of x.
+    pub fn narrow(i: u32, a: Args) void {
+        const units = a.n[0] / 32;
+        const from = a.p[0] + 2 * (@as(u64, i / units) * a.n[1] + (i % units) * 32);
+        var y: [32]f32 = undefined;
+        var most: f32 = 1e-30;
+        inline for (UpTo(4).all) |j| {
+            const eight = k.eight(from + 16 * j);
+            inline for (UpTo(4).all) |l| {
+                y[j * 8 + l * 2] = k.brain(eight[l] & 0xffff);
+                y[j * 8 + l * 2 + 1] = @bitCast(eight[l] & 0xffff0000);
+            }
+        }
+        inline for (UpTo(32).all) |j| most = @max(most, @abs(y[j]));
+        const by = 127 / most;
+        const scale = most / 127;
+        var sums: [2]f32 = @splat(0);
+        var word: [8]u32 = @splat(0);
+        inline for (UpTo(32).all) |j| {
+            const up = @mulAdd(f32, y[j], by, lift);
+            sums[j / 16] += up - lift;
+            word[j / 4] |= (@as(u32, @bitCast(up)) & 255) << ((j % 4) * 8);
+        }
+        const to = a.p[1] + 48 * @as(u64, i);
+        at(Eight, to)[0] = .{ word[0], word[1], word[2], word[3] };
+        at(Eight, to + 16)[0] = .{ word[4], word[5], word[6], word[7] };
+        at(@Vector(4, f32), to + 32)[0] = .{ scale, sums[0] * scale, sums[1] * scale, (sums[0] + sums[1]) * scale };
+    }
+
+    /// Adds the spans of a `Tile` together. An item is a number of a row; p
+    /// and n as there.
+    pub fn gather(i: u32, a: Args) void {
+        const row = i / a.n[1];
+        const x = i % a.n[1];
+        var sum: f32 = if (a.p[2] != 0) at(f32, a.p[2])[x] else 0;
+        const from = a.p[5] + 4 * @as(u64, i);
+        const each = 4 * @as(u64, a.n[2]) * a.n[1];
+        var span: u32 = 0;
+        while (span < a.n[7]) : (span += 1) sum += at(f32, from + span * each)[0];
+        at(f32, a.p[3] + 4 * (@as(u64, row) * a.n[5] + x))[0] = sum;
+    }
 };
 pub const Kernel = std.meta.DeclEnum(list);
+
+/// A result of a block of a `Tile`: to its place, or for `gather`.
+inline fn leave(a: Args, span: u32, y: u32, x: u32, value: f32) void {
+    if (y >= a.n[2] or x >= a.n[1]) return;
+    if (a.n[7] == 1) {
+        const add = if (a.p[2] != 0) at(f32, a.p[2])[x] else 0;
+        at(f32, a.p[3] + 4 * (@as(u64, y) * a.n[5] + x))[0] = value + add;
+    } else at(f32, a.p[5] + 4 * ((@as(u64, span) * a.n[2] + y) * a.n[1] + x))[0] = value;
+}
+/// All that this thread wrote is seen before what it writes next.
+inline fn before() void {
+    asm volatile ("fence.acq_rel.gpu;" ::: .{ .memory = true });
+}
+/// Counts one up; returns what was there.
+inline fn countUp(address: u64) u32 {
+    return asm volatile ("atom.global.add.u32 %[r], [%[a]], 1;"
+        : [r] "=r" (-> u32),
+        : [a] "l" (address),
+        : .{ .memory = true });
+}
+/// The product of 16 lines of bytes with 8, `n` * 8 deep, on the tensor cores:
+/// `lift` and its sums, as f32.
+inline fn wholes(comptime kinds: []const u8, comptime n: u32, a: [n]u32, b: [n / 2]u32) [4]u32 {
+    var r0: u32 = undefined;
+    var r1: u32 = undefined;
+    var r2: u32 = undefined;
+    var r3: u32 = undefined;
+    if (n == 4) {
+        asm volatile ("mma.sync.aligned.m16n8k32.row.col.s32." ++ kinds ++ ".s32 {%[r0],%[r1],%[r2],%[r3]}, {%[a0],%[a1],%[a2],%[a3]}, {%[b0],%[b1]}, {%[z],%[z],%[z],%[z]};"
+            : [r0] "=r" (r0),
+              [r1] "=r" (r1),
+              [r2] "=r" (r2),
+              [r3] "=r" (r3),
+            : [a0] "r" (a[0]),
+              [a1] "r" (a[1]),
+              [a2] "r" (a[2]),
+              [a3] "r" (a[3]),
+              [b0] "r" (b[0]),
+              [b1] "r" (b[1]),
+              [z] "r" (@as(u32, @bitCast(lift))),
+        );
+    } else {
+        asm volatile ("mma.sync.aligned.m16n8k16.row.col.s32." ++ kinds ++ ".s32 {%[r0],%[r1],%[r2],%[r3]}, {%[a0],%[a1]}, {%[b0]}, {%[z],%[z],%[z],%[z]};"
+            : [r0] "=r" (r0),
+              [r1] "=r" (r1),
+              [r2] "=r" (r2),
+              [r3] "=r" (r3),
+            : [a0] "r" (a[0]),
+              [a1] "r" (a[1]),
+              [b0] "r" (b[0]),
+              [z] "r" (@as(u32, @bitCast(lift))),
+        );
+    }
+    return .{ r0, r1, r2, r3 };
+}
 
 pub const teams = struct {
     /// `Product` of card_kernels.sig for a few rows: a block makes `side` rows
@@ -93,15 +199,18 @@ pub const teams = struct {
     /// Two such blocks fit beside each other up to 32 rows: while one waits
     /// for memory the other works. For 8 rows the weights are the matrix with
     /// 16 rows of the tensor cores, else x is.
-    /// p and n as there, without a list of lines.
+    /// p and n as there, without a list of lines. n7: into how many spans the
+    /// numbers of a line are cut, a block for each, so that a narrow matrix
+    /// keeps the whole card busy too; n8: the numbers of one. With more than
+    /// one span the sums go to p5, for `gather`.
     fn Tile(comptime kind: k.Kind, comptime side: u32) type {
         return struct {
-            const columns = 128;
+            pub const columns = tile_columns;
             const depth = 64;
             const pitch = (depth + 8) / 2;
             pub const words = (side + columns) * pitch;
             pub fn blocks(a: Args) u32 {
-                return ((a.n[1] + columns - 1) / columns) * ((a.n[2] + side - 1) / side);
+                return ((a.n[1] + columns - 1) / columns) * ((a.n[2] + side - 1) / side) * a.n[7];
             }
             /// Of x each thread brings as many pieces of 8 numbers as make the
             /// rows; for 8 rows only half of the threads have one.
@@ -141,12 +250,14 @@ pub const teams = struct {
             inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
                 const down = (a.n[2] + side - 1) / side;
                 const row = (group % down) * side;
-                const column = group / down * columns;
-                const line = k.lineOf(a.n[0]);
+                const span = (group / down) % a.n[7];
+                const column = group / down / a.n[7] * columns;
+                const first = span * a.n[8];
+                const line = @min(k.lineOf(a.n[0]), first + a.n[8]);
                 const mine = t / 32 * 32;
                 var c: [downs][acrosses][4]f32 = @splat(@splat(@splat(0)));
-                var next = bring(t, row, column, a, 0);
-                var from: u32 = 0;
+                var next = bring(t, row, column, a, first);
+                var from: u32 = first;
                 while (from < line) : (from += depth) {
                     inline for (UpTo(pieces).all) |i| {
                         const piece = t + i * threads;
@@ -176,12 +287,7 @@ pub const teams = struct {
                 }
                 inline for (UpTo(downs).all) |m| inline for (UpTo(acrosses).all) |n| inline for (UpTo(4).all) |i| {
                     const h = Hold.c(t % 32, i);
-                    const y = row + if (side == 8) h[1] else m * 16 + h[0];
-                    const x = column + mine + if (side == 8) m * 16 + h[0] else n * 8 + h[1];
-                    if (y < a.n[2] and x < a.n[1]) {
-                        const add = if (a.p[2] != 0) at(f32, a.p[2])[x] else 0;
-                        at(f32, a.p[3] + 4 * (@as(u64, y) * a.n[5] + x))[0] = c[m][n][i] + add;
-                    }
+                    leave(a, span, row + if (side == 8) h[1] else m * 16 + h[0], column + mine + if (side == 8) m * 16 + h[0] else n * 8 + h[1], c[m][n][i]);
                 };
             }
         };
@@ -214,6 +320,245 @@ pub const teams = struct {
     pub const tile64_q4_k = Tile(.q4_k, 64);
     pub const tile64_q5_k = Tile(.q5_k, 64);
     pub const tile64_q6_k = Tile(.q6_k, 64);
+    pub const tile128_f16 = Tile(.f16, 128);
+    pub const tile128_bf16 = Tile(.bf16, 128);
+    pub const tile128_q4_0 = Tile(.q4_0, 128);
+    pub const tile128_q8_0 = Tile(.q8_0, 128);
+    pub const tile128_q4_k = Tile(.q4_k, 128);
+    pub const tile128_q5_k = Tile(.q5_k, 128);
+    pub const tile128_q6_k = Tile(.q6_k, 128);
+
+    /// `Tile` for packed weights, whose numbers are bytes and are multiplied
+    /// as such: the tensor cores of a GeForce do four times as many of these
+    /// as of bf16 with sums in f32 (NVIDIA RTX Blackwell GPU Architecture,
+    /// appendix A). x comes from `narrow`: every 32 of its numbers are bytes
+    /// with a scale of their own. What two such pieces give is a whole number,
+    /// exact; their scales are put to it at once.
+    ///
+    /// Up to three matrices with the same x, a block for `columns` of their
+    /// rows and a span of the inner side: a narrow matrix keeps the whole card
+    /// busy too. The block of a place that is done last adds what the others
+    /// of its place have left.
+    /// p0: x as `narrow` left it. p, for each matrix: w, bias or 0, out (f32).
+    /// n0: inner size; n1: rows; n2..: rows of each matrix (0: none); n5..:
+    /// bytes of their lines; n8..: lengths of the lines of each out; n11:
+    /// numbers of a span. f1, as a whole number: how far below p0 the room
+    /// begins, in 256 bytes; it has `most_places` counters, all 0, then what
+    /// the blocks leave.
+    fn Whole(comptime kind: k.Kind, comptime side: u32) type {
+        return struct {
+            /// Threads beside each other read what lies beside each other in
+            /// memory, `depth` numbers of a line: a card's memory is slow when
+            /// each wants a few bytes of another line.
+            pub const columns = whole_columns;
+            /// (more of Q6_K, with its many scales, would not fit a block)
+            const depth: u32 = if (kind == .q6_k) 128 else 256;
+            const each: u32 = if (kind == .q6_k) 16 else 32;
+            const parts = depth / each;
+            /// A line: its bytes, and for each part {scale, what is added}. Of
+            /// x the latter is the sum of the part. Lines a multiple of 4
+            /// apart, but not of 8, so that no two threads want one bank.
+            const pitch = depth / 4 + 2 * parts + 4;
+            const beside = depth / 4;
+            pub const words = (side + columns) * pitch;
+            inline fn spansOf(a: Args) u32 {
+                return (a.n[0] + a.n[11] - 1) / a.n[11];
+            }
+            inline fn placesOf(a: Args, m: u32) u32 {
+                return (a.n[2 + m] + columns - 1) / columns * ((a.n[1] + side - 1) / side);
+            }
+            pub fn blocks(a: Args) u32 {
+                return (placesOf(a, 0) + placesOf(a, 1) + placesOf(a, 2)) * spansOf(a);
+            }
+            /// Pieces of x (32 numbers) and of the weights (64) that a thread
+            /// brings.
+            const across = depth / 32;
+            const run_of = depth / 64;
+            const pieces = @max(1, side * across / threads);
+            const loads = columns * run_of / threads;
+            const Load = struct { x: [pieces][3]Eight, w: [loads]k.Raw };
+            const Two = @Vector(2, f32);
+            const Mine = struct { w: u64, bias: u64, out: u64, count: u32, line: u32, out_line: u32, row: u32, column: u32 };
+
+            inline fn bring(t: u32, m: *const Mine, a: Args, from: u32) Load {
+                var l: Load = undefined;
+                const in = a.n[0];
+                inline for (UpTo(pieces).all) |i| {
+                    const piece = (t + i * threads) % (side * across);
+                    const row = @min(m.row + piece / across, a.n[1] - 1);
+                    // (past the end the weights are nothing)
+                    const start = a.p[0] + 48 * (@as(u64, row) * (in / 32) + @min(from / 32 + piece % across, in / 32 - 1));
+                    inline for (UpTo(3).all) |j| l.x[i][j] = k.eight(start + 16 * j);
+                }
+                inline for (UpTo(loads).all) |i| {
+                    const piece = t + i * threads;
+                    l.w[i] = k.fetch(kind, m.w + @as(u64, @min(m.column + piece / run_of, m.count - 1)) * m.line, in, @min(from + (piece % run_of) * 64, in - 64));
+                }
+                return l;
+            }
+            /// The matrix of 16 lines, and that of 8, as a thread holds them.
+            const longs = each / 8;
+            const shorts = each / 16;
+            inline fn long(t: u32, s: Shared, line: u32, part: u32) [longs]u32 {
+                var l: [longs]u32 = undefined;
+                const lane = t % 32;
+                inline for (UpTo(longs).all) |i| l[i] = @bitCast(s[(line + lane / 4 + (i & 1) * 8) * pitch + part * each / 4 + lane % 4 + (i >> 1) * 4]);
+                return l;
+            }
+            inline fn short(t: u32, s: Shared, line: u32, part: u32) [shorts]u32 {
+                var r: [shorts]u32 = undefined;
+                const lane = t % 32;
+                inline for (UpTo(shorts).all) |i| r[i] = @bitCast(s[(line + lane / 4) * pitch + part * each / 4 + lane % 4 + i * 4]);
+                return r;
+            }
+            /// {scale, what is added} of the two lines that a thread has
+            /// results of, in the matrix of 16 lines and in that of 8.
+            inline fn longScales(t: u32, s: Shared, line: u32, part: u32) [2]Two {
+                const mine = line + (t % 32) / 4;
+                return .{ k.getEight(Two, s, mine * pitch + beside + part * 2), k.getEight(Two, s, (mine + 8) * pitch + beside + part * 2) };
+            }
+            inline fn shortScales(t: u32, s: Shared, line: u32, part: u32) [2]Two {
+                const mine = line + (t % 4) * 2;
+                return .{ k.getEight(Two, s, mine * pitch + beside + part * 2), k.getEight(Two, s, (mine + 1) * pitch + beside + part * 2) };
+            }
+            inline fn add(v: [4]u32, long_scales: [2]Two, short_scales: [2]Two, c: *[4]f32) void {
+                inline for (UpTo(4).all) |i| {
+                    const p = long_scales[i >> 1];
+                    const q = short_scales[i & 1];
+                    // `wholes` began at `lift`; sums stay below 2^22.
+                    const whole = @as(f32, @bitCast(v[i])) - lift;
+                    c[i] = @mulAdd(f32, p[1], q[1], @mulAdd(f32, whole * p[0], q[0], c[i]));
+                }
+            }
+            const downs = if (side == 8) columns / 64 else side / 16;
+            const acrosses = if (side == 8) 1 else columns / 32;
+
+            inline fn run(t: u32, block: u32, a: Args, s: Shared) void {
+                const in = a.n[0];
+                const spans = spansOf(a);
+                const place = block / spans;
+                const span = block % spans;
+                const one = placesOf(a, 0);
+                const two = one + placesOf(a, 1);
+                const which: u32 = if (place < one) 0 else if (place < two) 1 else 2;
+                const inside = if (which == 0) place else if (which == 1) place - one else place - two;
+                const down = (a.n[1] + side - 1) / side;
+                const m: Mine = .{
+                    .w = if (which == 0) a.p[1] else if (which == 1) a.p[4] else a.p[7],
+                    .bias = if (which == 0) a.p[2] else if (which == 1) a.p[5] else a.p[8],
+                    .out = if (which == 0) a.p[3] else if (which == 1) a.p[6] else a.p[9],
+                    .count = if (which == 0) a.n[2] else if (which == 1) a.n[3] else a.n[4],
+                    .line = if (which == 0) a.n[5] else if (which == 1) a.n[6] else a.n[7],
+                    .out_line = if (which == 0) a.n[8] else if (which == 1) a.n[9] else a.n[10],
+                    .row = (inside % down) * side,
+                    .column = inside / down * columns,
+                };
+                const first = span * a.n[11];
+                const end = @min(in, first + a.n[11]);
+                const mine = t / 32 * (columns / 4);
+                var c: [downs][acrosses][4]f32 = @splat(@splat(@splat(0)));
+                var next = bring(t, &m, a, first);
+                var from: u32 = first;
+                while (from < end) : (from += depth) {
+                    inline for (UpTo(pieces).all) |i| {
+                        const piece = t + i * threads;
+                        if (piece < side * across) {
+                            const to = piece / across * pitch;
+                            const at_line = piece % across;
+                            const x = &next.x[i];
+                            k.putEight(s, to + at_line * 8, x[0]);
+                            k.putEight(s, to + at_line * 8 + 4, x[1]);
+                            const four: @Vector(4, f32) = @bitCast(x[2]);
+                            if (each == 32) k.putEight(s, to + beside + at_line * 2, Two{ four[0], four[3] }) else k.putEight(s, to + beside + at_line * 4, @Vector(4, f32){ four[0], four[1], four[0], four[2] });
+                        }
+                    }
+                    inline for (UpTo(loads).all) |l| {
+                        const piece = t + l * threads;
+                        const at_line = piece % run_of;
+                        const start = from + at_line * 64;
+                        const w = k.bytesOf(kind, &next.w[l], @min(start, in - 64));
+                        const to = (side + piece / run_of) * pitch;
+                        inline for (UpTo(4).all) |i| k.putEight(s, to + at_line * 16 + i * 4, Eight{ w.words[i * 4], w.words[i * 4 + 1], w.words[i * 4 + 2], w.words[i * 4 + 3] });
+                        inline for (UpTo(64 / each).all) |g| k.putEight(s, to + beside + (at_line * 64 / each + g) * 2, if (start < end) Two{ w.scale[g * each / 16], w.offset[g * each / 16] } else Two{ 0, 0 });
+                    }
+                    // The next piece is on its way while this one is worked on.
+                    if (from + depth < end) next = bring(t, &m, a, from + depth);
+                    wait();
+                    inline for (UpTo(parts).all) |g| if (side == 8) {
+                        const x = short(t, s, 0, g);
+                        const of_x = shortScales(t, s, 0, g);
+                        inline for (UpTo(downs).all) |y| add(wholes("u8.s8", longs, long(t, s, side + mine + y * 16, g), x), longScales(t, s, side + mine + y * 16, g), of_x, &c[y][0]);
+                    } else {
+                        var r: [acrosses][shorts]u32 = undefined;
+                        var of_w: [acrosses][2]Two = undefined;
+                        inline for (UpTo(acrosses).all) |n| {
+                            r[n] = short(t, s, side + mine + n * 8, g);
+                            of_w[n] = shortScales(t, s, side + mine + n * 8, g);
+                        }
+                        inline for (UpTo(downs).all) |y| {
+                            const x = long(t, s, y * 16, g);
+                            const of_x = longScales(t, s, y * 16, g);
+                            inline for (UpTo(acrosses).all) |n| add(wholes("s8.u8", longs, x, r[n]), of_x, of_w[n], &c[y][n]);
+                        }
+                    };
+                    wait();
+                }
+                if (spans > 1) {
+                    const results = downs * acrosses * 4;
+                    const room = a.p[0] - 256 * @as(u64, @as(u32, @bitCast(a.f[1])));
+                    const left = room + 4 * most_places + 4 * @as(u64, block - span) * columns * side;
+                    const own = at(f32, left + 4 * @as(u64, span) * columns * side);
+                    inline for (UpTo(results).all) |i| own[i * threads + t] = c[i / 4 / acrosses][(i / 4) % acrosses][i % 4];
+                    wait();
+                    if (t == 0) {
+                        // What was left is seen by all before the count is.
+                        before();
+                        const seen = countUp(room + 4 * @as(u64, place));
+                        before();
+                        if (seen == spans - 1) at(u32, room + 4 * @as(u64, place))[0] = 0;
+                        k.putEight(s, 0, seen);
+                    }
+                    wait();
+                    if (k.getEight(u32, s, 0) != spans - 1) return;
+                    inline for (UpTo(results).all) |i| {
+                        var sum: f32 = 0;
+                        var n: u32 = 0;
+                        while (n < spans) : (n += 1) sum += at(f32, left + 4 * (@as(u64, n) * columns * side + i * threads + t))[0];
+                        c[i / 4 / acrosses][(i / 4) % acrosses][i % 4] = sum;
+                    }
+                }
+                inline for (UpTo(downs).all) |y| inline for (UpTo(acrosses).all) |n| inline for (UpTo(4).all) |i| {
+                    const h = Hold.c(t % 32, i);
+                    const to = m.row + if (side == 8) h[1] else y * 16 + h[0];
+                    const x = m.column + mine + if (side == 8) y * 16 + h[0] else n * 8 + h[1];
+                    if (to < a.n[1] and x < m.count) {
+                        const more = if (m.bias != 0) at(f32, m.bias)[x] else 0;
+                        at(f32, m.out + 4 * (@as(u64, to) * m.out_line + x))[0] = c[y][n][i] + more;
+                    }
+                };
+            }
+        };
+    }
+    pub const whole8_q4_0 = Whole(.q4_0, 8);
+    pub const whole8_q8_0 = Whole(.q8_0, 8);
+    pub const whole8_q4_k = Whole(.q4_k, 8);
+    pub const whole8_q5_k = Whole(.q5_k, 8);
+    pub const whole8_q6_k = Whole(.q6_k, 8);
+    pub const whole16_q4_0 = Whole(.q4_0, 16);
+    pub const whole16_q8_0 = Whole(.q8_0, 16);
+    pub const whole16_q4_k = Whole(.q4_k, 16);
+    pub const whole16_q5_k = Whole(.q5_k, 16);
+    pub const whole16_q6_k = Whole(.q6_k, 16);
+    pub const whole32_q4_0 = Whole(.q4_0, 32);
+    pub const whole32_q8_0 = Whole(.q8_0, 32);
+    pub const whole32_q4_k = Whole(.q4_k, 32);
+    pub const whole32_q5_k = Whole(.q5_k, 32);
+    pub const whole32_q6_k = Whole(.q6_k, 32);
+    pub const whole64_q4_0 = Whole(.q4_0, 64);
+    pub const whole64_q8_0 = Whole(.q8_0, 64);
+    pub const whole64_q4_k = Whole(.q4_k, 64);
+    pub const whole64_q5_k = Whole(.q5_k, 64);
+    pub const whole64_q6_k = Whole(.q6_k, 64);
 
     /// Attention of single queries, each of any slot, in models whose heads
     /// share their keys and values: up to 16 heads of a group go along the
@@ -506,7 +851,7 @@ pub const teams = struct {
         }
     };
 };
-pub const Team = enum { top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k };
+pub const Team = enum { top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {
@@ -554,5 +899,6 @@ test "the rooms of the serving kernels fit a block, and the tiles hold their row
     try std.testing.expectEqual(1, tileOf(9).?);
     try std.testing.expectEqual(2, tileOf(24).?);
     try std.testing.expectEqual(3, tileOf(64).?);
-    try std.testing.expect(tileOf(65) == null);
+    try std.testing.expectEqual(4, tileOf(65).?);
+    try std.testing.expect(tileOf(129) == null);
 }

@@ -57,7 +57,7 @@ inline fn real(x: u32) f32 {
 pub inline fn half(x: u32) f32 {
     return @as(f16, @bitCast(@as(u16, @truncate(x))));
 }
-inline fn brain(x: u32) f32 {
+pub inline fn brain(x: u32) f32 {
     return @bitCast(x << 16);
 }
 /// To the nearest, ties to even.
@@ -156,8 +156,8 @@ inline fn scales(s: Eight, j: u32) [2]f32 {
 }
 /// 64 weights as bytes, four to a word. Each 16 of them are
 /// byte * scale + offset.
-const Bytes = struct { words: [16]u32, scale: [4]f32, offset: [4]f32 };
-inline fn bytesOf(comptime kind: Kind, r: *const Raw, k: u32) Bytes {
+pub const Bytes = struct { words: [16]u32, scale: [4]f32, offset: [4]f32 };
+pub inline fn bytesOf(comptime kind: Kind, r: *const Raw, k: u32) Bytes {
     var b: Bytes = undefined;
     const low = 0x0f0f0f0f;
     inline for (UpTo(16).all) |i| b.words[i] = switch (kind) {

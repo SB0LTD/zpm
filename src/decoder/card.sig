@@ -593,6 +593,7 @@ pub const Part = struct {
             .{ &p.rounds.few, beside.few },
             .{ &p.rounds.heat, beside.heat },
             .{ &p.rounds.spans, beside.spans },
+            .{ &p.rounds.parts, beside.parts },
             .{ &p.x, 4 * n * width },
             .{ &p.fresh, 4 * n * width },
             .{ &p.theirs, if (p.cut.count > 1) 4 * n * width else 0 },
@@ -1355,11 +1356,25 @@ pub const Part = struct {
         };
     }
     fn plainTimes(p: *Part, w: *const Work, x: u64, x_line: usize, jobs: []const Job) Error!void {
+        if (w.prompt and p.rounds.on()) {
+            var took: [3]bool = @splat(false);
+            for (jobs, 0..) |first, i| if (!took[i]) {
+                var some: [3]Rounds.Job = undefined;
+                var count: usize = 0;
+                for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind) {
+                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line };
+                    count += 1;
+                    t.* = true;
+                };
+                try p.rounds.products(&p.card, first.h.kind, x, x_line, w.n, some[0..count]);
+            };
+            return;
+        }
         if (w.prompt) {
             for (jobs) |j| {
                 const h = j.h;
                 const a = argsOf(.{ h.at, x, h.bias, j.to }, .{ h.in, h.out, w.n, h.line(), x_line, j.line }, 0);
-                if (p.rounds.on()) try p.rounds.product(&p.card, h.kind, a) else try p.card.team(teamOf("product_", h.kind), a);
+                try p.card.team(teamOf("product_", h.kind), a);
             }
             return;
         }
