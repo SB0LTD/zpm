@@ -32,6 +32,9 @@ const written = @import("written.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
+const pragmas = @import("pragmas.sig");
+const vla = @import("vla.sig");
+const registers = @import("registers.sig");
 const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
@@ -114,7 +117,7 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked", "force_align" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
         x.unprotected = x.unprotected or y.unprotected;
@@ -397,11 +400,11 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "address_space", "naked", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
+    for ([_][]const u8{ "address_space", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     const arch = u.target.arch;
-    const refused = if (eql(u8, n, "regparm")) arch == .x86 else if (eql(u8, n, "force_align_arg_pointer")) arch == .x86 or arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
+    const refused = if (eql(u8, n, "force_align_arg_pointer")) arch == .x86_64 else if (eql(u8, n, "ms_struct")) !u.target.msBitfields() else eql(u8, n, "gcc_struct") and u.target.msBitfields();
     if (refused) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     // The others only advise.
 }
@@ -498,6 +501,14 @@ fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32)
     if (eql(u8, n, "returns_twice")) {
         if (open) return false;
         x.returns_twice = true;
+    } else if (eql(u8, n, "naked")) {
+        if (open) return false;
+        x.naked = true;
+        // Whoever calls it knows nothing of what it does.
+        a.no_inline = true;
+    } else if (eql(u8, n, "force_align_arg_pointer") and p.u.target.arch == .x86) {
+        if (open) return false;
+        x.force_align = true;
     } else if (eql(u8, n, "no_sanitize_thread")) {
         x.no_tsan = true;
     } else if (eql(u8, n, "no_sanitize_coverage")) {
@@ -978,7 +989,7 @@ pub fn conversionType(p: *Parser) Error!Type {
     if (s.ty == types.no_type) return p.fail("a type is expected after 'operator'");
     var how: types.Convention = s.attributes.convention;
     const t = try pointers(p, s.ty, &how);
-    if (how != .usual and p.u.target.hasConventions()) return p.unsupported("a conversion that is called in another way is not supported yet");
+    if (how.isForeign() or (how != .usual and p.u.target.hasConventions())) return p.unsupported("a conversion that is called in another way is not supported yet");
     return t;
 }
 
@@ -1213,7 +1224,7 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             if (!p.at(.r_square)) {
                 const saved = p.greater_closes;
                 p.greater_closes = false;
-                len = try exprs.constantExpression(p);
+                len = if (p.lengths == .refuse) try exprs.constantExpression(p) else try exprs.assignment(p);
                 p.greater_closes = saved;
             }
             try p.expect(.r_square);
@@ -1225,6 +1236,8 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
                 d.ty = try u.types.arrayUnknown(rest.ty);
             } else if (p.isDependentTree(len)) {
                 d.ty = try u.types.arrayByExpr(rest.ty, try template.sharedTree(p, len), p.isOpen(len));
+            } else if (try vla.length(p, len, where)) |v| {
+                d.ty = try u.types.arrayVariable(rest.ty, v);
             } else {
                 const n = try constant.integer(p, len);
                 if (n < 0 or n > 1 << 60) return p.failAt(where, "the length of an array must not be negative or this large", none);
@@ -1290,6 +1303,9 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         c.explicit_this = true;
     }
     const start = p.pos;
+    const lengths = p.lengths;
+    p.lengths = if (u.options.c) .declare else .refuse;
+    defer p.lengths = lengths;
     const around = p.strong_said;
     defer p.strong_said = around;
     p.strong_said = false;
@@ -1698,6 +1714,7 @@ pub fn translationUnit(p: *Parser) Error!void {
         };
     }
     try template.finish(p);
+    return pragmas.finish(p);
 }
 
 /// After an error: goes to where the next declaration can start.
@@ -1814,57 +1831,13 @@ pub fn declaration(p: *Parser) Error!void {
     return simpleDeclaration(p, false);
 }
 
-/// Whether the pragma `text`, which nothing here carries out, would change what the program does.
-/// The others are for other compilers, or advice.
-pub fn changesCode(text: []const u8) bool {
-    const eql = std.mem.eql;
-    var it = std.mem.tokenizeAny(u8, text, " \t(,");
-    const first = it.next() orelse return false;
-    const second = it.next() orelse "";
-    const Word = struct { []const u8, []const u8 };
-    for ([_]Word{
-        .{ "STDC", "FENV_ACCESS" }, .{ "STDC", "FENV_ROUND" }, .{ "GCC", "target" },          .{ "GCC", "push_target" }, .{ "clang", "section" },
-        .{ "clang", "fp" },         .{ "redefine_extname", "" }, .{ "scalar_storage_order", "" }, .{ "ms_struct", "" },     .{ "float_control", "" },
-        .{ "fenv_access", "" },     .{ "init_seg", "" },         .{ "code_seg", "" },             .{ "data_seg", "" },      .{ "bss_seg", "" },
-        .{ "const_seg", "" },       .{ "alloc_text", "" },       .{ "options", "align" },         .{ "weak", "" },          .{ "extern_prefix", "" },
-    }) |w| if (eql(u8, first, w[0]) and (w[1].len == 0 or eql(u8, second, w[1]))) {
-        // What is so already.
-        if (eql(u8, second, "FENV_ACCESS") or eql(u8, first, "ms_struct")) {
-            const state = if (eql(u8, first, "ms_struct")) second else it.next() orelse "";
-            if (std.ascii.startsWithIgnoreCase(state, "off") or eql(u8, state, "reset") or eql(u8, state, "DEFAULT")) return false;
-        }
-        return true;
-    };
-    return false;
-}
-
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
-    if (std.mem.startsWith(u8, text, "weak ")) {
-        const u = p.u;
-        const name = std.mem.trim(u8, text[4..], " \t");
-        if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t=,()") != null) return p.unsupported("#pragma weak with anything but a name is not supported");
-        // Names of C++ are not looked up by what the linker calls them.
-        if (std.mem.startsWith(u8, name, "_Z")) return p.unsupported("#pragma weak with a mangled name is not supported");
-        if (u.weak_count == u.weak_names.len) return p.unsupported("this many #pragma weak are not supported");
-        u.weak_names[u.weak_count] = try u.symbols.intern(name);
-        u.weak_count += 1;
-        for (0..u.decls.len) |d| u.weaken(@intCast(d));
-        return p.next();
-    }
     if (std.mem.cutPrefix(u8, text, "vtordisp")) |rest| {
         if (!ms_layout.pragma(&p.vtordisp, rest)) return p.unsupported("this #pragma vtordisp is not supported");
         return p.next();
     }
-    if (!std.mem.startsWith(u8, text, "pack")) {
-        // Visibility and the like say nothing about what the program does.
-        const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute") or
-            // Visual C++ wants a section announced; what is put into one says what it is made for.
-            (p.u.target.msvc() and std.mem.startsWith(u8, text, "section"));
-        if (!known and changesCode(text)) return p.unsupported("this pragma is not supported yet");
-        if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
-        return p.next();
-    }
+    if (!std.mem.startsWith(u8, text, "pack")) return pragmas.take(p);
     var it = std.mem.tokenizeAny(u8, text[4..], "(), \t");
     var n: ?u32 = null;
     var pushes = false;
@@ -2136,6 +2109,9 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
     // In front of a member or friend stand names that only it may use.
     const held = access_.hold(p, !inBlock(p));
     defer access_.release(p, &held);
+    const lengths = p.lengths;
+    p.lengths = if (u.options.c and inBlock(p)) .declare else .refuse;
+    defer p.lengths = lengths;
     var s = try specifiers(p, false);
     if (one) s.flags.@"extern" = true;
     if (p.at(.semi)) {
@@ -2281,6 +2257,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
+    if (p.exact_math) try pragmas.markExact(p, f);
     if (p.aside) {
         if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
         _ = try p.late.add(.{ .kind = .body, .decl = f });
@@ -2417,6 +2394,11 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         // `int f();` says nothing about the parameters.
         var vague = false;
         var fresh = false;
+        const said = u.types.node(x.ty).convention;
+        const now = u.types.node(ty).convention;
+        if (now == .usual and said != .usual) {
+            if (u.options.c) ty = try u.types.withConvention(ty, said, false);
+        } else if (now != said and @backingInt(now) > @backingInt(types.Convention.vectorcall)) return p.failAt(d.loc, "'{s}' was declared without this way to call it", name);
         if (u.options.c and x.ty != ty) {
             const results = old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a);
             if (results and !old_c.compatible(p, x.ty, ty)) return p.failAt(d.loc, "'{s}' was declared with other parameters", name);
@@ -2700,6 +2682,9 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         x.flags.weak = x.flags.weak or s.attributes.weak;
         x.flags.used = x.flags.used or s.attributes.used;
         try setLinkage(p, old, &s.attributes);
+        const is_register = registers.isRegister(u, old);
+        if (is_register != (s.register and s.attributes.asm_name != none)) return p.failAt(d.loc, "'{s}' is in a register in one declaration only", n.sym);
+        if (is_register) x.flags.@"extern" = true;
         return old;
     }
     if (old != none) return p.failAt(d.loc, "'{s}' is declared twice", n.sym);
@@ -2707,6 +2692,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     var ty = d.ty;
     if (s.flags.constexpr) ty = try u.types.withCv(ty, true, false);
     var flags = flagsOf(p, s);
+    try vla.checkDeclared(p, ty, flags, local, d.loc);
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
     if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
@@ -2725,11 +2711,13 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         .asm_name = s.attributes.asm_name,
         .abi_tag = s.attributes.abi_tag,
     };
-    if (s.register and x.asm_name != none and (!local or flags.static)) return p.failAt(d.loc, "a variable in a register outside of functions is not supported yet", none);
+    const in_register = s.register and x.asm_name != none and !local;
+    if (s.register and x.asm_name != none and local and flags.static) return p.failAt(d.loc, "a static variable is in no register", none);
     if (local and flags.static) x.b = try localNumber(p, n.sym);
     x.from = detached;
     const v = if (detached != none) try u.declareUnnamed(x) else try u.declare(x);
     try setLinkage(p, v, &s.attributes);
+    if (in_register) try registers.declared(p, v);
     if (s.attributes.marks.byref or d.marks.byref) try blocks.declareByref(p, v, local);
     return v;
 }
@@ -2782,6 +2770,7 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    if (registers.isRegister(u, v)) return p.failAt(where, "a register of the whole file is given no value here", none);
     if (u.options.c and !inBlock(p)) {
         // `int x;` defines it only when nothing else in the file does: `outside` says so.
         if (form == .none and d.flags.defined) return;

@@ -80,7 +80,17 @@ pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending:
 
 /// The tokens between `#pragma clang attribute push` and `pop`, and the text of `target("...")` for
 /// the functions declared there. Templates are read again at the same place.
-pub const Region = struct { start: u32, end: u32 = none, target: Sym, name: Sym = none };
+pub const Region = struct {
+    start: u32,
+    end: u32 = none,
+    target: Sym,
+    /// `NAME` of `#pragma clang attribute NAME.push`.
+    name: Sym = none,
+    kind: Kind_ = .attribute,
+
+    /// `push`, `option`: of `#pragma GCC push_options` and `target`.
+    pub const Kind_ = enum { attribute, push, option };
+};
 
 /// Whether an argument stands for any number of them: `T...` of a pack that is not known.
 pub fn isExpansion(u: *const Unit, a: types.Arg) bool {
@@ -130,6 +140,12 @@ pub const Parser = struct {
     packing_stack: [32]u32 = undefined,
     packing_names: [32]Sym = undefined,
     packing_depth: u32 = 0,
+    /// Lengths of arrays that are not constant: vla.sig. The variables that wait for `finish` there.
+    lengths: @import("vla.sig").Mode = .refuse,
+    length_list: [16]u32 = undefined,
+    nlengths: u32 = 0,
+    /// #pragma STDC FENV_ACCESS: pragmas.sig.
+    exact_math: bool = false,
     /// #pragma clang attribute, on an x86: x86_vectors.sig.
     regions: [256]Region = undefined,
     nregions: u32 = 0,

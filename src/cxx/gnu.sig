@@ -21,6 +21,8 @@ const checks = @import("check.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const old_c = @import("old_c.sig");
+const state = @import("state_builtins.sig");
+const variadic = @import("variadic.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 
@@ -292,6 +294,43 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
             const to = if (is_pointer) size else ty;
             return try own_(p, x, name, &.{ v, try checks.convert(p, args[1], to) }, if (b == .is_aligned) .basic(.bool) else ty);
         },
+        .setjmp, .longjmp => {
+            const set = b == .setjmp;
+            try count(p, x, args, if (set) 1 else 2);
+            const place = try checks.convert(p, args[0], try t.pointer(any));
+            if (set) return try own_(p, x, name, &.{place}, int);
+            // As in GCC, only 1 comes out of the other one.
+            if ((try number(p, args[1]) orelse 0) != 1) return p.failAt(x.loc, "the second argument of __builtin_longjmp is 1", none);
+            return try own_(p, x, name, &.{place}, .basic(.void));
+        },
+        .dwarf_cfa, .stack_address => {
+            try count(p, x, args, 0);
+            return try own_(p, x, name, &.{}, any);
+        },
+        .flt_rounds => {
+            try count(p, x, args, 0);
+            return try own_(p, x, name, &.{}, int);
+        },
+        .readcyclecounter => {
+            // x86_vectors.sig
+            if (u.target.arch == .x86_64 or u.target.arch == .x86) return null;
+            try count(p, x, args, 0);
+            return try own_(p, x, name, &.{}, .basic(.ullong));
+        },
+        .isfpclass, .issignaling => {
+            try count(p, x, args, if (b == .isfpclass) 2 else 1);
+            const v = try builtins.number(p, args[0]);
+            const mask = if (b == .isfpclass) try constant.unsigned(p, args[1]) else 1;
+            if (mask > 0x3ff) return p.failAt(x.loc, "the kinds of numbers have 10 bits", none);
+            return try own_(p, x, name, &.{ v, try exprs.integer(p, x.loc, mask, int) }, int);
+        },
+        .ms_va_start, .ms_va_end, .ms_va_copy => {
+            // The parameter before `...` says nothing.
+            const n: usize = if (b == .ms_va_end) 1 else 2;
+            if (args.len != n and !(b == .ms_va_start and args.len == 1)) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
+            for (args[0..if (b == .ms_va_copy) 2 else 1]) |a| if (!variadic.isMs(p.u, a)) return p.failAt(x.loc, "a __builtin_ms_va_list is expected here", none);
+            return try own_(p, x, name, args[0..if (b == .ms_va_copy) 2 else 1], .basic(.void));
+        },
         .isinf_sign, .issubnormal, .iszero => {
             try count(p, x, args, 1);
             return try own_(p, x, name, &.{try builtins.number(p, args[0])}, int);
@@ -321,8 +360,8 @@ fn declared(p: *Parser, name: base.Sym, to: []const u8, signature: []const u8) E
     const old = u.named(global, name);
     if (old != none) return old;
     var kinds: [8]Type = undefined;
-    const variadic = signature[signature.len - 1] == '.';
-    const params = signature[1 .. signature.len - @intFromBool(variadic)];
+    const more = signature[signature.len - 1] == '.';
+    const params = signature[1 .. signature.len - @intFromBool(more)];
     const scope = try u.newScope(.params, global, none);
     const mark = u.stack.len;
     for (params, kinds[0..params.len], 0..) |c, *k, i| {
@@ -335,7 +374,7 @@ fn declared(p: *Parser, name: base.Sym, to: []const u8, signature: []const u8) E
         .name = try u.symbols.intern(to),
         .loc = 0,
         .scope = global,
-        .ty = try t.func(try letter(p, signature[0]), kinds[0..params.len], .{ .variadic = variadic, .noexcept = true }),
+        .ty = try t.func(try letter(p, signature[0]), kinds[0..params.len], .{ .variadic = more, .noexcept = true }),
         .x = try u.funcs.add(.{}),
         .flags = .{ .c_linkage = true, .noreturn = std.mem.endsWith(u8, to, "exit") or std.mem.endsWith(u8, to, "Exit") },
     });
@@ -358,7 +397,7 @@ fn letter(p: *Parser, c: u8) Error!Type {
 }
 
 /// The integer that `e` is, when it is a constant.
-fn number(p: *Parser, e: u32) Error!?i128 {
+pub fn number(p: *Parser, e: u32) Error!?i128 {
     const log = p.u.log;
     const refused = log.refused;
     log.quiet += 1;
@@ -480,6 +519,14 @@ fn isAddress(t: *const types.Types, ty: Type) bool {
     return t.kind(ty) == .pointer or t.kind(ty) == .array;
 }
 
+/// Whether the last member of the class is an array that does not say how many it has.
+fn endsOpen(u: *const unit.Unit, class: u32) bool {
+    const fields = u.fieldsOf(class);
+    if (fields.len == 0) return false;
+    const ty = u.decl(fields[fields.len - 1]).ty;
+    return u.types.kind(ty) == .array and u.types.node(ty).flags.unknown;
+}
+
 /// The object that the settled lvalue `e` is.
 fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
     if (depth > 50) return null;
@@ -492,6 +539,8 @@ fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
             const d = u.decl(x.a);
             // Another definition of a weak one may be larger.
             if (d.kind != .variable or d.flags.weak) return null;
+            // One with a value for the array at its end is larger than its type.
+            if (u.classType(d.ty)) |c| if (endsOpen(u, c)) return null;
             return whole(p, d.ty, x.loc);
         },
         .string, .compound_literal => return whole(p, x.ty, x.loc),
@@ -509,9 +558,8 @@ fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
             const r = try (if (x.flags.arrow) pointed(p, x.a, depth + 1) else object(p, x.a, depth + 1)) orelse return null;
             const ty = u.decl(x.b).ty;
             const at = r.moved(try builtins.offsetIn(p, class, x.b, x.loc), 1).at;
-            const fields = u.fieldsOf(class);
-            // The last array may be longer than it says.
-            if (t.kind(ty) == .array and (t.node(ty).flags.unknown or (fields.len != 0 and fields[fields.len - 1] == x.b))) return .{ .size = r.size, .at = at, .part = r.size -| at };
+            // The array at the end has what is left of the object.
+            if (t.kind(ty) == .array and t.node(ty).flags.unknown) return .{ .size = r.size, .at = at, .part = r.size -| at };
             const own = try whole(p, ty, x.loc) orelse return null;
             return .{ .size = r.size, .at = at, .part = own.size };
         },
@@ -621,6 +669,27 @@ pub fn code(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
             const n = (try l.expr(args[0])).v;
             const bytes = (try l.m.tryValue(args[1])).?;
             return .{ .v = try l.allocate(n, @intCast(@max(16, bytes.int))) };
+        },
+        .setjmp => return state.setJump(l, i, args[0]),
+        .longjmp => return state.longJump(l, i, args[0]),
+        .dwarf_cfa => return state.frameStart(l, i),
+        .stack_address => return .{ .v = try l.stackPointer() },
+        .flt_rounds => return state.rounding(l, i),
+        .readcyclecounter => return state.cycles(l, i),
+        .isfpclass, .issignaling => return state.isClass(l, i, args[0], @intCast((try l.m.tryValue(args[1])).?.int)),
+        .ms_va_start => {
+            try variadic.startMs(l, i, args[0]);
+            return .none;
+        },
+        .ms_va_copy => {
+            const from = (try l.place(args[1])).ref;
+            const to = (try l.place(args[0])).ref;
+            try l.store(.i64, to, try l.load(.i64, from, false), false);
+            return .none;
+        },
+        .ms_va_end => {
+            try l.discard(args[0]);
+            return .none;
         },
         .debugtrap => {
             _ = try l.blob(switch (l.m.arch) {

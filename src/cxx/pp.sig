@@ -16,6 +16,7 @@ const features = @import("features.sig");
 const diagnostic = @import("diagnostic.sig");
 const language = @import("language.sig");
 const gnu_names = @import("gnu_names.sig");
+const pragmas = @import("pragmas.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1404,6 +1405,7 @@ pub const Preprocessor = struct {
             }
             return null;
         }
+        if (pragmas.reaches(text)) return try p.pragmaToken(text, at);
         if (eql(u8, first, "GCC") or eql(u8, first, "clang")) {
             const second = wordOf(&l);
             if (eql(u8, second, "fp") and std.mem.find(u8, text, "contract") != null and std.mem.find(u8, text, "off") != null) p.no_contract = true;

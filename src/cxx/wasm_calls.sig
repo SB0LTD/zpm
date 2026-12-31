@@ -92,6 +92,12 @@ pub fn declare(m: *Module, g: *const Global, here: bool) Error!void {
     _ = try w.sign(m.cpu.?.ctx, try nameOf(m, g.link), try declared(m, g), here);
 }
 
+/// A function of registers.sig, which has no instructions to look at: its type.
+pub fn defineNaked(m: *Module, g: *const Global) Error!Signature {
+    const w = facts(m) orelse return error.Unsupported;
+    return w.sign(m.cpu.?.ctx, try nameOf(m, g.link), try declared(m, g), true);
+}
+
 /// From the declaration alone, in the order of `Lower.parametersOf`.
 fn declared(m: *Module, g: *const Global) Error!Signature {
     const u = m.u;

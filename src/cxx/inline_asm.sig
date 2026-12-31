@@ -28,6 +28,7 @@ const convert_ = @import("convert.sig");
 const lower = @import("lower.sig");
 const more = @import("asm_more.sig");
 const stmts = @import("stmt.sig");
+const registers = @import("registers.sig");
 
 const expansion = assembler.inline_asm;
 const V = opt.ir.V;
@@ -216,7 +217,7 @@ fn most(l: *const Lower, is_vector: bool) u32 {
     return if (hasOwn(l) or l.m.arch == .x86) 16 else 8;
 }
 
-fn regName(l: *Lower, loc: u32) lower.Error![]const u8 {
+pub fn regName(l: *Lower, loc: u32) lower.Error![]const u8 {
     const x: Loc = @bitCast(loc);
     if (!hasOwn(l)) {
         var buf: [8]u8 = undefined;
@@ -286,6 +287,13 @@ fn named(l: *const Lower, name0: []const u8) ?Named {
         'x', 'w', 'r' => if (n < 31) .{ .loc = Loc.gp(n) } else null,
         'v', 'q', 'd', 's', 'h', 'b' => .{ .loc = Loc.sse(n) },
         else => null,
+    };
+}
+
+pub fn locOf(l: *const Lower, name: []const u8) ?u32 {
+    return switch (named(l, name) orelse return null) {
+        .loc => |loc| loc,
+        .nothing => null,
     };
 }
 
@@ -462,6 +470,20 @@ fn pinned(l: *Lower, i: u32) lower.Error!?u32 {
     return l.no(i, "a variable in this register is not supported");
 }
 
+/// A variable of registers.sig, where any register will do: the text names its own.
+fn inRegister(l: *Lower, it: *Item) lower.Error!bool {
+    const e = objectOf(l, it.tree);
+    const x = l.u.tree(e);
+    if (x.op != .name or !registers.isRegister(l.u, x.a)) return false;
+    if (it.want.tied != null) return false;
+    if (@popCount(it.want.gp) < 2) {
+        if (it.out) return l.no(it.tree, "a variable in this register is not supported");
+        return false;
+    }
+    it.imm = .{ .reg = try registers.nameOf(l, x.a) };
+    return true;
+}
+
 /// A constant operand, or null if it is none that fits.
 fn constantOf(l: *Lower, it: *const Item) lower.Error!?expansion.Operand.Value {
     const w = &it.want;
@@ -622,6 +644,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         // A string or an array that has to be in memory is that itself.
         if (!it.out and w.mem and w.gp == 0 and w.sse == 0 and !w.imm) it.ty = u.tree(objectOf(l, it.tree)).ty.bare();
         it.size = if (u.types.kind(it.ty) == .func) 1 else std.math.cast(u32, try l.sizeOf(it.ty)) orelse return error.Unsupported;
+        if (try inRegister(l, it)) continue;
         if (try pinned(l, it.tree)) |loc| if (w.gp != 0 or w.sse != 0) {
             w.gp = 0;
             w.sse = 0;
@@ -650,7 +673,11 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     // Constants, and what must be in memory.
     for (items) |*it| {
         const w = &it.want;
-        if (w.tied != null) continue;
+        if (it.imm != null) continue;
+        if (w.tied) |k| {
+            if (items[k].imm != null) return l.no(it.tree, "this operand shares a register with a variable of the whole file: that is not supported");
+            continue;
+        }
         if (!it.out and w.imm) if (try constantOf(l, it)) |v| {
             it.imm = v;
             continue;
@@ -796,7 +823,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var conditions: []const u8 = "";
     var stores: [2][]const u8 = .{ "", "" };
     for (items[0..nout], kept[0..nout]) |*it, *k| {
-        if (it.mem) continue;
+        if (it.mem or it.imm != null) continue;
         if (it.isApart()) {
             const p = s.pick(.{ general(l), 0 }) orelse return l.no(it.tree, too_many);
             s.in[0] |= State.bit(p);
@@ -861,29 +888,12 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             total += 1;
         }
     }
-    l.m.number += 1;
-    var diag: assembler.Diag = .{};
-    const w = &l.m.work;
-    const text = expansion.expand(template, ops[0..total], .{
-        .target = .{
-            .arch = more.archOf(l.m.arch) orelse return error.Unsupported,
-            .format = switch (l.m.format) {
-                .elf => .elf,
-                .coff => .coff,
-                .macho => .macho,
-            },
-        },
-        .unique = l.m.number,
-    }, w.mem[w.pos..], &diag) catch |e| switch (e) {
-        error.NoSpace => return error.NoSpace,
-        else => return l.m.fail(if (x.loc != 0) x.loc else l.loc, "asm: {s}", u.symbols.intern(diag.message()) catch none),
-    };
-    w.pos += text.len;
+    const text = try expanded(l, x.loc, template, ops[0..total]);
     const r = try l.blob(try l.format("{s}{s}\n{s}{s}{s}", .{ pushes, text, ways, conditions, after }), args[0..n], o);
 
     nret = @intFromBool(labels.len != 0);
     for (items[0..nout], kept[0..nout]) |*it, k| {
-        if (it.mem) continue;
+        if (it.mem or it.imm != null) continue;
         if (it.isApart()) {
             _ = try l.set(it.lval, try l.read(u.types.unatomic(it.ty).bare(), k.?));
             continue;
@@ -898,6 +908,51 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         _ = try l.set(it.lval, try valueOf(l, it, ty, v));
     }
     return if (labels.len != 0) r[0] else none;
+}
+
+/// The template with its operands.
+fn expanded(l: *Lower, loc: u32, template: []const u8, ops: []const expansion.Operand) lower.Error![]const u8 {
+    l.m.number += 1;
+    var diag: assembler.Diag = .{};
+    const w = &l.m.work;
+    const text = expansion.expand(template, ops, .{
+        .target = .{
+            .arch = more.archOf(l.m.arch) orelse return error.Unsupported,
+            .format = switch (l.m.format) {
+                .elf => .elf,
+                .coff => .coff,
+                .macho => .macho,
+            },
+        },
+        .unique = l.m.number,
+    }, w.mem[w.pos..], &diag) catch |e| switch (e) {
+        error.NoSpace => return error.NoSpace,
+        else => return l.m.fail(if (loc != 0) loc else l.loc, "asm: {s}", l.u.symbols.intern(diag.message()) catch none),
+    };
+    w.pos += text.len;
+    return text;
+}
+
+/// The text of an `asm` in a function that has nothing else: its operands may only be constants.
+pub fn naked(l: *Lower, i: u32) lower.Error![]const u8 {
+    const u = l.u;
+    const x = u.tree(i).*;
+    const template = textOf(u, x.a);
+    if (x.flags.alt) return template;
+    const list = u.list(x.b);
+    if (list[0] != 0 or labelsOf(list).len != 0) return l.no(i, "outputs or labels of asm in a naked function are not supported");
+    var ops: [max_operands]expansion.Operand = undefined;
+    for (ops[0..list[1]], 0..) |*to, k| {
+        const o = list[3 + 3 * k ..][0..3];
+        const it: Item = .{ .tree = o[2], .want = try parse(l, o[1]), .ty = u.tree(o[2]).ty.bare() };
+        const v = if (it.want.imm) try constantOf(l, &it) else null;
+        to.* = .{
+            .name = if (o[0] == none) "" else u.text(o[0]),
+            .size = @intCast(@min(try l.sizeOf(it.ty), 16)),
+            .value = v orelse return l.no(o[2], "an operand that is not constant in a naked function"),
+        };
+    }
+    return expanded(l, x.loc, template, ops[0..list[1]]);
 }
 
 /// The labels at the end of the list of an `asm_stmt`.

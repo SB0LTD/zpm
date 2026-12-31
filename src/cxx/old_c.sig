@@ -188,6 +188,14 @@ pub fn declarations(p: *Parser, d: *decls.Declarator) Error!void {
         if (p.at(.eof) or p.at(.semi)) return p.fail("only a definition names parameters without their types");
         const s = try decls.specifiers(p, false);
         if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
+        // The lengths of arrays name the parameters.
+        const around = .{ p.scope, p.lengths };
+        p.scope = part.scope;
+        p.lengths = .declare;
+        defer {
+            p.scope = around[0];
+            p.lengths = around[1];
+        }
         while (true) {
             const x = try decls.declarator(p, s.ty, .named);
             var a = s.attributes;

@@ -33,6 +33,7 @@ const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
+const registers = @import("registers.sig");
 const gen_block = @import("gen_block.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
@@ -97,6 +98,8 @@ pub const LVal = struct {
     ref: Ref,
     ty: Type,
     bits: ?Bits = null,
+    /// registers.sig: the variable, which is in no memory; `ref` says nothing then.
+    register: u32 = none,
 
     /// `unit`: the integer around the field at ref; .void: it needs single bytes.
     pub const Bits = struct { shift: u32, width: u32, unit: Ty };
@@ -173,6 +176,11 @@ pub const Cleanup = struct {
         byref,
         /// Statement `n` of the tree `at_exit`; `noisy`: when an exception passes too.
         run,
+        /// The stack pointer goes back to what it was before the array `decl` of variable length: that
+        /// is in `slot`.
+        stack,
+        /// The length of such an array: nothing to do, but no jump may pass it by.
+        length,
         // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
@@ -320,13 +328,14 @@ pub fn baseOffset(u: *unit.Unit, from: u32, to: u32, loc: u32) Error!i64 {
 
 /// Makes the function `g` and gives it to the backend.
 pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
+    if (g.what == .function and registers.isNaked(m.u, g.decl)) return registers.writeNaked(m, g);
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
     var text = if (m.out) |w| w.end else 0;
     var insts: u32 = 32_000;
     while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
-    var full = m.o.optimize;
+    var full = m.o.optimize and !isExact(m, g);
     while (true) {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
@@ -350,6 +359,11 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
         };
         return;
     }
+}
+/// Whether its results may depend on the state of the floating-point unit.
+fn isExact(m: *const Module, g: *const Global) bool {
+    if (g.what != .function and g.what != .coroutine) return false;
+    return if (m.u.linkageOf(g.decl)) |k| k.exact_math else false;
 }
 fn sizeFor(insts: u32) usize {
     return @as(usize, insts) * 260 + (1 << 16);
@@ -466,6 +480,8 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
+    // Nor is it copied, or anything into it.
+    l.volatile_locals = l.volatile_locals or l.twice;
     if (l.twice) for (f.insts[0..f.n]) |*i| if (i.op == .load or i.op == .store) {
         i.flags.@"volatile" = true;
     };
@@ -553,6 +569,9 @@ pub const Lower = struct {
     ptr: Ty,
     g: *const Global,
     abi: cabi.Abi,
+    /// How this function itself is called, when that is the way of another system; `abi` is how the
+    /// ones are that it calls.
+    foreign: ?cabi.Abi = null,
     cur: B = 0,
     loc: u32 = 0,
 
@@ -583,6 +602,9 @@ pub const Lower = struct {
     goto_block: B = none,
     goto_slot: u32 = none,
     body: u32 = none,
+    /// The `({ ... })` that are being made, the inner ones last, and the cleanups that were there before.
+    inside: [64]struct { tree: u32, depth: u32 } = undefined,
+    ninside: u32 = 0,
 
     full: Full = .{},
     extended: Extended = .{},
@@ -1153,6 +1175,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (x.register != none) return registers.read(l, x);
         if (objc.isWeak(l.u, x.ty)) return gen_arc.loadWeak(l, x);
         if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
@@ -1184,6 +1207,10 @@ pub const Lower = struct {
 
     /// Stores; the result is the value the object has then.
     pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
+        if (x.register != none) {
+            try registers.write(l, x, v);
+            return v;
+        }
         if (l.u.types.kind(x.ty) == .atomic) {
             try atomics.write(l, x.ref, x.ty, v);
             return v;
@@ -1483,6 +1510,7 @@ pub const Lower = struct {
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
         try l.convention(ty, with_this);
+        if (l.how.isForeign()) l.foreign = ms_member.abiFor(l.abi, l.how);
         var s = l.newState(variadic);
         l.how = .usual;
         l.ret_ty = u.types.node(ty).a;
@@ -1505,13 +1533,23 @@ pub const Lower = struct {
     }
     /// The next `newState` is for a function of type `ty`; reset it afterwards.
     pub fn convention(l: *Lower, ty: Type, is_method: bool) Error!void {
-        if (!l.u.target.msvc() and !l.u.types.target.hasConventions()) return;
+        if (!l.u.target.msvc() and !l.u.types.target.hasConventions() and l.u.types.node(ty).convention == .usual) return;
         try ms_member.checkConvention(l, ty, is_method);
         l.how = l.u.types.conventionOf(ty, is_method);
     }
     /// How arguments go to a function, or come from its caller.
     pub fn newState(l: *const Lower, variadic: bool) cabi.State {
-        if (l.how != .usual) return .init(ms_member.abiFor(l.abi, l.how), variadic);
+        if (l.how != .usual) {
+            var x: cabi.State = .init(ms_member.abiFor(l.abi, l.how), variadic);
+            x.avx = l.how.isForeign() and l.m.features.avx;
+            x.regparm = switch (l.how) {
+                .regparm1 => 1,
+                .regparm2 => 2,
+                .regparm3 => 3,
+                else => 0,
+            };
+            return x;
+        }
         if (l.m.arch != .loongarch64) {
             var x: cabi.State = .init(l.abi, variadic);
             x.avx = l.m.features.avx;
@@ -1911,10 +1949,12 @@ pub const Lower = struct {
             }
         }
         // The number of vector registers in use, for the callee's `va_start`.
-        if (l.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
+        if (s.abi == .sysv and vararg) _ = try list.add(.{ try l.con(.i32, s.sse), Loc.gp(0) });
 
-        const c = l.changed();
-        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, l.abi.stackAlign()), .pop = s.pops() };
+        // What it keeps is the matter of its own convention.
+        const theirs = clobbers(s.abi);
+        const c: cpu_.Clobbers = if (l.m.cpu != null) l.changed() else .{ .gp = theirs.gp, .sse = theirs.sse };
+        var o: Blob = .{ .gp = c.gp, .sse = c.sse, .throws = throws, .stack = std.mem.alignForward(u32, s.stack, s.abi.stackAlign()), .pop = s.pops() };
         l.touched_gp |= c.gp;
         l.touched_sse |= c.sse;
         var tgt: V = none;
@@ -2203,6 +2243,12 @@ pub const Lower = struct {
         return (try l.blob(if (x86) "\tmovq %rsp, %rax\n" else "\tmov x0, sp\n", &.{}, .{ .ret = .{ .{ .ty = .i64, .loc = Loc.gp(0) }, .{} } }))[0];
     }
 
+    /// `p` is what `stackPointer` gave.
+    pub fn setStack(l: *Lower, p: V) Error!void {
+        const text = if (l.m.cpu) |c| c.set_stack else if (l.m.arch == .x86_64) "\tmovq %rax, %rsp\n" else "\tmov sp, x0\n";
+        _ = try l.blob(text, &.{.{ p, l.reg(0) }}, .{});
+    }
+
     /// `alloca`. The arguments of later calls lie below, so the memory starts above them: the text
     /// says `@OUT@` for their size, which is known only when the function is written.
     pub fn allocate(l: *Lower, size: V, alignment: u32) Error!V {
@@ -2304,6 +2350,7 @@ pub const Lower = struct {
             .frame => return gen_coroutine.release(l, c),
             .byref => return gen_block.release(l, c),
             .run => return l.stmt(c.n),
+            .stack => return l.setStack(try l.load(l.ptr, try l.slotRef(c.slot), false)),
             .end_catch => {
                 l.nothrow = !c.noisy;
                 _ = try l.call(.{ .sym = try l.m.library(if (c.objc) "objc_end_catch" else try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);

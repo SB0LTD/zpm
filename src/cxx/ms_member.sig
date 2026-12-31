@@ -456,13 +456,26 @@ pub fn abiFor(abi: opt.cabi.Abi, how: types.Convention) opt.cabi.Abi {
         .stdcall => abi.with(.stdcall),
         .fastcall, .vectorcall => abi.with(.fastcall),
         .thiscall => abi.with(.thiscall),
+        .ms_abi => .win64,
+        .sysv_abi => .sysv,
+        .aapcs => .aapcs,
+        // `newState` says how many registers.
+        .regparm1, .regparm2, .regparm3 => abi.with(.cdecl),
     };
 }
 /// `__vectorcall` is like the usual way on x86-64 as long as no float or vector is behind the first
 /// four parameters and no class of them is there. Anything else is refused.
 pub fn checkConvention(l: *Lower, fty: Type, is_method: bool) Error!void {
     const t = &l.u.types;
-    if (t.conventionOf(fty, is_method) != .vectorcall) return;
+    const how = t.conventionOf(fty, is_method);
+    if (how == .aapcs and l.abi == .aapcs_vfp) {
+        const soft = "a function with pcs(\"aapcs\") that takes or gives floats is not supported";
+        for (0..t.params_of(fty).len + 1) |i| {
+            const x = if (i == 0) t.node(fty).a else t.params_of(fty)[i - 1];
+            if (t.kind(x) == .complex or try isFloating(l, x, true)) return l.fail(soft);
+        }
+    }
+    if (how != .vectorcall) return;
     const no = "a function with '__vectorcall' that is given floats or vectors in more registers than others is not supported";
     if (l.abi != .win64) return l.fail(no);
     const ps = t.params_of(fty);

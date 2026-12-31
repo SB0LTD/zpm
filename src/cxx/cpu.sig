@@ -51,6 +51,8 @@ pub const Cpu = struct {
     has_base: bool,
     /// The stack pointer to the first register; `@OUT@` in `allocate`: see `Lower.allocate`.
     get_stack: []const u8,
+    /// The first register to the stack pointer.
+    set_stack: []const u8,
     end_stack: []const u8,
     allocate: []const u8,
     ctx: *anyopaque,

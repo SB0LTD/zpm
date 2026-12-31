@@ -24,6 +24,7 @@ const gen_block = @import("gen_block.sig");
 const blocks = @import("blocks.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
+const vla = @import("vla.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -238,14 +239,22 @@ pub fn enter(l: *Lower, i: u32, x: *const Tree) Error!Inside {
     const depth = l.m.cleanups.len;
     const scope = l.scope;
     const child = l.child;
+    if (l.ninside == l.inside.len) return l.no(i, "statement expressions inside of each other this deep are not supported");
+    l.inside[l.ninside] = .{ .tree = i, .depth = depth };
+    l.ninside += 1;
+    for (l.u.list(x.b), 0..) |s, k| {
+        l.scope = i;
+        l.child = @intCast(k);
+        try l.stmt(s);
+    }
     l.scope = i;
-    l.child = 0;
-    for (l.u.list(x.b)) |s| try l.stmt(s);
+    l.child = @intCast(l.u.list(x.b).len);
     return .{ .depth = depth, .scope = scope, .child = child, .full = l.beginFull() };
 }
 pub fn exit(l: *Lower, w: *const Inside) Error!void {
     try l.endFull(w.full);
     try l.leave(w.depth);
+    l.ninside -= 1;
     l.scope = w.scope;
     l.child = w.child;
 }
@@ -423,6 +432,7 @@ pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void
 
 fn variable(l: *Lower, d: u32) Error!void {
     try oneVariable(l, d);
+    if (vla.isLength(l.u, d) and l.san.on.has(.vla_bound)) try vla.checkLength(l, d);
     // References to the parts of a tuple.
     for (bindings.others(l.u, d)) |k| try oneVariable(l, k);
     if (atEndOf(l, d)) |s| _ = try l.m.cleanups.add(.{ .kind = .run, .n = s, .noisy = l.u.options.exceptions, .scope = l.scope, .child = l.child });
@@ -438,6 +448,8 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     if (x.kind != .variable or x.flags.@"extern") return;
     if (x.loc != 0) l.loc = x.loc;
     if (x.flags.static or x.flags.thread_local) return gen_object.localStatic(l, d);
+    if (u.types.isVariable(x.ty)) return vla.code(l, d);
+    if (vla.isLength(u, d)) _ = try l.m.cleanups.add(.{ .kind = .length, .decl = d, .scope = l.scope, .child = l.child });
     if (blocks.isByref(u, d)) return gen_block.variable(l, d);
     if (u.types.isRef(x.ty)) {
         const slot = try l.newSlot(8, 8);
@@ -542,7 +554,7 @@ const Path = struct {
         if (i == none) return false;
         const x = u.tree(i).*;
         switch (x.op) {
-            .compound => for (u.list(x.b), 0..) |s, k| if (try w.inside(u, i, @intCast(k), s, label)) return true,
+            .compound, .statement_expr => for (u.list(x.b), 0..) |s, k| if (try w.inside(u, i, @intCast(k), s, label)) return true,
             .@"if" => return try w.inside(u, i, 1, x.b, label) or try w.inside(u, i, 2, x.c, label),
             .@"while" => return w.inside(u, i, 1, x.b, label),
             .do => return w.inside(u, i, 0, x.b, label),
@@ -586,7 +598,7 @@ fn computedGoto(l: *Lower, i: u32, e: u32) Error!void {
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind != .label or !u.decl(d).flags.used) continue;
         const depth = try depthAt(l, i, d);
-        for (l.m.cleanups.from(depth)) |c| if (!c.kind.isExceptional() and c.kind != .try_ and c.kind != .dead) return l.no(i, "a computed goto out of a block with objects that are destroyed at its end");
+        for (l.m.cleanups.from(depth)) |c| if (!c.kind.isExceptional() and c.kind != .try_ and c.kind != .dead and c.kind != .length) return l.no(i, "a computed goto out of a block with objects that are destroyed at its end");
     }
     if (l.goto_block == none) {
         l.goto_block = try l.newBlock();
@@ -618,9 +630,17 @@ pub fn computedGotos(l: *Lower, f: u32) Error!void {
 fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     const u = l.u;
     var w: Path = .{};
-    if (!try w.find(u, l.body, d)) return l.no(i, "the label is not in the body of this function");
-    // What was made in blocks around both, before the label, lives on.
+    // What was made in blocks around both, before the label, lives on; so does what is around `({ })`.
     var depth: u32 = 0;
+    var n = l.ninside;
+    while (n > 0) {
+        n -= 1;
+        depth = l.inside[n].depth;
+        if (try w.find(u, l.inside[n].tree, d)) break;
+    } else {
+        depth = 0;
+        if (!try w.find(u, l.body, d)) return l.no(i, "a jump into a statement expression");
+    }
     const list = l.m.cleanups.slice();
     while (depth < list.len) : (depth += 1) {
         const c = list[depth];
@@ -634,7 +654,7 @@ fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     for (w.items[0..w.len]) |p| {
         const x = u.tree(p.tree).*;
         switch (x.op) {
-            .compound => for (u.list(x.b)[0..p.child]) |s| try passes(l, i, s, depth),
+            .compound, .statement_expr => for (u.list(x.b)[0..p.child]) |s| try passes(l, i, s, depth),
             .@"if", .@"while" => try passes(l, i, x.a, depth),
             .@"for" => for (u.list(x.b)[0..2]) |s| try passes(l, i, s, depth),
             .range_for => {
@@ -675,6 +695,10 @@ fn alive(l: *Lower, jump: u32, d: u32, depth: u32) Error!void {
         for (l.m.cleanups.items[0..depth]) |c| {
             if (c.kind == .run and c.n == s) break;
         } else return l.no(jump, jumps_past);
+    }
+    if (vla.isLength(u, d) or (x.kind == .variable and u.types.isVariable(x.ty))) {
+        for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;
+        return l.no(jump, "a jump past the declaration of an array whose length is not constant");
     }
     if (x.kind != .variable or x.flags.static or x.flags.thread_local or u.types.isRef(x.ty) or !lower.needsDestroying(u, x.ty)) return;
     for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;

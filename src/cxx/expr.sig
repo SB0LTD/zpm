@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
 const gnu = @import("gnu.sig");
+const vla = @import("vla.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const elements = @import("elements.sig");
@@ -250,9 +251,16 @@ fn readCast(p: *Parser) Error!u32 {
         const e = try readCast(p);
         return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t, .value = mark });
     }
-    if (try decls.tryTypeId(p, .paren)) |t| if (p.eat(.r_paren)) {
+    const lengths = vla.begin(p);
+    const read = decls.tryTypeId(p, .paren) catch |e| {
+        vla.end(p, &lengths, false);
+        return e;
+    };
+    vla.end(p, &lengths, read != null and p.at(.r_paren));
+    if (read) |t| if (p.eat(.r_paren)) {
         p.greater_closes = m.half;
         if (p.at(.l_brace)) {
+            if (p.u.types.isModified(t)) return p.failAt(where, "a compound literal whose length is not constant is not supported", none);
             // A compound literal of C: there, and for the arrays of Objective-C++, an object of the block; here the
             // same as `T{...}`.
             if (p.u.options.c or (p.u.options.objc and p.u.types.kind(t) == .array and !p.u.types.isDependent(t))) return readPostfix(p, try rules.compoundLiteral(p, t, where));
@@ -261,8 +269,9 @@ fn readCast(p: *Parser) Error!u32 {
         }
         if (beginsOperand(p)) {
             const e = try readCast(p);
-            return p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t });
+            return vla.finish(p, &lengths, try p.over(.cast, where, &.{e}, .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = e, .ty = t }), where);
         }
+        p.nlengths = lengths.n;
     };
     p.back(m);
     return readUnary(p);
@@ -309,7 +318,13 @@ fn readUnary(p: *Parser) Error!u32 {
         .kw_sizeof => {
             p.next();
             if (p.at(.ellipsis)) return sizeofPack(p, where);
-            if (try typeInParens(p)) |t| return p.over(.sizeof_type, where, &.{}, .{ .op = .sizeof_type, .a = t.raw(), .flags = dependence(p, t) });
+            const lengths = vla.begin(p);
+            const read = typeInParens(p) catch |e| {
+                vla.end(p, &lengths, false);
+                return e;
+            };
+            vla.end(p, &lengths, read != null);
+            if (read) |t| return vla.finish(p, &lengths, try p.over(.sizeof_type, where, &.{}, .{ .op = .sizeof_type, .a = t.raw(), .flags = dependence(p, t) }), where);
             const e = try readUnary(p);
             return p.over(.sizeof_value, where, &.{e}, .{ .op = .sizeof_value, .a = e });
         },
@@ -781,9 +796,12 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.l_paren);
             const e = try readAssignment(p);
             try p.expect(.comma);
-            const t = try decls.typeId(p);
+            const lengths = vla.begin(p);
+            const read = decls.typeId(p);
+            vla.end(p, &lengths, true);
+            const t = try read;
             try p.expect(.r_paren);
-            return p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t });
+            return vla.finish(p, &lengths, try p.over(.va_arg, where, &.{e}, .{ .op = .va_arg, .a = e, .ty = t }), where);
         },
         .kw___builtin_offsetof => return builtins.offsetOf(p),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {

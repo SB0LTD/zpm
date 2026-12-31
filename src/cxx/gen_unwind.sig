@@ -119,6 +119,7 @@ pub fn guard(l: *Lower) Error!?Guard {
                 }
             },
             .run => cleanup = cleanup or c.noisy,
+            .stack, .length => {},
             else => cleanup = true,
         }
     }
@@ -312,7 +313,7 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
         .memory => if (c.n == none) try gen_object.release(l, .{}, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes, c.alignment),
         .guard => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_guard_abort"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
         .exception => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_free_exception"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
-        .try_, .dead => {},
+        .try_, .dead, .stack, .length => {},
     }
 }
 

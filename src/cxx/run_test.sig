@@ -622,6 +622,20 @@ const Machine = struct {
             const where = try m.address(std.mem.trim(u8, text[from..to], "\""));
             return .{ .{ .loc = Loc.gp(0), .v = .{ where, 0, 0, 0 } }, empty, empty, empty };
         }
+        const has = std.mem.startsWith;
+        if (has(u8, text, "\tmovq %rsp, %rax") or has(u8, text, "\tmov x0, sp")) return .{ .{ .loc = Loc.gp(0), .v = .{ mem_base + m.high, 0, 0, 0 } }, empty, empty, empty };
+        if (has(u8, text, "\tmovq %rax, %rsp") or has(u8, text, "\tmov sp, x0")) {
+            m.high = args[0].v[0] - mem_base;
+            return .{ empty, empty, empty, empty };
+        }
+        if (std.mem.indexOf(u8, text, "@OUT@") != null) {
+            // Memory of the stack.
+            const n = args[0].v[0];
+            if (n > m.high - m.low or m.high - n < m.low + (1 << 16)) return error.NoSpace;
+            m.high -= n;
+            @memset(m.mem[@intCast(m.high)..][0..@intCast(n)], 0xaa);
+            return .{ .{ .loc = Loc.gp(0), .v = .{ mem_base + m.high, 0, 0, 0 } }, empty, empty, empty };
+        }
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.next().?;
         var to: u64 = 0;
@@ -1159,6 +1173,24 @@ pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
 pub fn warned() usize {
     return outcome.bench.log.list.len;
 }
+/// It is compiled, without and with the optimizer, and `part` is in the text for the assembler.
+pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    var buf: [1 << 14]u8 = undefined;
+    for (settings[0..2]) |s| {
+        var w: std.Io.Writer = .fixed(&buf);
+        outcome_text = &w;
+        defer outcome_text = null;
+        if (!try outcome.compile(src, s)) {
+            outcome.print();
+            return error.TestUnexpectedResult;
+        }
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) continue;
+        std.debug.print("not found: {s}\nin: {s}\n", .{ part, w.buffered() });
+        return error.TestUnexpectedResult;
+    }
+}
 pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
     language = o;
     defer language = .{};
@@ -1241,6 +1273,7 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .stack_align = 16,
         .has_base = false,
         .get_stack = "",
+        .set_stack = "",
         .end_stack = "",
         .allocate = "",
         .ctx = &nothing,

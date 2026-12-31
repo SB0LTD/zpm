@@ -109,6 +109,9 @@ pub const Visibility = enum(u2) {
     protected,
 };
 
+/// `#pragma weak name = to`
+pub const WeakAlias = struct { name: Sym, to: Sym, loc: u32 };
+
 /// Attributes for the linker, which few declarations have.
 pub const Linkage = struct {
     decl: u32 = none,
@@ -133,6 +136,8 @@ pub const Linkage = struct {
     tls_model: ?@import("cpu.sig").Model = null,
     /// Like setjmp.
     returns_twice: bool = false,
+    /// It reads or sets the floating-point environment: its code is as it was written.
+    exact_math: bool = false,
     /// no_sanitize: a set of the optimizer's ubsan.sig, and the others.
     no_ubsan: u32 = 0,
     no_tsan: bool = false,
@@ -148,6 +153,12 @@ pub const Linkage = struct {
     at_end: u32 = none,
     /// `alias` is a function that says at the start of the program which function this one is.
     ifunc: bool = false,
+    /// registers.sig: a variable in the register that its `asm_name` says, in the whole file; a
+    /// function that is only its `asm`.
+    in_register: bool = false,
+    naked: bool = false,
+    /// `force_align_arg_pointer`: the caller, on 32-bit x86, may have aligned the stack to 4 bytes only.
+    force_align: bool = false,
 };
 
 pub const Decl = struct {
@@ -786,8 +797,13 @@ pub const Unit = struct {
     constants: List(constant.Cell),
     linkages: List(Linkage),
     /// Of `#pragma weak`.
-    weak_names: [32]Sym = undefined,
+    weak_names: [256]Sym = undefined,
     weak_count: u32 = 0,
+    weak_aliases: [128]WeakAlias = undefined,
+    weak_alias_count: u32 = 0,
+    /// Of `#pragma redefine_extname`: what the linker shall know the first name as.
+    renames: [64][2]Sym = undefined,
+    rename_count: u32 = 0,
     coroutines: List(Coroutine),
     /// Data for the runtimes of blocks and Objective-C, each once: `record_table` finds them.
     records: List(records_.Record),
@@ -1039,6 +1055,7 @@ pub const Unit = struct {
     pub fn declare(u: *Unit, d: Decl) Error!u32 {
         const i = try u.decls.add(d);
         if (u.weak_count != 0) u.weaken(i);
+        if (u.rename_count != 0) u.rename(i);
         const s = u.scope(d.scope);
         if (s.last == none) s.first = i else u.decl(s.last).sibling = i;
         s.last = i;
@@ -1049,8 +1066,19 @@ pub const Unit = struct {
     pub fn weaken(u: *Unit, d: u32) void {
         const x = u.decl(d);
         if (x.name == none or std.mem.indexOfScalar(Sym, u.weak_names[0..u.weak_count], x.name) == null) return;
+        if (isPlain(x)) x.flags.weak = true;
+    }
+    fn isPlain(x: *const Decl) bool {
         const global_variable = x.kind == .variable and x.scope == global;
-        if (global_variable or (x.flags.c_linkage and (x.kind == .function or x.kind == .variable))) x.flags.weak = true;
+        return global_variable or (x.flags.c_linkage and (x.kind == .function or x.kind == .variable));
+    }
+    /// The same for `#pragma redefine_extname`.
+    pub fn rename(u: *Unit, d: u32) void {
+        const x = u.decl(d);
+        if (x.name == none or x.asm_name != none or !isPlain(x)) return;
+        for (u.renames[0..u.rename_count]) |r| if (r[0] == x.name) {
+            x.asm_name = r[1];
+        };
     }
     /// A declaration nobody finds by its name.
     pub fn declareUnnamed(u: *Unit, d: Decl) Error!u32 {

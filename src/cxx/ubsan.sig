@@ -245,7 +245,7 @@ fn measure(l: *Lower, ty: Type) Error!?types.Types.Size {
 /// `r`, which tree `e` names, is about to be used. What is part of a variable is there, and what a
 /// reference is bound to was looked at then; what a pointer leads to has to be asked for.
 pub fn reach(l: *Lower, e0: u32, use: checks.Use, r: LVal) Error!void {
-    if (r.bits != null or l.san.on.empty()) return;
+    if (r.bits != null or r.register != none or l.san.on.empty()) return;
     const u = l.u;
     const e = plainTree(u, e0);
     const x = u.tree(e).*;

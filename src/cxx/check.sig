@@ -27,6 +27,7 @@ const constant = @import("constant.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
+const vla = @import("vla.sig");
 const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const atomics = @import("atomics.sig");
@@ -295,6 +296,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             const ty = t.unatomic(u.tree(x.a).ty);
             const of = if (vectors.isWide(t, ty) and t.kind(u.tree(x.a).ty) != .atomic) t.node(ty).a else ty;
             if (!t.isArithmetic(of) and t.kind(ty) != .pointer) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if (vla.isPointer(t, ty)) return vla.stepped(p, if (x.sub == @backingInt(Kind.plus_plus)) .plus else .minus, x.a, none, true, x.loc);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.ty = ty.bare();
             return y;
@@ -331,6 +333,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
                 ty = t.node(ty).a;
             };
             if (try convert_.needClass(p, t.cvOf(ty), x.loc)) |c| try template.complete(p, c, x.loc);
+            if (t.isVariable(ty)) return vla.sizeOf(p, x, ty);
             const z = try layout.sizeOf(u, ty, x.loc);
             return known(try sizeType(p), if (x.op == .alignof_type) z.alignment else z.size, x.loc);
         },
@@ -602,6 +605,7 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const of = if (vectors.isWide(t, ty) and !is_atomic) t.node(ty).a else ty;
             const no_bool = t.kind(of) == .bool and !(u.options.c and k == .plus_plus);
             if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or no_bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            if (vla.isPointer(t, ty)) return vla.stepped(p, if (k == .plus_plus) .plus else .minus, a, none, false, x.loc);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
             // Of an _Atomic object the value it got: to read it again could give another one.
@@ -651,6 +655,7 @@ fn addressOf(p: *Parser, x: *const Tree) Error!Tree {
     if (t.kind(e.ty) == .bound_member) return p.failAt(x.loc, "a pointer to a member is written &Class::member", none);
     if (e.category != .lvalue) return p.failAt(x.loc, "this has no address", none);
     if (e.op == .member and u.decl(e.b).kind == .field and u.fieldOf(e.b).is_bits) return p.failAt(x.loc, "a bit-field has no address", none);
+    if (e.op == .name and @import("registers.sig").isRegister(u, e.a)) return p.failAt(x.loc, "a register has no address", none);
     y.ty = try t.pointer(e.ty);
     return y;
 }
@@ -870,7 +875,12 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
             std.mem.swap(Type, &ta, &tb);
         }
         if ((k != .plus and k != .minus) or t.kind(ta) != .pointer) return p.failAt(x.loc, "pointers do not have this operator", none);
-        try needSize(p, t.pointee(ta), x.loc);
+        const variable = vla.isPointer(t, ta) or vla.isPointer(t, tb);
+        if (variable and t.kind(tb) == .pointer) {
+            if (k != .minus or !old_c.compatible(p, try t.withoutCv(t.pointee(ta)), try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
+            return vla.difference(p, a, b, x.loc);
+        }
+        if (!variable) try needSize(p, t.pointee(ta), x.loc);
         if (t.kind(tb) == .pointer) {
             if (k != .minus or (try t.withoutCv(t.pointee(ta))) != (try t.withoutCv(t.pointee(tb)))) return p.failAt(x.loc, "these pointers cannot be subtracted", none);
             y.a = a;
@@ -879,6 +889,7 @@ fn binary(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         }
         if (!t.isInteger(tb) and (t.kind(tb) != .enum_ or isScoped(p, tb))) return p.failAt(x.loc, "only an integer can be added to a pointer", none);
+        if (variable) return vla.moved(p, k, a, b, x.loc);
         y.a = a;
         y.b = try convert(p, b, try promoted(p, tb));
         y.ty = ta.bare();
@@ -1010,6 +1021,7 @@ fn assign(p: *Parser, x: *const Tree) Error!Tree {
     if (vectors.isWide(t, lt)) return vectors.assign(p, &y, k, lt, b);
     if (t.kind(lt) == .pointer) {
         if ((k != .plus_equal and k != .minus_equal) or !(t.isInteger(tb) or t.kind(tb) == .enum_)) return p.failAt(x.loc, "pointers do not have this operator", none);
+        if (vla.isPointer(t, lt)) return vla.stepped(p, if (k == .plus_equal) .plus else .minus, x.a, b, false, x.loc);
         try needSize(p, t.pointee(lt), x.loc);
         y.b = try convert(p, b, try promoted(p, tb));
         y.c = lt.raw();
@@ -1147,6 +1159,10 @@ fn index(p: *Parser, x: *const Tree) Error!Tree {
     const ty = u.tree(a).ty;
     const n = u.tree(b).ty;
     if (t.kind(ty) != .pointer or !(t.isInteger(n) or (t.kind(n) == .enum_ and !isScoped(p, n)))) return p.failAt(x.loc, "'[]' needs a pointer and an integer", none);
+    if (vla.isPointer(t, ty)) {
+        const there = try p.make(try vla.moved(p, .plus, a, b, x.loc));
+        return .{ .op = .unary, .sub = @backingInt(Kind.star), .a = there, .ty = t.pointee(ty), .category = .lvalue, .loc = x.loc };
+    }
     try needSize(p, t.pointee(ty), x.loc);
     // *(a + b)
     const sum = try p.make(.{ .op = .binary, .sub = @backingInt(Kind.plus), .a = a, .b = try convert(p, b, try promoted(p, n)), .ty = ty.bare(), .loc = x.loc, .flags = .{ .checked = true } });
@@ -2187,6 +2203,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     const args: []const u32 = if (listed) u.list(u.tree(e).b) else &.{};
     var ty = u.decl(v).ty;
     var whole: u32 = none;
+    if (t.isVariable(ty)) return vla.declare(p, v, e != none, where);
     if (t.classToFind(ty) != null) {
         const in_braces = e != none and !listed and u.tree(e).op == .braced;
         const one: []const u32 = if (e == none) &.{} else &.{e};
