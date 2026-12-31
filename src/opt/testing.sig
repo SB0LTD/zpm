@@ -6,6 +6,11 @@ const opt = @import("opt.sig");
 const ir = opt.ir;
 const emit = opt.emit;
 pub const vector_sim = @import("arm64_vector_sim.sig");
+const vector_sim32 = @import("arm32_vector_sim.sig");
+/// What `op.machine` does, of ARM64 or of 32-bit ARM.
+pub fn machineOp(i: i64, n: u32, x: [3][2]u64) vector_sim.Error![2]u64 {
+    return if (opt.arm32.vector.known(i)) vector_sim32.run(i, n, x) else vector_sim.run(i, n, x);
+}
 const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
@@ -306,7 +311,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
                 .machine => {
-                    const x = try vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* });
+                    const x = try machineOp(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* });
                     r = .{ x[0], x[1], 0, 0 };
                 },
                 .zext => r = mask(a, i.from),

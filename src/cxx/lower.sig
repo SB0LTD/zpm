@@ -1709,7 +1709,7 @@ pub const Lower = struct {
         if (l.m.arch == .sparc64 or l.m.arch == .sparc) return more_calls.manySparc(l, sym, tgt, r, rt.size, args, o0, dst);
         if (l.m.arch.isPpc()) return more_calls.floatsPpc(l, sym, tgt, r, args, o0, dst);
         if (l.m.arch != .aarch64) return l.fail("not supported yet: a call that returns more than two floats on this processor");
-        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 1);
+        var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
         const jump = if (sym != none and l.m.syms.at(sym).kind == .direct) try l.format("\tbl {s}\n", .{l.m.syms.at(sym).text}) else blk: {
             const p = if (sym != none) try l.add(.{ .op = .sym, .ty = .i64, .aux = sym }) else tgt;
@@ -1724,7 +1724,18 @@ pub const Lower = struct {
                 o.ret[1] = .{ .ty = .v2i64, .loc = Loc.sse(1) };
                 break :blk "\tins v0.d[1], v1.d[0]\n\tins v2.d[1], v3.d[0]\n\tmov v1.16b, v2.16b\n";
             },
-            else => return l.fail("not supported yet: a call that returns more than two 128-bit floats"),
+            // Another function gives x19 back; nothing else may be in it.
+            16 => {
+                const all = try l.temp(64, 16);
+                o.ret[0] = .{};
+                o.gp |= 1 << 19;
+                _ = try list.add(.{ try l.addr(all), Loc.gp(19) });
+                const stores = if (r.n == 3) "\tstp q0, q1, [x19]\n\tstr q2, [x19, #32]\n" else "\tstp q0, q1, [x19]\n\tstp q2, q3, [x19, #32]\n";
+                _ = try l.blob(try l.format("{s}{s}", .{ jump, stores }), list.slice(), o);
+                for (0..r.n) |i| try l.store(.v16i8, at(dst, @intCast(16 * i)), try l.load(.v16i8, at(all, @intCast(16 * i)), false), false);
+                return .{ .at = dst };
+            },
+            else => return error.Unsupported,
         };
         const v = try l.blob(try l.format("{s}{s}", .{ jump, join }), list.slice(), o);
         const t = try l.temp(32, 16);
@@ -1734,7 +1745,7 @@ pub const Lower = struct {
         return .{ .at = dst };
     }
 
-    /// ARM of 32 bits: up to four of them, stored right behind the call.
+    /// ARM of 32 bits: up to four of them, or eight halves of vectors, stored right behind the call.
     fn callManyArm(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
         var list: base.List([2]u32) = try .init(&l.m.work, args.len + 2);
         _ = try list.addAll(args);
@@ -1744,7 +1755,7 @@ pub const Lower = struct {
             break :blk "\tblx r5\n";
         };
         var o = o0;
-        const t = try l.temp(32, 16);
+        const t = try l.temp(@max(32, rt.size), 16);
         // Another function gives r4 back; nothing else may be in it.
         o.gp |= 1 << 4;
         _ = try list.add(.{ try l.addr(t), Loc.gp(4) });

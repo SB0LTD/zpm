@@ -28,7 +28,11 @@ pub fn of(u: *const unit.Unit, d: u32) ?[]const u8 {
 
 /// Whether there are registers, and instructions of a table here, for vectors.
 fn hasVectors(l: *const Lower) bool {
-    return l.m.arch == .aarch64 or (l.m.arch == .wasm32 and l.m.cpu.?.vectors);
+    return switch (l.m.arch) {
+        .aarch64 => true,
+        .wasm32, .arm, .thumb => l.m.cpu.?.vectors,
+        else => false,
+    };
 }
 
 /// How the vectors in a `ty` are copied where they have registers: a vector as one, a class whose
@@ -72,6 +76,7 @@ pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref) Error!bool {
 pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref) Error!Value {
     return switch (l.m.arch) {
         .aarch64 => callOf(opt.arm64.vector, l, i, f, recipe, list, into),
+        .arm, .thumb => if (l.m.cpu.?.vectors) callOf(opt.arm32.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs a processor with NEON"),
         .wasm32 => if (l.m.cpu.?.vectors) callOf(opt.wasm.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs the feature simd128"),
         else => l.no(i, "a function that is machine instructions is not supported yet on this processor"),
     };
@@ -221,6 +226,8 @@ pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: 
     };
     const bits = k == .amp or k == .pipe or k == .caret;
     if (bits and float) return null;
+    // Of numbers of 64 bits 32-bit ARM adds and subtracts integers; it divides nothing.
+    if (l.m.arch.isArm() and (k == .slash or (size / lanes == 8 and !bits and (float or (k != .plus and k != .minus))))) return null;
     const w: opt.ir.Ty = if (size == 8) .f64 else .v16i8;
     const recipe = std.fmt.bufPrint(&buf, "{s}.{d}{s} {s}{s}", .{
         name,
@@ -241,6 +248,7 @@ fn run(l: *Lower, recipe: []const u8, w: opt.ir.Ty, x: Ref, y: Ref) Error!Value 
     const args = [2]machine.Arg{ .{ .v = try l.load(w, x, false) }, .{ .v = try l.load(w, y, false) } };
     return switch (l.m.arch) {
         .aarch64 => try twoOf(opt.arm64.vector, l, recipe, &args, w),
+        .arm, .thumb => try twoOf(opt.arm32.vector, l, recipe, &args, w),
         else => try twoOf(opt.wasm.vector, l, recipe, &args, w),
     };
 }

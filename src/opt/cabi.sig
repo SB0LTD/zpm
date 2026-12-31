@@ -328,10 +328,9 @@ pub fn vectorInRow(abi: Abi, t: Type) bool {
 }
 /// A struct of nothing but vectors has a rule of its own, for registers we make no code for.
 pub fn vectorStruct(abi: Abi, t: Type) bool {
-    if (abi != .aapcs_vfp and abi != .elfv2) return false;
+    if (abi != .elfv2) return false;
     if (t.leaves.len == 0 or t.leaves[0].kind != .vector) return false;
-    const size = same(t, if (abi == .elfv2) 8 else 4) orelse return false;
-    return size == 16 or (size == 8 and abi == .aapcs_vfp);
+    return same(t, 8) == 16;
 }
 
 pub const max_leaves = 64;
@@ -949,6 +948,10 @@ pub const State = struct {
     }
     fn argArm32(s: *State, t: Type) Pass {
         const wide = t.alignment >= 8;
+        if (s.abi == .aapcs_vfp and !s.variadic) if (armVectors(t)) |size| {
+            const k = s.singles(t.size / 4, size / 4) orelse return s.onStack(t, 8, 4);
+            return doubles(t.size, k);
+        };
         if (s.abi == .aapcs_vfp and !s.variadic) if (armFloats(t)) |size| {
             const n = t.size / size;
             // A half is alone in a single register.
@@ -978,7 +981,15 @@ pub const State = struct {
         if (off < t.size) p.add(off, t.size - off, Loc.stack(s.take(t.size - off, 4, 4)));
         return p;
     }
+    /// `size` bytes from single float register `k` on, 8 in each part.
+    fn doubles(size: u32, k: u32) Pass {
+        var p: Pass = .{ .kind = .parts };
+        var off: u32 = 0;
+        while (off < size) : (off += 8) p.add(off, 8, armFloat(k + off / 4, 8));
+        return p;
+    }
     fn retArm32(s: *State, t: Type) Pass {
+        if (s.abi == .aapcs_vfp and !s.variadic and armVectors(t) != null) return doubles(t.size, 0);
         if (s.abi == .aapcs_vfp and !s.variadic) if (armFloats(t)) |size| {
             var p: Pass = .{ .kind = .parts };
             // Three or four single ones are two double registers, as far as they are whole.
@@ -1347,6 +1358,11 @@ fn armFloats(t: Type) ?u32 {
         else => null,
     };
 }
+/// One to four vectors of 8 or of 16 bytes and nothing else: that size.
+fn armVectors(t: Type) ?u32 {
+    const size = hfa(t) orelse return null;
+    return if (t.leaves[0].kind == .vector and size >= 8) size else null;
+}
 /// The float register of ARM that begins with s`k`, as the optimizer names it.
 fn armFloat(k: u32, size: u32) u32 {
     return if (size == 8) Loc.sse(k / 2) else Loc.sse(32 + k);
@@ -1643,6 +1659,20 @@ test "vectors: ARM of 32 bits and x86" {
     try testing.expectEqual(Loc.sse(7), b.parts[1].loc);
     try testing.expectEqual(Loc.stack(0), b.parts[2].loc);
     try testing.expectEqual(@as(u32, 16), b.parts[2].size);
+    // A structure of three q ones, then one that has no room, and nobody comes behind it.
+    const three_q = [3]Leaf{ .{ .off = 0, .size = 16, .kind = .vector }, .{ .off = 16, .size = 16, .kind = .vector }, .{ .off = 32, .size = 16, .kind = .vector } };
+    const all: Type = .{ .size = 48, .alignment = 8, .aggregate = true, .leaves = &three_q };
+    var g: State = .init(.aapcs_vfp, false);
+    try testing.expectEqual(Loc.sse(32), g.arg(f32_, true).parts[0].loc);
+    const h = g.arg(all, true);
+    try testing.expectEqual(@as(u8, 6), h.n);
+    try testing.expectEqual(Loc.sse(2), h.parts[0].loc);
+    try testing.expectEqual(Loc.sse(7), h.parts[5].loc);
+    try testing.expectEqual(Loc.stack(0), g.arg(all, true).parts[0].loc);
+    try testing.expectEqual(Loc.stack(48), g.arg(f64_, true).parts[0].loc);
+    const back = g.ret(all);
+    try testing.expectEqual(@as(u8, 6), back.n);
+    try testing.expectEqual(Loc.sse(5), back.parts[5].loc);
     // Without: words.
     var q: State = .init(.aapcs_vfp, false);
     _ = q.arg(int(4), true);

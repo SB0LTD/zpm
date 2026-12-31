@@ -12,14 +12,17 @@
 //!
 //!   0 to 9    an argument, A to Z the ones behind them. A struct of vectors counts as its vectors,
 //!             one after the other.
-//!   a to z    the value of the first, second, ... instruction that gave one
+//!   a to z    the value of the first, second, ... instruction that gave one; a0 to z0, a1 to z1
+//!             those behind them
 //!   #12       a number. An argument in the place of a number has to be a constant.
 //!
 //! The last value is the function's, unless `-> a b c` names several, for a struct.
 //! An instruction is one of the processor's table (`op.machine`: `name.shape`, then its registers,
 //! then its number), or one of these:
 //!
-//!   ldr.T p #n     the bytes at p + n: T is b, h, s, d or q, for 1 to 16 bytes, at any address
+//!   ldr.T p #n     the bytes at p + n: T is b, h, s, d or q, for 1 to 16 bytes, at any address; w is
+//!                  4 bytes in a general register, which 32-bit ARM needs where s and d would have to
+//!                  be at a multiple of 4
 //!   str.T x p #n
 //!   low x          the lower 8 bytes of 16, or 8 of a general register
 //!   full x         8 bytes or fewer as 16, of which the upper ones are anything
@@ -79,7 +82,7 @@ pub fn recipeOf(label: []const u8) ?[]const u8 {
 pub const max_results = 4;
 /// As many arguments a front end has to have room for.
 pub const max_args = 20;
-const max_values = 26;
+const max_values = 3 * 26;
 
 /// `P`: the processor: `find(name) ?i64`, `describe(index)` with `result`, `args`, `numbers` (how
 /// many it carries), and `number(index, [2]i64, sizes of the operands) ?u8`, which is `Inst.scale`.
@@ -135,9 +138,10 @@ pub fn For(comptime P: type) type {
             return if (k < e.args.len) &e.args[k] else null;
         }
         pub fn value(e: *Self, w: []const u8) error{Unsupported}!V {
-            if (w.len != 1) return error.Unsupported;
-            if (w[0] < 'a') return if (e.argument(w[0])) |x| x.v else error.Unsupported;
-            const j: usize = w[0] -% 'a';
+            if (w.len == 0 or w.len > 2) return error.Unsupported;
+            if (w.len == 1 and w[0] < 'a') return if (e.argument(w[0])) |x| x.v else error.Unsupported;
+            if (w[0] < 'a' or w[0] > 'z' or (w.len == 2 and (w[1] < '0' or w[1] > '1'))) return error.Unsupported;
+            const j: usize = @as(usize, w[0] - 'a') + if (w.len == 1) @as(usize, 0) else 26 * (@as(usize, w[1] - '0') + 1);
             return if (j < e.n) e.values[j] else error.Unsupported;
         }
         pub fn number(e: *Self, w: []const u8) error{Unsupported}!i64 {
@@ -225,6 +229,7 @@ pub fn For(comptime P: type) type {
                 'b' => .i8,
                 'h' => .i16,
                 's' => .f32,
+                'w' => .i32,
                 'd' => .f64,
                 'q' => .v16i8,
                 else => error.Unsupported,

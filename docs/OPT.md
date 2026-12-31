@@ -41,6 +41,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
 | `arm64_vector.sig` | ARM64: the table of vector instructions for `Op.machine`, their operands and words (`arm64_vector_sim.sig`: what they do, for the tests) |
+| `arm32_vector.sig` | the same for NEON on 32-bit ARM, by the names of ARM64 (`arm32_vector_sim.sig`: the few that ARM64 does not have) |
 | `wasm_vector.sig` | the same for WebAssembly, whose table is `wasm_asm.sig` (`wasm_vector_sim.sig`: what they do, for the tests) |
 | `machine.sig` | recipes: a function of a header (`arm_neon.h`, `wasm_simd128.h`) as a few of these instructions, written in its assembly label |
 | `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
