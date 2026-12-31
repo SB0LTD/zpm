@@ -84,3 +84,13 @@ test "RISC-V: vectors, bit manipulation, codes, compressed instructions, .insn" 
     }) |x| try refused(x, rv64);
     for ([_][]const u8{ "add.uw a0, a1, a2", "vluxei64.v v8, (a0), v4", "amocas.d a1, a2, (a0)" }) |x| try refused(x, rv32);
 }
+
+test "z/Architecture: vectors, decimal floating point and the rest of the table" {
+    const elf: Target = .{ .arch = .s390x, .format = .elf };
+    try check(@import("vectors_s390x.sig").known, elf, "");
+    for ([_][]const u8{
+        "vl %v32, 0(%r2)",      "vl %r1, 0(%r2)",         "vl %v1, 4096(%r2)",    "vgef %v1, 0(%r2), 1", "vab %v1, %v2",          "vab %v1, %v2, %v3, 1",
+        "va %v1, %v2, %v3",     "vgbm %v1, 65536",        "vleib %v1, 40000, 1",  "vpdi %v1, %v2, %v3, 16", "vlvgg %v1, %v2, 0(%r3)", "mvck 1(%r2), 2(%r3), %r4",
+        "srp 0(17,%r1), 0, 1",  ".insn vrz,0,%v1",        "cgrjo %r1, %r2, 0",
+    }) |x| try refused(x, elf);
+}

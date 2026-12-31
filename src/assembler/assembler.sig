@@ -72,6 +72,7 @@ test {
     _ = @import("riscv.sig");
     _ = @import("riscv_more.sig");
     _ = @import("s390x.sig");
+    _ = @import("s390x_more.sig");
     _ = @import("mips.sig");
     _ = @import("loongarch.sig");
     _ = @import("powerpc.sig");
