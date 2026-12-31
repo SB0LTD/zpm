@@ -11,6 +11,7 @@ pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const mem2reg = @import("mem2reg.sig");
+pub const variables = @import("variables.sig");
 pub const simplify = @import("simplify.sig");
 pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
@@ -66,7 +67,9 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try watch.after("tidy");
     if (try loops.rotate(f, s)) try cfg.analyze(f, s);
     try watch.after("rotate");
+    variables.begin(f, s);
     try mem2reg.run(f, s);
+    f.vars.done = true;
     try watch.after("mem2reg");
     for (0..6) |_| {
         var changed = try simplify.run(f, s);
@@ -141,6 +144,7 @@ test {
     _ = cfg;
     _ = inliner;
     _ = mem2reg;
+    _ = variables;
     _ = simplify;
     _ = sanitize;
     _ = loops;

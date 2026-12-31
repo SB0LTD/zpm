@@ -9,6 +9,7 @@ const sel = @import("select.sig");
 const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
+const variables = @import("variables.sig");
 pub const as = @import("arm64_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -73,6 +74,10 @@ pub const Target = struct {
     }
     pub fn costly(_: usize) bool {
         return false;
+    }
+    /// DWARF's number of a register.
+    pub fn dwarf(g: u8) u16 {
+        return if (g < as.vec) g else @as(u16, g) - as.vec + 64;
     }
     /// Operands read after the result's register has been written.
     pub fn isLate(f: *const Func, v: V, k: u32, _: Conf) bool {
@@ -689,19 +694,40 @@ fn E(comptime Sink: type) type {
         small: bool,
         /// The last memory access, which the next may join, or an addition to an address.
         wait: ?M = null,
+        cursor: variables.Cursor = .{},
+        /// Points that come behind that access, whatever it becomes: nobody shall get other code
+        /// because of them.
+        first_held: u32 = 0,
+        held: u32 = 0,
 
+        pub fn point(e: *Self, n: u32, less: bool) !void {
+            if (comptime !variables.knowsPoints(Sink)) return;
+            // A call never waits, so `less` does not matter for what is held.
+            if (e.wait == null) return e.sink.point(n, less);
+            if (e.held == 0) e.first_held = n;
+            e.held += 1;
+        }
+        fn release(e: *Self) !void {
+            const n = e.held;
+            e.held = 0;
+            if (comptime !variables.knowsPoints(Sink)) return;
+            for (0..n) |k| try e.sink.point(e.first_held + @as(u32, @intCast(k)), false);
+        }
         fn put(e: *Self, m0: M) !void {
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
+            try e.release();
         }
         fn rest(e: *Self) !void {
             if (e.wait) |m| {
                 e.wait = null;
                 try e.sink.inst(m);
+                try e.release();
             }
         }
         fn out(e: *Self, m: M) !void {
+            try e.cursor.out(e);
             const alone = (m.op == .ldr or m.op == .str) and m.b == zr and !m.fixed and m.ty.size() >= 4 and @rem(m.imm, m.ty.size()) == 0;
             // One instruction can do this and an access through `d`.
             const step = (m.op == .add_imm or m.op == .sub_imm) and m.ty == .i64 and m.d == m.a and m.d != sp and m.shift == 0 and m.imm < 256;
@@ -1365,6 +1391,7 @@ fn E(comptime Sink: type) type {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !void {
+    variables.locate(Target, f, s, r);
     const mark = s.pos;
     defer s.pos = mark;
     const lay = try emit.layout(f, r);
@@ -1438,7 +1465,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            const loc = f.placeOf(f.insts[v].loc);
+            if (loc != 0) e.loc = loc;
+            try e.cursor.begin(&e, v);
             if (v == guarded) try emit.guardBegin(sink);
             try e.inst(v);
             if (v == guarded) try emit.guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
@@ -1491,6 +1520,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         }
     }
     try e.rest();
+    try e.cursor.finish(&e);
 }
 
 /// A sink that makes machine words. Symbols are left to the caller: `sym` takes `sym_words`

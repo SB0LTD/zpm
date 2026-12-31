@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ir = @import("ir.sig");
+const variables = @import("variables.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -280,7 +281,11 @@ const Promote = struct {
         for (list) |a| if (f.insts[a.v].op == .load) {
             loads += 1;
         };
+        const slot = list[0].slot;
+        const follows = variables.follows(f, slot);
+        if (f.slots[slot].name != 0) f.slots[slot].apart = true;
         if (loads == 0) {
+            if (follows) unread(f, list);
             for (list) |a| f.remove(a.v);
             return;
         }
@@ -365,12 +370,17 @@ const Promote = struct {
                 }
             }
             p.in[b] = cur;
+            var from: u32 = if (follows) f.vars.ends[b][0] else 0;
             var v = f.blocks[b].first;
             while (v != none) {
                 const nx = f.insts[v].next;
                 if (f.insts[v].flags.mark) {
                     const i = &f.insts[v];
                     if (i.op == .store) {
+                        if (follows) {
+                            variables.track(f, slot, list[0].off, list[0].size, from, i.loc + 1, cur);
+                            from = i.loc + 1;
+                        }
                         cur = p.find(i.c);
                         if (f.typeOf(cur) != ty) {
                             cur = try f.before(v, .{ .op = .bitcast, .ty = ty, .from = f.typeOf(cur), .a = cur });
@@ -378,6 +388,7 @@ const Promote = struct {
                         f.remove(v);
                     } else if (i.ty == ty) {
                         p.repl[v] = cur;
+                        f.replaced(v, cur);
                         f.remove(v);
                     } else {
                         i.* = .{ .op = .bitcast, .ty = i.ty, .from = ty, .a = cur, .block = b, .prev = i.prev, .next = i.next, .loc = i.loc, .flags = .{ .mark = true } };
@@ -386,6 +397,7 @@ const Promote = struct {
                 v = nx;
             }
             p.out[b] = cur;
+            if (follows) variables.track(f, slot, list[0].off, list[0].size, from, f.vars.ends[b][1] + 1, cur);
         }
         for (p.phis[0..np]) |v| {
             const in = f.inputs(v);
@@ -412,11 +424,28 @@ const Promote = struct {
                 } else {
                     if (only == none) continue;
                     p.repl[v] = only;
+                    f.replaced(v, only);
                     f.remove(v);
                     changed = true;
                 }
             }
         }
+    }
+
+    /// What is stored in a variable that nobody reads: a debugger may.
+    fn unread(f: *Func, list: []const Access) void {
+        for (list) |a| f.insts[a.v].flags.mark = true;
+        for (list) |a| {
+            const i = &f.insts[a.v];
+            var end = f.vars.ends[i.block][1] + 1;
+            var v = i.next;
+            while (v != none) : (v = f.insts[v].next) if (f.insts[v].flags.mark) {
+                end = f.insts[v].loc + 1;
+                break;
+            };
+            variables.track(f, a.slot, a.off, a.size, i.loc + 1, end, i.c);
+        }
+        for (list) |a| f.insts[a.v].flags.mark = false;
     }
 
     /// Never stored: any value will do.

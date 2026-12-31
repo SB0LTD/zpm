@@ -6,6 +6,7 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const ra = @import("regalloc.sig");
 const select = @import("select.sig");
+const variables = @import("variables.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -163,8 +164,13 @@ fn E(comptime Sink: type) type {
         nm: usize = 0,
         loc: u32 = 0,
         frame: Frame,
+        cursor: variables.Cursor = .{},
 
+        pub fn point(e: *Self, n: u32, less: bool) !void {
+            if (comptime variables.knowsPoints(Sink)) try e.sink.point(n, less);
+        }
         fn out(e: *Self, m0: M) !void {
+            try e.cursor.out(e);
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
@@ -813,6 +819,7 @@ pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
+    variables.locate(ra.X86, f, s, r);
     const mark = s.pos;
     defer s.pos = mark;
     const lay = try layout(f, r);
@@ -857,7 +864,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            const loc = f.placeOf(f.insts[v].loc);
+            if (loc != 0) e.loc = loc;
+            try e.cursor.begin(&e, v);
             if (v == guarded) try guardBegin(sink);
             try e.inst(v);
             if (v == guarded) try guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
@@ -907,5 +916,6 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (s1 != next) try e.out(.{ .op = .jmp, .aux = s1 });
         }
     }
+    try e.cursor.finish(&e);
     return frame;
 }

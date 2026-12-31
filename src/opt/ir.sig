@@ -84,6 +84,7 @@
 //!   unpack           f64       -        -        imm: 0 the lower half, 1 the upper one; ty: i32 or f32
 
 const std = @import("std");
+const variables = @import("variables.sig");
 
 pub const Error = error{ NoSpace, Unsupported };
 
@@ -450,7 +451,8 @@ pub const Inst = struct {
     info: u32 = none,
     imm: i64 = 0,
     /// Where it is from: a number for the front end that the passes only carry along, 0 for none.
-    /// A front end that inlines makes it one more than an index into `Func.places`.
+    /// A front end that inlines makes it one more than an index into `Func.places`. While
+    /// `Func.vars.on` it is another number; `Func.placeOf` gives this one.
     loc: u32 = 0,
     block: B = none,
     prev: V = none,
@@ -502,6 +504,11 @@ pub const Slot = struct {
     /// It lies above the slots without this, next to the saved registers: what runs over the end
     /// of another one reaches it first.
     top: bool = false,
+    /// The variable of the source it holds, a number of the front end that is not 0, if `Func.vars`
+    /// is to say where that is in optimized code.
+    name: u32 = 0,
+    /// Some of its bytes are values now: what is in memory there says nothing.
+    apart: bool = false,
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -657,6 +664,7 @@ pub const Func = struct {
     /// slots that are `used`, and this is what `frame` with the number 1 gives.
     slots_at: Anchor = .{},
     frame_at: Anchor = .{},
+    vars: variables.Vars = .{},
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
@@ -767,7 +775,17 @@ pub const Func = struct {
     }
     pub fn remove(f: *Func, v: V) void {
         f.unlink(v);
+        // variables.sig may still want to know what it was.
+        f.insts[v].scale = @backingInt(f.insts[v].op);
         f.insts[v].op = .nop;
+    }
+    /// `x` takes the place of `v` everywhere.
+    pub fn replaced(f: *Func, v: V, x: V) void {
+        if (v < f.vars.became.len) f.vars.became[v] = x;
+    }
+    /// The front end's place of an instruction with this `loc`.
+    pub fn placeOf(f: *const Func, loc: u32) u32 {
+        return if (loc == 0 or !f.vars.on) loc else f.vars.places[loc - 1];
     }
 
     pub fn call(f: *const Func, v: V) *align(4) Call {

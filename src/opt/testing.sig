@@ -16,7 +16,7 @@ pub const mem_size = 16384;
 pub const Val = [4]u64;
 pub const zero: Val = @splat(0);
 
-pub const Failure = error{ BadAddress, BadFlags, TooLong, Trap, BadRegister, BadReturn, BadStack, Unsupported };
+pub const Failure = error{ BadAddress, BadFlags, TooLong, Trap, BadRegister, BadReturn, BadStack, Unsupported, WrongPlace };
 
 pub fn mask(x: Val, ty: Ty) Val {
     var r = x;
@@ -241,6 +241,64 @@ pub fn interpret(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm
     return interpretWith(f, s, in, budget, arm, null);
 }
 pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm: bool, library: ?Library) (Failure || ir.Error)!Outcome {
+    return interpretLogged(f, s, in, budget, arm, library, null);
+}
+
+/// What the variables of a function hold at each of its calls, which the optimizer neither removes
+/// nor repeats: written down while the function runs as written, and compared while its machine code
+/// runs with what a debugger would find there.
+pub const Log = struct {
+    /// The slots of all calls, one after the other.
+    data: []u8,
+    /// Bytes for one call, and where each slot begins in them.
+    size: usize = 0,
+    at: []const i64 = &.{},
+    calls: usize = 0,
+    /// Of the machine code.
+    f: ?*const ir.Func = null,
+    points: []const u32 = &.{},
+    seen: usize = 0,
+    /// Places that were right.
+    good: u32 = 0,
+
+    const first = base + 1024;
+
+    fn write(g: *Log, m: *Mem, at: []const i64, end: i64) void {
+        g.at = at;
+        g.size = @intCast(end - first);
+        if ((g.calls + 1) * g.size > g.data.len) return;
+        @memcpy(g.data[g.calls * g.size ..][0..g.size], m.b[1024..][0..g.size]);
+        g.calls += 1;
+    }
+    /// `pc`: the call; `slots`: the address of the frame's slots. `r`: the registers by DWARF's number.
+    fn compare(g: *Log, m: *Mem, pc: usize, slots: i64, r: []const u64) Failure!void {
+        const f = g.f.?;
+        defer g.seen += 1;
+        if (g.seen >= g.calls) return;
+        const now = g.data[g.seen * g.size ..][0..g.size];
+        for (f.vars.locations) |*x| {
+            if (pc < g.points[x.start] or pc >= g.points[x.end]) continue;
+            const have: u64 = switch (x.place) {
+                // Only half of a vector is looked at.
+                .reg => |n| r[n],
+                .slot => |y| (try m.load(slots + f.slots[y.slot].off + y.off, .i64))[0],
+                .constant => |n| @bitCast(n),
+                .symbol => |y| @bitCast(base + y.off),
+                // The frame of the other one is elsewhere.
+                .address => continue,
+            };
+            const n = @min(x.size, 8);
+            const want = now[@intCast(g.at[x.slot] - first + x.off)..][0..n];
+            if (!std.mem.eql(u8, want, std.mem.asBytes(&have)[0..n])) {
+                std.debug.print("call {d} at {d}: slot {d}+{d} is {x}, not {x} as {any} says\n", .{ g.seen, pc, x.slot, x.off, want, std.mem.asBytes(&have)[0..n], x.place });
+                return error.WrongPlace;
+            }
+            g.good += 1;
+        }
+    }
+};
+
+pub fn interpretLogged(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32, arm: bool, library: ?Library, log: ?*Log) (Failure || ir.Error)!Outcome {
     const small = f.ptr == .i32;
     // Addresses of 16 bits count from `base`, whose lower 16 bits are 0.
     const tiny = f.ptr == .i16;
@@ -327,6 +385,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                     if (i.op == .cas and mask(c, i.ty)[0] == r[0]) try m.store(at, i.ty, y);
                 },
                 .call => {
+                    if (log) |g| g.write(m, soff, top);
                     const ar = f.args(v);
                     if (library) |lib| {
                         var words: [16]u32 = undefined;
@@ -414,6 +473,12 @@ pub const Program = struct {
     n: usize = 0,
     labels: []u32,
     frame: emit.Frame = undefined,
+    points: []u32 = &.{},
+    log: ?*Log = null,
+
+    pub fn point(p: *Program, k: u32, _: bool) ir.Error!void {
+        p.points[k] = @intCast(p.n);
+    }
 
     pub fn begin(p: *Program, fr: emit.Frame) ir.Error!void {
         p.frame = fr;
@@ -604,6 +669,11 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
             },
             .call_sym, .call_reg => {
                 if (@mod(rsp, conf.call_align) != 0) return error.BadStack;
+                if (p.log) |g| {
+                    var r: [33]u64 = undefined;
+                    for (0..32) |k| r[opt.regalloc.X86.dwarf(@intCast(k))] = c.r[k][0];
+                    try g.compare(&c.m, pc - 1, rsp, &r);
+                }
                 var sum: u64 = if (i.op == .call_sym) i.aux else none;
                 for (0..callee_args) |k| {
                     const q = argument(k);
@@ -1309,6 +1379,12 @@ pub const Program64 = struct {
     n: usize = 0,
     labels: []u32,
     words: opt.arm64.Words,
+    points: []u32 = &.{},
+    log: ?*Log = null,
+
+    pub fn point(p: *Program64, k: u32, _: bool) ir.Error!void {
+        p.points[k] = @intCast(p.n);
+    }
 
     pub fn label(p: *Program64, b: B) ir.Error!void {
         p.labels[b] = @intCast(p.n);
@@ -1578,6 +1654,11 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                 pc = jump;
             },
             .bl, .blr => {
+                if (p.log) |g| {
+                    var r: [96]u64 = undefined;
+                    for (0..64) |k| r[opt.arm64.Target.dwarf(@intCast(k))] = c.r[k][0];
+                    try g.compare(&c.m, here, c.sp, &r);
+                }
                 var sum: u64 = if (i.op == .bl) i.aux else none;
                 for (0..callee_args) |k| {
                     const q = argument(k);
@@ -1777,6 +1858,85 @@ fn many(arm: bool) !void {
         return e;
     };
     try std.testing.expect(st.ran > 200);
+}
+
+test "variables are where the table says, and the code is the same without it" {
+    for ([_]bool{ false, true }) |arm| {
+        var good: u64 = 0;
+        for (0..200) |seed| good += followed(&test_mem, seed, arm) catch |e| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, @errorName(e) });
+            return e;
+        };
+        try std.testing.expect(good > 1000);
+    }
+}
+/// How often a variable was found.
+fn followed(mem: []align(16) u8, seed: u64, arm: bool) !u32 {
+    var s: ir.Scratch = .{ .mem = mem };
+    var log: Log = .{ .data = try s.take(u8, 4 << 20) };
+    const x86_conf: emit.Config = .{
+        .regs = .{ .saved_gp = 0xf808, .avx = false, .bmi2 = false },
+        .feat = .{ .sse41 = true },
+        .in_align = 16,
+        .call_align = 16,
+    };
+    const arm_conf: opt.arm64.Config = .{};
+    var x86: [2]Program = undefined;
+    var a64: [2]Program64 = undefined;
+    var in: Inputs = undefined;
+    const keep = try s.take(i64, 4000);
+    for (0..2) |k| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        const f = &(try s.take(ir.Func, 1))[0];
+        f.* = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
+        var g: Gen = .{ .f = f, .r = r, .big = seed % 3 == 0, .arm = arm };
+        try g.run();
+        try opt.cfg.analyze(f, &s);
+        if (k == 0) {
+            in = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
+            _ = interpretLogged(f, &s, in, 400_000, arm, null, &log) catch |e| switch (e) {
+                error.TooLong, error.Trap => return 0,
+                else => return e,
+            };
+            // It lay in memory that the interpreter gave back.
+            const at = keep[0..log.at.len];
+            @memcpy(at, log.at);
+            log.at = at;
+        } else {
+            f.vars.wanted = true;
+            for (g.locals[0..g.nl], 1..) |l, n| f.slots[l.slot].name = @intCast(n);
+        }
+        try opt.optimize(f, &s, .{ .bytes = 16, .mul32 = true, .small = arm, .masks = true, .cmp64 = arm });
+        const labels = try s.fill(u32, 4000, none);
+        const points = try s.take(u32, 200_000);
+        if (arm) {
+            a64[k] = .{ .code = try s.take(as.M, 100000), .labels = labels, .points = points, .words = .{
+                .w = try s.take(u32, 100000),
+                .labels = try s.fill(u32, 4000, none),
+                .jumps = try s.take(opt.arm64.Words.Jump, 8000),
+                .refs = try s.take(opt.arm64.Words.Ref, 8000),
+                .sym_words = 2,
+            } };
+        } else x86[k] = .{ .code = try s.take(emit.M, 100000), .labels = labels, .points = points };
+        if (arm) {
+            opt.arm64.generate(f, &s, arm_conf, &a64[k]) catch |e| return if (e == error.Unsupported) 0 else e;
+        } else _ = opt.generate(f, &s, x86_conf, &x86[k]) catch |e| return if (e == error.Unsupported) 0 else e;
+        log.f = f;
+        log.points = points;
+    }
+    if (arm) {
+        try std.testing.expectEqual(a64[0].n, a64[1].n);
+        for (a64[0].code[0..a64[0].n], a64[1].code[0..a64[1].n]) |x, y| try std.testing.expectEqual(x, y);
+        a64[1].log = &log;
+        _ = try simulate64(&a64[1], &s, arm_conf, in, 4_000_000);
+    } else {
+        try std.testing.expectEqual(x86[0].n, x86[1].n);
+        for (x86[0].code[0..x86[0].n], x86[1].code[0..x86[1].n]) |x, y| try std.testing.expectEqual(x, y);
+        x86[1].log = &log;
+        _ = try simulate(&x86[1], &s, x86_conf, in, 4_000_000);
+    }
+    return log.good;
 }
 
 /// A caller that only passes its arguments on does what its callee does, once that is inlined.
