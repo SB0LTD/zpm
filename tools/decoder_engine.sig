@@ -17,10 +17,11 @@
 //!   --card MB            how much of each NVIDIA card may be taken; 0 leaves
 //!                        them alone (what is free)
 //!   --cards A,B          which of them, by their number in the driver's list
-//!                        or as luid:HEX, Windows' number: the first gets the
-//!                        first layers (the one with the most free memory, and
-//!                        more only when the model needs them). A card named
-//!                        twice counts as two; that is for tests
+//!                        or as luid:HEX, Windows' number, and on Linux as
+//!                        GPU-..., what nvidia-smi -L calls it: the first gets
+//!                        the first layers (the one with the most free memory,
+//!                        and more only when the model needs them). A card
+//!                        named twice counts as two; that is for tests
 //!   --card-shares X,Y    how the layers are shared among the cards that were
 //!                        named, as 70,30 (by their free memory)
 //!   --each-layer         splits every layer over the cards in place of giving
@@ -92,6 +93,9 @@
 //! says what the chat template of a model is, a file or a folder, without
 //! loading it. Both answer with one line and end; see `Template` in
 //! engine_protocol.sig.
+//!
+//! It ends when its input ends; on Linux also at SIGTERM, in the same way once
+//! the model is loaded. tools/decoder_linux.sh builds it for Linux.
 const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("sig_process");
@@ -155,6 +159,7 @@ const Given = struct {
 
 pub fn main(init: std.process.Init) !u8 {
     host = try .open();
+    host.endAtSignal();
     var path: []const u8 = "";
     var template: []const u8 = "";
     var only_check = false;
@@ -200,7 +205,7 @@ pub fn main(init: std.process.Init) !u8 {
             .parallel => options.slots = Given.number(value, "--parallel"),
             .threads => options.threads = Given.number(value, "--threads"),
             .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
-            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and Windows' number"),
+            .cards => options.cards.readNames(value) catch wrong(if (builtin.os.tag == .windows) "--cards takes up to 8 numbers of cards with commas between them, or luid: and Windows' number" else "--cards takes up to 8 numbers of cards with commas between them, or GPU- and the rest as nvidia-smi -L shows it"),
             .@"card-shares" => options.cards.readShares(value) catch wrong("--card-shares takes numbers with commas between them that are not all 0"),
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
             .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),

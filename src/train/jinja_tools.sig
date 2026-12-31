@@ -1708,6 +1708,19 @@ fn wheel(r: *Room, s: Span, sort: jinja.Head.Sort) Error!Value {
 }
 /// What day and hour it is here.
 fn today() ?jinja.Now {
+    if (builtin.os.tag == .linux and builtin.link_libc) {
+        const S = struct {
+            /// struct tm of time.h, as glibc and musl have it.
+            const Parts = extern struct { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: ?[*:0]const u8 };
+            extern "c" fn localtime_r(*const c_long, *Parts) ?*Parts;
+        };
+        var ts: std.os.linux.timespec = undefined;
+        if (std.os.linux.errno(std.os.linux.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return null;
+        const seconds: c_long = @intCast(ts.sec);
+        var p: S.Parts = undefined;
+        if (S.localtime_r(&seconds, &p) == null) return null;
+        return .{ .year = @intCast(p.year + 1900), .month = @intCast(p.mon + 1), .weekday = @intCast(p.wday), .day = @intCast(p.mday), .hour = @intCast(p.hour), .minute = @intCast(p.min), .second = @intCast(p.sec) };
+    }
     if (builtin.os.tag != .windows) return null;
     var now: jinja.Now = undefined;
     GetLocalTime(&now);

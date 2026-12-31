@@ -16,6 +16,7 @@ const Picture = @import("engine_protocol").Picture;
 const Engine = @import("engine.sig").Engine;
 const model = @import("model.sig");
 const lines = @import("rows.sig");
+const pages = @import("pages.sig");
 const Matrix = model.Matrix;
 
 const rate = stt.model.RATE;
@@ -151,6 +152,8 @@ pub const Ears = struct {
         e.space = .init(e.head.bytes);
         m.space = &e.space;
         e.map = Engine.map(io, path) catch |err| return m.no("{s}", .{if (err == error.FileNotFound) "it is not there" else @errorName(err)});
+        // All of it is copied.
+        pages.soon(e.map.?.memory);
         try m.add(e.map.?.memory);
 
         const kind = m.text("clip.projector_type") orelse m.text("clip.audio.projector_type") orelse return m.no("it is not a file for hearing", .{});

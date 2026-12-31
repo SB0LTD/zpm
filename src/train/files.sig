@@ -5,6 +5,8 @@ const builtin = @import("builtin");
 const db = @import("db_file");
 const disk = @import("model_export").disk;
 const windows = builtin.os.tag == .windows;
+const linux = std.os.linux;
+const on_linux = builtin.os.tag == .linux;
 
 const Win = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) *anyopaque;
@@ -39,6 +41,113 @@ const Wide = struct {
         return &w.buf;
     }
 };
+/// The same questions to Linux, by its system calls.
+const Lin = struct {
+    /// What the last one that failed gave; 0: none did.
+    var last: u32 = 0;
+
+    fn ok(rc: usize) bool {
+        last = @backingInt(linux.errno(rc));
+        return last == 0;
+    }
+    const Path = struct {
+        buf: [4096]u8 = undefined,
+        fn of(p: *Path, path: []const u8) ?[*:0]const u8 {
+            if (path.len == 0) return null;
+            return (std.fmt.bufPrintSentinel(&p.buf, "{s}", .{path}, 0) catch return null).ptr;
+        }
+    };
+    /// A link is told of as itself.
+    fn about(path: []const u8) ?linux.Statx {
+        var p: Path = .{};
+        var out: linux.Statx = undefined;
+        // That nothing is there is an answer, and none for `failed`.
+        defer last = 0;
+        return if (ok(linux.statx(linux.AT.FDCWD, p.of(path) orelse return null, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &out))) out else null;
+    }
+    fn isFolder(s: *const linux.Statx) bool {
+        return s.mode & linux.S.IFMT == linux.S.IFDIR;
+    }
+    fn open(path: []const u8, flags: linux.O) ?i32 {
+        var p: Path = .{};
+        const rc = linux.openat(linux.AT.FDCWD, p.of(path) orelse return null, flags, 0);
+        return if (ok(rc)) @intCast(rc) else null;
+    }
+    fn map(path: []const u8) Error!Map {
+        const file = open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }) orelse return failed("opening", path, error.FileMissing);
+        defer _ = linux.close(file);
+        var s: linux.Statx = undefined;
+        if (!ok(linux.statx(file, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &s))) return failed("measuring", path, error.FileUnreadable);
+        if (isFolder(&s)) return failed("opening", path, error.FileMissing);
+        if (s.size == 0) return .{};
+        const size: usize = @intCast(s.size);
+        const rc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file, 0);
+        if (!ok(rc)) return failed("mapping", path, error.FileUnreadable);
+        const written = @as(i128, s.mtime.sec) * std.time.ns_per_s + s.mtime.nsec;
+        return .{ .bytes = @as([*]const u8, @ptrFromInt(rc))[0..size], .written = std.math.lossyCast(u64, written) };
+    }
+    fn list(path: []const u8, out: []Name) Error![]Name {
+        const dir = open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }) orelse return failed("listing", path, error.FolderProblem);
+        defer _ = linux.close(dir);
+        var room: [8192]u8 align(8) = undefined;
+        var n: usize = 0;
+        while (true) {
+            const got = linux.getdents64(dir, &room, room.len);
+            if (!ok(got)) return failed("listing", path, error.FolderProblem);
+            if (got == 0) return out[0..n];
+            var at: usize = 0;
+            while (at < got) {
+                // linux_dirent64: number, offset, length of it all, type, name.
+                const kind = room[at + 18];
+                const s = std.mem.sliceTo(room[at + 19 .. got], 0);
+                at += std.mem.readInt(u16, room[at + 16 ..][0..2], .little);
+                if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) continue;
+                if (s.len == 0 or s.len > 60 or n == out.len) return error.FolderProblem;
+                // A link counts as a folder that is not ours, so that nobody
+                // goes through it.
+                var folder = kind == linux.DT.DIR or kind == linux.DT.LNK;
+                if (kind == linux.DT.UNKNOWN) {
+                    var b: [4096]u8 = undefined;
+                    const x = about(try join(&b, path, s)) orelse return error.FolderProblem;
+                    folder = x.mode & linux.S.IFMT != linux.S.IFREG;
+                }
+                out[n] = .{ .text = undefined, .len = @intCast(s.len), .folder = folder };
+                @memcpy(out[n].text[0..s.len], s);
+                n += 1;
+            }
+        }
+    }
+    fn removeFile(path: []const u8) bool {
+        var p: Path = .{};
+        return ok(linux.unlink(p.of(path) orelse return false));
+    }
+    fn removeEmpty(path: []const u8) bool {
+        var p: Path = .{};
+        return ok(linux.rmdir(p.of(path) orelse return false));
+    }
+    /// Also makes sure that the name is on the disk.
+    fn rename(from: []const u8, to: []const u8) bool {
+        var a: Path = .{};
+        var b: Path = .{};
+        if (!ok(linux.rename(a.of(from) orelse return false, b.of(to) orelse return false))) return false;
+        defer last = 0;
+        const above = open(disk.parent(to), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }) orelse return true;
+        _ = linux.fsync(above);
+        _ = linux.close(above);
+        return true;
+    }
+    fn wordsOf(code: u32) []const u8 {
+        return switch (@as(linux.E, @fromBackingInt(@intCast(code)))) {
+            .NOENT => " (it is not there)",
+            .ACCES, .PERM => " (not allowed)",
+            .NOMEM => " (too little memory)",
+            .BUSY, .TXTBSY => " (another program uses it)",
+            .NOSPC, .DQUOT => " (the disk is full)",
+            .IO => " (the disk could not read it)",
+            else => "",
+        };
+    }
+};
 
 pub const Error = error{ FileMissing, FileUnreadable, FolderProblem, NotEnoughSpace } || db.Error;
 
@@ -47,7 +156,18 @@ pub var trouble: []const u8 = "";
 pub var trouble_error: anyerror = error.None;
 var trouble_room: [1000]u8 = undefined;
 fn failed(what: []const u8, path: []const u8, e: Error) Error {
-    const code = if (windows) Win.GetLastError() else 0;
+    const end = path[path.len - @min(path.len, 700) ..];
+    trouble_error = e;
+    if (!windows) {
+        // What came from db_file.sig has a name only.
+        trouble = (if (Lin.last == 0)
+            std.fmt.bufPrint(&trouble_room, "{s} {s}: {s}", .{ what, end, @errorName(e) })
+        else
+            std.fmt.bufPrint(&trouble_room, "{s} {s}: error {d}{s}", .{ what, end, Lin.last, if (on_linux) Lin.wordsOf(Lin.last) else "" })) catch what;
+        Lin.last = 0;
+        return e;
+    }
+    const code = Win.GetLastError();
     const words = switch (code) {
         2, 3 => " (it is not there)",
         5 => " (not allowed)",
@@ -57,8 +177,6 @@ fn failed(what: []const u8, path: []const u8, e: Error) Error {
         1117, 23 => " (the disk could not read it)",
         else => "",
     };
-    const end = path[path.len - @min(path.len, 700) ..];
-    trouble_error = e;
     trouble = std.fmt.bufPrint(&trouble_room, "{s} {s}: Windows error {d}{s}", .{ what, end, code, words }) catch what;
     return e;
 }
@@ -71,6 +189,7 @@ pub const Map = struct {
     written: u64 = 0,
 
     pub fn open(path: []const u8) Error!Map {
+        if (on_linux) return Lin.map(path);
         if (!windows) return error.UnsupportedPlatform;
         var wide: Wide = .{};
         const file = Win.CreateFileW(wide.of(path) orelse return error.FileMissing, 0x80000000, 7, null, 3, 0x80, null);
@@ -88,6 +207,7 @@ pub const Map = struct {
     }
     pub fn close(m: *Map) void {
         if (windows and m.bytes.len > 0) _ = Win.UnmapViewOfFile(m.bytes.ptr);
+        if (on_linux and m.bytes.len > 0) _ = linux.munmap(m.bytes.ptr, m.bytes.len);
         m.* = .{};
     }
 };
@@ -98,11 +218,13 @@ pub fn join(out: []u8, folder: []const u8, name: []const u8) Error![]const u8 {
 }
 pub const makeFolder = disk.makeFolder;
 pub fn exists(path: []const u8) bool {
+    if (on_linux) return Lin.about(path) != null;
     var wide: Wide = .{};
     return windows and Win.GetFileAttributesW(wide.of(path) orelse return false) != 0xffffffff;
 }
 /// A folder of this name that is no link to somewhere else.
 pub fn isOwnFolder(path: []const u8) bool {
+    if (on_linux) return Lin.isFolder(&(Lin.about(path) orelse return false));
     if (!windows) return false;
     var wide: Wide = .{};
     const a = Win.GetFileAttributesW(wide.of(path) orelse return false);
@@ -113,6 +235,7 @@ pub fn isOwnFolder(path: []const u8) bool {
 pub const Name = struct { text: [60]u8, len: u8, folder: bool };
 fn list(path: []const u8, out: []Name) Error![]Name {
     if (!isOwnFolder(path)) return error.FolderProblem;
+    if (on_linux) return Lin.list(path, out);
     var b: [4096]u8 = undefined;
     var wide: Wide = .{};
     const all = std.fmt.bufPrint(&b, "{s}/*", .{path}) catch return error.PathTooLong;
@@ -153,9 +276,13 @@ pub fn removeFolder(path: []const u8) Error!void {
             try removeFolder(try join(&b, path, known));
             continue;
         }
-        if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
+        if (on_linux) {
+            if (!Lin.removeFile(try join(&b, path, n.text[0..n.len]))) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
+        } else if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
     }
-    if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return failed("deleting", path, error.FileRemoveFailed);
+    if (on_linux) {
+        if (!Lin.removeEmpty(path)) return failed("deleting", path, error.FileRemoveFailed);
+    } else if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return failed("deleting", path, error.FileRemoveFailed);
 }
 /// The steps of the checkpoints in a folder, lowest first.
 pub fn steps(path: []const u8, out: []u64) []u64 {
@@ -231,6 +358,10 @@ pub const Folder = struct {
     pub fn finish(f: *Folder) Error!void {
         // An older one of the same name goes only when the new one is whole.
         if (exists(f.real)) try removeFolder(f.real);
+        if (on_linux) {
+            if (!Lin.rename(f.path(), f.real)) return failed("naming", f.real, error.FileRenameFailed);
+            return;
+        }
         var a: Wide = .{};
         var b: Wide = .{};
         if (Win.MoveFileExW(a.of(f.path()) orelse return error.PathTooLong, b.of(f.real) orelse return error.PathTooLong, 8) == 0) return failed("naming", f.real, error.FileRenameFailed);
@@ -362,7 +493,7 @@ test "a folder appears when it is whole" {
     try std.testing.expect(std.mem.endsWith(u8, m.bytes, "\x80\x3f\x00\xc0\xcd\x3dab"));
     m.close();
     try std.testing.expectError(error.FileMissing, Map.open(dir ++ "/none"));
-    try std.testing.expectEqualStrings("opening " ++ dir ++ "/none: Windows error 2 (it is not there)", trouble);
+    try std.testing.expectEqualStrings("opening " ++ dir ++ "/none: " ++ (if (windows) "Windows " else "") ++ "error 2 (it is not there)", trouble);
     try removeFolder(dir);
     try std.testing.expect(!exists(dir));
 }
