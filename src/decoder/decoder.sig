@@ -45,6 +45,9 @@ pub const Plan = struct {
     /// that are fastest for many at once: what one gives may then differ in
     /// its last bits with the others. See `Decoder.launch`.
     serve: bool = false,
+    /// The conversations share the card's memory: each has as much of it as it
+    /// is long, see card_book.sig. Only with `serve`.
+    shared: bool = false,
     /// Places that the layers which see only a window keep beyond it, in the
     /// families where they are a ring: so far back a conversation can go
     /// without being read again.
@@ -410,6 +413,18 @@ pub const Decoder = struct {
     pub fn takeScores(d: *Decoder, row: usize, to: []f32) card.Error!void {
         try d.card.takeScores(row, to);
         d.gained(to);
+    }
+    /// Whether there is memory for the first `end` places of a conversation.
+    pub fn fits(d: *const Decoder, slot: usize, end: usize) bool {
+        return d.card.fits(slot, end);
+    }
+    /// Before places up to `end` are read.
+    pub fn grow(d: *Decoder, slot: usize, end: usize) card.Error!void {
+        try d.card.grow(slot, end);
+    }
+    /// What is behind the first `end` places is for others.
+    pub fn shrink(d: *Decoder, slot: usize, end: usize) card.Error!void {
+        try d.card.shrink(slot, end);
     }
     /// The places from `first` to `end` of one conversation become those of
     /// another as well.

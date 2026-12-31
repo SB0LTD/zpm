@@ -14,6 +14,8 @@ const watching = @import("card_look.sig");
 const form = @import("look_form.sig");
 const Rounds = @import("card_rounds.sig").Rounds;
 const Times = @import("card_times.sig").Times;
+const card_book = @import("card_book.sig");
+const Book = card_book.Book;
 const pages = @import("pages.sig");
 const Look = @import("look.sig").Look;
 const Drafter = @import("dflash.sig").Drafter;
@@ -487,6 +489,8 @@ pub const Part = struct {
     lists: []u32 = &.{},
     /// What it has beside when it serves many at once.
     rounds: Rounds = .{},
+    /// What the conversations share, see `Plan.shared`.
+    book: Book = .{},
     /// A drafter that is given what goes into some of the layers.
     drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
@@ -526,7 +530,7 @@ pub const Part = struct {
     pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
         const without = decoder.expertsHere(m, p.plan, index);
-        var all: u64 = aligned(p.plan.slots * p.shapeOf(m, index).slotBytes());
+        var all: u64 = if (p.plan.shared) 0 else aligned(p.plan.slots * p.shapeOf(m, index).slotBytes());
         inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
@@ -690,6 +694,12 @@ pub const Part = struct {
         p.work = p.buffers(m);
         if (p.plan.serve) try p.rounds.open(&p.card);
         try p.card.zero(p.card.memory, p.used);
+        var held: u64 = 0;
+        if (p.plan.shared) {
+            for (p.first..p.first + p.layers.len) |i| held += p.plan.slots * p.shapeOf(m, i).slotBytes();
+            try p.book.reserve(&p.card, held);
+            held = 0;
+        }
         const ones: [batch]f32 = @splat(1);
         try p.card.put(p.shares + 4 * p.batch * adapter.most, std.mem.sliceAsBytes(ones[0..@min(batch, p.batch)]));
         p.pair_count = 0;
@@ -719,8 +729,9 @@ pub const Part = struct {
                 .after_forward = try p.vector(from.after_forward),
                 .q_norm = try p.vector(from.q_norm),
                 .k_norm = try p.vector(from.k_norm),
-                .memory = p.hold(p.plan.slots * p.shapeOf(m, i).slotBytes()),
+                .memory = if (p.plan.shared) p.book.base + held else p.hold(p.plan.slots * p.shapeOf(m, i).slotBytes()),
             };
+            held += p.plan.slots * p.shapeOf(m, i).slotBytes();
         }
     }
     /// What is added to the rows of q, k or v that this card makes.
@@ -787,6 +798,63 @@ pub const Part = struct {
     pub fn put(p: *Part, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) Error!void {
         try p.card.here();
         try p.card.put(p.placed(layer, slot, group) + at, from);
+    }
+    const Ranges = struct {
+        p: *const Part,
+        slot: usize,
+        old: usize,
+        new: usize,
+        layer: usize,
+        group: usize = 0,
+        part: usize = 0,
+        /// The pieces of the next range of the memory that this slot has.
+        fn next(r: *Ranges) ?[2]usize {
+            const p = r.p;
+            if (r.layer == p.first + p.layers.len) return null;
+            const shape = p.shapeOf(p.m.?, r.layer);
+            const from = p.placed(r.layer, r.slot, r.group) - p.book.base + if (r.part == 1) shape.places * shape.rowBytes() else 0;
+            const line = if (r.part == 1) shape.scaleBytes() else shape.rowBytes();
+            const run = Book.more(p.book.piece, from, @min(r.old, shape.places) * line, @min(r.new, shape.places) * line);
+            r.part += 1;
+            if (r.part == 2 or shape.scaleBytes() == 0) {
+                r.part = 0;
+                r.group += 1;
+            }
+            if (r.group == 2 * p.cut.groups) {
+                r.group = 0;
+                r.layer += 1;
+            }
+            return run;
+        }
+    };
+    fn ranges(p: *const Part, slot: usize, old: usize, new: usize) Ranges {
+        return .{ .p = p, .slot = slot, .old = old, .new = new, .layer = p.first };
+    }
+    /// Pieces of the shared memory that a conversation lacks to have `end`
+    /// places.
+    pub fn lacks(p: *const Part, slot: usize, end: usize) usize {
+        if (!p.book.on or end <= p.book.grown[slot]) return 0;
+        var n: usize = 0;
+        var it = p.ranges(slot, p.book.grown[slot], end);
+        while (it.next()) |run| n += p.book.lacking(run);
+        return n;
+    }
+    pub fn grow(p: *Part, slot: usize, end: usize) Error!void {
+        if (!p.book.on or end <= p.book.grown[slot]) return;
+        try p.card.here();
+        var it = p.ranges(slot, p.book.grown[slot], end);
+        while (it.next()) |run| try p.book.give(run);
+        p.book.grown[slot] = end;
+    }
+    /// Gives back what is behind the first `end` places.
+    pub fn shrink(p: *Part, slot: usize, end: usize) Error!void {
+        if (!p.book.on or end >= p.book.grown[slot]) return;
+        try p.card.here();
+        // A pass that is still on its way may write there.
+        try p.card.wait();
+        var it = p.ranges(slot, end, p.book.grown[slot]);
+        while (it.next()) |run| try p.book.take(run);
+        p.book.grown[slot] = end;
     }
     fn placed(p: *const Part, layer: usize, slot: usize, group: usize) u64 {
         const shape = p.shapeOf(p.m.?, layer);
@@ -1457,6 +1525,7 @@ pub const Part = struct {
     }
     pub fn close(p: *Part) void {
         if (p.card.context != null and p.card.driver.cuCtxSetCurrent(p.card.context) == 0) {
+            p.book.close();
             p.watch.close(&p.card.driver);
             p.rounds.close(&p.card.driver);
             if (p.card.times) |t| t.close(&p.card);
@@ -1545,6 +1614,14 @@ pub const Driver = struct {
     cuModuleUnload: *const fn (?*anyopaque) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int,
     cuEventCreate: *const fn (*?*anyopaque, u32) callconv(.c) c_int,
+    cuMemGetAllocationGranularity: *const fn (*usize, *const card_book.Property, c_int) callconv(.c) c_int,
+    cuMemAddressReserve: *const fn (*u64, usize, usize, u64, u64) callconv(.c) c_int,
+    cuMemAddressFree: *const fn (u64, usize) callconv(.c) c_int,
+    cuMemCreate: *const fn (*u64, usize, *const card_book.Property, u64) callconv(.c) c_int,
+    cuMemRelease: *const fn (u64) callconv(.c) c_int,
+    cuMemMap: *const fn (u64, usize, usize, u64, u64) callconv(.c) c_int,
+    cuMemUnmap: *const fn (u64, usize) callconv(.c) c_int,
+    cuMemSetAccess: *const fn (u64, usize, *const card_book.Access, usize) callconv(.c) c_int,
     cuEventRecord: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) c_int,
     /// In milliseconds, to about half a microsecond.
     cuEventElapsedTime: *const fn (*f32, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,

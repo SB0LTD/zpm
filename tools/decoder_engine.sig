@@ -93,6 +93,11 @@
 //!                        that guess (EAGLE-3, DSpark) or --each-layer: the
 //!                        note serve_not_used says so. There is no view of
 //!                        what happens in the model
+//!   --pool MB|all        with --serve: conversations share so much of the
+//!                        card's memory, each as long as it is, instead of
+//!                        having all of --context for itself. All: what the
+//!                        model leaves. When it is full, conversations that
+//!                        are over go, then the youngest answer waits
 //!   --gap MS             with --serve: how long a pass may take while answers
 //!                        are written; it sets how much of the prompts goes
 //!                        into one (40)
@@ -199,7 +204,7 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", @"keep-back", batch, @"shared-batch", @"line-mb", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact, serve, gap, times };
+        const Option = enum { pool, model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", @"keep-back", batch, @"shared-batch", @"line-mb", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact, serve, gap, times };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -272,6 +277,7 @@ pub fn main(init: std.process.Init) !u8 {
             .draft => draft.path = Given.keep(value),
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
+            .pool => options.pool = if (std.mem.eql(u8, value, "all")) std.math.maxInt(u64) else @as(u64, Given.number(value, "--pool")) << 20,
             .gap => {
                 gap = Given.number(value, "--gap");
                 if (gap == 0) wrong("--gap is at least 1");

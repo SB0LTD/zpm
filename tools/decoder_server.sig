@@ -77,6 +77,10 @@ pub const Slot = struct {
     /// prepared.
     /// That of the request, whose memory this may still have to become.
     asked: Account = 0,
+    /// Its memory went to older ones: it waits until it can be read again.
+    paused: bool = false,
+    /// Counts how often what is on its way for it became worthless.
+    flight: u32 = 0,
     /// With --serve: its last word is not text yet.
     late: rounds.Late = .{},
 
@@ -279,6 +283,7 @@ pub const Server = struct {
         try s.rounds.init(s, gap);
         s.passes = .{};
         if (e.decoder.plan.ahead > 0) try s.measure();
+        for (0..e.decoder.plan.slots) |slot| try e.decoder.shrink(slot, 0);
     }
     /// How long passes with more and more tokens take. No conversation is
     /// there yet that this could disturb.
@@ -327,6 +332,7 @@ pub const Server = struct {
         const read = 5;
         const words: [read + 1]u32 = @splat(0);
         const plan = &s.e.decoder.plan;
+        for (0..plan.slots) |slot| try s.e.decoder.grow(slot, read + 1);
         // Some words for each conversation, so that there is something to go by.
         for (0..read) |at| {
             var pass: Rows = .{};
@@ -614,6 +620,7 @@ pub const Server = struct {
         const account = accountOf(request.account);
         const slot = s.place(tokens, &strengths, account);
         slot.asked = account;
+        slot.paused = false;
         slot.late = .{};
         s.turn += 1;
         const room = context - n;
@@ -767,7 +774,7 @@ pub const Server = struct {
         return if (slot.account == 0) its else std.hash.Wyhash.hash(its, std.mem.asBytes(&slot.account));
     }
     /// Puts what the slot has read on the disk.
-    fn keep(s: *Server, slot: *Slot) void {
+    pub fn keep(s: *Server, slot: *Slot) void {
         const shelf = if (s.e.shelf) |*x| x else return;
         shelf.save(&s.e.decoder, s.numberOf(slot), s.printOf(slot), slot.tokens[0..slot.read]) catch |err|
             std.log.warn("a conversation can not be kept on the disk: {s}", .{@errorName(err)});

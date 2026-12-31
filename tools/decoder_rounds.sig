@@ -30,6 +30,9 @@ const code = protocol.code;
 const most_pieces = 16;
 /// Fewer tokens of the same beginning are read again as fast as copied.
 const least_copy = 64;
+/// Places that a conversation gets beside those it has words for, so that it
+/// does not begin only to wait.
+const room_ahead = 512;
 const most_tops = @typeInfo(@FieldType(Few, "ids")).array.len;
 
 /// What the last word of an answer still has to do: see `Rounds.utter`.
@@ -40,7 +43,7 @@ pub const Late = struct {
 };
 
 /// The tokens of an answer in a pass: the next one and guesses after it.
-const Single = struct { slot: usize, turn: u64, row: usize, guesses: usize };
+const Single = struct { slot: usize, turn: u64, flight: u32, row: usize, guesses: usize };
 
 pub const Rounds = struct {
     on: bool = false,
@@ -54,6 +57,8 @@ pub const Rounds = struct {
     rows: [decoder.card.batch]decoder.Row = undefined,
     pieces: [most_pieces + 1]Ask.Piece = undefined,
     piece_count: usize = 0,
+    /// An answer waits for memory: nothing new begins.
+    waits: bool = false,
     /// Rows of prompts.
     read: usize = 0,
 
@@ -106,6 +111,7 @@ pub const Rounds = struct {
             row.* = .{ .slot = 0, .place = @intCast(i) };
             heat.* = 1;
         }
+        try d.grow(0, rows);
         const before = s.host.nowNs();
         d.lay(0, r.tokens[0..rows], r.rows[0..rows]);
         try d.launch(.{
@@ -125,6 +131,7 @@ pub const Rounds = struct {
             slot.cancelled = false;
             try s.done(slot, .cancelled);
         };
+        if (s.e.decoder.plan.shared) try r.makeRoom(s);
         try r.layPrompts(s);
         if (r.flying) try r.land(s);
         // Guesses need to know what the text says.
@@ -149,9 +156,11 @@ pub const Rounds = struct {
         var writing = false;
         for (s.slots) |*slot| {
             if (slot.state == .writing) writing = true;
-            if (slot.state != .reading) continue;
-            if (!slot.prepared and !try r.enter(s, slot)) continue;
-            const left = s.toRead(slot) - slot.read;
+            if (slot.state == .free or slot.paused) continue;
+            // An answer whose memory was taken is read again.
+            if (slot.state == .writing and slot.read + 1 >= slot.len) continue;
+            if (slot.state == .reading and !slot.prepared and (r.waits or !try r.enter(s, slot))) continue;
+            const left = leftOf(s, slot);
             if (left == 0) {
                 // All of it was there.
                 try start(s, slot);
@@ -174,13 +183,104 @@ pub const Rounds = struct {
             r.pieces[r.piece_count] = .{ .from = from, .count = count, .prompt = true };
             r.piece_count += 1;
             r.read += count;
-            try s.report(slot);
+            if (slot.state == .reading) try s.report(slot);
             // It counts as read from here on: whatever needs it is launched
             // later than this pass.
             slot.read += count;
             // Its last token goes with those of the answers, in this pass.
-            if (slot.read == s.toRead(slot)) try start(s, slot);
+            if (slot.state == .reading and slot.read == s.toRead(slot)) try start(s, slot);
         };
+    }
+    fn leftOf(s: *const Server, slot: *const Slot) usize {
+        return (if (slot.state == .writing) slot.len - 1 else s.toRead(slot)) - slot.read;
+    }
+
+    // ── Memory that is shared ───────────────────────────────────────────
+
+    /// Before any row of the next pass is laid out: every answer gets memory
+    /// for what it may say in it. Those whose memory was taken come back when
+    /// there is some, the oldest first, and before anything new.
+    fn makeRoom(r: *Rounds, s: *Server) !void {
+        const d = &s.e.decoder;
+        const most = d.plan.context;
+        while (true) {
+            // The oldest is served first, and is the last to lose anything.
+            const slot = oldest(s, .short) orelse break;
+            const end = needs(s, slot);
+            while (!try r.secure(s, slot, null, end)) {
+                const victim = youngest(s) orelse return error.CardFull;
+                try pause(s, victim);
+                if (victim == slot) break;
+            }
+        }
+        while (oldest(s, .paused)) |slot| {
+            if (!try r.secure(s, slot, null, @min(most, slot.len + room_ahead))) break;
+            slot.paused = false;
+        }
+        r.waits = oldest(s, .paused) != null;
+    }
+    /// So many places an answer may fill before room is made again.
+    fn needs(s: *const Server, slot: *const Slot) usize {
+        const plan = &s.e.decoder.plan;
+        return @min(plan.context, @max(slot.len, slot.read) + 2 + plan.ahead + s.closing_len);
+    }
+    fn oldest(s: *Server, what: enum { short, paused }) ?*Slot {
+        var best: ?*Slot = null;
+        for (s.slots) |*slot| {
+            if (slot.state != .writing or slot.paused != (what == .paused)) continue;
+            if (what == .short and s.e.card.grownTo(s.numberOf(slot)) >= needs(s, slot)) continue;
+            if (best == null or slot.turn < best.?.turn) best = slot;
+        }
+        return best;
+    }
+    fn youngest(s: *Server) ?*Slot {
+        var best: ?*Slot = null;
+        for (s.slots) |*slot| {
+            if (slot.state == .free or slot.paused or (slot.state == .reading and !slot.prepared)) continue;
+            if (best == null or slot.turn > best.?.turn) best = slot;
+        }
+        return best;
+    }
+    /// Its memory goes to others. It has all its words, and is read again.
+    fn pause(s: *Server, slot: *Slot) !void {
+        try forget(s, slot);
+        slot.flight +%= 1;
+        slot.found = 0;
+        slot.guess_count = 0;
+        // One that has not written yet asks anew.
+        if (slot.state == .reading) {
+            slot.prepared = false;
+            slot.common = 0;
+        } else slot.paused = true;
+    }
+    fn forget(s: *Server, slot: *Slot) !void {
+        const number = s.numberOf(slot);
+        try s.e.decoder.shrink(number, 0);
+        if (s.e.drafter) |x| x.cut(number, 0);
+        slot.read = 0;
+        slot.drafted = 0;
+    }
+    /// Gives a conversation memory for its first `end` places. What is over
+    /// goes for it, the oldest first, but `other`, which it is copied from.
+    /// False: there is not enough.
+    fn secure(_: *Rounds, s: *Server, slot: *Slot, other: ?*const Slot, end: usize) !bool {
+        const d = &s.e.decoder;
+        const number = s.numberOf(slot);
+        while (!d.fits(number, end)) {
+            var best: ?*Slot = null;
+            for (s.slots) |*x| {
+                // A request that has not begun has nothing but what is over.
+                const over = x.state == .free or (x.state == .reading and !x.prepared);
+                if (!over or x == slot or x == other or s.e.card.grownTo(s.numberOf(x)) == 0) continue;
+                if (best == null or x.turn < best.?.turn) best = x;
+            }
+            const x = best orelse return false;
+            if (s.e.shelf != null) s.keep(x);
+            x.common = 0;
+            try forget(s, x);
+        }
+        try d.grow(number, end);
+        return true;
     }
     fn start(s: *Server, slot: *Slot) !void {
         try s.report(slot);
@@ -190,7 +290,7 @@ pub const Rounds = struct {
     /// The turn of a request has come: what another conversation of the same
     /// account has read of the same beginning is copied. False: another one
     /// is reading that right now, and it is waited for.
-    fn enter(_: *Rounds, s: *Server, slot: *Slot) !bool {
+    fn enter(r: *Rounds, s: *Server, slot: *Slot) !bool {
         const next = slot.next[0..slot.prompt];
         const strengths = s.askedOf(slot);
         var best: ?*Slot = null;
@@ -209,6 +309,15 @@ pub const Rounds = struct {
             }
         }
         if (best) |x| if (x.state == .reading and x.read < most) return false;
+        if (s.e.decoder.plan.shared) {
+            // What it does not have in common is of no use to anybody.
+            if (s.e.shelf == null) {
+                try s.e.decoder.shrink(s.numberOf(slot), slot.common);
+                slot.read = @min(slot.read, slot.common);
+            }
+            const end = @min(s.e.decoder.plan.context, next.len + @min(slot.limit, room_ahead));
+            if (!try r.secure(s, slot, best, end)) return false;
+        }
         s.prepare(slot);
         if (best) |x| if (most >= slot.read + least_copy) {
             try s.e.decoder.copy(s.numberOf(x), s.numberOf(slot), slot.read, most);
@@ -226,9 +335,11 @@ pub const Rounds = struct {
         var n = r.read;
         r.single_count = 0;
         for (s.slots, 0..) |*slot, i| {
-            if (slot.state != .writing or slot.late.kind == .end) continue;
+            if (slot.state != .writing or slot.paused or slot.late.kind == .end) continue;
+            // (or still being read again)
+            if (slot.read + 1 != slot.len) continue;
             if (slot.late.kind == .word and slot.written() >= slot.limit) continue;
-            r.singles[r.single_count] = .{ .slot = i, .turn = slot.turn, .row = n - r.read, .guesses = slot.guess_count };
+            r.singles[r.single_count] = .{ .slot = i, .turn = slot.turn, .flight = slot.flight, .row = n - r.read, .guesses = slot.guess_count };
             r.single_count += 1;
             r.tokens[n] = slot.tokens[slot.read];
             for (slot.guesses[0..slot.guess_count], r.tokens[n + 1 ..][0..slot.guess_count]) |token, *to| to.* = token;
@@ -271,7 +382,7 @@ pub const Rounds = struct {
         for (r.singles[0..answers]) |x| {
             const slot = &s.slots[x.slot];
             // Cancelled, or its text ended it, or it is another's by now.
-            if (slot.state != .writing or slot.turn != x.turn) continue;
+            if (slot.state != .writing or slot.turn != x.turn or slot.flight != x.flight) continue;
             if (slot.write_start == null) slot.write_start = now;
             const made = x.guesses;
             slot.guess_count = 0;

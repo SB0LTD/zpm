@@ -391,6 +391,31 @@ pub const Cards = struct {
     pub fn takeScores(c: *Cards, row: usize, to: []f32) card.Error!void {
         try c.parts[c.count - 1].takeScores(row, to);
     }
+    /// How many places of a conversation have memory; all of them when it is
+    /// not shared.
+    pub fn grownTo(c: *const Cards, slot: usize) usize {
+        return if (c.count > 0 and c.parts[0].book.on) c.parts[0].book.grown[slot] else std.math.maxInt(usize);
+    }
+    /// Whether every card has what a conversation of `end` places lacks.
+    pub fn fits(c: *const Cards, slot: usize, end: usize) bool {
+        return for (c.parts[0..c.count]) |*p| {
+            if (p.lacks(slot, end) > p.book.left) break false;
+        } else true;
+    }
+    pub fn grow(c: *Cards, slot: usize, end: usize) card.Error!void {
+        for (c.parts[0..c.count]) |*p| try p.grow(slot, end);
+    }
+    pub fn shrink(c: *Cards, slot: usize, end: usize) card.Error!void {
+        for (c.parts[0..c.count]) |*p| try p.shrink(slot, end);
+    }
+    /// The memory that the conversations share, on each card: `bytes`, or all
+    /// but `spare` that is still free.
+    pub fn fill(c: *Cards, bytes: u64) card.Error!void {
+        for (c.parts[0..c.count]) |*p| if (p.book.on) {
+            const free = (try p.card.free()) -| spare / 2;
+            try p.book.fill(@min(bytes, free));
+        };
+    }
     /// See `Part.copy`.
     pub fn copy(c: *Cards, from: usize, to: usize, first: usize, end: usize) card.Error!void {
         for (c.parts[0..c.count]) |*p| try p.copy(from, to, first, end);

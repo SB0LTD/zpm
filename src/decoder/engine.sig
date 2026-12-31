@@ -79,6 +79,9 @@ pub const Options = struct {
     blocks: ?blocks.Way = null,
     /// Made for many answers at once: see `Plan.serve`.
     serve: bool = false,
+    /// Bytes of each card that all conversations share, each as long as it is;
+    /// 0: each has all of `context` for itself. Only with `serve`.
+    pool: u64 = 0,
     /// Passes between two reports of how long each kernel takes; 0: none.
     times: usize = 0,
     /// For tests: also guesses that do not pay.
@@ -278,6 +281,7 @@ pub const Engine = struct {
             .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, most_said + 2 * most_slots) else 0) / block) * block,
             .experts_here = options.experts_here,
             .serve = options.serve,
+            .shared = options.serve and options.pool > 0,
             // No more rows at once than for the most answers.
             .ahead = if (!guesses) 0 else @min(@min(options.ahead, guess.most), if (options.serve) guess.most else most_slots / slots - 1),
             .said = if (guesses and options.serve) @min(most_said, slots * (1 + @min(options.ahead, guess.most))) else 0,
@@ -305,6 +309,7 @@ pub const Engine = struct {
         }
         // The small model comes first: it gains only when it is fast.
         var wish = options.cards;
+        if (plan.shared and options.pool != std.math.maxInt(u64)) wish.aside += options.pool;
         const reads = @max(Decoder.linesOf(plan), @max(plan.batch, decoder.batch));
         if (options.draft) |d| if (plan.ahead > 0 and !folder.isOne(d.path)) {
             var its = map(io, d.path) catch |err| return m.no("the model that guesses can not be read: {s}", .{@errorName(err)});
@@ -318,7 +323,7 @@ pub const Engine = struct {
                     return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
                 };
                 e.drafter = x;
-                if (d.card_layers > 0) wish.aside = x.aside(@max(@min(plan.batch, card.batch), Decoder.linesOf(plan)));
+                if (d.card_layers > 0) wish.aside += x.aside(@max(@min(plan.batch, card.batch), Decoder.linesOf(plan)));
             } else its.destroy(io);
         };
         errdefer if (e.drafter) |x| {
@@ -413,6 +418,11 @@ pub const Engine = struct {
                     if (builtin.os.tag == .windows) _ = VirtualUnlock(old.ptr, old.len) else if (x.map.?.section != null) pages.drop(old);
                 }
             }
+        }
+        if (plan.shared) {
+            if (!e.decoder.serves()) return m.no("--pool needs a graphics card that holds the whole model", .{});
+            try e.card.fill(options.pool);
+            if (!e.decoder.fits(0, plan.context)) return m.no("the card's memory that is left for conversations does not hold one of {d} tokens", .{plan.context});
         }
         for (e.decoder.strengths) |*all| all.* = e.usual();
         e.print = e.fingerprint(options.exact);

@@ -32,9 +32,11 @@ pub const engine = @import("engine.sig");
 pub const decide = @import("decide.sig");
 pub const shares = @import("shares.sig");
 pub const rounds = @import("card_rounds.sig");
+pub const book = @import("card_book.sig");
 pub const times = @import("card_times.sig");
 
 test {
+    _ = book;
     _ = text;
     _ = chat;
     _ = calls;
