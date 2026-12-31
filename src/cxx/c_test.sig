@@ -75,6 +75,16 @@ test "C: pointers and numbers without a cast, sides without a value, strings wit
     try refused("char a[2] = \"abc\"; int main(void) { return 0; }", "does not fit");
 }
 
+test "C: a function that ends without its result" {
+    try runs(
+        \\int seen; struct S { int a, b; };
+        \\int plain(int n) { seen = n; }
+        \\double real(int n) { if (n) return 2; seen++; }
+        \\struct S pair(int n) { struct S s = { n, 2 }; if (n) return s; seen++; }
+        \\int main(void) { plain(3); real(0); pair(0); return seen != 5 || real(1) != 2 || pair(4).a != 4; }
+    , &.{});
+}
+
 test "C: functions whose parameters nobody said" {
     try runs(
         \\int add();

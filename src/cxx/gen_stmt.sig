@@ -518,6 +518,7 @@ pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
         if (v != .v) return error.Unsupported;
         v = .{ .v = try gen_virtual.movedResult(l, v.v) };
     }
+    if (x.a == none and l.u.options.c and l.g.what == .function and l.u.types.kind(l.ret_ty) != .void) return l.returnUnsaid();
     return l.returnValue(v);
 }
 

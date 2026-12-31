@@ -740,8 +740,18 @@ pub const Lower = struct {
         if (l.returnsThis(d, v)) return l.returnValue(.{ .v = try l.this() });
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
         if (isMain(u, d)) return l.returnValue(.{ .v = try l.con(.i32, 0) });
+        // In C only the caller may not look at the result then.
+        if (u.options.c and !u.decl(d).flags.noreturn) return l.returnUnsaid();
         // Without a value nothing may get here.
         return ubsan.end(l);
+    }
+    /// The end of a function of C that has a result and does not say which: zeros.
+    pub fn returnUnsaid(l: *Lower) Error!void {
+        if (l.ret.kind != .parts and l.ret.kind != .x87) return l.returnValue(.none);
+        const z = try l.measure(l.ret_ty);
+        const t = try l.temp(z.size, @max(8, z.alignment));
+        try l.clear(t, z.size);
+        return l.returnValue(.{ .at = t });
     }
     fn isMain(u: *const unit.Unit, d: u32) bool {
         const x = u.decl(d);

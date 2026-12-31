@@ -76,6 +76,8 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `compare.sig` | `<=>` of numbers and pointers, comparisons by `= default`, `a ?: b` |
 | `bindings.sig` | structured bindings: arrays, classes, tuples |
 | `builtins.sig` | the built-in functions that C has too, `__builtin_offsetof`, bits of integers |
+| `gnu.sig`, `gnu_names.sig` | what GNU C has besides: the library by its built-in names, sizes of objects, bits and carries, transparent unions, `__builtin_choose_expr` |
+| `old_c.sig` | C before C23: `int f();`, types of parameters behind the parentheses, calls without a declaration |
 | `overflow.sig` | `__builtin_add_overflow` and its two siblings |
 | `lambda.sig` | lambdas and their captures |
 | `coroutine.sig` | which calls `co_await`, `co_yield`, `co_return` and the start of a coroutine stand for |
@@ -277,7 +279,7 @@ is about numbers and pointers; `format` knows the `printf` family by its names, 
 ## C, blocks and Objective-C
 
 `Options.c` makes it a front end of C (`language.sig` has the words, `rules.sig` the conversions, initializers and
-`_Generic`); variable length arrays and K&R definitions are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
+`_Generic`); variable length arrays are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
 with the layout of Apple's runtime. A block of the function's own is on the stack until somebody copies it.
 
 Objective-C is read by `objc_decl.sig`, `objc_expr.sig` and `objc_stmt.sig`, which make trees of C++: a class is a class
