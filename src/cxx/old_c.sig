@@ -14,6 +14,7 @@ const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const check = @import("check.sig");
 const convert = @import("convert.sig");
+const layout = @import("layout.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -78,6 +79,31 @@ fn passesPlainly(p: *const Parser, ty: Type) bool {
         .float, .fp16, .float16 => return false,
         else => {},
     };
+    return true;
+}
+
+/// Whether two classes of C have the same members at the same places.
+pub fn sameMembers(p: *Parser, a: u32, b: u32, depth: u32) Error!bool {
+    const u = p.u;
+    const x = u.classOf(a);
+    const y = u.classOf(b);
+    if (x.key != y.key or x.nfields != y.nfields or depth > 32) return false;
+    const where = u.decl(b).loc;
+    const one = try layout.sizeOf(u, u.decl(a).ty, where);
+    const two = try layout.sizeOf(u, u.decl(b).ty, where);
+    if (one.size != two.size or one.alignment != two.alignment) return false;
+    for (u.fieldsOf(a), u.fieldsOf(b)) |f, g| {
+        const v = u.fieldOf(f).*;
+        const w = u.fieldOf(g).*;
+        if (u.decl(f).name != u.decl(g).name or v.offset != w.offset or v.is_bits != w.is_bits or v.bits != w.bits or v.bit != w.bit) return false;
+        const s = u.decl(f).ty;
+        const t = u.decl(g).ty;
+        if (compatible(p, s, t)) continue;
+        // `struct { int x; } in;`
+        const c = u.classType(s) orelse return false;
+        const d = u.classType(t) orelse return false;
+        if (u.decl(c).name != none or u.decl(d).name != none or !try sameMembers(p, c, d, depth + 1)) return false;
+    }
     return true;
 }
 

@@ -18,6 +18,68 @@ test "GNU C: types that are the same, and only one of two expressions" {
     try t.refusedIn(c_test.c17, "int main(void) { int n = 1; return __builtin_choose_expr(n, 1, 2); }", "");
 }
 
+const c23: @import("features.sig").Options = .{ .c = true, .standard = 23, .exceptions = false, .rtti = false };
+
+test "C23: auto, typeof_unqual, constexpr, _BitInt literals, static literals" {
+    try t.runsIn(c23,
+        \\constexpr int size = 4; static int room[size]; enum E : unsigned char { one = 1 };
+        \\struct P { int x; struct { char c[3]; } in; struct P *next; unsigned b : 3; };
+        \\struct P { int x; struct { char c[3]; } in; struct P *next; unsigned b : 3; };
+        \\static int *counter(void) { return (static int[2]){ 5, 6 }; }
+        \\static int sum(...) { __builtin_va_list l; __builtin_c23_va_start(l); int n = __builtin_va_arg(l, int) + __builtin_va_arg(l, int); __builtin_va_end(l); return n; }
+        \\[[nodiscard]] static int unnamed(int, int b) { return b; }
+        \\int main(void) {
+        \\  auto x = 3L; auto const y = 2.5; auto int z = 1'0; const int k = 1; typeof_unqual(k) m = k; m++;
+        \\  const int list[2] = { 1, 2 }; typeof_unqual(list) copy = { 3, 4 }; copy[0]++;
+        \\  static_assert(sizeof x == sizeof(long) && sizeof y == 8 && sizeof(enum E) == 1 && sizeof room == 16);
+        \\  static_assert(_Generic(3wb, _BitInt(3): 1, default: 0) && _Generic(3uwb, unsigned _BitInt(2): 1, default: 0) && _Generic(0WB, _BitInt(2): 1, default: 0));
+        \\  if (x + z != 13 || y != 2.5 || m != 2 || copy[0] + copy[1] != 8) return 1;
+        \\  counter()[1]++; if (counter()[1] != 7 || counter() != counter()) return 2;
+        \\  int *p = nullptr; bool b = true; struct P q = {}; q.in.c[1] = 4;
+        \\  if (p || !b || q.x || q.in.c[1] != 4 || unnamed(1, 2) != 2) return 3;
+        \\  if (b) goto end;
+        \\end: int last = sum(40, 2); return last != 42;
+        \\}
+    , &.{});
+    try t.refusedIn(c23, "struct S { int a; }; struct S { long a; }; int main(void) { return 0; }", "with other members");
+    try t.refusedIn(c_test.c17, "int main(void) { int f(int a) { return a; } return f(0); }", "inside of another one");
+}
+
+test "C: auto says where a variable is, names behind literals" {
+    try t.runsIn(c_test.c17,
+        \\#define _t "b"
+        \\#define s "c"
+        \\typedef int T;
+        \\int main(void) { auto int a = 1; auto T b = 2; int auto c = 3; return a + b + c != 6 || sizeof("a"_t"d") != 4 || sizeof("a"s) != 3; }
+    , &.{});
+}
+
+test "C: what large programs in C do" {
+    try t.runsIn(c_test.c17,
+        \\typedef unsigned char u8; typedef unsigned int u32; typedef __UINT64_TYPE__ u64;
+        \\static u32 adler(sum, text, n) u32 sum; const u8 *text; u32 n; { u32 hi = sum >> 16; sum &= 0xffff; while (n--) { sum += *text++; hi += sum; } return sum | hi << 16; }
+        \\static int first(int n, int a[const static 2], int b[n][2], int c[restrict]) { return a[0] + b[1][1] + c[0]; }
+        \\union pun { double d; u64 bits; struct { u32 lo, hi; } half; };
+        \\struct code { u32 op : 7; int a : 9; u32 : 0; int k : 17; unsigned long long wide : 40; } __attribute__((packed));
+        \\__asm__(".globl nothing_of_ours");
+        \\extern inline int twice(int n) { return n * 2; }
+        \\_Atomic int hits; static _Atomic u64 all; static __thread int own = 3;
+        \\static int kind(int c) { switch (c) { case '0' ... '9': return 1; case 'a' ... 'f': case 'A' ... 'F': return 2; default: return 0; } }
+        \\static int run(const u8 *pc) {
+        \\  static const void *const table[256] = { [0 ... 255] = &&bad, [1] = &&add, [2] = &&stop }; int acc = 0;
+        \\  goto *table[*pc++]; add: acc += *pc++; goto *table[*pc++]; bad: return -1; stop: return acc;
+        \\}
+        \\int main(void) {
+        \\  int two[2] = { 1, 2 }, grid[2][2] = { { 1, 2 }, { 3, 4 } }; union pun p = { .d = 1.0 }; struct code c = { .op = 100, .a = -5, .k = -70, .wide = 1ull << 39 };
+        \\  if (adler(1, (const u8 *)"abc", 3) != 0x024d0127 || first(2, two, grid, two) != 6) return 1;
+        \\  if (p.bits != 0x3ff0000000000000 || p.half.hi != 0x3ff00000 || c.op != 100 || c.a != -5 || c.k != -70 || c.wide >> 39 != 1) return 2;
+        \\  hits++; hits += 4; all = hits; all |= 8; own -= 1;
+        \\  if (hits != 5 || all != 13 || own != 2 || twice(4) != 8 || kind('7') + kind('b') != 3 || kind('x')) return 3;
+        \\  return run((const u8[]){ 1, 7, 1, 8, 2 }) != 15 || run((const u8[]){ 9 }) != -1;
+        \\}
+    , &.{});
+}
+
 test "GNU C: sizes of objects" {
     try t.runsIn(c_test.c17,
         \\typedef __SIZE_TYPE__ size;

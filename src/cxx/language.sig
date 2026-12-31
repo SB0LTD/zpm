@@ -40,7 +40,7 @@ pub fn words(symbols: *base.Symbols, o: *const Options) Error!void {
     if (o.standard < 23) for (new_words) |w| try set(symbols, w, .ident);
     try set(symbols, "_Bool", .kw_bool);
     try set(symbols, "restrict", .kw___restrict);
-    try set(symbols, "typeof", .kw___typeof__);
+    for ([_][]const u8{ "typeof", "typeof_unqual", "__typeof_unqual", "__typeof_unqual__" }) |w| try set(symbols, w, .kw___typeof__);
 }
 
 fn set(symbols: *base.Symbols, word: []const u8, kind: lex.Kind) Error!void {
@@ -73,6 +73,8 @@ pub fn predefined(o: *const Options, mac: bool, mac_x86: bool, w: *std.Io.Writer
     if (o.c and o.old != .c90) try w.print("#define __STDC_VERSION__ {s}\n", .{if (o.standard >= 23) "202311L" else if (o.standard >= 17) "201710L" else if (o.old == .c99) "199901L" else "201112L"});
     // Where they stand is where they are read: C has no default arguments.
     if (o.c) try w.writeAll("#define __builtin_LINE() __LINE__\n#define __builtin_FILE() __FILE__\n#define __builtin_FUNCTION() __func__\n");
+    // Whatever follows the list says nothing.
+    if (o.c) try w.writeAll("#define __builtin_c23_va_start(l, ...) __builtin_va_start(l)\n#define __STDC_EMBED_NOT_FOUND__ 0\n#define __STDC_EMBED_FOUND__ 1\n#define __STDC_EMBED_EMPTY__ 2\n");
     if (o.blocks) try w.writeAll("#define __BLOCKS__ 1\n#define __block __attribute__((__blocks__(byref)))\n");
     // Attributes say who owns an object; decl.sig reads them.
     if (o.arc) {

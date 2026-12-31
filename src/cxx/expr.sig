@@ -267,7 +267,7 @@ fn readCast(p: *Parser) Error!u32 {
             if (p.u.types.isModified(t)) return p.failAt(where, "a compound literal whose length is not constant is not supported", none);
             // A compound literal of C: there, and for the arrays of Objective-C++, an object of the block; here the
             // same as `T{...}`.
-            if (p.u.options.c or (p.u.options.objc and p.u.types.kind(t) == .array and !p.u.types.isDependent(t))) return readPostfix(p, kept.said(p, try rules.compoundLiteral(p, t, where), shape));
+            if (p.u.options.c or (p.u.options.objc and p.u.types.kind(t) == .array and !p.u.types.isDependent(t))) return readPostfix(p, kept.said(p, try rules.compoundLiteral(p, t, where, storageIn(p, m.pos)), shape));
             if (p.u.types.kind(t) == .array and p.function == none and p.class == none and p.unevaluated == 0 and p.unbound == 0 and !p.u.types.isDependent(t)) return readPostfix(p, try elements.fileArray(p, t, where));
             return readPostfix(p, try construct(p, t, where));
         }
@@ -279,6 +279,24 @@ fn readCast(p: *Parser) Error!u32 {
     };
     p.back(m);
     return readUnary(p);
+}
+
+/// `(static T){...}` of C23: the words from `from` up to the braces.
+fn storageIn(p: *const Parser, from: u32) rules.Storage {
+    var depth: u32 = 0;
+    var s: rules.Storage = .automatic;
+    for (p.u.tokens[from..p.pos]) |t| switch (t.kind) {
+        .l_paren, .l_brace, .l_square => depth += 1,
+        .r_paren, .r_brace, .r_square => depth -|= 1,
+        .kw_static => if (depth == 1 and s == .automatic) {
+            s = .static;
+        },
+        .kw_thread_local, .kw___thread => if (depth == 1) {
+            s = .thread;
+        },
+        else => {},
+    };
+    return s;
 }
 
 fn readUnary(p: *Parser) Error!u32 {
@@ -1207,6 +1225,11 @@ fn readNumber(p: *Parser) Error!u32 {
     const text = u.text(p.token().sym);
     var n = literal.number(text, u.target.longDoubleBits()) catch |e| return literalError(p, e, where);
     p.next();
+    if (u.options.c and !n.float) if (literal.bitPrecise(n.suffix)) |unsigned| {
+        const bits = @max(1, 128 - @as(u32, @clz(n.int))) + @intFromBool(!unsigned);
+        if (bits > 128) return p.failAt(where, "_BitInt of more than 128 bits is not supported", none);
+        return integer(p, where, n.int, try u.types.bitInt(bits, unsigned));
+    };
     // `1.0i`: imaginary unless the program has such an operator.
     var imaginary = false;
     if (literal.withoutI(n.suffix)) |rest| if (!try hasLiteralOperator(p, n.suffix)) {

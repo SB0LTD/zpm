@@ -305,6 +305,26 @@ pub const Raw = struct {
     end: u32,
 };
 
+/// Writes `src` to `dst`, which has as much room, with `??=` as `#` and so on. How much that is.
+pub fn replaceTrigraphs(dst: []u8, src: []const u8) usize {
+    const from = "=/'()!<>-";
+    const to = "#\\^[]|{}~";
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) : (n += 1) {
+        const which = if (i + 2 < src.len and src[i] == '?' and src[i + 1] == '?') std.mem.indexOfScalar(u8, from, src[i + 2]) else null;
+        dst[n] = if (which) |k| to[k] else src[i];
+        i += if (which != null) 3 else 1;
+    }
+    return n;
+}
+
+test "trigraphs" {
+    var buf: [64]u8 = undefined;
+    const src = "??=a ??(0??) ???/ ??' ?? ??";
+    try std.testing.expectEqualStrings("#a [0] ?\\ ^ ?? ??", buf[0..replaceTrigraphs(&buf, src)]);
+}
+
 pub const Problem = enum { none, comment, string, char, raw_string };
 
 fn isDigit(c: u8) bool {
@@ -343,6 +363,8 @@ pub const Lexer = struct {
     loose: bool = false,
     /// `$` may stand in names.
     dollars: bool = true,
+    /// The text is C: a name right behind a literal is a token of its own.
+    c: bool = false,
     /// Where the comments in front of the last token begin and end; the same place: there were none.
     comment: [2]u32 = .{ 0, 0 },
     /// What was not closed in the last token.
@@ -548,7 +570,7 @@ pub const Lexer = struct {
     /// The suffix of a user-defined literal. `"%"PRId64` is not one: only names with an underscore
     /// and those of the standard library count.
     fn suffix(l: *Lexer) void {
-        if (!isIdentStart(l.cur())) return;
+        if (l.c or !isIdentStart(l.cur())) return;
         const save = l.i;
         var buf: [4]u8 = undefined;
         var n: u32 = 0;
