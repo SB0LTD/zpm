@@ -102,6 +102,8 @@ pub const Local = struct {
     where: Where,
     /// For debuggers: the block it is in, of `Module.blocks`.
     block: u32 = 0,
+    /// Of a coroutine: where its slot is in the frame; none: nowhere.
+    framed: u32 = none,
 
     pub const Where = union(enum) {
         slot: u32,

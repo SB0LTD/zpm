@@ -70,6 +70,8 @@ pub const State = struct {
     /// `move`: the address of the frame as a value, and its size so far.
     base: V = none,
     size: u64 = 0,
+    /// Then also: where `this` is in the frame. For debuggers, as `lower.Local.framed`.
+    this: u32 = none,
     /// Of the function that starts: the size of the finished frame.
     total: u64 = 0,
 };
@@ -578,6 +580,11 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
         if (o.* == none) o.* = if (x.keep) x.off else try room(l, x.size, @as(u32, 1) << @intCast(x.log2_align));
         i.* = .{ .op = .add, .ty = i.ty, .a = co.base, .imm = i.imm + o.*, .loc = i.loc, .block = i.block, .prev = i.prev, .next = i.next };
     }
+    for (l.m.local_list.slice()) |*x| switch (x.where) {
+        .slot, .pointer => |k| x.framed = offs[k],
+        .caller => {},
+    };
+    if (l.this_slot != none) co.this = offs[l.this_slot];
     for (f.slots[0..f.ns]) |*x| {
         x.keep = false;
         x.top = false;

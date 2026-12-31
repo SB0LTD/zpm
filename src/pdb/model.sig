@@ -162,6 +162,8 @@ pub const Found = union(enum) {
     /// DWARF's number.
     register: u32,
     memory: Place.At,
+    /// `off` bytes after the address that is there.
+    through: struct { at: Place.At, off: u32 },
     /// The bytes of this number, the lowest first.
     value: i64,
     /// The value is an address: what a register holds and `off`, or that of a symbol and `off`.

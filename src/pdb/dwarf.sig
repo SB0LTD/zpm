@@ -134,6 +134,12 @@ pub const Expression = struct {
         x.signed(from.off);
         return x;
     }
+    /// From an address on to the one that is there, and `off` bytes further.
+    pub fn further(x: *Expression, off: u32) void {
+        x.byte(op_deref);
+        x.byte(op_plus_uconst);
+        x.unsigned(off);
+    }
     /// What the variables of a function count from.
     pub fn frameBase() Expression {
         var x: Expression = .{};
@@ -584,6 +590,12 @@ pub const Sink = struct {
                 .memory => |to| {
                     p.byte(op_breg + @as(u8, @intCast(to.reg)));
                     p.signed(to.off);
+                    if (v.behind) p.byte(op_deref);
+                },
+                .through => |to| {
+                    p.byte(op_breg + @as(u8, @intCast(to.at.reg)));
+                    p.signed(to.at.off);
+                    p.further(to.off);
                     if (v.behind) p.byte(op_deref);
                 },
                 .address => |to| {

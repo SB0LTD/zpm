@@ -166,7 +166,7 @@ const Builder = struct {
             .name = x.link,
             .link = x.link,
             .external = x.external,
-            .artificial = x.decl == none,
+            .artificial = x.decl == none and x.body_of == none,
             .optimized = m.o.optimize,
             .start = x.start,
             .end = x.end,
@@ -192,16 +192,26 @@ const Builder = struct {
                 }
             }
         }
+        if (x.body_of != none) {
+            f.name = try b.keep(debug.writeFunction, .{x.body_of});
+            f.space = try b.keep(space, .{x.body_of});
+            const at = try b.place(u.decl(x.body_of).loc);
+            f.file = at.file;
+            f.line = at.line;
+        }
         for (d.locals.items[x.first..][0..x.count]) |*y| {
             const at: model.Place.At = .{ .reg = y.from.reg, .off = y.from.off };
-            var v: model.Variable = .{ .name = "this", .type = undefined, .parameter = true, .artificial = true, .scope = y.block, .place = switch (y.how) {
+            var v: model.Variable = .{ .name = "this", .type = undefined, .parameter = true, .artificial = true, .scope = y.block, .place = if (y.after != none)
+                // These records cannot say so.
+                .gone
+            else switch (y.how) {
                 .gone => .gone,
                 .moving => .{ .pieces = y.pieces },
                 .there => .{ .memory = at },
                 .behind => .{ .behind = at },
             } };
             if (y.decl == none) {
-                v.type = try b.num(try Debug.thisType(m, x.decl));
+                v.type = try b.num(try Debug.thisType(m, if (x.body_of != none) x.body_of else x.decl));
             } else {
                 const z = u.decl(y.decl).*;
                 v.name = u.text(z.name);

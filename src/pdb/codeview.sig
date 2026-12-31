@@ -336,7 +336,7 @@ const Writer = struct {
             const from: struct { u16, ?i32 } = switch (p.at) {
                 .register => |r| .{ x.o.cpu.part(r, p.size) orelse continue, null },
                 .memory => |at| .{ x.o.cpu.register(at.reg) orelse continue, std.math.cast(i32, at.off) orelse continue },
-                .value, .address, .symbol => continue,
+                .value, .address, .symbol, .through => continue,
             };
             if (!begun) {
                 const of = if (v.behind) try x.add(cv.reference, .{ ty, x.word }) else ty;

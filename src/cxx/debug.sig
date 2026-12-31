@@ -66,6 +66,8 @@ pub const Config = struct {
 pub const Item = struct {
     kind: enum { function, variable },
     decl: u32,
+    /// Of the code of a coroutine: the function that the program has. `decl` is none.
+    body_of: u32 = none,
     link: []const u8,
     external: bool,
     /// Of a function: labels, and its variables in `locals`.
@@ -93,6 +95,9 @@ const Local = struct {
     how: How,
     block: u32 = 0,
     from: ir.Anchor = .{},
+    /// It is, or is for `behind` its address, so many bytes after the address that is at `from`:
+    /// variables of coroutines.
+    after: u32 = none,
     /// Of `moving`.
     pieces: pdb.model.Pieces = .{ .first = 0, .n = 0, .size = 0 },
 
@@ -148,10 +153,15 @@ pub const Debug = struct {
 
     /// Before the optimizer: the variables whose places it shall note.
     pub fn follow(d: *const Debug, l: *lower.Lower) void {
-        if (!d.c.types or l.g.what == .coroutine) return;
+        if (!d.c.types) return;
         // The others print nothing between instructions.
         l.f.vars.wanted = l.m.arch == .x86_64 or l.m.arch == .aarch64;
         const slots = l.f.slots[0..l.f.ns];
+        // All others are in the frame it has the address of.
+        if (l.g.what == .coroutine) {
+            slots[l.co.frame].name = 1;
+            return;
+        }
         if (l.this_slot != none) slots[l.this_slot].name = 1;
         for (l.m.local_list.slice()) |x| switch (x.where) {
             .slot, .pointer => |s| slots[s].name = 1,
@@ -182,8 +192,8 @@ pub const Debug = struct {
             if (frame.reg == slots.reg) frame.reg = g;
             slots.reg = g;
         }
-        // The variables of a coroutine are in its frame, which nobody describes yet.
-        const shown = d.c.types and l.g.what != .coroutine;
+        const shown = d.c.types;
+        const framed = l.g.what == .coroutine;
         const first_block = d.blocks.len;
         const all = m.blocks.slice();
         if (shown) for (all) |b| {
@@ -198,12 +208,14 @@ pub const Debug = struct {
         const first_point = d.points.len;
         if (shown) _ = try d.points.addAll(code.points);
         if (shown and l.this_slot != none) {
-            _ = try d.locals.add(try d.slot(l, none, .there, l.this_slot, slots, first_point));
+            _ = try d.locals.add(if (framed) try d.inFrame(l, none, .there, l.co.this, slots, first_point) else try d.slot(l, none, .there, l.this_slot, slots, first_point));
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
             if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
-            var place: Local = switch (x.where) {
+            var place: Local = if (framed)
+                try d.inFrame(l, x.decl, if (x.where == .pointer and !m.u.types.isRef(y.ty)) .behind else .there, x.framed, slots, first_point)
+            else switch (x.where) {
                 .slot => |s| try d.slot(l, x.decl, .there, s, slots, first_point),
                 .pointer => |s| try d.slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots, first_point),
                 .caller => |off| .{ .decl = x.decl, .how = if (frame.reg != none) .there else .gone, .from = .{ .reg = frame.reg, .off = frame.off + off } },
@@ -214,6 +226,7 @@ pub const Debug = struct {
         _ = try d.items.add(.{
             .kind = .function,
             .decl = if (l.g.what == .function) l.g.decl else none,
+            .body_of = if (framed) l.g.decl else none,
             .link = l.g.link,
             .external = !l.g.isLocal(),
             .start = code.start,
@@ -256,6 +269,31 @@ pub const Debug = struct {
         }
         if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
         return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
+    }
+    /// The same for what is `off` bytes into the frame of a coroutine.
+    fn inFrame(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, off: u32, from: ir.Anchor, point: u32) Error!Local {
+        if (off == none) return .{ .decl = decl, .how = .gone };
+        const x = &l.f.slots[l.co.frame];
+        var y = try d.slot(l, decl, how, l.co.frame, from, point);
+        if (y.how == .moving) {
+            // The pieces are those of the address, and are to be of what is there.
+            for (d.pieces.from(y.pieces.first)) |*p| {
+                const whole = p.off == 0 and p.size >= x.size;
+                const old = p.at;
+                p.at = switch (old) {
+                    .register => |r| .{ .memory = .{ .reg = r, .off = off } },
+                    .memory => |at| .{ .through = .{ .at = at, .off = off } },
+                    .address => |at| .{ .memory = .{ .reg = at.reg, .off = at.off + off } },
+                    // Nobody finds it there.
+                    .value, .symbol, .through => {
+                        p.end = p.start;
+                        continue;
+                    },
+                };
+                if (!whole) p.end = p.start;
+            }
+        } else if (y.how != .gone) y.after = off;
+        return y;
     }
     fn isWasm(m: *const Module) bool {
         return wasm_calls.facts(m) != null;
@@ -400,6 +438,10 @@ pub const Debug = struct {
             try d.placed(&e, u.decl(x.decl).loc);
             if (d.c.types) try d.typed(m, &e, .type, u.types.node(u.decl(x.decl).ty).a);
             if (x.external) e.add(.external, .flag);
+        } else if (x.body_of != none) {
+            depth = try d.enter(m, u.decl(x.body_of).scope);
+            e.add(.name, .{ .text = try functionName(m, x.body_of) });
+            try d.placed(&e, u.decl(x.body_of).loc);
         } else {
             e.add(.name, .{ .text = x.link });
             e.add(.artificial, .flag);
@@ -426,7 +468,7 @@ pub const Debug = struct {
             if (y.decl == none) {
                 z.add(.name, .{ .text = "this" });
                 z.add(.artificial, .flag);
-                try d.typed(m, &z, .type, try thisType(m, x.decl));
+                try d.typed(m, &z, .type, try thisType(m, if (x.body_of != none) x.body_of else x.decl));
             } else {
                 z.add(.name, .{ .text = u.text(u.decl(y.decl).name) });
                 try d.placed(&z, u.decl(y.decl).loc);
@@ -437,6 +479,7 @@ pub const Debug = struct {
                 if (try out.moreLocations(&.{ .path = "", .pieces = d.pieces.slice(), .points = d.points.slice() }, y.pieces)) |n| z.add(.location, .{ .locations = n });
             } else if (y.how != .gone) {
                 var p: Expression = if (isWasm(m)) .fromFrame(y.from.off) else .at(y.from);
+                if (y.after != none) p.further(y.after);
                 if (y.how == .behind) p.byte(dwarf.op_deref);
                 z.add(.location, .{ .expression = p });
             }
