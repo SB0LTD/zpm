@@ -199,6 +199,11 @@ pub const Target = struct {
             else => if (t.os == .linux) 128 else 64,
         };
     }
+    /// It is two of `double` of which the first is the sum rounded, as PowerPC with the GNU library has it
+    /// where the highest byte comes first; with the lowest first it is IEEE's of 128 bits.
+    pub fn twoDoubles(t: Target) bool {
+        return (t.arch == .powerpc or t.arch == .powerpc64) and t.longDoubleBits() == 128;
+    }
     /// The bytes it takes, and its alignment.
     pub fn longDoubleSize(t: Target) struct { size: u32, alignment: u32 } {
         if (t.msvc()) return .{ .size = 8, .alignment = 8 };
@@ -236,6 +241,8 @@ fn floatType(w: *W, name: []const u8, suffix: []const u8, bits: u32) W.Error!voi
         32 => .{ .mant = 24, .dig = 6, .dec = 9, .min_exp = -125, .max_exp = 128, .min_10 = -37, .max_10 = 38, .eps = "0x1p-23", .min = "0x1p-126", .max = "0x1.fffffep+127", .denorm = "0x1p-149" },
         64 => .{ .mant = 53, .dig = 15, .dec = 17, .min_exp = -1021, .max_exp = 1024, .min_10 = -307, .max_10 = 308, .eps = "0x1p-52", .min = "0x1p-1022", .max = "0x1.fffffffffffffp+1023", .denorm = "0x1p-1074" },
         80 => .{ .mant = 64, .dig = 18, .dec = 21, .min_exp = -16381, .max_exp = 16384, .min_10 = -4931, .max_10 = 4932, .eps = "0x1p-63", .min = "0x1p-16382", .max = "0x1.fffffffffffffffep+16383", .denorm = "0x1p-16445" },
+        // Two of `double`.
+        106 => .{ .mant = 106, .dig = 31, .dec = 33, .min_exp = -968, .max_exp = 1024, .min_10 = -291, .max_10 = 308, .eps = "0x1p-1074", .min = "0x1p-969", .max = "0x1.fffffffffffff7ffffffffffff8p+1023", .denorm = "0x1p-1074" },
         else => .{ .mant = 113, .dig = 33, .dec = 36, .min_exp = -16381, .max_exp = 16384, .min_10 = -4931, .max_10 = 4932, .eps = "0x1p-112", .min = "0x1p-16382", .max = "0x1.ffffffffffffffffffffffffffffp+16383", .denorm = "0x1p-16494" },
     };
     try w.print("#define __{s}_MANT_DIG__ {d}\n#define __{s}_DIG__ {d}\n#define __{s}_DECIMAL_DIG__ {d}\n", .{ name, f.mant, name, f.dig, name, f.dec });
@@ -406,7 +413,11 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try floatType(w, "FLT", "F", 32);
     try floatType(w, "DBL", "", t.doubleSize() * 8);
     const ldbl = t.longDoubleBits();
-    try floatType(w, "LDBL", "L", ldbl);
+    try floatType(w, "LDBL", "L", if (t.twoDoubles()) 106 else ldbl);
+    if (t.arch.isPpc() and ldbl == 128) {
+        try defineInt(w, "__LONG_DOUBLE_128__", 1);
+        try defineInt(w, if (t.twoDoubles()) "__LONG_DOUBLE_IBM128__" else "__LONG_DOUBLE_IEEE128__", 1);
+    }
     try defineInt(w, "__SIZEOF_LONG_DOUBLE__", t.longDoubleSize().size);
     try define(w, "__DECIMAL_DIG__", "__LDBL_DECIMAL_DIG__");
 
