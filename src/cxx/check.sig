@@ -1278,6 +1278,7 @@ fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32) E
         .__builtin_expect => Of.make(.basic(.long), &.{ .basic(.long), .basic(.long) }),
         .__builtin_extract_return_addr => Of.make(void_ptr, &.{void_ptr}),
         .__builtin_frame_address, .__builtin_return_address => Of.make(void_ptr, &.{.basic(.uint)}),
+        .__builtin_thread_pointer => Of.make(void_ptr, &.{}),
         .__builtin_huge_val => Of.make(.basic(.double), &.{}),
         .__builtin_huge_valf => Of.make(.basic(.float), &.{}),
         .__builtin_huge_vall => Of.make(.basic(.ldouble), &.{}),

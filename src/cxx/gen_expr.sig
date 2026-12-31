@@ -4,7 +4,7 @@
 //!
 //! gen_virtual.sig has what needs a vtable, vectors.sig vectors and complex numbers.
 //!
-//! Not done, with an error at its place: statements as expressions, setjmp.
+//! Not done, with an error at its place: statements as expressions.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -31,6 +31,7 @@ const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const bindings = @import("bindings.sig");
 const ubsan = @import("ubsan.sig");
+const cpu = @import("cpu.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -957,7 +958,11 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     if (f != none) {
         fty = u.decl(f).ty;
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
-        if (u.memberOf(f) == null and returnsTwice(u.text(u.decl(f).name))) return l.no(i, "setjmp is not supported yet");
+        if (u.memberOf(f) == null and returnsTwice(u, f)) {
+            if (l.m.arch == .wasm32) return l.no(i, "functions that return twice, like setjmp, are not supported on WebAssembly");
+            if (l.g.what == .coroutine) return l.no(i, "functions that return twice, like setjmp, are not supported in coroutines");
+            l.twice = true;
+        }
         if (self != null and !c.flags.qualified and gen_virtual.isOpen(u, f)) {
             target = .{ .ptr = try gen_virtual.functionAt(l, self.?, try vtable.slotOf(l.p, f)) };
         } else {
@@ -976,8 +981,11 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
 }
 
-fn returnsTwice(name: []const u8) bool {
-    for ([_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "vfork", "getcontext" }) |x| if (std.mem.eql(u8, x, name)) return true;
+/// Found by name, as compilers do, or by attribute.
+fn returnsTwice(u: *const unit.Unit, f: u32) bool {
+    if (u.linkageOf(f)) |k| if (k.returns_twice) return true;
+    const name = u.text(u.decl(f).name);
+    for ([_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "savectx", "vfork", "getcontext" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
 
@@ -1072,6 +1080,10 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
             if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
             return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) }) };
+        },
+        .__builtin_thread_pointer => {
+            const text = if (l.m.format == .elf) cpu.threadPointer(l.m.arch) else null;
+            return .{ .v = (try l.blob(text orelse return l.no(i, "__builtin_thread_pointer is not supported on this target"), &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0] };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
         .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),

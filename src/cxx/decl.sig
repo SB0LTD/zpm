@@ -73,6 +73,7 @@ pub const Attributes = struct {
         const y = &b.linkage;
         if (y.alias != none) x.alias = y.alias;
         if (y.section != none) x.section = y.section;
+        if (y.tls_model) |k| x.tls_model = k;
         x.constructor = y.constructor orelse x.constructor;
         x.destructor = y.destructor orelse x.destructor;
         x.init_priority = @min(x.init_priority, y.init_priority);
@@ -80,7 +81,7 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
@@ -302,11 +303,11 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport, import_module, import_name, export_name };
+    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, import_module, import_name, export_name };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
-        .alias, .section, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
+        .alias, .section, .tls_model, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
             try p.expect(.l_paren);
             const s = p.u.text(p.token().sym);
             if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
@@ -319,6 +320,10 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
                     if (links) @field(x, @tagName(k)) = try p.u.symbols.intern(text);
                 },
                 .alias => x.alias = try p.u.symbols.intern(text),
+                .tls_model => {
+                    const eql = std.mem.eql;
+                    x.tls_model = if (eql(u8, text, "local-exec")) .local_exec else if (eql(u8, text, "initial-exec")) .initial_exec else if (eql(u8, text, "local-dynamic") or eql(u8, text, "global-dynamic")) .dynamic else return p.fail("this is no model for variables of a thread");
+                },
                 .section => x.section = try p.u.symbols.intern(text),
                 else => {
                     // What only this program sees is hidden everywhere.
@@ -355,11 +360,14 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
     return true;
 }
 
-/// Attributes about checks of the program while it runs. False when `n` is none of them.
+/// Attributes about checks of the program while it runs, and returns_twice. False when `n` is none of them.
 fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
     const eql = std.mem.eql;
     const x = &a.linkage;
-    if (eql(u8, n, "no_sanitize_thread")) {
+    if (eql(u8, n, "returns_twice")) {
+        if (open) return false;
+        x.returns_twice = true;
+    } else if (eql(u8, n, "no_sanitize_thread")) {
         x.no_tsan = true;
     } else if (eql(u8, n, "no_sanitize_coverage")) {
         x.no_coverage = true;

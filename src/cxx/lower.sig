@@ -382,6 +382,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
+    if (l.twice) for (f.insts[0..f.n]) |*i| if (i.op == .load or i.op == .store) {
+        i.flags.@"volatile" = true;
+    };
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
     var threads: ir.Threads = undefined;
@@ -473,6 +476,8 @@ pub const Lower = struct {
     site: ?Type = null,
     /// The sum being made is used as an address at once; the element named next is only named.
     used: bool = false,
+    /// It calls setjmp: values must be in memory when that returns again.
+    twice: bool = false,
     edge: bool = false,
     /// `no_sanitize("coverage")`
     no_coverage: bool = false,
@@ -1872,9 +1877,10 @@ pub const Lower = struct {
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {
         const m = l.m;
         try m.need(g);
+        const asked: ?cpu_.Model = if (g.what == .variable) (if (m.u.linkageOf(g.decl)) |k| k.tls_model else null) else null;
+        const model: cpu_.Model = asked orelse (m.o.tls_model orelse @as(cpu_.Model, if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec));
         const name = try m.quoted(g.link);
         if (m.cpu) |c| {
-            const model: cpu_.Model = if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec;
             const x = try c.threadLocal(c.ctx, m, name, model);
             return (try l.blob(x.text, &.{}, .{ .gp = x.changed.gp, .sse = x.changed.sse, .stack = x.stack, .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
         }
@@ -1899,8 +1905,6 @@ pub const Lower = struct {
                 text = try l.format("\tadrp x1, _tls_index\n\tldr w1, [x1, :lo12:_tls_index]\n\tldr x0, [x18, #88]\n\tldr x0, [x0, x1, lsl #3]\n\tadd x0, x0, :secrel_hi12:{s}\n\tadd x0, x0, :secrel_lo12:{s}\n", .{ name, name });
             },
             .elf => {
-                const shared = m.o.pic and !m.o.pie;
-                const model: enum { local_exec, initial_exec, dynamic } = if (shared) .dynamic else if (g.defined) .local_exec else .initial_exec;
                 switch (model) {
                     .local_exec => text = if (x86)
                         try l.format("\tmovq %fs:0, %rax\n\tleaq {s}@TPOFF(%rax), %rax\n", .{name})

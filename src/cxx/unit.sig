@@ -121,6 +121,10 @@ pub const Linkage = struct {
     import_module: Sym = none,
     import_name: Sym = none,
     export_name: Sym = none,
+    /// How a variable of a thread is found, whatever the options say.
+    tls_model: ?@import("cpu.sig").Model = null,
+    /// Like setjmp.
+    returns_twice: bool = false,
     /// no_sanitize: a set of the optimizer's ubsan.sig, and the others.
     no_ubsan: u32 = 0,
     no_tsan: bool = false,
