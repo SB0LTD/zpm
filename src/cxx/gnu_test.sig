@@ -54,6 +54,32 @@ test "C: auto says where a variable is, names behind literals" {
     , &.{});
 }
 
+test "C: what large programs in C do" {
+    try t.runsIn(c_test.c17,
+        \\typedef unsigned char u8; typedef unsigned int u32; typedef __UINT64_TYPE__ u64;
+        \\static u32 adler(sum, text, n) u32 sum; const u8 *text; u32 n; { u32 hi = sum >> 16; sum &= 0xffff; while (n--) { sum += *text++; hi += sum; } return sum | hi << 16; }
+        \\static int first(int n, int a[const static 2], int b[n][2], int c[restrict]) { return a[0] + b[1][1] + c[0]; }
+        \\union pun { double d; u64 bits; struct { u32 lo, hi; } half; };
+        \\struct code { u32 op : 7; int a : 9; u32 : 0; int k : 17; unsigned long long wide : 40; } __attribute__((packed));
+        \\__asm__(".globl nothing_of_ours");
+        \\extern inline int twice(int n) { return n * 2; }
+        \\_Atomic int hits; static _Atomic u64 all; static __thread int own = 3;
+        \\static int kind(int c) { switch (c) { case '0' ... '9': return 1; case 'a' ... 'f': case 'A' ... 'F': return 2; default: return 0; } }
+        \\static int run(const u8 *pc) {
+        \\  static const void *const table[256] = { [0 ... 255] = &&bad, [1] = &&add, [2] = &&stop }; int acc = 0;
+        \\  goto *table[*pc++]; add: acc += *pc++; goto *table[*pc++]; bad: return -1; stop: return acc;
+        \\}
+        \\int main(void) {
+        \\  int two[2] = { 1, 2 }, grid[2][2] = { { 1, 2 }, { 3, 4 } }; union pun p = { .d = 1.0 }; struct code c = { .op = 100, .a = -5, .k = -70, .wide = 1ull << 39 };
+        \\  if (adler(1, (const u8 *)"abc", 3) != 0x024d0127 || first(2, two, grid, two) != 6) return 1;
+        \\  if (p.bits != 0x3ff0000000000000 || p.half.hi != 0x3ff00000 || c.op != 100 || c.a != -5 || c.k != -70 || c.wide >> 39 != 1) return 2;
+        \\  hits++; hits += 4; all = hits; all |= 8; own -= 1;
+        \\  if (hits != 5 || all != 13 || own != 2 || twice(4) != 8 || kind('7') + kind('b') != 3 || kind('x')) return 3;
+        \\  return run((const u8[]){ 1, 7, 1, 8, 2 }) != 15 || run((const u8[]){ 9 }) != -1;
+        \\}
+    , &.{});
+}
+
 test "GNU C: sizes of objects" {
     try t.runsIn(c_test.c17,
         \\typedef __SIZE_TYPE__ size;
