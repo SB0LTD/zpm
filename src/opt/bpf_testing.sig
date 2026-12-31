@@ -25,6 +25,11 @@ const top: i64 = t.base + 8192;
 fn argLoc(k: usize) u32 {
     return if (k < 5) ir.Loc.gp(@intCast(k + 1)) else ir.Loc.stack(@intCast(8 * (k - 5)));
 }
+/// The same with the convention of `conf`.
+fn place(conf: bpf.Config, k: usize) u32 {
+    if (conf.stack_args != .area) return argLoc(k);
+    return if (k < 4) ir.Loc.gp(@intCast(k + 1)) else ir.Loc.stack(@intCast(8 * (k - 4)));
+}
 const float_conv: softfloat.Conv = .{ .args = .{ argLoc(0), argLoc(1), argLoc(2) }, .ret = ir.Loc.gp(0), .gp_clobber = bpf.clobbers };
 
 const Libs = struct {
@@ -41,8 +46,6 @@ fn anyVersion(r: std.Random) bpf.Config {
     var c: bpf.Config = if (k < 4) .sbpf(@intCast(k)) else .ebpf(k - 3);
     c.frame = 4096;
     c.@"align" = @max(c.@"align", 64);
-    // Where they go is for the front end to say.
-    c.stack_args = true;
     if (c.trap == .none) c.trap = .{ .symbol = trap_symbol };
     return c;
 }
@@ -263,8 +266,8 @@ fn execute(code: *const Code, c: *Cpu, conf: bpf.Config, trace: *u64, budget: u3
                 var sum: u64 = sym;
                 for (0..t.callee_args) |k| {
                     const q = t.argument(k);
-                    const l: ir.Loc = @bitCast(argLoc(k));
-                    const v = if (l.kind == .gp) c.r[l.n] else try c.load(if (conf.isa.bump) c.low + l.n else top + l.n, .i64);
+                    const l: ir.Loc = @bitCast(place(conf, k));
+                    const v = if (l.kind == .gp) c.r[l.n] else try c.load(if (conf.stack_args == .area) @as(i64, @bitCast(c.r[5])) + l.n else if (conf.isa.bump) c.low + l.n else top + l.n, .i64);
                     sum = (sum ^ low(v, q.ty)) *% 0x100000001b3;
                 }
                 const r = t.callee(&c.m, trace, sum);
@@ -312,30 +315,30 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
     try opt.optimize(&f, &s, .{});
     for (in, want) |x, o| if (!std.meta.eql(o, try t.interpret(&f, &s, x, 2_000_000, true))) return error.WrongAfterPass;
 
+    var why: []const u8 = "";
+    var conf = anyVersion(r);
+    conf.why = &why;
     // The conventions of this processor.
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .param => for (t.params, 0..) |p, k| if (p.loc == f.insts[v].aux) {
-                f.insts[v].aux = argLoc(k);
+                f.insts[v].aux = place(conf, k);
                 break;
             },
             .call => {
                 const c = f.call(v);
                 c.gp_clobber = bpf.clobbers;
                 c.sse_clobber = 0;
-                c.stack_size = 8 * (t.callee_args - 5);
+                c.stack_size = 8 * @as(u32, if (conf.stack_args == .area) t.callee_args - 4 else t.callee_args - 5);
                 c.ret[1] = ir.Loc.gp(1);
-                for (0..t.callee_args) |k| f.args(v)[2 * k + 1] = argLoc(k);
+                for (0..t.callee_args) |k| f.args(v)[2 * k + 1] = place(conf, k);
             },
             else => {},
         };
     }
     try softfloat.run(&f, float_conv, Libs{});
 
-    var why: []const u8 = "";
-    var conf = anyVersion(r);
-    conf.why = &why;
     var code: Code = try .init(&s, conf.isa);
     bpf.select(&f, &s, conf) catch |e| {
         if (e == error.Unsupported) stats.unsupported += 1;
@@ -372,10 +375,11 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *t.Stats, verbose: ?*std.Io.
     for (in, want) |x, o| {
         start(c);
         for (t.params, x, 0..) |q, y, k| {
-            const l: ir.Loc = @bitCast(argLoc(k));
+            const l: ir.Loc = @bitCast(place(conf, k));
             const dirty = if (q.ty.size() == 8) y else low(y, q.ty) | (@as(u64, 0x7777_7777_7777_7700) << @intCast(q.ty.bits() - 8));
-            if (l.kind == .gp) c.r[l.n] = dirty else try c.m.store((if (conf.isa.bump) top else top - conf.frame) + l.n, .i64, .{ dirty, 0, 0, 0 });
+            if (l.kind == .gp) c.r[l.n] = dirty else try c.m.store((if (conf.stack_args == .area or conf.isa.bump) top else top - conf.frame) + l.n, .i64, .{ dirty, 0, 0, 0 });
         }
+        if (conf.stack_args == .area) c.r[5] = @bitCast(top);
         var trace: u64 = 1;
         const ret = try execute(&code, c, conf, &trace, 8_000_000);
         const got: t.Outcome = .{ .ret = ret, .trace = trace, .mem = c.m.b[0..t.globals].* };

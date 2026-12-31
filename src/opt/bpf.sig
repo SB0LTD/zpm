@@ -45,9 +45,10 @@ pub const Config = struct {
     frame: u32 = 512,
     /// Greatest alignment r10 is known to have.
     @"align": u32 = 8,
-    /// Arguments that have no register lie at the lower end of the callee's frame, 8 bytes each;
-    /// with `isa.bump` at that of the caller's.
-    stack_args: bool = false,
+    /// Where arguments without a register lie, 8 bytes each. `frame`: at the lower end of the
+    /// callee's frame, or with `isa.bump` of the caller's. `area`: somewhere in the caller's, and r5
+    /// has the address: only four arguments are in registers then.
+    stack_args: enum { none, frame, area } = .area,
     /// Somebody checks what becomes of every pointer, and that r0 has a value at the end.
     checked: bool = true,
     /// What ends the program.
@@ -72,7 +73,7 @@ pub const Config = struct {
         .isa = .sbpf3,
         .frame = 4096,
         .@"align" = 4096,
-        .stack_args = true,
+        .stack_args = .frame,
         .checked = false,
         .trap = .{ .number = as.syscallNumber("abort") },
     };
@@ -87,7 +88,7 @@ pub const Config = struct {
         };
         c.trap = .none;
         // In version 0 nothing may lie between two frames.
-        if (version == 0) c.stack_args = false else {
+        if (version == 0) c.stack_args = .area else {
             c.frame = 64 * 4096;
             c.@"align" = 64;
         }
@@ -195,6 +196,7 @@ pub fn select(f: *Func, s: *Scratch, conf: Config) Error!void {
     const mark = s.pos;
     defer s.pos = mark;
     try sel.prepare(f);
+    if (conf.stack_args == .area) try area(f, conf);
     try legal(f, conf);
     // Addresses and constants that `legal` made need not be made again in every round.
     if (try loops.hoist(f, s)) {
@@ -288,6 +290,64 @@ const Known = struct {
         return k.get(v, .{ .op = .iconst, .ty = i.ty, .imm = i.imm });
     }
 };
+
+/// Arguments on the stack become memory that r5 points to.
+fn area(f: *Func, conf: Config) Error!void {
+    const pointer = ir.Loc.gp(5);
+    for (f.rpo[0..f.nr]) |b| {
+        var incoming: V = none;
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+            .param => {
+                const loc: ir.Loc = @bitCast(f.insts[v].aux);
+                if (loc.kind != .stack) {
+                    // It would have to stand in front of the loads.
+                    if (incoming != none or f.insts[v].aux == pointer and argued(f, v)) return conf.refuse("arguments in this order");
+                    continue;
+                }
+                if (incoming == none) incoming = try f.before(v, .{ .op = .param, .ty = .i64, .aux = pointer });
+                const i = &f.insts[v];
+                i.op = .load;
+                i.a = incoming;
+                i.aux = 0;
+                i.imm = loc.n + if (conf.isa.big) 8 - @as(i64, i.ty.size()) else 0;
+            },
+            .call => {
+                const c = f.call(v);
+                if (c.stack_size == 0) continue;
+                const place = try f.before(v, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(c.stack_size, 3) });
+                const ar = f.args(v);
+                var n: usize = 0;
+                var k: usize = 0;
+                while (k < ar.len) : (k += 2) {
+                    const loc: ir.Loc = @bitCast(ar[k + 1]);
+                    if (loc.kind == .stack) {
+                        _ = try f.before(v, .{ .op = .store, .ty = .i64, .a = place, .imm = loc.n, .c = ar[k] });
+                        continue;
+                    }
+                    if (ar[k + 1] == pointer) return conf.refuse("arguments in this order");
+                    ar[n] = ar[k];
+                    ar[n + 1] = ar[k + 1];
+                    n += 2;
+                }
+                // One of them at least has gone.
+                ar[n] = place;
+                ar[n + 1] = pointer;
+                c.nargs = @intCast(n / 2 + 1);
+                c.stack_size = 0;
+            },
+            else => {},
+        };
+    }
+}
+/// Whether an argument behind this one is on the stack.
+fn argued(f: *const Func, v0: V) bool {
+    var v = v0;
+    while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
+        if (@as(ir.Loc, @bitCast(f.insts[v].aux)).kind == .stack) return true;
+    }
+    return false;
+}
 
 /// Every address and constant becomes one an instruction can hold, every operation one there is.
 fn legal(f: *Func, conf: Config) Error!void {
@@ -390,8 +450,8 @@ fn legal(f: *Func, conf: Config) Error!void {
                 .swap, .fetchadd, .cas => if (conf.isa.atomics != .none and i.ty.size() < 4) return conf.refuse("an atomic operation on less than 4 bytes"),
                 .fence => if (conf.isa.atomics != .none and i.imm != 0) return conf.refuse("a fence"),
                 .trap => if (conf.trap == .none) return conf.refuse("ending the program (a trap, or a panic without a handler)"),
-                .param => if (@as(ir.Loc, @bitCast(i.aux)).kind == .stack and !conf.stack_args) return conf.refuse("more than 5 arguments"),
-                .call => if (f.call(v).stack_size != 0 and !conf.stack_args) return conf.refuse("a call with more than 5 arguments"),
+                .param => if (@as(ir.Loc, @bitCast(i.aux)).kind == .stack and conf.stack_args == .none) return conf.refuse("more than 5 arguments"),
+                .call => if (f.call(v).stack_size != 0 and conf.stack_args == .none) return conf.refuse("a call with more than 5 arguments"),
                 else => {},
             }
         }
@@ -1051,6 +1111,10 @@ fn E(comptime Sink: type) type {
                             if ((loc.kind == .stack) != stack) continue;
                             try e.move(if (stack) .{ .mem = .{ .base = fp, .disp = @intCast(loc.n) } } else .{ .reg = ra.regOf(Target, ar[k + 1]) }, ar[k]);
                         }
+                        // Inline assembly may want something in r0.
+                        if (!stack) for (0..ar.len / 2) |q| if (ar[2 * q + 1] == ir.Loc.gp(t0)) {
+                            e.held = true;
+                        };
                         if (!stack and i.a != none and number == null) {
                             try e.move(.{ .reg = t0 }, i.a);
                             e.held = true;
@@ -1103,7 +1167,13 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     } else conf.checked and for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].op == .call and f.insts[v].a != none) break;
+            if (f.insts[v].op != .call) continue;
+            if (f.insts[v].a != none) break;
+            const ar = f.args(v);
+            const taken = for (0..ar.len / 2) |q| {
+                if (ar[2 * q + 1] == ir.Loc.gp(t0)) break true;
+            } else false;
+            if (taken) break;
         }
         if (v != none) break true;
     } else false;
@@ -1206,6 +1276,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
 /// A sink that makes the bytes, 8 to a word. Symbols are left to the caller: `refs` says where.
 pub const Words = struct {
     isa: as.Isa = .{},
+    /// By symbol: how many places its call takes instead of one, where that is not 0xffff: inline
+    /// assembly. The caller fills them.
+    sizes: []const u16 = &.{},
     w: []u64,
     n: u32 = 0,
     labels: []u32, // per block, `none` at first
@@ -1248,6 +1321,10 @@ pub const Words = struct {
             if (p.nr == p.refs.len) return error.NoSpace;
             p.refs[p.nr] = .{ .at = p.n, .m = m };
             p.nr += 1;
+            if (m.op == .call and m.aux < p.sizes.len and p.sizes[m.aux] != 0xffff) {
+                for (0..p.sizes[m.aux]) |_| try p.word(0);
+                return;
+            }
             m.imm = 0;
         }
         try p.word(try as.encode(m, p.isa));
