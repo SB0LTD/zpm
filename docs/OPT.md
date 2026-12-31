@@ -31,10 +31,18 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 |---|---|
 | `cfg.sig` | block order, predecessors, dominators, loops, merging of blocks |
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
+| `whole.sig` | which callees are worth a copy, by size, known arguments, loops and rare places; for all front ends |
+| `lto.sig` | functions as checked bytes with a version, for copies between the files of a program |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
-| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
+| `dse.sig` | stores that are overwritten in the same block, or that go to a local nobody reads again, are left out |
+| `combine.sig` | a number read or written byte by byte, in either order, becomes one access (`Options.unaligned`) |
+| `counters.sig` | loop counters of 32 bits that index memory get 64 |
+| `pointers.sig` | loops that walk with pointers, or count down, get one counter; taken back when the loop does not become vectors |
+| `shape.sig` | what C wrote as `if (c) sum += x`, or computes in `int` for bytes, in the form vectors want |
+| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane; loads of shorter elements are lengthened (`Options.widen`) |
+| `placement.sig` | code that runs rarely stands last and weighs less in the choice of registers (x86-64, ARM64: the order; all: the weight) |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
@@ -156,7 +164,8 @@ stack, and with random control-flow graphs of any shape.
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Other processors than x86, ARM, RISC-V, LoongArch, PowerPC, z/Architecture, BPF and WebAssembly.
 - WebAssembly: exceptions, vectors other than those of loops, relaxed SIMD.
-- Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
-  than the values they choose; vector loops with more than one block.
+- Vector shifts by amounts that differ; elements of 8 bits
+  lengthened to 64 with 16-byte vectors; `pmaddwd` and dot-product instructions; vector loops with more than one block.
+- Constants, unused arguments and `noreturn` are not passed on between functions other than by copies.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
   (`Sym.cas16` or compiler_rt).
