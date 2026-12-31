@@ -240,7 +240,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) 
         },
         .lock_free => {
             const n = try l.m.tryValue(args[0]) orelse return l.no(i, "this size must be a constant");
-            const free = n == .int and n.int >= 0 and n.int <= (if (l.hasEights() or l.m.arch == .x86) @as(i128, 8) else 4) and wordOf(@intCast(n.int)) != null;
+            const free = !u.target.locks and n == .int and n.int >= 0 and n.int <= (if (l.hasEights() or l.m.arch == .x86) @as(i128, 8) else 4) and wordOf(@intCast(n.int)) != null;
             return .{ .v = try l.con(.i8, @intFromBool(free)) };
         },
         .test_and_set, .clear => {

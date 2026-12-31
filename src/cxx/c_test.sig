@@ -40,6 +40,53 @@ test "C: names, pointers and numbers" {
     try refused("struct S { int a; } s; int main(void) { int x = s; return x; }", "cannot be converted");
 }
 
+test "C: small enumerations, attributes for systems" {
+    const src =
+        \\enum __attribute__((packed)) a { a0, a1 = 200 };
+        \\enum b { b0 = -1, b1 = 300 } __attribute__((packed));
+        \\enum c { c0, c1 };
+        \\struct s { enum a x; enum b y; char z; };
+        \\struct __attribute__((scalar_storage_order("little-endian"))) t { int x; };
+        \\__attribute__((optnone)) static int f(int x) { return x + 1; }
+        \\__attribute__((internal_linkage)) int g(int x) { return x + 1; }
+        \\__attribute__((patchable_function_entry(0, 0))) int h(int x) { return x + 1; }
+        \\int main(void) {
+        \\  struct s s = { a1, b0, 1 };
+        \\  if (sizeof(enum a) != 1 || sizeof(enum b) != 2 || sizeof s != 6 || s.x != 200 || s.y != -1) return 1;
+        \\  return h(g(f(1))) != 4 || sizeof(enum c) != @;
+        \\}
+    ;
+    var buf: [src.len]u8 = undefined;
+    for ("41", [_]bool{ false, true }) |size, short| {
+        @memcpy(&buf, src);
+        buf[std.mem.indexOfScalar(u8, src, '@').?] = size;
+        var o = c17;
+        o.short_enums = short;
+        try t.runsIn(o, &buf, &.{});
+    }
+    try t.writes(c17, "__attribute__((symver(\"open@@V2\"))) int open_new(void) { return 2; } int main(void) { return 0; }", "\t.symver open_new, open@@V2\n");
+    try refused("__attribute__((scalar_storage_order(\"big-endian\"))) struct s { int x; }; int main(void) { return 0; }", "other order of bytes");
+    try refused("__attribute__((interrupt)) void f(int *p) { *p = 1; } int main(void) { return 0; }", "needs -mgeneral-regs-only");
+    try refused("__attribute__((signal)) void f(void) { } int main(void) { return 0; }", "not supported on this processor");
+}
+
+test "C: small copies need no function" {
+    try runs(
+        \\void *memcpy(void *, const void *, unsigned long); void *memmove(void *, const void *, unsigned long);
+        \\void *memset(void *, int, unsigned long);
+        \\struct S { int a; char b[23]; long c; };
+        \\int main(void) {
+        \\  struct S x = { 1, "two", 3 }, y; char t[40] = "0123456789abcdefghijklmno"; double d; long bits = 0x4000000000000000;
+        \\  int n = 0;
+        \\  if (memcpy(&y, (n++, &x), sizeof x) != &y || n != 1 || y.a != 1 || y.b[2] != 'o' || y.c != 3) return 1;
+        \\  memmove(t + 3, t, 17); if (t[2] != '2' || t[3] != '0' || t[19] != 'g' || t[20] != 'k') return 2;
+        \\  memset(&x, 0, sizeof x); if (x.a || x.b[0] || x.c) return 3;
+        \\  __builtin_memset(t, 7, 5); if (t[4] != 7 || t[5] != '2') return 4;
+        \\  __builtin_memcpy(&d, &bits, sizeof d); return d != 2.0;
+        \\}
+    , &.{});
+}
+
 test "C: names of members are apart" {
     try runs(
         \\typedef int T; typedef struct S S;

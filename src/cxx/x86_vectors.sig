@@ -100,6 +100,8 @@ pub fn readTarget(p: *Parser) base.Error!base.Sym {
 /// `#pragma clang attribute`: what follows these words in it. Of the attributes only `target` matters.
 pub fn region(p: *Parser, text: []const u8) base.Error!void {
     const u = p.u;
+    if (u.target.arch.isBpf() and std.mem.indexOf(u8, text, "preserve_access_index") != null)
+        return p.fail("relocatable access to fields (CO-RE) is not supported; define BPF_NO_PRESERVE_ACCESS_INDEX to use this kernel's own layout");
     if (u.target.arch != .x86_64 and u.target.arch != .x86) return;
     var rest = std.mem.trim(u8, text, " \t");
     // `NAME.push(...)` ends at `NAME.pop`.

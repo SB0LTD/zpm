@@ -26,7 +26,11 @@ const eql = std.mem.eql;
 /// The call of function `f` with these arguments; null: it is a function like others.
 pub fn code(l: *Lower, f: u32, args: []const u32) Error!?Value {
     const u = l.u;
-    if (!u.target.msvc()) return null;
+    if (u.target.os != .windows) return null;
+    switch (u.target.arch) {
+        .x86_64, .x86, .aarch64 => {},
+        else => return null,
+    }
     const d = u.decl(f);
     if (!d.flags.c_linkage or u.memberOf(f) != null) return null;
     const x = u.funcOf(f);

@@ -53,6 +53,11 @@ pub const Abi = enum {
     mingw32_stdcall,
     mingw32_fastcall,
     mingw32_thiscall,
+    // FreeBSD, OpenBSD and DragonFly: as `sysv32`, but small structs come back in registers.
+    bsd32_cdecl,
+    bsd32_stdcall,
+    bsd32_fastcall,
+    bsd32_thiscall,
     // MIPS, with float registers. `Loc.stack` counts from the caller's stack pointer: in o32 the
     // first 16 bytes there belong to the arguments in registers.
     o32,
@@ -115,8 +120,12 @@ pub const Abi = enum {
     }
 
     pub const X86 = struct {
-        system: enum { sysv, msvc, mingw },
+        system: enum { sysv, msvc, mingw, bsd },
         how: How,
+
+        fn isUnix(x: X86) bool {
+            return x.system == .sysv or x.system == .bsd;
+        }
         pub const How = enum { cdecl, stdcall, fastcall, thiscall };
     };
     pub fn x86(a: Abi) ?X86 {
@@ -133,6 +142,10 @@ pub const Abi = enum {
             .mingw32_stdcall => .{ .system = .mingw, .how = .stdcall },
             .mingw32_fastcall => .{ .system = .mingw, .how = .fastcall },
             .mingw32_thiscall => .{ .system = .mingw, .how = .thiscall },
+            .bsd32_cdecl => .{ .system = .bsd, .how = .cdecl },
+            .bsd32_stdcall => .{ .system = .bsd, .how = .stdcall },
+            .bsd32_fastcall => .{ .system = .bsd, .how = .fastcall },
+            .bsd32_thiscall => .{ .system = .bsd, .how = .thiscall },
             else => null,
         };
     }
@@ -157,6 +170,12 @@ pub const Abi = enum {
                 .stdcall => .mingw32_stdcall,
                 .fastcall => .mingw32_fastcall,
                 .thiscall => .mingw32_thiscall,
+            },
+            .bsd => switch (how) {
+                .cdecl => .bsd32_cdecl,
+                .stdcall => .bsd32_stdcall,
+                .fastcall => .bsd32_fastcall,
+                .thiscall => .bsd32_thiscall,
             },
         };
     }
@@ -303,12 +322,12 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
             const x = abi.x86() orelse return error.Unsupported;
             if (v.count == 1) {
                 // The number itself.
-                if (x.system != .sysv or v.size > 8) return error.Unsupported;
+                if (!x.isUnix() or v.size > 8) return error.Unsupported;
                 if (float) leaf[0].kind = .float;
                 return t;
             }
             // What the registers of MMX held.
-            if (!v.result and x.system == .sysv and !float and v.element < 8 and v.count * v.element == 8) return t;
+            if (!v.result and x.isUnix() and !float and v.element < 8 and v.count * v.element == 8) return t;
             if (v.size > 16 and (v.registers or !even)) return error.Unsupported;
             // More than two registers with a result, and no room for all parts.
             if ((v.result and v.size > 32 and v.size <= 64) or v.size > 16 * max_parts) return error.Unsupported;
@@ -439,7 +458,7 @@ pub const State = struct {
     pub fn pops(s: *const State) u32 {
         const x = s.abi.x86() orelse return s.returned;
         if (x.how != .cdecl and !s.variadic) return s.stack;
-        return if (s.hidden and x.system == .sysv) 4 else 0;
+        return if (s.hidden and x.isUnix()) 4 else 0;
     }
 
     /// High byte first: by how much what `arg` put on the stack stands behind the place it said.
@@ -756,7 +775,7 @@ pub const State = struct {
             }
             return p;
         }
-        if (s.abi.x86().?.system != .sysv and !s.variadic) {
+        if (!s.abi.x86().?.isUnix() and !s.variadic) {
             if (s.vectors == 3) return .one(.pointer, 4, Loc.stack(s.take(4, 4, 4)));
             s.vectors += 1;
         }
@@ -1391,12 +1410,16 @@ pub const State = struct {
             .int => if (t.size <= 8) return .one(.parts, t.size, Loc.gp(0)),
             .x87 => {},
         } else if (x.system != .sysv or t.complex) {
-            if (x.system == .mingw and t.leaves.len == 1 and kind == .float and t.leaves[0].size == t.size and (t.size == 4 or t.size == 8))
+            // Vectors in structs stay in memory there.
+            const in_memory = x.system == .bsd and for (t.leaves) |l| {
+                if (l.kind == .vector) break true;
+            } else false;
+            if (x.system != .msvc and t.leaves.len == 1 and kind == .float and t.leaves[0].size == t.size and (t.size == 4 or t.size == 8))
                 return .one(.parts, t.size, st0);
-            switch (t.size) {
+            if (!in_memory) switch (t.size) {
                 1, 2, 4, 8 => return .one(.parts, t.size, Loc.gp(0)),
                 else => {},
-            }
+            };
         }
         if (x.how == .fastcall and !s.variadic) {
             s.gp = 1;
@@ -1818,6 +1841,21 @@ test "x86 of 32 bits" {
     try testing.expectEqual(Loc.stack(0), f.arg(int(4), true).parts[0].loc);
     try testing.expectEqual(@as(u32, 4), f.pops());
     try testing.expectEqual(Abi.msvc32_stdcall, Abi.msvc32_cdecl.with(.stdcall));
+
+    // Structs of 8 bytes, of one float and of 12 bytes on FreeBSD; the callee takes the address away.
+    var b: State = .init(.bsd32_cdecl, false);
+    const eight: Type = .{ .size = 8, .alignment = 4, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 4, .kind = .int }, .{ .off = 4, .size = 4, .kind = .float } } };
+    const single: Type = .{ .size = 4, .alignment = 4, .aggregate = true, .leaves = &.{.{ .off = 0, .size = 4, .kind = .float }} };
+    const twelve: Type = .{ .size = 12, .alignment = 4, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .int }, .{ .off = 8, .size = 4, .kind = .int } } };
+    try testing.expectEqual(Loc.gp(0), b.ret(eight).parts[0].loc);
+    try testing.expectEqual(Pass.Kind.parts, b.ret(eight).kind);
+    try testing.expectEqual(st0, b.ret(single).parts[0].loc);
+    try testing.expectEqual(@as(u32, 0), b.pops());
+    try testing.expectEqual(Pass.Kind.pointer, b.ret(twelve).kind);
+    try testing.expectEqual(@as(u32, 4), b.pops());
+    var linux: State = .init(.sysv32_cdecl, false);
+    try testing.expectEqual(Pass.Kind.pointer, linux.ret(eight).kind);
+    try testing.expectEqual(Abi.bsd32_fastcall, Abi.bsd32_cdecl.with(.fastcall));
 
     // regparm(3): one word, then two, and nothing for the next.
     var g: State = .init(.sysv32_cdecl, false);

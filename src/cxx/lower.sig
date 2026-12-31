@@ -34,6 +34,7 @@ const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
 const registers = @import("registers.sig");
+const interrupts = @import("interrupts.sig");
 const gen_block = @import("gen_block.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
@@ -49,6 +50,7 @@ const ms_member = @import("ms_member.sig");
 const ms_gen = @import("ms_gen.sig");
 const ms_eh = @import("ms_eh.sig");
 const recipes = @import("recipes.sig");
+const mem_calls = @import("mem_calls.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -329,6 +331,18 @@ pub fn baseOffset(u: *unit.Unit, from: u32, to: u32, loc: u32) Error!i64 {
 /// Makes the function `g` and gives it to the backend.
 pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     if (g.what == .function and registers.isNaked(m.u, g.decl)) return registers.writeNaked(m, g);
+    if (g.what == .function) if (try interrupts.before(m, g)) |body| {
+        const own = g.*;
+        g.link = body;
+        g.binding = .local;
+        try writeFunction(m, g, backend);
+        g.link = own.link;
+        g.binding = own.binding;
+        return interrupts.after(m, g, body);
+    };
+    return writeFunction(m, g, backend);
+}
+fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
@@ -1077,14 +1091,18 @@ pub const Lower = struct {
         return l.placed(r, (try l.measure(ty)).alignment);
     }
 
+    /// The program is one for BPF that the kernel runs, which has no functions of a library.
+    pub fn inKernel(l: *const Lower) bool {
+        return if (l.m.cpu) |c| c.kernel else false;
+    }
     fn copyFar(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
         const p = l.ptrRep();
         _ = try l.callNamed("memcpy", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.addr(from) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ p, p, p });
     }
     pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
-        if (size > 64) return l.copyFar(to, from, size);
+        if (size > 64) return if (l.inKernel()) mem_calls.copyParts(l, to, from, size, 64) else l.copyFar(to, from, size);
         const most: u64 = if (l.m.o.strict_align) @min(@as(u64, if (to.loose == 0) 8 else to.loose), @as(u64, if (from.loose == 0) 8 else from.loose)) else 8;
-        if (size > 20 * most) return l.copyFar(to, from, size);
+        if (size > 20 * most) return if (l.inKernel()) mem_calls.copyParts(l, to, from, size, 16 * most) else l.copyFar(to, from, size);
         // All reads first: the two may be the same object.
         var vals: [20]struct { ty: Ty, off: i64, v: V } = undefined;
         var n: usize = 0;
@@ -1098,7 +1116,8 @@ pub const Lower = struct {
         for (vals[0..n]) |x| try l.store(x.ty, at(to, x.off), x.v, false);
     }
     pub fn clear(l: *Lower, to: Ref, size: u64) Error!void {
-        if (size > 128) {
+        if (l.inKernel()) try mem_calls.inPlace(l, size, "clearing");
+        if (size > 128 and !l.inKernel()) {
             _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(l.intRep().int.ty, 0) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
             return;
         }

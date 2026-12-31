@@ -9,6 +9,7 @@ const pp = @import("pp.sig");
 const types = @import("types.sig");
 const features = @import("features.sig");
 const diagnostic = @import("diagnostic.sig");
+const attr_more = @import("attr_more.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
 const records_ = @import("records.sig");
@@ -159,6 +160,14 @@ pub const Linkage = struct {
     naked: bool = false,
     /// `force_align_arg_pointer`: the caller, on 32-bit x86, may have aligned the stack to 4 bytes only.
     force_align: bool = false,
+    /// attr_more.sig: an interrupt calls it; its names with versions; a variable that other files may
+    /// begin too, or not, whatever the options say; it may be missing where the program runs; only
+    /// this file knows it.
+    interrupt: attr_more.Interrupt = .no,
+    versions: attr_more.Versions = .{},
+    common: ?bool = null,
+    weak_import: bool = false,
+    internal: bool = false,
 };
 
 pub const Decl = struct {

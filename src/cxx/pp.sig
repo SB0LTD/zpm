@@ -67,7 +67,19 @@ pub const Options = struct {
     date: []const u8 = "Jan  1 1970",
     time: []const u8 = "00:00:00",
     features: features.Options = .{},
+    /// The source is assembly: a `#` in front of a line that is no directive begins a comment, one in a
+    /// macro may stand before anything, and `##` makes what it makes.
+    assembly: bool = false,
+    /// Remember where macros are defined and end, for `events`.
+    events: bool = false,
+    /// `-C`: comments that stand outside of directives are tokens, `other` and beginning with `/`.
+    comments: bool = false,
+    /// `-fmacro-prefix-map=from=to`: how the paths in `__FILE__` begin. The last one that fits counts.
+    prefixes: []const [2][]const u8 = &.{},
 };
+
+/// `#define`, or `#undef`, in front of the token `at` of `out`.
+pub const Event = struct { at: u32, macro: u32, name: Sym, loc: u32 };
 
 pub const Caps = struct {
     macros: u32 = 40_000,
@@ -223,6 +235,11 @@ pub const Preprocessor = struct {
     out: List(Token),
     /// Saved by push_macro: (name, macro).
     saved: List([2]u32),
+    events: List(Event),
+    /// `-imacros`: the tokens of this many open files and more are not wanted; 0: all are.
+    mute: u32 = 0,
+    /// The first token of a line became nothing: the next one begins the line.
+    owes_line: bool = false,
     /// Visual C++: options for the linker, from `#pragma comment(lib, ...)` and the like.
     for_linker: List(Sym),
     /// Somewhere a pragma forbids `a * b + c` in one step; it holds for the whole file here.
@@ -262,6 +279,7 @@ pub const Preprocessor = struct {
             .open = try a.take(Open, max_include_depth),
             .out = try .init(a, caps.out),
             .saved = try .init(a, 256),
+            .events = try .init(a, if (options.events) 2 * caps.macros else 0),
             .for_linker = try .init(a, 512),
             .warnings = try .init(a, options.features.warnings, caps.diagnostics),
             .text_buf = try a.take(u8, 1 << 16),
@@ -314,10 +332,16 @@ pub const Preprocessor = struct {
     }
 
     fn emit(p: *Preprocessor, t: Token) Error!void {
+        if (p.mute != 0) return;
         var x = t;
+        if (p.owes_line and p.options.assembly) {
+            x.flags.bol = true;
+            x.flags.space = true;
+        }
+        p.owes_line = false;
         switch (t.kind) {
             .ident => {
-                x.kind = p.symbols.list.at(t.sym).kind;
+                if (!p.options.assembly) x.kind = p.symbols.list.at(t.sym).kind;
                 if (x.kind == .dropped) return;
             },
             .greater_greater => {
@@ -352,6 +376,7 @@ pub const Preprocessor = struct {
         const f = try p.files.add(.{ .path = path, .src = src, .base = p.next_base, .from = from, .system = system, .dir = dir, .name = path });
         p.next_base += @intCast(src.len + 1);
         p.open[p.nopen] = .{ .file = f, .lexer = .init(src), .conds = p.conds.len };
+        p.open[p.nopen].lexer.assembly = p.options.assembly;
         p.nopen += 1;
     }
 
@@ -455,9 +480,19 @@ pub const Preprocessor = struct {
                 if (o.guard_state == 2) p.loaded.at(p.symbols.list.at(p.topFile().path).file).guard = o.guard;
                 if (p.nopen == 1) return t;
                 p.nopen -= 1;
+                if (p.nopen < p.mute) p.mute = 0;
                 continue;
             }
             if (!p.live()) continue;
+            if (p.options.comments and o.lexer.comment[1] != 0) {
+                const c = o.lexer.comment;
+                try p.emit(.{
+                    .kind = .other,
+                    .flags = .{ .bol = t.flags.bol, .space = true },
+                    .sym = try p.symbols.intern(o.lexer.src[c[0]..c[1]]),
+                    .loc = p.files.at(o.file).base + c[0],
+                });
+            }
             if (o.guard_state != 1) o.guard_state = 3;
             return t;
         }
@@ -470,13 +505,22 @@ pub const Preprocessor = struct {
             if (c.pos < c.end) {
                 const t = p.work.at(c.pos).*;
                 c.pos += 1;
-                if (t.kind == .placemarker) continue;
+                if (t.kind == .placemarker) {
+                    if (t.flags.bol and !p.inArgument()) p.owes_line = true;
+                    continue;
+                }
                 return t;
             }
             if (c.stop) return .{ .kind = .arg_end };
             p.pop();
         }
         return p.fileToken();
+    }
+
+    /// What is read now belongs to the arguments of a macro.
+    fn inArgument(p: *const Preprocessor) bool {
+        for (p.contexts.slice()) |c| if (c.stop) return true;
+        return false;
     }
 
     fn push(p: *Preprocessor, start: u32, macro: u32, stop: bool) Error!void {
@@ -553,7 +597,7 @@ pub const Preprocessor = struct {
         if (ts.len != 0) {
             ts[0].flags.space = name.flags.space;
             ts[0].flags.bol = name.flags.bol;
-        }
+        } else if (name.flags.bol and !p.inArgument()) p.owes_line = true;
     }
 
     const Arg = struct { start: u32, end: u32, ex_start: u32 = 0, ex_end: u32 = 0 };
@@ -740,8 +784,10 @@ pub const Preprocessor = struct {
         try p.put(&n, p.spelled(b));
         const text = p.text_buf[0..n];
         var l: lex.Lexer = .init(text);
+        l.assembly = p.options.assembly;
         const r = l.next();
         if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) {
+            if (p.options.assembly) return .{ .kind = .other, .flags = .{ .space = a.flags.space }, .sym = try p.symbols.intern(text), .loc = name.loc };
             // `raw` tells it from a character of the text that is no token either.
             const bad: Token = .{ .kind = .other, .flags = .{ .space = a.flags.space, .raw = true }, .sym = try p.symbols.intern(text), .loc = name.loc };
             if (p.defining or p.makesComment(bad)) return bad;
@@ -791,13 +837,24 @@ pub const Preprocessor = struct {
     }
 
     fn stringToken(p: *Preprocessor, name: Token, s: []const u8) Error!Token {
-        // `s` may be a symbol's text, never text_buf.
+        return p.stringOf(name, .{ "", s });
+    }
+    /// The path of a file, as the program is to see it.
+    fn pathToken(p: *Preprocessor, name: Token, path: []const u8) Error!Token {
+        var parts: [2][]const u8 = .{ "", path };
+        for (p.options.prefixes) |x| {
+            if (std.mem.startsWith(u8, path, x[0])) parts = .{ x[1], path[x[0].len..] };
+        }
+        return p.stringOf(name, parts);
+    }
+    fn stringOf(p: *Preprocessor, name: Token, parts: [2][]const u8) Error!Token {
+        // They may be a symbol's text, never text_buf.
         var n: usize = 0;
         try p.put(&n, "\"");
-        for (s) |c| {
+        for (parts) |s| for (s) |c| {
             if (c == '"' or c == '\\') try p.put(&n, "\\");
             try p.put(&n, &.{c});
-        }
+        };
         try p.put(&n, "\"");
         return .{ .kind = .string_lit, .flags = name.flags, .sym = try p.symbols.intern(p.text_buf[0..n]), .loc = name.loc };
     }
@@ -806,13 +863,13 @@ pub const Preprocessor = struct {
     fn special(p: *Preprocessor, s: Special, name: Token) Error!?Token {
         switch (s) {
             .no => unreachable,
-            .file => return try p.stringToken(name, p.symbols.text(p.topFile().name)),
+            .file => return try p.pathToken(name, p.symbols.text(p.topFile().name)),
             .file_name => {
                 const path = p.symbols.text(p.topFile().name);
                 const slash = std.mem.lastIndexOfAny(u8, path, "/\\");
                 return try p.stringToken(name, if (slash) |i| path[i + 1 ..] else path);
             },
-            .base_file => return try p.stringToken(name, p.symbols.text(p.files.at(0).name)),
+            .base_file => return try p.pathToken(name, p.symbols.text(p.files.at(0).name)),
             .line => return try p.numberToken(name, p.where(name.loc).line),
             .counter => {
                 p.counter += 1;
@@ -1130,6 +1187,8 @@ pub const Preprocessor = struct {
         pragma,
         ident,
         sccs,
+        /// Only in the text in front of the source: `-imacros "file"`.
+        __imacros,
     };
 
     fn directive(p: *Preprocessor, hash: Token) Error!void {
@@ -1145,7 +1204,10 @@ pub const Preprocessor = struct {
         const word = try p.lexed();
         if (word.kind == .newline or word.kind == .eof) return p.finishLine();
         const which: ?Directive = if (word.kind == .ident) std.meta.stringToEnum(Directive, p.symbols.text(word.sym)) else null;
-        const d = which orelse {
+        const own = which != .__imacros or (p.topFile().from == none and p.nopen == 2);
+        const d = (if (own) which else null) orelse {
+            // A comment.
+            if (p.options.assembly) return p.finishLine();
             // `# 12 "file"` as compilers write it is a #line.
             if (word.kind == .number and p.live()) try p.lineDirective(word) else if (p.live()) {
                 return p.log.fail(hash.loc, "unknown directive '#{s}'", word.sym);
@@ -1206,7 +1268,17 @@ pub const Preprocessor = struct {
         }
         switch (d) {
             .define => try p.define(),
-            .undef => p.symbols.list.at(try p.macroName()).macro = none,
+            .undef => {
+                const name = try p.macroName();
+                p.symbols.list.at(name).macro = none;
+                if (p.options.events) _ = try p.events.add(.{ .at = p.out.len, .macro = none, .name = name, .loc = hash.loc });
+            },
+            .__imacros => {
+                const before = p.nopen;
+                try p.include(hash, d);
+                if (p.nopen > before) p.mute = p.nopen;
+                return;
+            },
             .include, .include_next, .import => {
                 return p.include(hash, d);
             },
@@ -1314,11 +1386,11 @@ pub const Preprocessor = struct {
                     break;
                 };
             }
-            if (hash and t.kind != .macro_param) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
+            if (hash and t.kind != .macro_param and !p.options.assembly) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
             hash = m.func and t.kind == .hash;
             _ = try p.bodies.add(t);
         }
-        if (hash) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
+        if (hash and !p.options.assembly) return p.log.fail(t.loc, "'#' must stand before a parameter in macro '{s}'", name);
         const body = p.bodies.from(m.body);
         m.body_len = @intCast(body.len);
         if (body.len != 0) {
@@ -1347,6 +1419,11 @@ pub const Preprocessor = struct {
             if (!p.sameMacro(old.*, m) and !p.topFile().system) p.log.note(.warning, m.loc, "macro '{s}' redefined", name);
         }
         e.macro = try p.macros.add(m);
+        try p.defined(e.macro);
+    }
+    fn defined(p: *Preprocessor, m: u32) Error!void {
+        const x = p.macros.at(m);
+        if (p.options.events) _ = try p.events.add(.{ .at = p.out.len, .macro = m, .name = x.name, .loc = x.loc });
     }
 
     /// An object-like macro with `##`: joined once, here.
@@ -1362,7 +1439,9 @@ pub const Preprocessor = struct {
         p.bodies.len = m.body + @as(u32, @intCast(r.len));
         var x = m;
         x.body_len = @intCast(r.len);
-        p.symbols.list.at(name).macro = try p.macros.add(x);
+        const m2 = try p.macros.add(x);
+        p.symbols.list.at(name).macro = m2;
+        try p.defined(m2);
     }
 
     fn sameMacro(p: *const Preprocessor, a: Macro, b: Macro) bool {

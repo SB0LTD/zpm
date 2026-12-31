@@ -11,6 +11,9 @@ pub const diagnostic = @import("diagnostic.sig");
 pub const language = @import("language.sig");
 pub const target = @import("target.sig");
 pub const pp = @import("pp.sig");
+pub const attr_more = @import("attr_more.sig");
+pub const interrupts = @import("interrupts.sig");
+pub const pp_text = @import("pp_text.sig");
 pub const types = @import("types.sig");
 pub const unit = @import("unit.sig");
 pub const layout = @import("layout.sig");
@@ -67,6 +70,7 @@ pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
 pub const gen_coroutine = @import("gen_coroutine.sig");
 pub const ubsan = @import("ubsan.sig");
+pub const mem_calls = @import("mem_calls.sig");
 
 test {
     _ = base;
@@ -77,6 +81,7 @@ test {
     _ = target;
     _ = @import("target_more.sig");
     _ = @import("systems.sig");
+    _ = @import("pp_text.sig");
     _ = @import("ms_target.sig");
     _ = @import("ms_attr.sig");
     _ = @import("ms_mangle.sig");
@@ -153,6 +158,9 @@ test {
     _ = @import("elements.sig");
     _ = @import("spell.sig");
     _ = @import("trace.sig");
+    _ = attr_more;
+    _ = mem_calls;
+    _ = interrupts;
     _ = diagnostic;
     _ = @import("warnings.sig");
     _ = @import("warnings_test.sig");

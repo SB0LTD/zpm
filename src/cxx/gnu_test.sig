@@ -99,7 +99,7 @@ test "GNU C: transparent unions, alignments of typedefs" {
         \\}
     , &.{});
     try t.refusedIn(c_test.c17, "typedef union { int *a; } U __attribute__((transparent_union)); int f(U u); int main(void) { struct { int x; } s; return f(s); }", "");
-    try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "not supported");
+    try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "needs -mgeneral-regs-only");
 }
 
 test "pragmas of others" {
