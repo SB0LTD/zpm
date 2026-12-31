@@ -265,7 +265,8 @@ pub const Debug = struct {
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
-            if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
+            // A __block variable moves: nobody describes yet where it is.
+            if (y.name == none or (y.kind != .variable and y.kind != .parameter) or blocks.isByref(m.u, x.decl)) continue;
             _ = try d.locals.add(switch (x.where) {
                 .slot => |s| slot(l, x.decl, .there, s, slots),
                 .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots),

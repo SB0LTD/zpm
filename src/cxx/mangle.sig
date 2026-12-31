@@ -647,7 +647,10 @@ pub const Mangler = struct {
         const key = type_key | t.raw();
         if (try m.substituted(key)) return;
         switch (k) {
-            .pointer => {
+            .pointer => if (blocks.functionOf(u, t)) |f| {
+                try m.put("U13block_pointer");
+                try m.typeName(f);
+            } else {
                 try m.put("P");
                 try m.typeName(n.a);
             },

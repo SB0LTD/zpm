@@ -88,6 +88,8 @@ pub const Parser = struct {
     /// Where declarations go and names are looked up from.
     scope: u32 = Unit.global,
     limit: u32 = lookup.no_limit,
+    /// What the declarator being read says about its variable behind a `*` or `^`.
+    marks: decls.Marks = .{},
     /// `>` ends what is being read: directly inside template arguments.
     greater_closes: bool = false,
     /// Reading a template's parameters, signature or argument pattern with nothing bound; how deep.

@@ -32,6 +32,7 @@ const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const gen_block = @import("gen_block.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
 const atomics = @import("atomics.sig");
@@ -143,6 +144,8 @@ pub const Cleanup = struct {
         object,
         /// A handler ends.
         end_catch,
+        /// A `__block` variable in its record in `slot`.
+        byref,
         // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
@@ -365,6 +368,8 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .coroutine => try gen_coroutine.body(&l, g.decl),
         .coroutine_end => try gen_coroutine.ending(&l, g.decl),
         .noop => try gen_coroutine.nothing(&l),
+        .block_copy => try gen_block.helper(&l, g.decl, true),
+        .block_destroy => try gen_block.helper(&l, g.decl, false),
         else => return error.Unsupported,
     }
     try wasm_calls.define(&l);
@@ -391,6 +396,15 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try opt.simplify.dce(&f, &s);
     }
     try backend.function(&l, &s);
+}
+
+/// Whether x86-64 gives back a value of type `ty` through a pointer that comes first.
+pub fn returnsInMemory(m: *Module, ty: Type) Error!bool {
+    // Nothing is made: only the types are looked at.
+    var l: Lower = .{ .m = m, .p = m.p, .u = m.u, .f = undefined, .ptr = if (m.wordSize() == 8) .i64 else .i32, .g = undefined, .abi = m.abi };
+    const r = try l.resultOf(ty);
+    var s = l.newState(false);
+    return s.ret(r.t).kind == .pointer;
 }
 
 pub const Lower = struct {
@@ -1990,6 +2004,7 @@ pub const Lower = struct {
         switch (c.kind) {
             .object => {},
             .frame => return gen_coroutine.release(l, c),
+            .byref => return gen_block.release(l, c),
             .end_catch => {
                 l.nothrow = !c.noisy;
                 _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);

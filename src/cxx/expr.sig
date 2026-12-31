@@ -219,7 +219,9 @@ pub fn readBinary(p: *Parser, least: u8) Error!u32 {
 fn beginsOperand(p: *const Parser) bool {
     return switch (p.kind()) {
         .eof, .semi, .comma, .colon, .question, .dot, .arrow, .dot_star, .arrow_star, .ellipsis, .r_paren, .r_square, .r_brace => false,
-        .slash, .percent, .caret, .pipe, .less, .greater, .less_less, .greater_greater, .equal_equal, .bang_equal, .less_equal, .greater_equal, .spaceship, .amp_amp, .pipe_pipe => false,
+        // `(T)^{ }`
+        .caret => p.u.options.blocks,
+        .slash, .percent, .pipe, .less, .greater, .less_less, .greater_greater, .equal_equal, .bang_equal, .less_equal, .greater_equal, .spaceship, .amp_amp, .pipe_pipe => false,
         else => |k| !isAssign(k),
     };
 }
@@ -652,6 +654,7 @@ fn readPrimary(p: *Parser) Error!u32 {
         },
         .l_paren => return readParen(p),
         .l_square => return lambdas.expression(p),
+        .caret => return if (u.options.blocks) lambdas.expression(p) else p.fail("blocks are switched off: -fblocks"),
         .kw__Generic => return rules.generic(p),
         .kw_requires => return traits.requiresExpression(p),
         .kw_typeid => {

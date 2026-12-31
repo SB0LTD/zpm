@@ -29,6 +29,8 @@ const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
+const gen_block = @import("gen_block.sig");
+const blocks = @import("blocks.sig");
 const bindings = @import("bindings.sig");
 
 const ir = opt.ir;
@@ -104,6 +106,9 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             return .none;
         },
         .va_arg => return variadic.next(l, i, &x),
+        .block_literal => return gen_block.literal(l, &x),
+        .byref_record => return gen_block.recordValue(l, &x),
+        .record => return .{ .v = try l.addr(try l.global(try l.m.recordOf(x.a))) },
         .label_address => return .{ .v = try l.con(l.ptr, x.a) },
         .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
@@ -250,6 +255,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         },
         .assign => return assign(l, i, &x),
         .index => return vectors.elementAt(l, &x, (try l.place(x.a)).ref),
+        .byref => return gen_block.placeOf(l, x.a, x.b),
         .compound_literal => {
             const v = u.decl(x.a).*;
             if (!v.flags.static) {
@@ -899,6 +905,11 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         self = r[0];
         target = .{ .ptr = r[1] };
         fty = u.types.node(u.tree(c.b).ty).a;
+    } else if (blocks.functionOf(u, c.ty)) |of| {
+        // The block is the first argument of its function.
+        self = (try l.expr(e)).v;
+        target = .{ .ptr = try gen_block.invokeOf(l, self.?) };
+        fty = of;
     } else if (u.types.kind(c.ty) == .pointer) {
         target = .{ .ptr = (try l.expr(e)).v };
         fty = u.types.pointee(c.ty);

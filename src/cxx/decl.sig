@@ -8,6 +8,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const features = @import("features.sig");
 const layout = @import("layout.sig");
+const blocks = @import("blocks.sig");
 const parser = @import("parser.sig");
 const mangle = @import("mangle.sig");
 const exprs = @import("expr.sig");
@@ -42,6 +43,7 @@ pub const Attributes = struct {
     no_unique_address: bool = false,
     is_packed: bool = false,
     excluded: bool = false,
+    marks: Marks = .{},
     /// alignas and aligned: the strictest, or 0.
     alignment: u32 = 0,
     abi_tag: Sym = none,
@@ -63,6 +65,7 @@ pub const Attributes = struct {
         inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "excluded" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
+        a.marks.join(b.marks);
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
@@ -80,6 +83,16 @@ pub const Attributes = struct {
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
+    }
+};
+
+/// What attributes say about a variable that no type can: they may stand among its pointers.
+pub const Marks = struct {
+    /// `__block`
+    byref: bool = false,
+
+    fn join(a: *Marks, b: Marks) void {
+        a.byref = a.byref or b.byref;
     }
 };
 
@@ -122,6 +135,7 @@ pub const Declarator = struct {
     attributes: Attributes = .{},
     /// Of a lambda's call operator: the parameters can be missing, and other words follow them.
     closure: ?Closure = null,
+    marks: Marks = .{},
 
     pub const Closure = struct { is_static: bool = false, is_consteval: bool = false };
 };
@@ -244,6 +258,13 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         if (!p.at(.ident)) return p.fail("the name of a mode is expected here");
         a.mode = p.token().sym;
         p.next();
+        return p.expect(.r_paren);
+    }
+    if (open and eql(u8, n, "blocks")) {
+        p.next();
+        if (!p.at(.ident) or !eql(u8, u.text(p.token().sym), "byref")) return p.fail("this kind of variable for blocks is not known");
+        p.next();
+        a.marks.byref = true;
         return p.expect(.r_paren);
     }
     if (open and eql(u8, n, "abi_tag")) {
@@ -807,6 +828,13 @@ fn pointers(p: *Parser, from: Type) Error!Type {
             .kw___attribute__ => {
                 var a: Attributes = .{};
                 try attributes(p, &a);
+                p.marks.join(a.marks);
+            },
+            .caret => {
+                if (!u.options.blocks) return p.fail("blocks are switched off: -fblocks");
+                t = try blocks.pointerTo(p, t);
+                p.next();
+                t = try qualified(p, t);
             },
             .ident, .colon_colon => {
                 const c = try memberPointerClass(p) orelse return t;
@@ -835,6 +863,7 @@ fn qualified(p: *Parser, from: Type) Error!Type {
         .kw___attribute__ => {
             var a: Attributes = .{};
             try attributes(p, &a);
+            p.marks.join(a.marks);
         },
         else => return t,
     };
@@ -873,7 +902,11 @@ pub fn memberPointerClass(p: *Parser) Error!?Type {
 
 pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
     const u = p.u;
+    const around = p.marks;
+    defer p.marks = around;
+    p.marks = .{};
     var d: Declarator = .{ .ty = try pointers(p, from), .loc = p.loc() };
+    d.marks = p.marks;
     if (p.at(.l_paren) and nestedDeclarator(p, mode)) {
         // What follows the parentheses binds first: read it, then the inside.
         const open = p.pos;
@@ -887,6 +920,7 @@ pub fn declarator(p: *Parser, from: Type, mode: Mode) Error!Declarator {
         p.pos = end;
         // `(f)(int)` is a function like `f(int)`.
         if (inner.func == null and inner.ty == outer.ty) inner.func = outer.func;
+        inner.marks.join(d.marks);
         return inner;
     }
     if (mode != .abstract and (p.at(.ident) or p.at(.colon_colon) or p.at(.kw_operator) or p.at(.tilde) or p.at(.kw_decltype))) {
@@ -1278,7 +1312,7 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     const defines = p.at(.l_brace);
     var d = n.decl;
     if (d != none and u.decl(d).kind != .enumeration) d = none;
-    const scope = if (n.scope != none) n.scope else p.scope;
+    const scope = if (n.scope != none) n.scope else if (u.options.c) classes.placeFor(p) else p.scope;
     if (d != none and defines and !n.qualified and u.decl(d).scope != scope) d = none;
     if (d == none) {
         if (!defines and under == types.no_type and !u.options.c) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
@@ -2284,6 +2318,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     x.from = detached;
     const v = if (detached != none) try u.declareUnnamed(x) else try u.declare(x);
     try setLinkage(p, v, &s.attributes);
+    if (s.attributes.marks.byref or d.marks.byref) try blocks.declareByref(p, v, local);
     return v;
 }
 
@@ -2354,6 +2389,7 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     try check.initialize(p, v, form, e, where);
     u.decl(v).flags.defined = true;
+    if (blocks.isByref(u, v)) try blocks.checkByref(p, v);
 }
 
 /// `auto [a, b] = x;`

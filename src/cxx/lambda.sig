@@ -25,6 +25,7 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const conversions = @import("convert.sig");
 const check = @import("check.sig");
+const blocks = @import("blocks.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -45,6 +46,7 @@ pub fn expression(p: *Parser) Error!u32 {
     u.unsure += 1;
     if (p.unbound != 0) return p.unsupported("a lambda in the signature of a template is not supported yet");
     if (p.pack.counting) {
+        if (p.at(.caret)) return p.unsupported("a block inside the expansion of a pack is not supported yet");
         try count(p);
         return p.placeholder(where);
     }
@@ -57,7 +59,7 @@ pub fn expression(p: *Parser) Error!u32 {
     const mark = u.stack.len;
     // What is wrong inside is an error whoever asks.
     u.log.quiet = 0;
-    const r = read(p);
+    const r = if (p.at(.caret)) blocks.read(p) else read(p);
     const end = p.pos;
     u.log.quiet = quiet;
     p.* = saved;
@@ -84,10 +86,26 @@ fn value(p: *Parser, c: u32, where: u32) Error!u32 {
     const u = p.u;
     const mark = u.stack.len;
     for (0..u.classOf(c).nfields) |i| _ = try u.stack.add(u.decl(u.fieldsOf(c)[i]).init);
-    return p.make(.{ .op = .lambda, .a = c, .b = try u.popList(mark), .ty = u.decl(c).ty, .loc = where, .flags = .{ .checked = true } });
+    const l = try u.popList(mark);
+    if (u.classOf(c).block) return p.make(.{ .op = .block_literal, .a = c, .b = l, .ty = try blocks.pointerTo(p, u.classOf(c).block_of), .loc = where, .flags = .{ .checked = true } });
+    return p.make(.{ .op = .lambda, .a = c, .b = l, .ty = u.decl(c).ty, .loc = where, .flags = .{ .checked = true } });
 }
 
 fn read(p: *Parser) Error!u32 {
+    const u = p.u;
+    const o = try open(p);
+    const c = o.class;
+    p.next();
+    try captures(p, c, o.block);
+    p.scope = u.decl(c).inner;
+    try callOperator(p, c);
+    try close(p, c);
+    u.classOf(c).number = number(u, c);
+    return c;
+}
+
+/// A new class for what begins here, and a block of names around it.
+pub fn open(p: *Parser) Error!struct { class: u32, block: u32 } {
     const u = p.u;
     const where = p.loc();
     const start = p.pos;
@@ -111,10 +129,12 @@ fn read(p: *Parser) Error!u32 {
     x.outer_class = p.class;
     x.outer_this = p.this_type;
     u.decl(c).flags.internal = p.function == none or u.decl(u.scope(u.namespaceAround(p.scope)).decl).flags.internal;
-    p.next();
-    try captures(p, c, block);
-    p.scope = u.decl(c).inner;
-    try callOperator(p, c);
+    return .{ .class = c, .block = block };
+}
+
+/// The class is complete: its body has been read.
+pub fn close(p: *Parser, c: u32) Error!void {
+    const u = p.u;
     // The fields in their order.
     const mark = u.stack.len;
     var d = u.scope(u.decl(c).inner).first;
@@ -126,8 +146,6 @@ fn read(p: *Parser) Error!u32 {
     const call = u.classOf(c).call;
     if (plain and u.decl(call).kind == .function and !u.funcOf(call).explicit_this) try pointerConversion(p, c);
     try classes.finishClosure(p, c, mark, plain);
-    u.classOf(c).number = number(u, c);
-    return c;
 }
 
 /// Among the lambdas of the same function with the same parameters: part of its name.
@@ -385,7 +403,7 @@ fn captureItem(x: *Captures, p: *Parser) Error!void {
 }
 
 /// A variable with a place in the frame of a function.
-fn isLocal(u: *const Unit, d: u32) bool {
+pub fn isLocal(u: *const Unit, d: u32) bool {
     const x = u.decl(d);
     switch (x.kind) {
         .variable => if (x.a == template.bound_value) return false,
@@ -401,21 +419,21 @@ fn isLocal(u: *const Unit, d: u32) bool {
 }
 
 /// The function whose body holds local variable `d`, or none.
-fn ownerOf(u: *const Unit, d: u32) u32 {
+pub fn ownerOf(u: *const Unit, d: u32) u32 {
     var s = u.decl(d).scope;
     while (u.scope(s).kind == .block) s = u.scope(s).parent;
     return if (u.scope(s).kind == .function) u.scope(s).decl else none;
 }
 
 /// The field of lambda `c` for `d`, or none.
-fn field(u: *const Unit, c: u32, d: u32) u32 {
+pub fn field(u: *const Unit, c: u32, d: u32) u32 {
     var f = u.scope(u.decl(c).inner).first;
     while (f != none) : (f = u.decl(f).sibling) if (u.decl(f).kind == .field and u.decl(f).a == d) return f;
     return none;
 }
 
 /// `init` is a tree of the function around.
-fn addField(p: *Parser, c: u32, d: u32, ty: Type, init: u32, where: u32) Error!u32 {
+pub fn addField(p: *Parser, c: u32, d: u32, ty: Type, init: u32, where: u32) Error!u32 {
     const u = p.u;
     const x = try u.fields.add(.{});
     return u.declare(.{ .kind = .field, .loc = where, .scope = u.decl(c).inner, .ty = ty, .x = x, .a = d, .init = init });
@@ -446,7 +464,7 @@ fn addThis(p: *Parser, c: u32, copy: bool, where: u32) Error!u32 {
 }
 
 /// Variable `d`, or `this`, as the text in front of lambda `c` would name it.
-fn outerValue(p: *Parser, c: u32, d: u32, where: u32) Error!u32 {
+pub fn outerValue(p: *Parser, c: u32, d: u32, where: u32) Error!u32 {
     const u = p.u;
     const saved = .{ p.lambda, p.function, p.class, p.this_type };
     defer {
@@ -474,6 +492,7 @@ fn outerValue(p: *Parser, c: u32, d: u32, where: u32) Error!u32 {
 /// field of the lambda, which is made if it captures by default.
 pub fn variable(p: *Parser, d: u32, where: u32) Error!?u32 {
     const u = p.u;
+    if (blocks.isByref(u, d)) return try blocks.name(p, d, where);
     const c = p.lambda;
     // In sizeof or decltype nothing is captured.
     if (c == none or p.unevaluated != 0 or !isLocal(u, d) or ownerOf(u, d) == p.function) return null;
@@ -484,7 +503,9 @@ pub fn variable(p: *Parser, d: u32, where: u32) Error!?u32 {
     if (f == none) {
         const x = u.classOf(c);
         if (x.complete or x.default_capture == .none) return p.failAt(where, "'{s}' is not captured by the lambda", u.decl(d).name);
-        f = try add(p, c, d, x.default_capture == .ref, where);
+        if (x.block and u.types.kind(u.decl(d).ty) == .array) return p.failAt(where, "a block cannot capture the array '{s}'", u.decl(d).name);
+        // A block has the reference, not a copy of what it refers to.
+        f = try add(p, c, d, x.default_capture == .ref or (x.block and u.types.isRef(u.decl(d).ty)), where);
     }
     return try fieldTree(p, c, f, where);
 }
@@ -504,7 +525,7 @@ pub fn this(p: *Parser, where: u32) Error!?u32 {
     return try p.over(.unary, where, &.{m}, .{ .op = .unary, .sub = @backingInt(lex.Kind.amp), .a = m });
 }
 
-fn fieldTree(p: *Parser, c: u32, f: u32, where: u32) Error!u32 {
+pub fn fieldTree(p: *Parser, c: u32, f: u32, where: u32) Error!u32 {
     const u = p.u;
     if (u.funcOf(p.function).explicit_this) {
         // `this auto &&self`: it may be an object of a class made from the lambda's.
@@ -592,9 +613,15 @@ fn callOperator(p: *Parser, c: u32) Error!void {
     }
     try head(p, &s, &d);
     if (!p.at(.l_brace)) return p.fail("the body of the lambda is expected here");
+    return callBody(p, c, &s, d);
+}
+
+/// The call operator of `c`, whose body stands here.
+pub fn callBody(p: *Parser, c: u32, s: *const decls.Spec, d: decls.Declarator) Error!void {
+    const u = p.u;
     const outer = p.class;
     p.class = c;
-    const f = try decls.declareFunction(p, &s, d, .public);
+    const f = try decls.declareFunction(p, s, d, .public);
     p.class = outer;
     u.classOf(c).call = f;
     const body = p.pos;

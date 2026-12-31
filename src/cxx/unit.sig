@@ -10,6 +10,8 @@ const types = @import("types.sig");
 const features = @import("features.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
+const records_ = @import("records.sig");
+const objc_ = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -327,6 +329,12 @@ pub const Class = struct {
     last_member: u32 = none,
     /// Of a class declared in an instance: its text from `class` to `}`, until somebody needs it.
     later: Range = .{},
+    /// blocks.sig: a block's own class; the type of the function that such a block, or what stands for
+    /// all blocks of a type, calls.
+    block: bool = false,
+    block_of: Type = types.no_type,
+    /// Of Objective-C: its place in `Unit.objc.interfaces`.
+    objc: u32 = none,
 };
 
 pub const TemplateParam = struct {
@@ -474,6 +482,13 @@ pub const Op = enum(u8) {
     noexcept_value,
     /// `a`: the class; `b`: list of the values of its fields.
     lambda,
+    /// The same of a block, as the address of the object.
+    block_literal,
+    /// A `__block` variable `a`, whose record is at `b`, or in this function; that record.
+    byref,
+    byref_record,
+    /// The address of the record `a` of `Unit.records`.
+    record,
     /// `a` op ... op `b`; one of the two may be none; `sub`: operator.
     fold,
     expansion,
@@ -587,6 +602,8 @@ pub const Caps = struct {
     objects: u32 = 200_000,
     constants: u32 = 1_000_000,
     stack: u32 = 100_000,
+    records: u32 = 100_000,
+    objc: objc_.Caps = .{},
 
     pub const small: Caps = .{
         .types = types.small,
@@ -606,6 +623,8 @@ pub const Caps = struct {
         .objects = 1000,
         .constants = 20_000,
         .stack = 4000,
+        .records = 2000,
+        .objc = .small,
     };
 };
 
@@ -636,6 +655,12 @@ pub const Unit = struct {
     constants: List(constant.Cell),
     linkages: List(Linkage),
     coroutines: List(Coroutine),
+    /// Data for the runtimes of blocks and Objective-C, each once: `record_table` finds them.
+    records: List(records_.Record),
+    record_table: []u32,
+    /// The classes that stand for all blocks of a type.
+    block_types: List(u32),
+    objc: objc_.State,
     /// Working room of one step: candidates, lists being built. Who takes from it gives it back.
     stack: List(u32),
     /// (scope, name) to the newest declaration.
@@ -723,6 +748,10 @@ pub const Unit = struct {
             .constants = try .init(a, caps.constants),
             .linkages = try .init(a, 4000),
             .coroutines = try .init(a, 4000),
+            .records = try .init(a, if (options.blocks or options.objc) caps.records else 0),
+            .record_table = try a.fill(u32, if (options.blocks or options.objc) std.math.ceilPowerOfTwo(u32, 2 * caps.records) catch return error.NoSpace else 1, none),
+            .block_types = try .init(a, if (options.blocks) 20_000 else 0),
+            .objc = try .init(a, options.objc, caps.objc),
             .stack = try .init(a, caps.stack),
             .name_table = try a.fill(NameSlot, size, .{ .scope = none, .name = none, .decl = none }),
             .known = known,
@@ -797,6 +826,19 @@ pub const Unit = struct {
         const l = try u.makeList(u.stack.from(mark));
         u.stack.len = mark;
         return l;
+    }
+
+    /// The number of a record.
+    pub fn record(u: *Unit, kind: records_.Kind, a: u32, b: u32) Error!u32 {
+        const mask: u32 = @intCast(u.record_table.len - 1);
+        var i = ((a *% 0x9e3779b1) ^ (b *% 0x85ebca6b) ^ (@as(u32, @backingInt(kind)) *% 0xc2b2ae35)) >> 5 & mask;
+        while (u.record_table[i] != none) : (i = (i + 1) & mask) {
+            const x = u.records.at(u.record_table[i]);
+            if (x.kind == kind and x.a == a and x.b == b) return u.record_table[i];
+        }
+        const n = try u.records.add(.{ .kind = kind, .a = a, .b = b });
+        u.record_table[i] = n;
+        return n;
     }
 
     // ---- declarations ----

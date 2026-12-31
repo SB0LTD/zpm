@@ -34,6 +34,7 @@ const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const rules = @import("rules.sig");
+const blocks = @import("blocks.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 
@@ -327,7 +328,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
-        .int, .real, .string, .null_ptr, .label_address, .materialize, .compound_literal, .default_arg => return y,
+        .int, .real, .string, .null_ptr, .label_address, .materialize, .compound_literal, .block_literal, .byref, .byref_record, .record, .default_arg => return y,
         .co_await => return coroutines.waiting(p, x),
         .statement_expr => {
             y.ty = .basic(.void);
@@ -1202,8 +1203,7 @@ fn callPointer(p: *Parser, x: *const Tree, c: u32, args: []const u32) Error!Tree
     if (t.kind(ty) != .func) {
         v = try rvalue(p, c);
         ty = u.tree(v).ty;
-        if (!t.isFuncPointer(ty)) return p.failAt(x.loc, "only a function can be called", none);
-        ty = t.pointee(ty);
+        ty = blocks.functionOf(u, ty) orelse if (t.isFuncPointer(ty)) t.pointee(ty) else return p.failAt(x.loc, "only a function can be called", none);
     }
     const l = try convert_.arguments(p, none, ty, args, x.loc);
     var y: Tree = .{ .op = .call, .a = v, .b = l, .loc = x.loc };

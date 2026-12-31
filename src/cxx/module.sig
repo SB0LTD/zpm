@@ -45,6 +45,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
+const records_ = @import("records.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 
@@ -137,6 +138,11 @@ pub const What = enum(u8) {
     /// The frame of std::noop_coroutine(), and its two functions, which are one.
     noop_frame,
     noop,
+    /// `Unit.records[n]`: records.sig.
+    record,
+    /// Copies what the block of class `decl` captures, and destroys it: gen_block.sig.
+    block_copy,
+    block_destroy,
 };
 
 pub const Global = struct {
@@ -502,6 +508,13 @@ pub const Module = struct {
         return m.syms.add(.{ .kind = .blob, .text = m.blobs.items[at..][0..text.len] });
     }
 
+    /// A variable of a library, by its name in C: the symbol gives its address.
+    pub fn outside(m: *Module, name: []const u8) Error!u32 {
+        const link = m.u.text(try m.u.symbols.intern(try m.linkName(name)));
+        if (m.links.get(try m.u.symbols.intern(link))) |g| return m.symOf(m.globals.at(g));
+        return m.symNamed(link, m.format != .coff and m.arch != .wasm32);
+    }
+
     /// Whether the address must come from a table: the thing may be in another file of the program.
     fn isIndirect(m: *const Module, g: *const Global) bool {
         // On WebAssembly the linker decides all addresses.
@@ -844,6 +857,23 @@ pub const Module = struct {
         return m.add(key, .{ .link = try m.own("noop"), .name = "", .kind = .function, .what = .noop, .defined = true });
     }
 
+    /// `Unit.records[n]`
+    pub fn recordOf(m: *Module, n: u32) Error!*Global {
+        const key = keyOf(.record, n, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        var g = try records_.describe(m, n);
+        g.kind = .variable;
+        g.what = .record;
+        g.n = n;
+        return m.add(key, g);
+    }
+    pub fn blockHelper(m: *Module, class: u32, copies: bool) Error!*Global {
+        const what: What = if (copies) .block_copy else .block_destroy;
+        const key = keyOf(what, class, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own(if (copies) "block_copy" else "block_destroy"), .name = "", .kind = .function, .what = what, .decl = class, .defined = true });
+    }
+
     // ---- what the linker is told ----
 
     /// Whether `d` was made from a template and not written for these arguments.
@@ -932,7 +962,8 @@ pub const Module = struct {
         return switch (n.kind) {
             .pointer, .lref, .rref, .array => m.typeInternal(n.a, depth),
             .member_ptr => m.typeInternal(n.a, depth) or m.typeInternal(t.memberClass(ty), depth),
-            .record, .enum_ => m.isInternal(n.b, depth),
+            .record => if (m.u.classOf(n.b).block_of != types.no_type) m.typeInternal(m.u.classOf(n.b).block_of, depth + 1) else m.isInternal(n.b, depth),
+            .enum_ => m.isInternal(n.b, depth),
             .func => blk: {
                 if (m.typeInternal(n.a, depth)) break :blk true;
                 for (t.params_of(ty)) |p| if (m.typeInternal(p, depth + 1)) break :blk true;
@@ -1133,6 +1164,7 @@ pub const Module = struct {
         const u = m.u;
         switch (g.what) {
             .vtable, .vtt, .construction, .type_info, .type_name => return tables.write(m, g, backend),
+            .record => return records_.write(m, g, backend),
             .noop_frame => {
                 const f = try m.noopFunction();
                 try m.need(f);
@@ -1352,6 +1384,11 @@ pub const Module = struct {
             },
             .object => {
                 const g = try m.objectOf(a.x);
+                try m.need(g);
+                return g.link;
+            },
+            .record => {
+                const g = try m.recordOf(a.x);
                 try m.need(g);
                 return g.link;
             },

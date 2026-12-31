@@ -61,6 +61,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     p.deduced = none;
     p.detached = none;
     p.open_classes = 0;
+    if (u.options.c) p.c_linkage = true;
     p.unbound = 0;
     p.unevaluated = 0;
     p.making = none;

@@ -268,7 +268,7 @@ fn way(l: *Lower, n: u32) Error!B {
 
 fn undo(l: *Lower, c: *const Cleanup) Error!void {
     switch (c.kind) {
-        .object, .end_catch, .frame => try l.clean(c),
+        .object, .end_catch, .frame, .byref => try l.clean(c),
         .new_frame => try gen_coroutine.release(l, c),
         .place => {
             const r: Ref = .{ .p = c.p, .off = c.off };

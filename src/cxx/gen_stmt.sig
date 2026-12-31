@@ -17,6 +17,8 @@ const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
+const gen_block = @import("gen_block.sig");
+const blocks = @import("blocks.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -394,6 +396,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     if (x.kind != .variable or x.flags.@"extern") return;
     if (x.loc != 0) l.loc = x.loc;
     if (x.flags.static or x.flags.thread_local) return gen_object.localStatic(l, d);
+    if (blocks.isByref(u, d)) return gen_block.variable(l, d);
     if (u.types.isRef(x.ty)) {
         const slot = try l.newSlot(8, 8);
         try l.setLocal(d, .{ .pointer = slot });

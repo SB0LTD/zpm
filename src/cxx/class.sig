@@ -65,7 +65,9 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         else => false,
     };
     const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend and !named);
-    if (d != none and declares and !n.qualified and u.decl(d).scope != p.scope) d = none;
+    // A struct of C belongs to no other one: it is seen outside too.
+    const own = if (u.options.c and n.sym != none) placeFor(p) else p.scope;
+    if (d != none and declares and !n.qualified and u.decl(d).scope != own) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -76,7 +78,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         return none;
     }
     if (d != none and u.decl(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class", n.sym);
-    const here = if (n.scope != none) u.home(n.scope, n.sym) else p.scope;
+    const here = if (n.scope != none) u.home(n.scope, n.sym) else own;
     if (d != none and declares and u.decl(d).scope != here) {
         // A new class with the name of an outer one.
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
@@ -87,7 +89,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     if (d == none) {
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
         // `struct X* p;` declares X in the nearest namespace or block.
-        const scope = if (declares or n.sym == none) p.scope else placeFor(p);
+        const scope = if (declares or n.sym == none) own else placeFor(p);
         d = try newClass(p, scope, n.sym, key, n.loc);
         if (s.flags.friend) u.decl(d).flags.hidden = true;
         u.decl(d).abi_tag = a.abi_tag;
@@ -147,7 +149,7 @@ fn overBody(p: *Parser) Error!bool {
     return false;
 }
 
-fn placeFor(p: *Parser) u32 {
+pub fn placeFor(p: *Parser) u32 {
     var s = p.scope;
     while (true) switch (p.u.scope(s).kind) {
         .class, .params, .template, .enumeration => s = p.u.scope(s).parent,
