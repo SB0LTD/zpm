@@ -1800,7 +1800,8 @@ pub const Lower = struct {
                     if (narrow) v = try l.conv(.trunc, w, l.ptr, v);
                     if (how == .low) v = try l.binc(.shl, w, v, 8 * (word_ - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
-                    try l.store(w, at(try l.slotRef(slot), part.off), v, false);
+                    v = try l.unboxed(part, v);
+                    try l.store(l.f.typeOf(v), at(try l.slotRef(slot), part.off), v, false);
                 }
                 break :blk if (by_address) .{ .pointer = slot } else .{ .slot = slot };
             },
@@ -1819,17 +1820,29 @@ pub const Lower = struct {
         // As wide as `call` makes it.
         const wide = if (l.m.cpu) |c| c.extends else false;
         const size: u32 = if (!n.isInt() or n.size() > 4 or l.m.arch == .avr or l.abi == .apple_arm64) n.size() else if (wide) 8 else 4;
-        const back = if (l.isBig()) insetOf(l.abi, t, size) else 0;
+        const word_only = l.bitsOnStack(n);
+        const back = if (l.isBig() and !word_only) insetOf(l.abi, t, size) else 0;
         const slot = try l.marked(try l.newSlot(8, @max(8, t.alignment)), ty);
-        const v = try l.add(.{ .op = .param, .ty = n, .aux = Loc.stack(off + back) });
+        var v = try l.add(.{ .op = .param, .ty = if (word_only) .i32 else n, .aux = Loc.stack(off + back) });
+        if (word_only) v = try l.conv(.bitcast, n, .i32, v);
         try l.store(n, try l.slotRef(slot), v, false);
         return slot;
     }
 
+    /// RISC-V with the highest byte first: a float of 32 bits goes over the stack as the integer with
+    /// its bits, for which a word has one place, whether the processor has floats or not.
+    fn bitsOnStack(l: *const Lower, ty: Ty) bool {
+        return ty == .f32 and l.isBig() and l.abi.isRisc();
+    }
+    /// High byte first: a _Float16 out of its float register is at the lower end of what that has.
+    fn unboxed(l: *Lower, part: cabi.Part, v: V) Error!V {
+        if (!l.isBig() or part.size != 2 or l.f.typeOf(v) != .f32) return v;
+        return l.conv(.trunc, .i16, .i32, try l.conv(.bitcast, .i32, .f32, v));
+    }
     /// The optimizer stores and loads every number on the stack as a whole word: its place is that of
     /// the word.
     fn widens(l: *const Lower) bool {
-        return l.abi == .s390x or l.abi == .sparcv9 or l.abi == .bpf;
+        return l.abi == .s390x or l.abi == .sparcv9 or l.abi == .bpf or l.abi.isRisc();
     }
     /// How a part is in its register or word on the stack.
     const Word = enum {
@@ -1959,7 +1972,7 @@ pub const Lower = struct {
             .at => |r| {
                 const from = at(r, part.off);
                 const ty = partType(part.size, loc.kind != .gp and part.size > 1);
-                if (loc.kind == .sse) return if (part.size == 2 and l.m.cpu != null) l.boxed(try l.load(.i16, from, false)) else l.load(ty, from, false);
+                if (loc.kind == .sse) return if (part.size == 2 and (l.m.cpu != null or l.isBig())) l.boxed(try l.load(.i16, from, false)) else l.load(ty, from, false);
                 const how = l.wordOf(part);
                 if (how != .image) switch (part.size) {
                     1, 2, 4, 8 => return l.load(.int(part.size), from, false),
@@ -2146,7 +2159,8 @@ pub const Lower = struct {
                     const off = @as(Loc, @bitCast(p.parts[0].loc)).n;
                     switch (a.x) {
                         .none => {},
-                        .v => |x| {
+                        .v => |x0| {
+                            const x = if (l.bitsOnStack(l.f.typeOf(x0))) try l.conv(.bitcast, .i32, .f32, x0) else x0;
                             // Apple packs small arguments: exactly their bytes. Elsewhere all of the word is ours.
                             const v = if (l.abi != .apple_arm64) try l.widened(x, a.ty == null or l.isSigned(a.ty.?)) else x;
                             _ = try list.add(.{ v, Loc.stack(off + if (l.isBig()) insetOf(l.abi, a.t, l.f.typeOf(v).size()) else 0) });
@@ -2237,6 +2251,7 @@ pub const Lower = struct {
             else => {},
         }
         for (r.slice(), 0..) |part, i| {
+            v[i] = try l.unboxed(part, v[i]);
             const ty = l.f.typeOf(v[i]);
             if (l.wordOf(part) == .low) v[i] = try l.binc(.shl, ty, v[i], 8 * (w - part.size));
             if (ty.size() <= part.size or into == null) {
@@ -2255,8 +2270,18 @@ pub const Lower = struct {
     /// `size` bytes at `from` as arguments on the stack.
     fn pushMemory(l: *Lower, list: *base.List([2]u32), from: Ref, size: u32, off: u32) Error!void {
         var o: u32 = 0;
+        const w = l.word();
+        // Their backends store whole registers, so what is left over is one too.
+        const words = (l.widens() or l.m.arch.isMips()) and off % w == 0;
         while (o < size) {
             const left = size - o;
+            if (words and left < w) {
+                const t = try l.temp(8, 8);
+                try l.store(l.ptr, t, try l.con(l.ptr, 0), false);
+                try l.copy(t, at(from, o), left);
+                _ = try list.add(.{ try l.load(l.ptr, t, false), Loc.stack(off + o) });
+                return;
+            }
             const n: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
             _ = try list.add(.{ try l.load(.int(n), at(from, o), false), Loc.stack(off + o) });
             o += n;

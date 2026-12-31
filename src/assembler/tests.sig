@@ -905,6 +905,17 @@ test "ARM64 with the most significant byte first" {
     try testing.expect(std.mem.startsWith(u8, file, "\x7fELF\x02\x02\x01"));
 }
 
+test "RISC-V with the most significant byte first" {
+    for ([_]root.Arch{ .riscv64, .riscv32 }) |arch| {
+        const big: Target = .{ .arch = arch, .format = .elf, .big = true };
+        // Only the data turns.
+        try expectBytes("\x67\x80\x00\x00\x01\x02\x03\x04\x13\x00\x00\x00\x01\x00\x01\x00", "ret; .long 0x01020304; .insn 4, 0x13; .insn 2, 1; c.nop", big);
+        const out = try run("call f; .long f", big);
+        const file = try root.object.write(&out, big, &Room.file);
+        try testing.expect(std.mem.startsWith(u8, file, if (arch == .riscv64) "\x7fELF\x02\x02\x01" else "\x7fELF\x01\x02\x01"));
+    }
+}
+
 test "PowerPC" {
     const all = [_]struct { []const u8, u32 }{
         .{ "mflr 0", 0x7c08_02a6 },             .{ "std 0,16(1)", 0xf801_0010 },         .{ "stdu %r1,-32(%r1)", 0xf821_ffe1 },

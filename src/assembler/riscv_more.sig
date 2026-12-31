@@ -441,7 +441,7 @@ fn short(a: *Asm, w: []const u8, l: *Lex) Error!bool {
     a.rv_compressed = true;
     // EF_RISCV_RVC
     a.flags |= 1;
-    try a.int(v, 2);
+    try a.code(v, 2);
     if (label) |e| try a.fixup(if (s[1][0] == 'j') .r_short_jump else .r_short_branch, 2, e, 0, 0);
     return true;
 }
@@ -529,7 +529,7 @@ pub fn insn(a: *Asm, l: *Lex) Error!void {
             a.rv_compressed = true;
             a.flags |= 1;
         }
-        return a.int(@intCast(v), size);
+        return a.code(@intCast(v), size);
     }
     const form = l.word();
     var w = try major(&i);

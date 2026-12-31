@@ -182,10 +182,15 @@ pub fn calls(f: *Func, lib: *const Lib) Error!void {
                 const zeros = if (signed) none else try f.before(v, .{ .op = .iconst, .ty = i.ty });
                 const ah = if (signed) try m.one(v, .sar, i.ty, .void, a, top) else zeros;
                 const yh = if (signed) try m.one(v, .sar, i.ty, .void, y, top) else zeros;
-                const c = try m.call(v, lib.twice, i.ty, &.{ a, ah, y, yh });
-                // It stands right behind its call.
-                f.insts[v] = .{ .op = .callres, .ty = i.ty, .a = c, .loc = i.loc, .block = i.block, .prev = c, .next = i.next };
-                continue;
+                if (f.big) {
+                    // The upper half is the first of two registers, as it is in memory.
+                    x = try m.call(v, lib.twice, i.ty, &.{ ah, a, yh, y });
+                } else {
+                    const c = try m.call(v, lib.twice, i.ty, &.{ a, ah, y, yh });
+                    // It stands right behind its call.
+                    f.insts[v] = .{ .op = .callres, .ty = i.ty, .a = c, .loc = i.loc, .block = i.block, .prev = c, .next = i.next };
+                    continue;
+                }
             } else if (i.ty == .i32) {
                 a = try m.one(v, ext, .i64, .i32, a, 0);
                 y = try m.one(v, ext, .i64, .i32, y, 0);
@@ -1269,6 +1274,7 @@ fn E(comptime Sink: type) type {
             // The loop has few enough instructions, all of the base set, to be sure to end.
             try e.imm(.andi, t0, a, -4);
             try e.imm(.slli, t1, a, 3);
+            if (e.f.big) try e.imm(.xori, t1, t1, if (i.ty == .i8) 24 else 16);
             try e.out(.{ .op = .lr_w, .d = d, .a = t0, .aq = o, .rl = o });
             var back: i64 = 1;
             var new = c;
@@ -1338,7 +1344,7 @@ fn E(comptime Sink: type) type {
                         for ([_]i64{ x, x >> 32 }, 0..) |half, k| {
                             const low32 = ir.signExtend(half, 32);
                             if (low32 != 0) try e.movImm(t1, low32);
-                            try e.access(.sw, if (low32 == 0) as.zero else t1, sp, e.scratch + 4 * @as(i64, @intCast(k)));
+                            try e.access(.sw, if (low32 == 0) as.zero else t1, sp, e.scratch + 4 * @as(i64, @intCast(if (e.f.big) 1 - k else k)));
                         }
                         return e.access(.fld, d, sp, e.scratch);
                     }
