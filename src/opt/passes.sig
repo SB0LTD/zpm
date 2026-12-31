@@ -19,6 +19,7 @@ pub const Pass = enum(u5) {
     slp,
     carry,
     fuse,
+    tails,
     reduce,
 };
 

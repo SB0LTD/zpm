@@ -26,6 +26,7 @@ pub const dse = @import("dse.sig");
 pub const combine = @import("combine.sig");
 pub const fuse = @import("fuse.sig");
 pub const slp = @import("slp.sig");
+pub const tails = @import("tails.sig");
 pub const passes = @import("passes.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
@@ -149,6 +150,11 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         try watch.after("simplify after carry");
     }
     if (o.fma and !o.off.has(.fuse) and try fuse.run(f, s)) try watch.after("fuse");
+    if (!o.off.has(.tails) and try tails.run(f, s)) {
+        try cfg.analyze(f, s);
+        if (cfg.tidy(f)) try cfg.analyze(f, s);
+        try watch.after("tails");
+    }
     if (!o.off.has(.reduce) and try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
@@ -181,6 +187,7 @@ test {
     _ = combine;
     _ = fuse;
     _ = slp;
+    _ = tails;
     _ = passes;
     _ = split64;
     _ = softfloat32;
