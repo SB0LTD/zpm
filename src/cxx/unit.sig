@@ -170,6 +170,8 @@ pub const Linkage = struct {
     common: ?bool = null,
     weak_import: bool = false,
     internal: bool = false,
+    /// A variable with the values for the array without a length at the end of this one.
+    tail: u32 = none,
 };
 
 pub const Decl = struct {
@@ -265,6 +267,8 @@ pub const Func = struct {
     pack_tokens: Range = .{},
     pack_from: u32 = none,
     packed_as: u32 = none,
+    /// `extern inline` as GNU C means it: this body is only for copies, and the function itself may follow.
+    borrowed: bool = false,
     /// The tree, once read.
     body: u32 = none,
     /// Member initializers: list in `extra`.

@@ -180,6 +180,57 @@ fn wayTo(p: *const Parser, class: u32, name: u32, w: *Path) bool {
     return false;
 }
 
+/// The same to the unnamed one whose class is `own`.
+fn wayToClass(p: *const Parser, class: u32, own: u32, w: *Path) bool {
+    const u = p.u;
+    if (w.len == max_path) return false;
+    for (u.fieldsOf(class), 0..) |f, i| {
+        if (!u.decl(f).flags.anonymous) continue;
+        const c = u.classType(u.decl(f).ty) orelse continue;
+        w.items[w.len] = @intCast(i);
+        w.len += 1;
+        if (c == own or wayToClass(p, c, own, w)) return true;
+        w.len -= 1;
+    }
+    return false;
+}
+
+/// The object `e` of `y`, or the unnamed one in it that has the class `own`: a class with a name can be
+/// a member without one in several others. Null when there is none.
+pub fn throughUnnamed(p: *Parser, e: u32, y: *unit.Tree, own: u32) Error!?u32 {
+    const u = p.u;
+    const t = &u.types;
+    const from = if (y.flags.arrow) t.pointee(u.tree(e).ty) else u.tree(e).ty;
+    var class = u.classType(from) orelse return null;
+    if (class == own) return e;
+    var w: Path = .{};
+    if (!wayToClass(p, class, own, &w)) return null;
+    var r = e;
+    for (w.items[0..w.len]) |i| {
+        const f = u.fieldsOf(class)[i];
+        const x = u.tree(r).*;
+        const c = if (y.flags.arrow) t.pointee(x.ty) else x.ty;
+        r = try p.make(.{ .op = .member, .a = r, .b = f, .ty = try t.withCv(u.decl(f).ty, c.is_const, c.is_volatile), .category = if (y.flags.arrow or x.category == .lvalue) .lvalue else .xvalue, .loc = y.loc, .flags = .{ .arrow = y.flags.arrow, .checked = true } });
+        y.flags.arrow = false;
+        class = u.classType(u.decl(f).ty).?;
+    }
+    return r;
+}
+/// How many bytes `throughUnnamed` goes.
+pub fn offsetUnnamed(p: *const Parser, class: u32, own: u32) ?u64 {
+    const u = p.u;
+    var w: Path = .{};
+    if (!wayToClass(p, class, own, &w)) return null;
+    var c = class;
+    var at: u64 = 0;
+    for (w.items[0..w.len]) |i| {
+        const f = u.fieldsOf(c)[i];
+        at += u.fieldOf(f).offset;
+        c = u.classType(u.decl(f).ty).?;
+    }
+    return at;
+}
+
 fn isMember(p: *const Parser, f: u32) bool {
     const x = p.u.decl(f);
     return x.name != none or x.flags.anonymous;
@@ -202,7 +253,6 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
     var at: u64 = 0;
     // Where the object is a union only one of its members has a value.
     const is_union = !is_array and u.classOf(class).key == .@"union";
-    var nested = false;
     var c: Cursor = .{ .items = args };
     while (c.i < args.len) {
         const e = args[c.i];
@@ -225,7 +275,7 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
                 // The rest of the way starts in the anonymous member.
                 if (w.len > 1) value = try p.make(.{ .op = .designated, .sub = by_name, .a = x.a, .b = x.b, .c = x.c, .loc = x.loc, .flags = .{ .checked = true } });
             }
-            nested = u.tree(value).op == .designated;
+            const nested = u.tree(value).op == .designated;
             while (true) : (at += 1) {
                 try grow(p, mark, at + 1);
                 const slot = mark + @as(u32, @intCast(at));
@@ -233,15 +283,27 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
                     if (i != at) k.* = none;
                 };
                 const kept = u.stack.items[slot];
-                u.stack.items[slot] = if (nested) try into(p, kept, value, x.loc) else value;
+                if (!nested) {
+                    u.stack.items[slot] = value;
+                } else if (at == last and c.i < args.len and u.tree(args[c.i]).op != .designated) {
+                    // What follows goes on behind the member that was named.
+                    const of = if (is_array) t.node(ty).a else u.decl(u.fieldsOf(class)[@intCast(at)]).ty;
+                    const more = try goOn(p, of, value, &c, x.loc);
+                    u.stack.items[slot] = try into(p, kept, more, x.loc);
+                } else u.stack.items[slot] = try into(p, kept, value, x.loc);
                 if (at == last) break;
             }
             at += 1;
             continue;
         }
         if (!is_array) while (at < len and !isMember(p, u.fieldsOf(class)[@intCast(at)])) : (at += 1) {};
-        if (at >= len or (is_union and at != 0)) return p.failAt(x.loc, "there are more initializers than members", none);
-        if (nested) return p.failAt(x.loc, "a value behind a designator inside another object is not supported", none);
+        if (at >= len or (is_union and at != 0)) {
+            if (!u.options.c) return p.failAt(x.loc, "there are more initializers than members", none);
+            u.log.note(.warning, x.loc, "there are more initializers than members: the others are left out", none);
+            // One warning for all of them.
+            while (c.i < args.len and u.tree(args[c.i]).op != .designated) c.i += 1;
+            continue;
+        }
         const of = if (is_array) t.node(ty).a else u.decl(u.fieldsOf(class)[@intCast(at)]).ty;
         const v = try taken(p, of, &c, where);
         try grow(p, mark, at + 1);
@@ -265,8 +327,17 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
             continue;
         }
         const y = u.tree(v);
+        if (!is_array and t.kind(of) == .array and t.node(of).flags.unknown) {
+            if (y.op == .braced and u.list(y.b).len == 0) {
+                u.stack.items[slot] = none;
+                continue;
+            }
+            try setTail(p, class, of, v, y.loc);
+            u.stack.items[slot] = none;
+            continue;
+        }
         if (t.kind(of) == .array and y.op == .string) {
-            _ = try convert.string(p, v, of, y.loc);
+            u.stack.items[slot] = try convert.string(p, v, of, y.loc);
         } else if (t.kind(of) == .array and y.op != .braced) {
             return p.failAt(y.loc, "an array is initialized with a list in braces", none);
         } else u.stack.items[slot] = try convert.into(p, v, of, .{});
@@ -286,13 +357,78 @@ fn grow(p: *Parser, mark: u32, n: u64) Error!void {
     while (p.u.stack.len - mark < n) _ = try p.u.stack.add(none);
 }
 
-/// A list in braces that has `kept` (none, or a list from before) and then `value`.
+/// The values `v` of an array member without a length, which GNU C allows for an object that is there as
+/// long as the program: they are a variable of their own to all but `Module.data`, which writes them behind
+/// the object.
+fn setTail(p: *Parser, class: u32, ty: Type, v: u32, where: u32) Error!void {
+    const u = p.u;
+    if (!p.tail.wanted or p.tail.decl != none) return p.failAt(where, "values for an array member without a length are only for a static variable of this type itself", none);
+    var buf: [40]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "__flexible_{d}", .{u.decls.len}) catch unreachable;
+    const d = try u.declare(.{
+        .kind = .variable,
+        .name = try u.symbols.intern(name),
+        .loc = where,
+        .scope = u.namespaceAround(p.scope),
+        .ty = ty,
+        .flags = .{ .static = true },
+    });
+    try check.initialize(p, d, .copy, v, where);
+    u.decl(d).flags.defined = true;
+    p.tail.class = class;
+    p.tail.decl = d;
+}
+
+/// `first`, a tree `designated`, names something inside of an object of type `ty`; the values of `c` without
+/// a name go on behind it, as many as this object has room for. Gives a list for the object.
+fn goOn(p: *Parser, ty: Type, first: u32, c: *Cursor, where: u32) Error!u32 {
+    const u = p.u;
+    const t = &u.types;
+    const mark = u.stack.len;
+    defer u.stack.len = mark;
+    var x = u.tree(first).*;
+    const is_array = t.kind(ty) == .array;
+    const class = if (is_array) null else try convert.needClass(p, ty, where);
+    var at: u64 = 0;
+    var n: u64 = 0;
+    if (is_array and x.sub == by_index) {
+        at = x.c;
+        n = if (t.node(ty).flags.unknown) std.math.maxInt(u64) else t.arrayLen(ty);
+    } else if (class) |k| if (x.sub == by_name) {
+        var w: Path = .{};
+        if (wayTo(p, k, x.a, &w)) {
+            if (w.len > 1) return p.failAt(x.loc, "a value behind a member of an anonymous one inside another object is not supported", none);
+            at = w.items[0];
+            n = u.classOf(k).nfields;
+        }
+    };
+    // What does not fit is an error where the list is read.
+    if (at < n) {
+        if (u.tree(x.b).op == .designated and (!is_array or x.a == x.c)) {
+            x.b = try goOn(p, if (is_array) t.node(ty).a else u.decl(u.fieldsOf(class.?)[@intCast(at)]).ty, x.b, c, where);
+            _ = try u.stack.add(try p.make(x));
+        } else _ = try u.stack.add(first);
+        at += 1;
+        if (class) |k| if (u.classOf(k).key == .@"union") {
+            at = n;
+        };
+        while (at < n and c.i < c.items.len and u.tree(c.items[c.i]).op != .designated) : (at += 1) {
+            const f = if (is_array) none else u.fieldsOf(class.?)[@intCast(at)];
+            if (f != none and !isMember(p, f)) continue;
+            _ = try u.stack.add(try taken(p, if (is_array) t.node(ty).a else u.decl(f).ty, c, where));
+        }
+    } else _ = try u.stack.add(first);
+    return p.make(.{ .op = .braced, .b = try u.makeList(u.stack.from(mark)), .ty = .basic(.braced), .loc = x.loc, .flags = .{ .checked = true } });
+}
+
+/// A list in braces that has `kept` (none, or a list from before) and then `value`, or what is in it when
+/// it is a list of `goOn`.
 fn into(p: *Parser, kept: u32, value: u32, where: u32) Error!u32 {
     const u = p.u;
     if (kept != none and u.tree(kept).op != .braced) return p.failAt(where, "a member of an object that has a value already is not supported", none);
     const mark = u.stack.len;
     if (kept != none) _ = try u.stack.addAll(u.list(u.tree(kept).b));
-    _ = try u.stack.add(value);
+    if (u.tree(value).op == .braced) _ = try u.stack.addAll(u.list(u.tree(value).b)) else _ = try u.stack.add(value);
     return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = .basic(.braced), .loc = where, .flags = .{ .checked = true } });
 }
 

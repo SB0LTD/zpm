@@ -29,6 +29,7 @@ const arg_pack = @import("arg_pack.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
+const ms_known = @import("ms_known.sig");
 const vla = @import("vla.sig");
 const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
@@ -476,7 +477,8 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
     }
     // The way to members of unnamed unions goes through their variable.
     const own = u.memberOf(x.b).?;
-    y.a = if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
+    const inside = if (u.options.c) try rules.throughUnnamed(p, y.a, &y, own) else null;
+    y.a = if (inside) |o| o else if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
     return y;
 }
 
@@ -596,6 +598,11 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const v = try rvalue(p, a);
             if (t.kind(u.tree(v).ty) != .pointer) return p.failAt(x.loc, "only a pointer can be followed", none);
             const to = t.pointee(u.tree(v).ty);
+            if (t.kind(to) == .void and u.options.c) {
+                // Nothing is read.
+                u.log.note(.warning, x.loc, "a void* points to nothing that can be used", none);
+                return .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = v, .ty = .basic(.void), .loc = x.loc };
+            }
             if (t.kind(to) == .void) return p.failAt(x.loc, "a void* points to nothing that can be used", none);
             y.a = v;
             y.ty = to;
@@ -944,6 +951,21 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
         // With a number, which becomes a pointer: `convert` warns, unless it is 0.
         if (t.kind(ta) == .pointer and t.kind(tb) != .pointer) return ta;
         if (t.kind(tb) == .pointer and t.kind(ta) != .pointer) return tb;
+        if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
+            // Of `T const*` and `T*` the one with the qualifiers of both.
+            const x = t.pointee(ta);
+            const y = t.pointee(tb);
+            const cx = t.cvOf(x);
+            const cy = t.cvOf(y);
+            const nx = try t.withoutCv(x);
+            const ny = try t.withoutCv(y);
+            if (t.kind(x) != .func and old_c.compatible(p, nx, ny)) {
+                return t.pointer(try t.withCv(old_c.fuller(p, nx, ny), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
+            }
+            if (t.kind(x) == .func and old_c.compatible(p, nx, ny)) return t.pointer(old_c.fuller(p, nx, ny));
+            u.log.note(.warning, where, "these pointers have nothing in common", none);
+            return t.pointer(try t.withCv(.basic(.void), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
+        }
     }
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
@@ -1332,6 +1354,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         // On an x86 with whole registers; what is not for it, elements.sig does.
         if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
+        if (try ms_known.declared(p, f.c, args.len, x.loc)) |own_fn| return callFunction(p, own_fn, args, x.loc);
         if (u.options.old == .c90) return callFunction(p, try old_c.undeclared(p, f.c, f.loc), args, x.loc);
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }
@@ -2246,6 +2269,12 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (constexpr and made != none) try keepConstant(p, v);
         return;
     }
+    const tail = p.tail;
+    defer p.tail = tail;
+    p.tail = .{ .wanted = u.decl(v).flags.static or switch (u.scope(u.decl(v).scope).kind) {
+        .block, .function, .params => false,
+        else => true,
+    } };
     var r: u32 = undefined;
     if (whole != none) {
         r = whole;
@@ -2259,7 +2288,9 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
             r = try convert_.construct(p, ty, u.list(from.b), .{ .braces = true, .explicit = form == .direct }, where);
         } else r = try convert(p, x, ty);
     } else if (listed) {
-        if (args.len != 1) return p.failAt(where, "one value is expected for '{s}'", u.decl(v).name);
+        if (args.len > 1 and u.options.c) {
+            u.log.note(.warning, where, "there are more initializers than members: the others are left out", none);
+        } else if (args.len != 1) return p.failAt(where, "one value is expected for '{s}'", u.decl(v).name);
         r = try convert_.into(p, args[0], ty, .{ .explicit = true });
     } else r = try fromExpression(p, x, ty, where);
     // `T a[] = {...}` has as many elements as values.
@@ -2272,6 +2303,13 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         } else if (t.node(ty).flags.unknown) u.decl(v).ty = try t.withCv(n.ty, t.cvOf(ty).is_const, t.cvOf(ty).is_volatile);
     }
     u.decl(v).init = r;
+    if (p.tail.decl != none) {
+        if (p.tail.class != u.classType(ty)) return p.failAt(where, "values for an array member without a length are only for a static variable of this type itself", none);
+        if (u.linkageOf(v)) |k| k.tail = p.tail.decl else {
+            _ = try u.linkages.add(.{ .decl = v, .tail = p.tail.decl });
+            u.decl(v).flags.linkage = true;
+        }
+    }
     if (constexpr and wide.isObject(t, ty)) return keepConstant(p, v);
     if (constexpr and !t.isRef(ty)) {
         // It must have a value; numbers are kept as such.

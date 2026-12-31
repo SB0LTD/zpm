@@ -54,13 +54,13 @@ pub fn code(l: *Lower, i: u32, name: []const u8, args: []const u32) Error!?Value
         return .{ .v = try compare(l, args, n) };
     }
     if (n < 0 or n > @as(i64, if (kernel) most_in_place else 64)) return null;
-    const to_loose = looseOf(l, args[0]);
+    var to_loose = looseOf(l, args[0]);
     if (which == .memset) {
         const byte = (try numberOf(l, args[1]) orelse return null) & 0xff;
         if (byte != 0 and !kernel) return null;
         const d = (try l.expr(args[0])).v;
         try ubsan.libraryArguments(l, name, &.{ .{ .v = d }, .{ .v = try l.con(.i32, byte) }, .{ .v = try l.con(l.ptr, n) } });
-        const to: Ref = .{ .p = d, .loose = to_loose };
+        const to: Ref = .{ .p = d, .loose = placeOf(l, d, to_loose) };
         if (byte == 0) {
             try l.clear(to, @intCast(n));
             return .{ .v = d };
@@ -74,13 +74,16 @@ pub fn code(l: *Lower, i: u32, name: []const u8, args: []const u32) Error!?Value
         }
         return .{ .v = d };
     }
-    const from_loose = looseOf(l, args[1]);
+    var from_loose = looseOf(l, args[1]);
     // More than this is not read before the first byte is written.
-    const least: i64 = if (!l.m.o.strict_align) 8 else @min(@as(i64, if (to_loose == 0) 8 else to_loose), @as(i64, if (from_loose == 0) 8 else from_loose));
+    var least = leastOf(l, to_loose, from_loose);
     if (which == .memmove and n > @min(64, 20 * least)) return null;
     const d = (try l.expr(args[0])).v;
     const s = (try l.expr(args[1])).v;
     try ubsan.libraryArguments(l, name, &.{ .{ .v = d }, .{ .v = s }, .{ .v = try l.con(l.ptr, n) } });
+    to_loose = placeOf(l, d, to_loose);
+    from_loose = placeOf(l, s, from_loose);
+    least = leastOf(l, to_loose, from_loose);
     const to: Ref = .{ .p = d, .loose = to_loose };
     const from: Ref = .{ .p = s, .loose = from_loose };
     // The kernel's processor has few registers, and a small stack for what is in none.
@@ -88,6 +91,18 @@ pub fn code(l: *Lower, i: u32, name: []const u8, args: []const u32) Error!?Value
         try copyParts(l, to, from, @intCast(n), @intCast(least));
     } else try l.copy(to, from, @intCast(n));
     return .{ .v = d };
+}
+
+/// As `looseOf`, when the address `v` itself says more: that of a variable in the frame.
+fn placeOf(l: *const Lower, v: V, loose: u32) u32 {
+    if (!l.inKernel()) return loose;
+    const i = &l.f.insts[v];
+    return if (i.op == .slot and l.f.slots[i.aux].log2_align >= 3 and i.imm & 7 == 0) 0 else loose;
+}
+/// How much is moved with one load.
+fn leastOf(l: *const Lower, to: u32, from: u32) i64 {
+    if (!l.m.o.strict_align) return 8;
+    return @min(@as(i64, if (to == 0) 8 else to), @as(i64, if (from == 0) 8 else from));
 }
 
 fn numberOf(l: *Lower, i: u32) Error!?i64 {

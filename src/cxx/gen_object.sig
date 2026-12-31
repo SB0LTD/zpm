@@ -480,6 +480,8 @@ fn memberDefault(l: *Lower, e: u32, d: u32, to: Ref) Error!void {
 // ---- zero ----
 
 fn clearPlace(l: *Lower, p: LVal) Error!void {
+    // A flexible array member: nothing of it is in the object.
+    if (l.u.types.kind(p.ty) == .array and l.u.types.node(p.ty).flags.unknown) return;
     if (p.bits == null) return clear(l, p.ref, p.ty, false);
     var to = p;
     to.ty = p.ty.bare();
@@ -1382,6 +1384,16 @@ pub fn start(l: *Lower) Error!void {
         const g = try l.m.initializerOf(d);
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
     };
+    return l.returnValue(.none);
+}
+
+/// Has the function `d` called when the program ends.
+pub fn registerEnd(l: *Lower, d: u32) Error!void {
+    const m = l.m;
+    const f = try l.addr(try l.global(try m.functionOf(d, .plain)));
+    const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
+    const file = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(link, false) });
+    _ = try l.callNamed("__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.con(l.ptr, 0) }, .{ .v = file } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
     return l.returnValue(.none);
 }
 

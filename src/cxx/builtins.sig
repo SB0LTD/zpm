@@ -24,6 +24,7 @@ const checks = @import("check.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gnu = @import("gnu.sig");
+const rules = @import("rules.sig");
 
 const V = opt.ir.V;
 const Ty = opt.ir.Ty;
@@ -110,6 +111,7 @@ pub fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
     const own = u.memberOf(f).?;
     const at = u.fieldOf(f).offset;
     if (own == class) return at;
+    if (u.options.c) if (rules.offsetUnnamed(p, class, own)) |o| return at + o;
     if (u.decl(own).flags.anonymous) {
         var i = own + 1;
         while (i < u.decls.len) : (i += 1) {
