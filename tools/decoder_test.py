@@ -554,6 +554,8 @@ def compare(check, model, folder=None, limit=2e-3, noise=False, options=(), give
     if card:
         half = str(g.get("block_count") // 2)
         ways += [[], ["--step", "3"], ["--layers", half]]
+        if not other.get("block") and not g.get("expert_count"):
+            ways += [["--serve"], ["--serve", "--pool", "600"]]
         if g.get("expert_count"):
             ways += [["--experts-on-processor", half], ["--experts-on-processor", "999"], ["--experts-on-processor", "999", "--step", "3"]]
     for way in ways:

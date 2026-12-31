@@ -22,6 +22,7 @@
 //!                                   the model has read of it, and each guess
 //!                                   with its share
 //!
+//! `--serve` (`scores` go the way of a server for many) and `--pool MB`,
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
 //! (on the card), `--batch N`, `--keep-back N`, `--cards 0,0` and
 //! `--card-shares 70,30` as the engine has them, `--each-layer` and `--meet-in-memory` too, `--step N` (tokens read at once),
@@ -92,6 +93,69 @@ fn go(tokens: []const u32, at: usize, all: ?[]f32) void {
     for (rows[0..tokens.len], at..) |*row, place| row.* = .{ .slot = slot, .place = @intCast(place) };
     e.decoder.read(.{ .tokens = tokens, .rows = rows[0..tokens.len], .prompt = tokens.len > @max(3, e.decoder.plan.block), .scores = if (all != null) .each else .last, .to = all, .choices = choices }, engine.Never{}) catch unreachable;
 }
+/// The scores after each token as they come about when many are served: this
+/// conversation in all the ways that a pass may have rows of it, and another
+/// in the same passes that is one token behind.
+fn many(tokens: []const u32, all: []f32) !void {
+    const d = &e.decoder;
+    if (!d.serves()) return error.NotAllOnCard;
+    if (decoder.decoder.Decoder.linesOf(e.decoder.plan) < @as(usize, if (slot == 0) 17 else 34)) return error.NoRoom;
+    const size = e.model.vocabulary;
+    const other: u32 = 0;
+    const heat: [512]f32 = @splat(1);
+    // Rows of prompts, then of answers.
+    const turns = [_][2]usize{ .{ 17, 0 }, .{ 0, 1 }, .{ 8, 5 }, .{ 0, 9 }, .{ 1, 0 }, .{ 12, 1 } };
+    var at: usize = 0;
+    var turn: usize = 0;
+    while (at < tokens.len) : (turn += 1) {
+        var said: [512]u32 = undefined;
+        var rows: [512]decoder.Row = undefined;
+        var pieces: [4]decoder.decoder.Ask.Piece = undefined;
+        var count: usize = 0;
+        var n: usize = 0;
+        var from = at;
+        for (turns[turn % turns.len], [2]bool{ true, false }) |most, prompt| {
+            const now = @min(most, tokens.len - from);
+            if (now == 0) continue;
+            const first = n;
+            for (from..from + now) |place| {
+                said[n] = tokens[place];
+                rows[n] = .{ .slot = slot, .place = @intCast(place) };
+                n += 1;
+            }
+            // The other's go with the answers, or are a piece of a prompt.
+            if (prompt) {
+                pieces[count] = .{ .from = first, .count = now, .prompt = true };
+                count += 1;
+            }
+            const begin = n;
+            if (slot != other) for (from..from + now) |place| if (place > 0) {
+                said[n] = tokens[place - 1];
+                rows[n] = .{ .slot = other, .place = @intCast(place - 1) };
+                n += 1;
+            };
+            const piece: decoder.decoder.Ask.Piece = if (prompt) .{ .from = begin, .count = n - begin, .prompt = true } else .{ .from = first, .count = n - first, .prompt = false };
+            if (piece.count > 0) {
+                pieces[count] = piece;
+                count += 1;
+            }
+            from += now;
+        }
+        try d.grow(slot, from);
+        try d.grow(other, from);
+        d.lay(0, said[0..n], rows[0..n]);
+        try d.launch(.{ .tokens = said[0..n], .rows = rows[0..n], .pieces = pieces[0..count], .wide = n > 2, .few = .{ .from = 0, .words = e.text.texts.len, .ends = &.{}, .heat = heat[0..n] } });
+        var few: [512]decoder.rounds.Few = undefined;
+        try d.takeFew(few[0..n]);
+        for (rows[0..n], 0..) |row, i| {
+            const to = if (row.slot == slot) all[@as(usize, row.place) * size ..][0..size] else d.logits[0..size];
+            try d.takeScores(i, to);
+            const best = std.mem.findMax(f32, to);
+            if (@abs(few[i].most - to[best]) > 1e-3 * @max(1, @abs(to[best]))) return error.FewDiffer;
+        }
+        at = from;
+    }
+}
 /// The largest difference, as a share of the spread of the scores.
 fn apart(a: []const f32, b: []const f32) f64 {
     var worst: f64 = 0;
@@ -117,7 +181,14 @@ pub fn main(init: std.process.Init) !u8 {
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var given: [engine.most_adapters]engine.Options.Given = undefined;
     const what = while (args.keep()) |a| {
-        if (std.mem.eql(u8, a, "--exact")) options.exact = true else if (std.mem.eql(u8, a, "--threads")) {
+        if (std.mem.eql(u8, a, "--exact")) options.exact = true else if (std.mem.eql(u8, a, "--serve")) {
+            options.serve = true;
+            // Then a pass has room for some rows.
+            options.look_up = true;
+            options.ahead = decoder.guess.most;
+        } else if (std.mem.eql(u8, a, "--pool")) {
+            options.pool = try std.fmt.parseInt(u64, args.next().?, 10) << 20;
+        } else if (std.mem.eql(u8, a, "--threads")) {
             options.threads = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--layers")) {
             options.card_layers = try std.fmt.parseInt(usize, args.next().?, 10);
@@ -299,7 +370,7 @@ pub fn main(init: std.process.Init) !u8 {
         const list: decoder.decoder.Choices = .{ .all = try chosen.view(u32, 0, e.model.layers.len * n * used), .places = n, .used = used };
         if (used > 0) choices = &list;
         var at: usize = 0;
-        while (at < n) {
+        if (options.serve) try many(ids[0..n], all) else while (at < n) {
             // Whole blocks, and as many tokens as were given must be such.
             const k = @min(@max(step, block) / block * block, @min(e.decoder.batch, n - at));
             go(ids[at..][0..k], at, all[at * size ..][0 .. k * size]);
