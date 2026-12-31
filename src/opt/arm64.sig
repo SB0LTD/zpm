@@ -1016,6 +1016,8 @@ fn E(comptime Sink: type) type {
         }
         /// `last`: the return, or the jump of a tail call.
         fn leave(e: *Self, last: M) !void {
+            // Arrays of variable length move the stack pointer too.
+            if (comptime variables.knows(Sink, "leaving")) e.sink.leaving();
             if (e.realign != 0 or e.conf.dynamic) {
                 try e.addImm(.i64, sp, fp, -@as(i64, e.saved_size));
             } else if (e.size != 0) try e.addImm(.i64, sp, sp, e.size);
