@@ -11,6 +11,7 @@ const classes = @import("class.sig");
 const records = @import("records.sig");
 const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
+const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
 const gen_unwind = @import("gen_unwind.sig");
 
@@ -125,7 +126,9 @@ pub fn invokeOf(l: *Lower, block: V) Error!V {
 fn placeIn(l: *Lower, d: u32) Error!struct { offset: u32, size: u64, alignment: u32 } {
     const z = try l.measure(l.u.decl(d).ty);
     const al = @max(z.alignment, l.u.decl(d).alignment, l.word());
-    const off = std.mem.alignForward(u32, 2 * l.word() + 8, al);
+    // The functions that copy and destroy it stand in front of it.
+    const head: u32 = if (objc.isManaged(l.u, l.u.decl(d).ty)) 4 else 2;
+    const off = std.mem.alignForward(u32, head * l.word() + 8, al);
     return .{ .offset = off, .size = std.mem.alignForward(u64, off + z.size, al), .alignment = al };
 }
 
@@ -140,13 +143,21 @@ pub fn variable(l: *Lower, d: u32) Error!void {
     const w = l.word();
     try l.store(l.ptr, r, try l.con(l.ptr, 0), false);
     try l.store(l.ptr, at(r, w), try l.addr(r), false);
-    try l.store(.i32, at(r, 2 * w), try l.con(.i32, 0), false);
+    const counted = objc.isManaged(u, x.ty);
+    try l.store(.i32, at(r, 2 * w), try l.con(.i32, if (counted) 1 << 25 else 0), false);
     try l.store(.i32, at(r, 2 * w + 4), try l.con(.i32, @intCast(z.size)), false);
+    if (counted) {
+        try l.store(l.ptr, at(r, 2 * w + 8), try l.addr(try l.global(try l.m.byrefHelper(d, true))), false);
+        try l.store(l.ptr, at(r, 3 * w + 8), try l.addr(try l.global(try l.m.byrefHelper(d, false))), false);
+        try l.clear(at(r, z.offset), (try l.measure(x.ty)).size);
+    }
     // Before its value: that may be made with a block that has it.
     _ = try l.m.cleanups.add(.{ .kind = .byref, .slot = slot, .decl = d, .scope = l.scope, .child = l.child });
     if (x.init == none) return;
     const old = l.beginFull();
-    if (l.isObject(x.ty)) {
+    if (u.types.kind(x.ty) != .array and objc.ownership(u, x.ty) != null) {
+        try gen_arc.begin(l, x.init, d);
+    } else if (l.isObject(x.ty)) {
         try l.initialize(x.init, .{ .ref = at(try l.slotRef(slot), z.offset), .ty = x.ty });
     } else {
         const v = try l.expr(x.init);
@@ -175,4 +186,22 @@ pub fn recordValue(l: *Lower, x: *const Tree) Error!Value {
 /// Its function ends: blocks that were copied may still have it.
 pub fn release(l: *Lower, c: *const lower.Cleanup) Error!void {
     _ = try l.callNamed("_Block_object_dispose", .none, &.{ .{ .v = try l.addr(try l.slotRef(c.slot)) }, .{ .v = try l.con(.i32, 8) } }, &.{ l.ptrRep(), lower.i32_rep });
+    // Its own object, if no copy took it along.
+    const ty = l.u.decl(c.decl).ty;
+    if (objc.isManaged(l.u, ty)) try l.destroy(at(try l.slotRef(c.slot), (try placeIn(l, c.decl)).offset), ty);
+}
+/// The function that moves the object of `__block` variable `d` to another record, or the one that
+/// ends it there.
+pub fn variableHelper(l: *Lower, d: u32, copies: bool) Error!void {
+    const ty = l.u.decl(d).ty;
+    var s = l.newState(false);
+    const first = try l.pointerParameter(&s);
+    const second = if (copies) try l.pointerParameter(&s) else none;
+    const off = (try placeIn(l, d)).offset;
+    const to: Ref = .{ .p = try l.load(l.ptr, try l.slotRef(first), false), .off = off };
+    if (copies) {
+        const from: Ref = .{ .p = try l.load(l.ptr, try l.slotRef(second), false), .off = off };
+        try gen_object.copyPart(l, false, true, .{ .ref = to, .ty = ty }, .{ .ref = from, .ty = ty }, .complete);
+    } else try l.destroy(to, ty);
+    return l.returnValue(.none);
 }

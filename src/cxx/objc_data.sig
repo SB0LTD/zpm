@@ -14,6 +14,7 @@ const encode = @import("encode.sig");
 const module = @import("module.sig");
 const records = @import("records.sig");
 const objc = @import("objc.sig");
+const lower = @import("lower.sig");
 
 const none = base.none;
 const Sym = base.Sym;
@@ -216,6 +217,10 @@ const Flags = struct {
     const root = 2;
     const hidden = 0x10;
     const exception = 0x20;
+    /// It has a method `.cxx_destruct`, and none that makes its variables.
+    const destroys = 0x104;
+    const arc = 0x80;
+    const weak = 0x200;
 };
 const word = 8;
 
@@ -441,6 +446,12 @@ fn writeInfo(m: *Module, a: *base.Arena, g: *const Global, d: u32, meta: bool, b
     if (x.super == none) flags |= Flags.root;
     if (isHidden(m, d)) flags |= Flags.hidden;
     if (x.exception) flags |= Flags.exception;
+    if (u.options.arc) flags |= Flags.arc;
+    if (!meta) for (u.fieldsOf(d)) |f| if (objc.isManaged(u, u.decl(f).ty)) {
+        flags |= Flags.destroys;
+        if (!u.options.arc) flags |= Flags.weak;
+        break;
+    };
     var size: u64 = 5 * word;
     var start = size;
     if (!meta) {
@@ -456,17 +467,68 @@ fn writeInfo(m: *Module, a: *base.Arena, g: *const Global, d: u32, meta: bool, b
     try o.int(@intCast(start));
     try o.int(@intCast(size));
     try o.int(0);
-    // Which variables hold objects: only ARC says it.
-    try o.word(0);
+    if (meta) try o.word(0) else try variableLayout(&o, d, start, size, .strong);
     try text(&o, className(u, d), .class_name);
     try list(&o, .methods, im, @intFromBool(meta), countMethods(u, members.first_method, meta));
     // Those of the extensions count too.
     const all = try protocolsOf(m, d);
     try list(&o, .protocols, all, 0, u.list(all).len);
     if (meta) try o.word(0) else try list(&o, .ivars, d, 0, countIvars(u, d));
-    try o.word(0);
+    if (meta) try o.word(0) else try variableLayout(&o, d, start, size, .weak);
     try list(&o, .properties, im, @intFromBool(meta), try countProperties(m, im, meta));
     return backend.object(m, &o.object(g, .data));
+}
+
+/// Which words of an object hold others that are kept this way: in each byte how many are stepped
+/// over, and how many hold one. 0 where none does.
+fn variableLayout(o: *Out, d: u32, start: u64, size: u64, which: types.Own) Error!void {
+    const u = o.m.u;
+    var holds: [4096]bool = @splat(false);
+    const first = std.mem.alignForward(u64, start, word);
+    const n = (std.mem.alignForward(u64, size, word) -| first) / word;
+    var any = false;
+    for (u.fieldsOf(d)) |f| if (try holder(o.m, u.decl(f).ty, u.fieldOf(f).offset, first, which, &holds)) {
+        any = true;
+    };
+    if (!any) return o.word(0);
+    var buf: [2 * holds.len]u8 = undefined;
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < @min(n, holds.len)) {
+        var skip: u8 = 0;
+        while (i < n and i < holds.len and !holds[i] and skip < 15) : (i += 1) skip += 1;
+        var take: u8 = 0;
+        while (i < n and i < holds.len and holds[i] and take < 15) : (i += 1) take += 1;
+        const rest = std.mem.indexOfScalar(bool, holds[i..], true) != null;
+        if (take == 0 and !rest) break;
+        buf[len] = skip << 4 | take;
+        len += 1;
+    }
+    return text(o, buf[0..len], .class_name);
+}
+/// Marks the words of a variable of type `ty` at `at`.
+fn holder(m: *Module, ty: types.Type, at: u64, first: u64, which: types.Own, holds: []bool) Error!bool {
+    const u = m.u;
+    if (u.types.kind(ty) == .array) {
+        const of = u.types.node(ty).a;
+        if (!lower.needsDestroying(u, ty)) return false;
+        const size = (try layout.sizeOf(u, of, 0)).size;
+        var any = false;
+        for (0..@min(u.types.arrayLen(ty), holds.len)) |i| any = try holder(m, of, at + i * size, first, which, holds) or any;
+        return any;
+    }
+    if (u.classType(ty)) |c| {
+        var any = false;
+        if (u.classOf(c).objc == none and lower.needsDestroying(u, ty)) for (u.fieldsOf(c)) |f| {
+            any = try holder(m, u.decl(f).ty, at + u.fieldOf(f).offset, first, which, holds) or any;
+        };
+        return any;
+    }
+    if (!objc.isManaged(u, ty) or ty.own != which or at < first) return false;
+    const i = (at - first) / word;
+    if (i >= holds.len) return error.NoSpace;
+    holds[i] = true;
+    return true;
 }
 
 /// The list of the protocols of class `d` and of its extensions, each once.
@@ -631,7 +693,7 @@ fn propertyType(o: *Out, x: *const objc.Property, class: u32) Error!void {
     if (x.read_only) try e.put(",R");
     try e.put(switch (x.memory) {
         .assign, .unsafe => "",
-        .retain => ",&",
+        .retain => if (x.implied and x.read_only) "" else ",&",
         .copy => ",C",
         .weak => ",W",
     });

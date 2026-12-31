@@ -115,6 +115,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind == .label and !u.decl(d).flags.defined) return p.failAt(u.decl(d).loc, "there is no label with this name in the function", none);
     }
+    if (u.funcOf(f).method != none) body = try objc_stmt.wholeBody(p, f, body);
     const y = u.funcOf(f);
     if (y.co != none) {
         body = try coroutines.finish(p, body);

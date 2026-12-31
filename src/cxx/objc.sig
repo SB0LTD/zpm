@@ -164,6 +164,8 @@ pub const Method = struct {
     returns_unretained: bool = false,
     consumes_self: bool = false,
     direct: bool = false,
+    /// `.cxx_destruct`: the variables of the object end.
+    destroys: bool = false,
     family: ?Family = null,
     result: Type,
     /// A list of raw types; of `in`, `out` and so on: a list of masks, the result's first, or none.
@@ -192,6 +194,8 @@ pub const Property = struct {
     read_only: bool = false,
     nonatomic: bool = false,
     memory: Memory = .assign,
+    /// ARC says so and not the program.
+    implied: bool = false,
     class_property: bool = false,
     optional: bool = false,
     dynamic: bool = false,

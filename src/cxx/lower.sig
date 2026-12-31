@@ -386,6 +386,8 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .noop => try gen_coroutine.nothing(&l),
         .block_copy => try gen_block.helper(&l, g.decl, true),
         .block_destroy => try gen_block.helper(&l, g.decl, false),
+        .byref_copy => try gen_block.variableHelper(&l, g.decl, true),
+        .byref_destroy => try gen_block.variableHelper(&l, g.decl, false),
         else => return error.Unsupported,
     }
     try wasm_calls.define(&l);

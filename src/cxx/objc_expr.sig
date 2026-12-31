@@ -263,6 +263,7 @@ pub fn send(p: *Parser, r: Receiver, selector: Sym, args: []const u32, where: u3
     var ts: [130]Type = undefined;
     var n: usize = 0;
     if (k.method == none) {
+        if (u.options.arc) return p.failAt(where, "no method '{s}' is declared for this object: ARC has to know it", selector);
         u.log.note(.warning, where, "no method '{s}' is declared for this object", selector);
         for (args) |a| {
             // As behind `...`.
@@ -302,21 +303,36 @@ pub fn send(p: *Parser, r: Receiver, selector: Sym, args: []const u32, where: u3
         values[0] = if (r.class != none) try classTree(p, r.class, where) else r.object;
         values[0] = try convert_.rvalue(p, values[0]);
         ts[0] = u.tree(values[0]).ty.bare();
-        return callAs(p, "objc_msgSend", try t.func(result, ts[0 .. n + 2], .{ .variadic = variadic }), all, 1, where);
+        if (r.class == none and takes(u, k.method)) values[0] = try taken(p, values[0], ts[0], where);
+        return marked(p, k.method, try callAs(p, "objc_msgSend", try t.func(result, ts[0 .. n + 2], .{ .variadic = variadic }), all, 1, where));
     }
     // `struct { id receiver; Class of; }`: the runtime goes on above that class.
     const m = u.objc.methods.at(objc_decl.methodAround(p)).*;
     const pointer = try t.pointer(.basic(.void));
     const s = try hidden(p, try t.array(pointer, 2), none, where);
     const self = (try parameterOf(p, 0, where)).?;
-    const first = try both(p, .equal, try element(p, s, 0, where), try as(p, self, pointer), where);
+    const first = try both(p, .equal, try element(p, s, 0, where), if (takes(u, k.method)) try taken(p, try convert_.rvalue(p, self), pointer, where) else try as(p, self, pointer), where);
     const of = try recordValue(p, .super_reference, m.owner, @intFromBool(m.class_method), try objc.classPointer(u), where);
     const second = try both(p, .equal, try element(p, s, 1, where), try as(p, of, pointer), where);
     values[0] = try convert_.rvalue(p, try check.nameOf(p, s, where));
     ts[0] = u.tree(values[0]).ty.bare();
-    const c = try callAs(p, "objc_msgSendSuper2", try t.func(result, ts[0 .. n + 2], .{ .variadic = variadic }), all, 2, where);
+    const c = try marked(p, k.method, try callAs(p, "objc_msgSendSuper2", try t.func(result, ts[0 .. n + 2], .{ .variadic = variadic }), all, 2, where));
     if (t.isRef(result)) return p.failAt(where, "a message to 'super' that gives a reference is not supported yet", none);
     return sequence(p, &.{ try declared(p, &.{s}, where), try evaluated(p, first, where), try evaluated(p, second, where) }, c, where);
+}
+/// Whether method `m` takes over its object where ARC counts.
+fn takes(u: *const Unit, m: u32) bool {
+    return u.options.arc and m != none and objc.takesSelf(u, u.objc.methods.at(m));
+}
+/// The value `e`, retained for whoever gets it.
+fn taken(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
+    return p.make(.{ .op = .cast, .sub = @backingInt(unit.CastKind.reinterpret), .a = e, .ty = ty.bare(), .value = objc.Mark.take, .loc = where, .flags = .{ .checked = true } });
+}
+/// The call `e` of method `m`: whether its result has been retained.
+fn marked(p: *Parser, m: u32, e: u32) Error!u32 {
+    const u = p.u;
+    if (u.options.arc and m != none and objc.gives(u, u.objc.methods.at(m))) u.tree(e).value = objc.Mark.given;
+    return e;
 }
 /// `v[i]` of the hidden array `v`.
 pub fn element(p: *Parser, v: u32, i: u32, where: u32) Error!u32 {
@@ -449,6 +465,9 @@ pub fn message(p: *Parser) Error!u32 {
     const given = u.stack.from(mark);
     if (given.len > args.len) return error.NoSpace;
     @memcpy(args[0..given.len], given);
+    if (u.options.arc) for ([_][]const u8{ "retain", "release", "autorelease", "retainCount", "dealloc" }) |w| if (eql(u8, s.slice(), w)) {
+        return p.failAt(where, "with ARC the program does not send '{s}'", try u.symbols.intern(w));
+    };
     return send(p, r, try u.symbols.intern(s.slice()), args[0..given.len], where);
 }
 fn argument(p: *Parser) Error!u32 {
@@ -975,7 +994,7 @@ pub fn accessorBody(p: *Parser, i: u32, sets: bool) Error!u32 {
     const t = &u.types;
     const x = u.objc.properties.at(i).*;
     const where = x.loc;
-    if (x.memory == .weak) return p.failAt(where, "the property '{s}' is weak, which is not supported yet without ARC", x.name);
+    if (x.memory == .weak and !objc.isWeak(u, u.decl(x.ivar).ty)) return p.failAt(where, "the property '{s}' is weak, which needs ARC (-fobjc-arc) or -fobjc-weak", x.name);
     const ty = x.ty.bare();
     const self = (try selfTree(p, where)).?;
     const command = (try parameterOf(p, 1, where)).?;

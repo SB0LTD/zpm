@@ -48,6 +48,16 @@ fn atExit(p: *Parser, s: u32, always: bool, where: u32) Error!u32 {
     return p.make(.{ .op = .at_exit, .a = s, .sub = @intFromBool(always), .loc = where });
 }
 
+/// With ARC `dealloc` ends with that of the class above.
+pub fn wholeBody(p: *Parser, f: u32, body: u32) Error!u32 {
+    const u = p.u;
+    if (!u.options.arc) return body;
+    const m = u.objc.methods.at(u.funcOf(f).method).*;
+    if (m.class_method or !std.mem.eql(u8, u.text(m.selector), "dealloc") or objc.infoOf(u, m.owner).?.super == none) return body;
+    const last = try objc_expr.evaluated(p, try objc_expr.send(p, .{ .super = true }, m.selector, &.{}, m.loc), m.loc);
+    return block(p, &.{ try atExit(p, last, false, m.loc), body }, m.loc);
+}
+
 // ---- exceptions ----
 
 fn throwStatement(p: *Parser, where: u32) Error!u32 {
@@ -208,7 +218,10 @@ pub fn enumeration(p: *Parser, where: u32) Error!?u32 {
     const close = p.pos;
     const c = try objc_expr.hidden(p, u.tree(from).ty.bare(), from, where);
     const state = try objc_expr.hidden(p, try t.array(word, 8), try p.over(.braced, where, &.{}, .{ .op = .braced, .b = try u.makeList(&.{}) }), where);
-    const buffer = try objc_expr.hidden(p, try t.array(id, batch), none, where);
+    // Nobody retains what is only in the buffer.
+    var lent = id;
+    lent.own = .unsafe;
+    const buffer = try objc_expr.hidden(p, try t.array(lent, batch), none, where);
     const i = try objc_expr.hidden(p, word, try exprs.integer(p, where, 0, word), where);
     const n = try objc_expr.hidden(p, word, try fetch(p, c, state, buffer, where), where);
     const changes = try t.pointer(word);
@@ -219,7 +232,7 @@ pub fn enumeration(p: *Parser, where: u32) Error!?u32 {
     const was = try objc_expr.hidden(p, word, mutation, where);
     // The variable, declared here or outside.
     p.pos = start;
-    const items = try objc_expr.as(p, try objc_expr.element(p, state, 1, where), try t.pointer(id));
+    const items = try objc_expr.as(p, try objc_expr.element(p, state, 1, where), try t.pointer(lent));
     const value = try p.over(.index, where, &.{}, .{ .op = .index, .a = items, .b = try check.nameOf(p, i, where) });
     // `value` is no property: it is an element of an array.
     try check.settle(p, value);

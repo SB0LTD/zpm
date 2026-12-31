@@ -16,6 +16,7 @@ const blocks = @import("blocks.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_stmt = @import("gen_stmt.sig");
+const gen_block = @import("gen_block.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 
 const none = base.none;
@@ -223,6 +224,20 @@ pub fn initialize(l: *Lower, e: u32, p: LVal, o: types.Own) Error!void {
     };
     return l.store(l.ptr, p.ref, v, false);
 }
+/// The first value of the `__block` variable `d`, which holds nothing yet. A block in `e` may have
+/// taken it to another place.
+pub fn begin(l: *Lower, e: u32, d: u32) Error!void {
+    const o = objc.ownership(l.u, l.u.decl(d).ty).?;
+    const v = switch (o) {
+        .strong => try owned(l, e),
+        .autoreleasing => try with(l, "objc_autorelease", try owned(l, e)),
+        .weak, .unsafe => (try l.expr(e)).v,
+    };
+    const p = try gen_block.placeOf(l, d, none);
+    if (o == .weak) {
+        _ = try withBoth(l, "objc_storeWeak", try l.addr(p.ref), v);
+    } else try l.store(l.ptr, p.ref, v, false);
+}
 /// The same with a value that is lent.
 pub fn hold(l: *Lower, r: Ref, ty: Type, v: V) Error!void {
     switch (objc.ownership(l.u, ty) orelse .unsafe) {
@@ -263,8 +278,20 @@ pub fn copy(l: *Lower, assigns: bool, moves: bool, to: LVal, from: LVal) Error!v
 /// The parameters of function `d` are variables of its own.
 pub fn parameters(l: *Lower, d: u32) Error!void {
     const u = l.u;
-    if (!u.options.arc) return;
     const m = u.funcOf(d).method;
+    if (m != none and u.objc.methods.at(m).destroys) {
+        // `.cxx_destruct`
+        const class = u.objc.methods.at(m).owner;
+        const self: Ref = .{ .p = try l.load(l.ptr, (try l.localRef(u.paramsOf(d)[0])).?, false) };
+        var i = u.classOf(class).nfields;
+        while (i != 0) {
+            i -= 1;
+            const f = u.fieldsOf(class)[i];
+            if (objc.isManaged(u, u.decl(f).ty)) try l.destroy((try l.field(self, f)).ref, u.decl(f).ty);
+        }
+        return;
+    }
+    if (!u.options.arc) return;
     for (0..u.paramsOf(d).len) |i| {
         const p = u.paramsOf(d)[i];
         const ty = u.decl(p).ty;

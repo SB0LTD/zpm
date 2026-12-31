@@ -737,12 +737,23 @@ fn property(p: *Parser, to: *objc.Members, d: u32, optional: bool) Error!void {
         y.name = e.name.sym;
         y.loc = e.loc;
         y.ty = try decls.vectorType(p, &a, e.ty, e.loc);
+        y.returns_retained = a.objc.returns_retained;
+        y.returns_unretained = a.objc.returns_unretained;
+        var known = said;
+        if (y.ty.own != .strong) {
+            // `@property __weak id x;`
+            const memory: objc.Property.Memory = if (y.ty.own == .weak) .weak else .unsafe;
+            if (said and !(y.memory == memory or (memory == .unsafe and y.memory == .assign))) return p.failAt(y.loc, "the type of the property '{s}' names another owner than its attributes", y.name);
+            if (!said) y.memory = memory;
+            known = true;
+            y.ty.own = .strong;
+        }
         switch (u.types.kind(y.ty)) {
             .array, .func, .void => return p.failAt(y.loc, "the property '{s}' cannot have this type", y.name),
             else => {},
         }
         if (u.types.isRef(y.ty)) return p.failAt(y.loc, "the property '{s}' cannot have this type", y.name);
-        try declareProperty(p, to, d, &y, said);
+        try declareProperty(p, to, d, &y, known);
         if (!p.eat(.comma)) break;
     }
     return p.expect(.semi);
@@ -753,11 +764,18 @@ fn declareProperty(p: *Parser, to: *objc.Members, d: u32, from: *const objc.Prop
     var x = from.*;
     const name = u.text(x.name);
     if (d != none and ownProperty(u, to, x.name, x.class_property)) return p.failAt(x.loc, "the property '{s}' is declared twice", x.name);
+    if (!said and u.options.arc and objc.ownership(u, x.ty) != null) {
+        x.memory = .retain;
+        x.implied = true;
+    }
     // An extension makes it writable and leaves the rest as the class says.
     const old = if (d == none) none else objc.propertyIn(u, &objc.infoOf(u, d).?.members, x.name, x.class_property);
     if (old != none) {
         const o = u.objc.properties.at(old);
-        if (!said) x.memory = o.memory;
+        if (!said) {
+            x.memory = o.memory;
+            x.implied = o.implied;
+        }
         if (!x.own_getter) {
             x.getter = o.getter;
             x.own_getter = o.own_getter;
@@ -775,7 +793,7 @@ fn declareProperty(p: *Parser, to: *objc.Members, d: u32, from: *const objc.Prop
     if ((x.memory == .retain or x.memory == .copy or x.memory == .weak) and !objc.isObject(u, x.ty) and !isCounted(u, x.ty)) return p.failAt(x.loc, "the property '{s}' is no object that could be kept", x.name);
     _ = try u.objc.addProperty(to, x);
     if (ownMethod(u, to, x.getter, x.class_property) == none) {
-        _ = try u.objc.addMethod(to, .{ .selector = x.getter, .loc = x.loc, .class_method = x.class_property, .optional = x.optional, .of_property = true, .result = x.ty.bare(), .params = try u.makeList(&.{}), .owner = d });
+        _ = try u.objc.addMethod(to, .{ .selector = x.getter, .loc = x.loc, .class_method = x.class_property, .optional = x.optional, .of_property = true, .returns_retained = x.returns_retained, .returns_unretained = x.returns_unretained, .result = x.ty.bare(), .params = try u.makeList(&.{}), .owner = d });
     }
     if (!x.read_only and ownMethod(u, to, x.setter, x.class_property) == none) {
         _ = try u.objc.addMethod(to, .{ .selector = x.setter, .loc = x.loc, .class_method = x.class_property, .optional = x.optional, .of_property = true, .result = .basic(.void), .params = try u.makeList(&.{x.ty.bare().raw()}), .owner = d });
@@ -906,7 +924,17 @@ fn define(p: *Parser, n: u32, to: *objc.Members) Error!void {
     _ = p.eat(.semi);
     if (!p.at(.l_brace)) return p.fail("the body of the method is expected here");
     if (ownMethod(u, to, m.selector, m.class_method) != none) return p.failAt(m.loc, "the method '{s}' is implemented twice", m.selector);
-    const i = try u.objc.addMethod(to, m);
+    var whole = m;
+    const told = objc.findMethod(u, d, m.selector, m.class_method);
+    if (told != none) {
+        // What its declaration says about ownership counts here as well.
+        const x = u.objc.methods.at(told);
+        whole.returns_retained = m.returns_retained or x.returns_retained;
+        whole.returns_unretained = m.returns_unretained or x.returns_unretained;
+        whole.consumes_self = m.consumes_self or x.consumes_self;
+        if (m.family == null) whole.family = x.family;
+    }
+    const i = try u.objc.addMethod(to, whole);
     const f = try functionFor(p, n, i, &h);
     const start = p.pos;
     try p.skipBalanced();
@@ -1017,6 +1045,24 @@ fn properties(p: *Parser, n: u32, to: *objc.Members, said: []const Said) Error!v
         if (s.dynamic or inClass(u, x, s.property)) continue;
         try accessors(p, n, to, objc.findProperty(u, im.class, s.property, false));
     }
+    // The runtime calls this one when the object is gone.
+    for (u.fieldsOf(im.class)) |f| if (objc.isManaged(u, u.decl(f).ty)) {
+        const h: Head = .{};
+        const m = try u.objc.addMethod(to, .{
+            .selector = try u.symbols.intern(".cxx_destruct"),
+            .loc = im.loc,
+            .class_method = false,
+            .made = true,
+            .destroys = true,
+            .result = .basic(.void),
+            .params = try u.makeList(&.{}),
+            .owner = im.class,
+        });
+        const g = try functionFor(p, n, m, &h);
+        const b = try p.make(.{ .op = .compound, .b = try u.makeList(&.{}), .loc = im.loc });
+        u.funcOf(g).body = b;
+        break;
+    };
 }
 fn inClass(u: *const Unit, x: *const objc.Interface, name: Sym) bool {
     if (ownProperty(u, &x.members, name, false)) return true;
@@ -1077,6 +1123,20 @@ fn synthesize(p: *Parser, n: u32, i: u32, name: Sym, where: u32, mark: u32) Erro
         const exact = u.decl(f).ty.sameBare(y.ty);
         const as_object = if (objc.fit(u, y.ty, u.decl(f).ty)) |k| k != .unrelated else false;
         if (!exact and !as_object) return p.failAt(where, "the variable '{s}' has another type than its property", own);
+        if (objc.ownership(u, u.decl(f).ty)) |o| {
+            const wanted: types.Own = switch (y.memory) {
+                .weak => .weak,
+                .assign, .unsafe => .unsafe,
+                .retain, .copy => .strong,
+            };
+            if (y.implied and o != .autoreleasing) {
+                y.memory = switch (o) {
+                    .weak => .weak,
+                    .unsafe => .unsafe,
+                    else => .retain,
+                };
+            } else if (o != wanted) return p.failAt(where, "the variable '{s}' has another owner than its property", own);
+        }
         if (u.fieldOf(f).is_bits) return p.failAt(where, "a property that is a bit-field is not supported yet", none);
         y.ivar = f;
         return;
@@ -1085,7 +1145,17 @@ fn synthesize(p: *Parser, n: u32, i: u32, name: Sym, where: u32, mark: u32) Erro
         const z = u.classOf(k);
         if (!u.options.c and !(z.trivial_copy and z.trivial_destructor and !z.has_user_constructor)) return p.failAt(where, "a property with a constructor or destructor is not supported yet", none);
     }
-    const f = try u.declare(.{ .kind = .field, .name = own, .loc = where, .scope = u.decl(class).inner, .ty = y.ty.bare(), .x = try u.fields.add(.{ .index = u.stack.len - mark }) });
+    var ty = y.ty.bare();
+    if (objc.isObject(u, ty)) switch (y.memory) {
+        .weak => if (u.options.arc or u.options.weak) {
+            ty.own = .weak;
+        },
+        .assign, .unsafe => if (u.options.arc) {
+            ty.own = .unsafe;
+        },
+        .retain, .copy => {},
+    };
+    const f = try u.declare(.{ .kind = .field, .name = own, .loc = where, .scope = u.decl(class).inner, .ty = ty, .x = try u.fields.add(.{ .index = u.stack.len - mark }) });
     // Nobody else has it: a class below cannot name it.
     u.decl(f).flags.internal = true;
     _ = try u.stack.add(f);
@@ -1114,10 +1184,13 @@ fn accessors(p: *Parser, n: u32, to: *objc.Members, i: u32) Error!void {
             .loc = y.loc,
             .class_method = false,
             .made = true,
+            .returns_retained = !sets and y.returns_retained,
+            .returns_unretained = !sets and y.returns_unretained,
             .result = if (sets) .basic(.void) else y.ty.bare(),
             .params = if (sets) try u.makeList(&.{y.ty.bare().raw()}) else try u.makeList(&.{}),
             .owner = class,
         });
+        if (u.options.arc and !sets and !y.returns_retained and objc.gives(u, u.objc.methods.at(m))) return p.failAt(y.loc, "the name of the property '{s}' says that its getter gives a new object: ns_returns_not_retained", y.name);
         const f = try functionFor(p, n, m, &h);
         const saved = p.*;
         defer p.* = saved;

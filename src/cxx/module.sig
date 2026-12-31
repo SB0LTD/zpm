@@ -144,6 +144,9 @@ pub const What = enum(u8) {
     /// Copies what the block of class `decl` captures, and destroys it: gen_block.sig.
     block_copy,
     block_destroy,
+    /// The same for the `__block` variable `decl` that ARC counts.
+    byref_copy,
+    byref_destroy,
 };
 
 pub const Global = struct {
@@ -877,6 +880,13 @@ pub const Module = struct {
         const key = keyOf(what, class, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
         return m.add(key, .{ .link = try m.own(if (copies) "block_copy" else "block_destroy"), .name = "", .kind = .function, .what = what, .decl = class, .defined = true });
+    }
+
+    pub fn byrefHelper(m: *Module, d: u32, copies: bool) Error!*Global {
+        const what: What = if (copies) .byref_copy else .byref_destroy;
+        const key = keyOf(what, d, 0);
+        if (m.known.get(key)) |g| return m.globals.at(g);
+        return m.add(key, .{ .link = try m.own(if (copies) "byref_copy" else "byref_destroy"), .name = "", .kind = .function, .what = what, .decl = d, .defined = true });
     }
 
     // ---- what the linker is told ----

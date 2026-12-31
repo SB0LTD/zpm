@@ -4,6 +4,7 @@
 const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
+const objc = @import("objc.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
@@ -688,6 +689,10 @@ fn complete(p: *Parser, d: u32) Error!void {
             standard = false;
             plain = false;
         }
+        if (objc.isManaged(u, x.ty)) {
+            plain = false;
+            if (u.options.c and c.objc == none and !c.block and !u.tokens[p.pos].flags.system) return p.failAt(x.loc, "structures with objects that ARC counts are not supported yet in C: __unsafe_unretained", none);
+        }
         if (classOfField(u, i)) |k| {
             plain = plain and u.classOf(k).pod;
             standard = standard and u.classOf(k).standard_layout;
@@ -812,6 +817,12 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
         }
         if (assigns and (u.types.isRef(x.ty) or (u.types.cvOf(x.ty).is_const and classOfField(u, f) == null))) q.deleted = true;
         if (which == .copy_constructor and u.types.kind(x.ty) == .rref) q.deleted = true;
+        if (objc.isManaged(u, x.ty)) {
+            // ARC counts the object.
+            q.trivial = false;
+            q.constexpr = false;
+            if (c.key == .@"union") q.deleted = true;
+        }
         if (classOfField(u, f)) |k| {
             const before = q;
             try join(p, &q, k, which);
