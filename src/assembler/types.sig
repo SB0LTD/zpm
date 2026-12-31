@@ -119,6 +119,9 @@ pub const Options = struct {
     target: Target,
     /// x86: start as after `.intel_syntax noprefix`.
     intel: bool = false,
+    /// MIPS: start as after `.abicalls`. SPARC: `%hi(x)` and `%lo(x)` are those of its entry in the
+    /// GOT, as GNU as reads them after -KPIC.
+    pic: bool = false,
     include: ?Include = null,
 };
 

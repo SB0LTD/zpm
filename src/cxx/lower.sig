@@ -62,7 +62,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16: arith.sig computes with it as a float.
+    /// _Float16, in 16 bits of a general register: see half.sig.
     half,
     mem,
 
@@ -494,7 +494,6 @@ pub const Lower = struct {
     pub const toWide = numbers.toWide;
     pub const floatToU64 = numbers.floatToU64;
     pub const u64ToFloat = numbers.u64ToFloat;
-    pub const halfToFloat = numbers.halfToFloat;
     pub const convert = numbers.convert;
     pub const x87 = numbers.x87;
     pub const x87ToInt = numbers.x87ToInt;
@@ -1208,7 +1207,7 @@ pub const Lower = struct {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
         if (rep == .x87 and l.m.arch != .m68k) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
-            .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
+            .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result is not supported on this processor"),
             else => {},
         };
         const leaf = try l.m.work.take(cabi.Leaf, 1);

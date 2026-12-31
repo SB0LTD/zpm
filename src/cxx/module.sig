@@ -74,6 +74,8 @@ pub const Options = struct {
     debug_lines: bool = false,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
+    /// -ftrapv: only where a signed result does not fit.
+    trap_overflow: bool = false,
     wrapv: bool = false,
     strict_align: bool = false,
     /// -fvisibility=hidden

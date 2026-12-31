@@ -6,12 +6,12 @@ const std = @import("std");
 const opt = @import("opt");
 const lex = @import("lex.sig");
 const lower = @import("lower.sig");
+const half16 = @import("half.sig");
 const ir = opt.ir;
 const V = ir.V;
 const Ty = ir.Ty;
 const Cc = ir.Cc;
 const Loc = ir.Loc;
-const none = ir.none;
 const m68k_long = opt.m68k_long;
 const Kind = lex.Kind;
 const Lower = lower.Lower;
@@ -46,7 +46,7 @@ pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
             const v = (try l.callNamed(name, r, &.{x}, &.{.quad})).v;
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
-        .half => return l.toInt(.{ .v = try l.halfToFloat(x.v) }, .{ .flt = .f32 }, to),
+        .half => return l.toInt(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
         .none, .mem => return error.Unsupported,
     }
 }
@@ -83,7 +83,7 @@ pub fn toWide(l: *Lower, x: Value, from: Rep, to: Int) Error![2]V {
             };
             return l.wrapWide((try l.callNamed(name, .{ .wide = to }, &.{x}, &.{from})).pair, to);
         },
-        .half => return l.toWide(.{ .v = try l.halfToFloat(x.v) }, .{ .flt = .f32 }, to),
+        .half => return l.toWide(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
         else => return error.Unsupported,
     }
 }
@@ -123,73 +123,6 @@ pub fn u64ToFloat(l: *Lower, x: V, t: Ty) Error!V {
     return l.load(t, try l.slotRef(slot), false);
 }
 
-// ---- 16 bits ----
-// A _Float16 is computed with as a float, which holds the result of one step well enough that rounding
-// it a second time gives the right one. No processor and no library is asked for the conversions: not
-// all have them.
-
-pub fn halfToFloat(l: *Lower, x: V) Error!V {
-    const bits = try l.conv(.zext, .i32, .i16, x);
-    const size = try l.binc(.@"and", .i32, bits, 0x7fff);
-    // The exponent is too small by 112 then; the product (with 2^112) is exact, for subnormal numbers too.
-    const moved = try l.conv(.bitcast, .f32, .i32, try l.binc(.shl, .i32, size, 13));
-    const product = try l.conv(.bitcast, .i32, .f32, try l.bin(.fmul, .f32, moved, try l.floatCon(.f32, 0x7780_0000)));
-    // Infinity and what is no number.
-    const top = try l.sel(.i32, try l.cmpc(.sge, .i32, size, 0x7c00), try l.con(.i32, 0x7f80_0000), try l.con(.i32, 0));
-    const sign = try l.binc(.shl, .i32, try l.binc(.shr, .i32, bits, 15), 31);
-    return l.conv(.bitcast, .f32, .i32, try l.bin(.@"or", .i32, try l.bin(.@"or", .i32, product, top), sign));
-}
-
-/// The nearest _Float16; of two that are as near the even one.
-fn doubleToHalf(l: *Lower, x: V) Error!V {
-    const memory = try l.temp(8, 8);
-    try l.store(.f64, memory, x, false);
-    const bits = try l.load(.i64, memory, false);
-    const size = try l.bin(.@"and", .i64, bits, try l.con(.i64, std.math.maxInt(i64)));
-    // 2^(e + 42), where 2^e is the exponent of the number or -14, the smallest of a half: added to it,
-    // all that has no place in a half is rounded away.
-    const own = try l.bin(.@"and", .i64, bits, try l.con(.i64, 0x7ff << 52));
-    const least = try l.con(.i64, (1023 - 14) << 52);
-    const e = try l.sel(.i64, try l.cmp(.slt, .i64, own, least), least, own);
-    const one = try l.bin(.add, .i64, e, try l.con(.i64, 42 << 52));
-    try l.store(.i64, memory, size, false);
-    const positive = try l.load(.f64, memory, false);
-    try l.store(.i64, memory, one, false);
-    const sum = try l.bin(.fadd, .f64, positive, try l.load(.f64, memory, false));
-    try l.store(.f64, memory, sum, false);
-    const digits = try l.bin(.sub, .i64, try l.load(.i64, memory, false), one);
-    // The first digit counts one up in the exponent.
-    const exponent = try l.binc(.shl, .i64, try l.binc(.shr, .i64, try l.bin(.sub, .i64, e, least), 52), 10);
-    const small = try l.conv(.trunc, .i32, .i64, try l.bin(.add, .i64, exponent, digits));
-    const payload = try l.binc(.@"and", .i32, try l.conv(.trunc, .i32, .i64, try l.binc(.shr, .i64, size, 42)), 0x1ff);
-    const nothing = try l.binc(.@"or", .i32, payload, 0x7e00);
-    const large = try l.sel(.i32, try l.cmp(.sgt, .i64, size, try l.con(.i64, 0x7ff << 52)), nothing, try l.con(.i32, 0x7c00));
-    const r = try l.sel(.i32, try l.cmp(.sge, .i64, size, try l.con(.i64, (1023 + 16) << 52)), large, small);
-    const sign = try l.conv(.trunc, .i32, .i64, try l.binc(.shl, .i64, try l.binc(.shr, .i64, bits, 63), 15));
-    return l.conv(.trunc, .i16, .i32, try l.bin(.@"or", .i32, r, sign));
-}
-
-/// A long double as a double whose last bit says that something was cut off: rounding that to a half gives the
-/// same as rounding the long double at once.
-fn oddDouble(l: *Lower, x: Value, from: Rep) Error!V {
-    const f: Rep = .{ .flt = .f64 };
-    const d = (try l.convert(x, from, f)).v;
-    const back = try l.convert(.{ .v = d }, f, from);
-    const memory = try l.temp(8, 8);
-    try l.store(.f64, memory, d, false);
-    const bits = try l.load(.i64, memory, false);
-    // An even one that is not exact gives way to its neighbour on the side of `x`.
-    const inexact = try compare(l, .bang_equal, from, back, x);
-    const even = try l.cmpc(.eq, .i64, try l.binc(.@"and", .i64, bits, 1), 0);
-    const less = try compare(l, .less, from, back, x);
-    const negative = try l.cmpc(.slt, .i64, bits, 0);
-    // Farther from zero, which is one up in the bits.
-    const up = try l.bin(.xor, .i8, less, negative);
-    const next = try l.sel(.i64, up, try l.binc(.add, .i64, bits, 1), try l.binc(.add, .i64, bits, -1));
-    try l.store(.i64, memory, try l.sel(.i64, try l.bin(.@"and", .i8, inexact, even), next, bits), false);
-    return l.load(.f64, memory, false);
-}
-
 // ---- from any to any ----
 
 pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
@@ -212,18 +145,10 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 return .{ .v = try l.load(t, d, false) };
             },
             .quad => return l.callNamed(if (t == .f32) "__trunctfsf2" else "__trunctfdf2", to, &.{x}, &.{from}),
-            .half => {
-                const v = try l.halfToFloat(x.v);
-                return .{ .v = if (t == .f32) v else try l.conv(.fpext, .f64, .f32, v) };
-            },
+            .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
             else => return error.Unsupported,
         },
-        .half => switch (from) {
-            .half => return x,
-            .x87, .quad => return .{ .v = try doubleToHalf(l, try oddDouble(l, x, from)) },
-            // Integers that a double does not hold are infinite here.
-            else => return .{ .v = try doubleToHalf(l, (try l.convert(x, from, .{ .flt = .f64 })).v) },
-        },
+        .half => return .{ .v = try half16.narrow(l, x, from) },
         .x87 => {
             if (l.m.arch == .m68k) {
                 if (from == .x87) return x;
@@ -257,7 +182,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 },
                 .wide => |i| return l.callNamed(if (i.signed) "__floattixf" else "__floatuntixf", to, &.{x}, &.{from}),
                 .quad => return l.callNamed("__trunctfxf2", to, &.{x}, &.{from}),
-                .half => return l.convert(.{ .v = try l.halfToFloat(x.v) }, .{ .flt = .f32 }, to),
+                .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
                 else => return error.Unsupported,
             }
             return .{ .at = d };
@@ -274,6 +199,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 return l.callNamed(if (wide) (if (signed) "__floatditf" else "__floatunditf") else if (signed) "__floatsitf" else "__floatunsitf", to, &.{.{ .v = v }}, &.{if (wide) i64_rep else i32_rep});
             },
             .wide => |i| return l.callNamed(if (i.signed) "__floattitf" else "__floatuntitf", to, &.{x}, &.{from}),
+            .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
             else => return error.Unsupported,
         },
         .mem => return error.Unsupported,
@@ -368,18 +294,14 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
             .slash => "__divtf3",
             else => return error.Unsupported,
         }, .quad, &.{ a, b }, &.{ .quad, .quad }),
-        .half => {
-            const f: Rep = .{ .flt = .f32 };
-            const r = try l.arith(op, f, .{ .v = try l.halfToFloat(a.v) }, .{ .v = try l.halfToFloat(b.v) });
-            return l.convert(r, f, .half);
-        },
+        .half => return half16.arith(l, op, a, b),
         .none, .mem => return error.Unsupported,
     }
 }
 
 pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
-    const checked = l.m.o.trap_undefined and i.signed and i.bits == ty.bits() and ty.size() >= 4;
+    const checked = (l.m.o.trap_undefined or l.m.o.trap_overflow) and i.signed and i.bits == ty.bits() and ty.size() >= 4;
     const o: ir.Op = switch (op) {
         .plus => .add,
         .minus => .sub,
@@ -401,7 +323,7 @@ pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
         .less_less => {
             if (l.m.o.trap_undefined) try l.check(try l.cmpc(.uge, ty, b, i.bits));
             const r = try l.bin(.shl, ty, a, b);
-            if (checked) try l.check(try l.cmp(.ne, ty, try l.bin(.sar, ty, r, b), a));
+            if (checked and l.m.o.trap_undefined) try l.check(try l.cmp(.ne, ty, try l.bin(.sar, ty, r, b), a));
             return l.wrap(r, i, null);
         },
         .greater_greater => {
@@ -559,7 +481,7 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             // Those of SPARC say yes or no.
             return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
-        .half => return l.cmp(cc, .f32, try l.halfToFloat(a.v), try l.halfToFloat(b.v)),
+        .half => return l.compare(op, .{ .flt = .f32 }, .{ .v = try half16.widen(l, a.v) }, .{ .v = try half16.widen(l, b.v) }),
         .none, .mem => return error.Unsupported,
     }
 }
