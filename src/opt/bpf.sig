@@ -302,7 +302,7 @@ fn area(f: *Func, conf: Config) Error!void {
                 const loc: ir.Loc = @bitCast(f.insts[v].aux);
                 if (loc.kind != .stack) {
                     // It would have to stand in front of the loads.
-                    if (incoming != none or f.insts[v].aux == pointer and argued(f, v)) return conf.refuse("arguments in this order");
+                    if (incoming != none or (f.insts[v].aux == pointer and argued(f, v))) return conf.refuse("arguments in this order");
                     continue;
                 }
                 if (incoming == none) incoming = try f.before(v, .{ .op = .param, .ty = .i64, .aux = pointer });
@@ -1054,7 +1054,7 @@ fn E(comptime Sink: type) type {
                 .zext => try e.zeros(d, try e.reg(i.a), i.from),
                 .sext => {
                     const a = try e.reg(i.a);
-                    if (e.conf.isa.v4) return e.out(.{ .op = .movsx, .ty = width(ty), .d = d, .b = a, .off = i.from.bits() });
+                    if (e.conf.isa.v4) return e.out(.{ .op = .movsx, .ty = width(ty), .d = d, .b = a, .off = @intCast(i.from.bits()) });
                     if (i.from == .i32 and e.conf.isa.pqr) return e.out(.{ .op = .mov, .ty = .i32, .d = d, .b = a });
                     try e.copy(d, a);
                     if (i.from == .i32 and e.conf.isa.signed32) return e.out(.{ .op = .add, .ty = .i32, .d = d, .imm = 0 });
