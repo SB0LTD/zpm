@@ -170,6 +170,8 @@ pub fn moved(f: *Func, x: V, load: V) void {
     for (f.vars.said) |*y| {
         if (y.value != x or y.size == 0) continue;
         const a = f.insts[y.at].block;
+        // The instruction it was said at is gone: `rotated` decides.
+        if (a == none or b == none) continue;
         if (a != b) {
             if (!f.dominates(a, b)) continue;
         } else if (y.behind or f.insts[load].next != y.at) {

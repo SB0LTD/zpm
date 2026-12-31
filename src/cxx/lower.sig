@@ -978,9 +978,9 @@ pub const Lower = struct {
     /// The address of an aligned object of `size` bytes in a larger place, computed where the function
     /// begins: a jump into a block passes by its declarations. Gives the slot that has the address.
     pub fn alignedSlot(l: *Lower, size: u64, alignment: u32, ty: Type) Error!u32 {
-        const place = try l.marked(try l.newSlot(size + alignment - 1, 1), ty);
+        const room = try l.marked(try l.newSlot(size + alignment - 1, 1), ty);
         const slot = try l.newSlot(8, 8);
-        const p = try l.atEntry(.{ .op = .slot, .ty = l.ptr, .aux = place });
+        const p = try l.atEntry(.{ .op = .slot, .ty = l.ptr, .aux = room });
         const q = try l.atEntry(.{ .op = .add, .ty = l.ptr, .a = p, .imm = alignment - 1 });
         const r = try l.atEntry(.{ .op = .@"and", .ty = l.ptr, .a = q, .imm = -@as(i64, alignment) });
         const to = try l.atEntry(.{ .op = .slot, .ty = l.ptr, .aux = slot });
