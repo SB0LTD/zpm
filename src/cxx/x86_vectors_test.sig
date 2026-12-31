@@ -107,6 +107,8 @@ test "functions for processors that have more" {
         \\int main() { return f(); }
     , "");
     try refused("", "#pragma clang attribute push(__attribute__((target(\"avx2\"))), apply_to=function)\n#pragma clang attribute H.pop\nint main() { return 0; }", "has no push");
+    @setEvalBranchQuota(20_000);
+    try compiles("", ("#pragma clang attribute push(__attribute__((abi_tag(\"x\"))), apply_to=function)\n#pragma clang attribute pop\n" ** 1200) ++ "int main() { return 0; }", "");
     try refused("", "#pragma clang attribute pop\nint main() { return 0; }", "has no push");
     try refused("", "__attribute__((target(\"warp\"))) int main() { return 0; }", "not supported: target(\"warp\")");
 }

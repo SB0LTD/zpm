@@ -56,10 +56,10 @@ pub const State = struct {
     /// `Module.symOf` and `calleeOf` leave it to `needLeft` to say what is needed.
     later: bool = false,
 
-    pub fn init(a: *base.Arena, mem: []align(16) u8, globals: u32, syms: u32, calls: u32) Error!State {
+    pub fn init(a: *base.Arena, mem: []align(16) u8, commit: ?base.Commit, globals: u32, syms: u32, calls: u32) Error!State {
         if (mem.len == 0) return .{};
         return .{
-            .room = .{ .mem = mem },
+            .room = .{ .mem = mem, .commit = commit },
             .fns = try .init(a, globals),
             .wanted = try .init(a, globals),
             .throwing = try .init(a, calls),
@@ -76,7 +76,9 @@ pub fn throws(l: *Lower, sym: u32) void {
     const x = &l.m.inl;
     if (!x.isOn()) return;
     // A full list means that the function is not kept.
-    if (x.throwing.len < x.throwing.items.len) _ = x.throwing.add(sym) catch unreachable;
+    if (x.throwing.len < x.throwing.items.len) _ = x.throwing.add(sym) catch {
+        x.throwing.len = @intCast(x.throwing.items.len);
+    };
 }
 
 pub fn globalOf(m: *Module, sym: u32) ?*Global {

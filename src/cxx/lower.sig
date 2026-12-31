@@ -361,7 +361,7 @@ fn writeFunction(m: *Module, g: *Global, backend: anytype) Error!void {
                 },
                 error.Invalid => return error.Invalid,
                 error.NoSpace => {
-                    if (insts >= 1 << 24 or sizeFor(2 * insts) > m.mem.len) return m.fail(loc, "the function '{s}' is too large for the memory of the compiler", nameOf(m, g));
+                    if (insts >= 1 << 24 or sizeFor(2 * insts) > m.mem.len) return error.NoSpace;
                     insts *= 2;
                 },
                 error.Unsupported => {
