@@ -32,6 +32,7 @@ const gen_object = @import("gen_object.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ubsan = @import("ubsan.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const variadic_ = @import("variadic.sig");
 const x86_vectors = @import("x86_vectors.sig");
@@ -157,6 +158,8 @@ pub const Cleanup = struct {
         frame,
         /// The same while the coroutine is started.
         new_frame,
+        /// ThreadSanitizer hears that the function is left.
+        exit,
         /// Memory of `new` whose object is being made.
         memory,
         /// A static variable that is being made.
@@ -167,7 +170,7 @@ pub const Cleanup = struct {
 
         pub fn isExceptional(k: Kind) bool {
             return switch (k) {
-                .place, .range, .new_frame, .memory, .guard, .exception => true,
+                .place, .range, .new_frame, .exit, .memory, .guard, .exception => true,
                 else => false,
             };
         }
@@ -356,6 +359,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         .abi = m.abi,
         .loc = if (g.decl != none) m.u.decl(g.decl).loc else 0,
     };
+    const asked = ubsan.asked(m.u, if (g.what == .function or g.what == .coroutine or g.what == .coroutine_end) g.decl else none);
+    l.san = ubsan.options(m, &asked);
+    l.no_coverage = asked.no_coverage;
     f.ptr = l.ptr;
     f.big = m.arch.isBig();
     var halves: ir.Halves = .{};
@@ -368,6 +374,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     switch (g.what) {
         .function => {
             l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try gen_unwind.keepExit(&l);
             try l.wholeFunction(g.decl, g.variant);
         },
         .initializer => try gen_object.initializer(&l, g.decl),
@@ -391,6 +398,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
+    if (l.twice) for (f.insts[0..f.n]) |*i| if (i.op == .load or i.op == .store) {
+        i.flags.@"volatile" = true;
+    };
     var last: u32 = none;
     if (l.dynamic) if (m.cpu) |c| if (c.has_base) {
         last = try l.endStacks(c.end_stack);
@@ -405,6 +415,15 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         f.canary = &canary;
     };
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
+    var threads: ir.Threads = undefined;
+    const cover = m.o.coverage;
+    const outside = if (m.o.tsan or cover.places()) try opt.coverage.callsOf(&l, l.newState(false), l.changed().gp, l.changed().sse) else null;
+    if (m.o.tsan) {
+        const x = &outside.?;
+        threads = try opt.sanitize.libraryOf(m, &x.out, x.numbers, x.ret, m.arch != .x86_64 and m.arch != .aarch64);
+        threads.accesses = !asked.no_tsan;
+        f.threads = &threads;
+    }
     if (full) {
         if (x86_vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         try opt.optimize(&f, &s, .{
@@ -418,7 +437,13 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
         if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
+        if (m.o.tsan) _ = try opt.sanitize.run(&f, &s, &threads);
         if (f.canary) |c| _ = try opt.protect.run(&f, &s, c);
+    }
+    if (!l.no_coverage and cover.places()) {
+        const once = g.selectany and m.format == .elf;
+        const n = try opt.coverage.run(&l, &s, cover, .{ .macho = m.format == .macho, .sigil = m.sigil(), .group = if (once) try m.quoted(g.link) else null }, &outside.?.out);
+        m.counted = m.counted or n != 0;
     }
     try backend.function(&l, &s);
 }
@@ -473,6 +498,19 @@ pub const Lower = struct {
     touched_gp: u32 = 0,
     touched_sse: u32 = 0,
     trap_block: B = none,
+    // ubsan.sig
+    /// -fsanitize=undefined: the checks of this function.
+    san: opt.ubsan.Options = .{},
+    /// The type of the arithmetic that is being done for an expression of the program; null: for
+    /// something else, which needs no checks.
+    site: ?Type = null,
+    /// The sum being made is used as an address at once; the element named next is only named.
+    used: bool = false,
+    edge: bool = false,
+    /// It calls setjmp: values must be in memory when that returns again.
+    twice: bool = false,
+    /// `no_sanitize("coverage")`
+    no_coverage: bool = false,
     co: gen_coroutine.State = .{},
 
     // gen_unwind.sig
@@ -500,6 +538,15 @@ pub const Lower = struct {
     exception_table: []const u8 = "",
     resume_block: B = none,
     stop_block: B = none,
+
+    pub const SanType = Type;
+    pub const Operand = struct { x: Value, rep: Rep };
+    pub const sanPlace = ubsan.place;
+    pub const sanType = ubsan.typeOf;
+    /// Whether coverage wants to hear of these.
+    pub fn traces(l: *const Lower, comptime what: enum { compare, divide, indirect }) bool {
+        return @field(l.m.o.coverage, @tagName(what)) and !l.no_coverage;
+    }
 
     // arith.sig
     pub const toInt = numbers.toInt;
@@ -575,6 +622,7 @@ pub const Lower = struct {
         if (l.result.rep == .none and !l.result.by_address and l.ret.kind == .ignore) return l.returnValue(.none);
         if (isMain(u, d)) return l.returnValue(.{ .v = try l.con(.i32, 0) });
         // Without a value nothing may get here.
+        return ubsan.end(l);
     }
     fn isMain(u: *const unit.Unit, d: u32) bool {
         const x = u.decl(d);
@@ -715,7 +763,7 @@ pub const Lower = struct {
         l.cur = try l.newBlock();
     }
 
-    /// For -fsanitize=undefined: stops the program when `c` holds.
+    /// For -fsanitize-trap=undefined: stops the program when `c` holds.
     pub fn check(l: *Lower, c: V) Error!void {
         if (l.trap_block == none) l.trap_block = try l.newBlock();
         const ok = try l.newBlock();
@@ -1903,9 +1951,14 @@ pub const Lower = struct {
     pub fn threadLocal(l: *Lower, g: *module.Global) Error!V {
         const m = l.m;
         try m.need(g);
+        if (m.o.emulated_tls) {
+            const about = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symOf(g) });
+            return (try l.callNamed("__emutls_get_address", l.ptrRep(), &.{.{ .v = about }}, &.{l.ptrRep()})).v;
+        }
+        const asked: ?cpu_.Model = if (g.what == .variable) (if (m.u.linkageOf(g.decl)) |k| k.tls_model else null) else null;
+        const model: cpu_.Model = asked orelse (m.o.tls_model orelse @as(cpu_.Model, if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec));
         const name = try m.quoted(g.link);
         if (m.cpu) |c| {
-            const model: cpu_.Model = if (m.o.pic and !m.o.pie) .dynamic else if (g.defined) .local_exec else .initial_exec;
             const x = try c.threadLocal(c.ctx, m, name, model);
             return (try l.blob(x.text, &.{}, .{ .gp = x.changed.gp, .sse = x.changed.sse, .stack = x.stack, .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
         }
@@ -1930,8 +1983,6 @@ pub const Lower = struct {
                 text = try l.format("\tadrp x1, _tls_index\n\tldr w1, [x1, :lo12:_tls_index]\n\tldr x0, [x18, #88]\n\tldr x0, [x0, x1, lsl #3]\n\tadd x0, x0, :secrel_hi12:{s}\n\tadd x0, x0, :secrel_lo12:{s}\n", .{ name, name });
             },
             .elf => {
-                const shared = m.o.pic and !m.o.pie;
-                const model: enum { local_exec, initial_exec, dynamic } = if (shared) .dynamic else if (g.defined) .local_exec else .initial_exec;
                 switch (model) {
                     .local_exec => text = if (x86)
                         try l.format("\tmovq %fs:0, %rax\n\tleaq {s}@TPOFF(%rax), %rax\n", .{name})

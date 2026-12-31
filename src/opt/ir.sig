@@ -62,8 +62,12 @@
 //!                                                and .ule for floats, none of which holds for a NaN
 //!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
 //!                                                come from lanes of another type of the same size
-//!                                                These six are for vectors only, and only `vector.run` makes
-//!                                                them, for processors with `Options.masks`
+//!                                                These six are for vectors only, and only for processors with
+//!                                                `Options.masks`
+//!   bits             mask      -        -        what each lane of a mask says, as a number; from: the mask's
+//!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
+//!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
+//!                                                is shorter and enough to know whether any or all are set)
 //!   machine          x         y        z        one instruction of the processor that no other operation
 //!                                                means, mostly on vectors. imm: which one, an index of the
 //!                                                processor's table (ARM64: arm64_vector.sig); scale: the
@@ -307,6 +311,7 @@ pub const Op = enum(u8) {
     mask,
     blend,
     machine,
+    bits,
     // control
     invoke,
     // one instruction of an x86 (x86_vector.sig)
@@ -438,7 +443,8 @@ pub const Flags = packed struct(u8) {
     nsw: bool = false,
     /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
     fast: bool = false,
-    /// The memory read never changes while the function runs.
+    /// The memory read never changes while the function runs. Of a store: ThreadSanitizer has been
+    /// told already.
     constant: bool = false,
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.
@@ -614,6 +620,29 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Not set: only atomic operations are announced, and where the function begins and ends.
+    accesses: bool = true,
+    /// Null: what is atomic is a call of the library already.
+    atomic: ?Atomic = null,
+
+    /// The operations for 1, 2, 4 and 8 bytes. All of them are as strict as can be.
+    pub const Atomic = struct {
+        /// address, order
+        load: [4]u32,
+        /// address, value, order
+        store: [4]u32,
+        exchange: [4]u32,
+        fetch_add: [4]u32,
+        /// address, what is expected, the new value, order, order where it fails; what was there
+        compare_exchange_val: [4]u32,
+        /// order
+        thread_fence: u32,
+        /// Where numbers go, and where one comes back.
+        args: [5]u32,
+        ret: u32,
+        /// Numbers of 32 bits have copies of their sign above them in a register.
+        extends: bool,
+    };
 };
 
 /// Which functions get a value between their variables and what the caller needs again, and how they

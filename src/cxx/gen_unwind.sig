@@ -270,6 +270,10 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
     switch (c.kind) {
         .object, .end_catch, .frame => try l.clean(c),
         .new_frame => try gen_coroutine.release(l, c),
+        .exit => {
+            l.nothrow = true;
+            _ = try l.callNamed("__tsan_func_exit", .none, &.{}, &.{});
+        },
         .place => {
             const r: Ref = .{ .p = c.p, .off = c.off };
             const part = l.part;
@@ -327,6 +331,11 @@ pub fn raise(l: *Lower, name: []const u8, xs: []const V) Error!void {
 
 fn push(l: *Lower, c: Cleanup) Error!void {
     _ = try l.m.cleanups.add(c);
+}
+/// ThreadSanitizer keeps the functions that a thread is in: an exception that leaves this one takes
+/// it off as `ret` does.
+pub fn keepExit(l: *Lower) Error!void {
+    if (l.m.o.tsan and on(l) and !l.quiet) try push(l, .{ .kind = .exit });
 }
 /// The object at `r` is there, but what it belongs to is not complete.
 pub fn keepPlace(l: *Lower, r: Ref, ty: Type, v: mangle.Variant, part: u32) Error!void {

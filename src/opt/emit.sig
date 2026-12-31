@@ -107,6 +107,8 @@ pub const Op = enum(u8) {
     vcmp, // the same for floats; imm: 0 equal, 1 less, 2 less or equal
     vandn, // d <- ~a & b
     vblend, // d <- b where the register imm is set, else a (AVX)
+    vbits, // general register d <- the top bit of each lane of a, whose type is `from`: never of 16 bits
+    vpack, // d <- the 8 lanes of 16 bits of a, then those of b, as 8 bits with a sign
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
@@ -517,6 +519,22 @@ fn E(comptime Sink: type) type {
                     try e.copy(i.ty, d, b);
                     try e.out(.{ .op = .vand, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = m } });
                     try e.out(.{ .op = .vor, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = t } });
+                },
+                .bits => {
+                    if (i.imm != 0) return error.Unsupported;
+                    const a = try e.reg(i.a);
+                    if (i.from.elem() != .i16) return e.out(.{ .op = .vbits, .ty = .i32, .from = i.from, .d = d, .a = a });
+                    // There is none for lanes of 16 bits: as bytes.
+                    const t = ra.scratch_mem;
+                    if (i.from == .v16i16) {
+                        try e.out(.{ .op = .extract_half, .ty = i.from, .d = t, .a = a });
+                        try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = a, .b = .{ .reg = t } });
+                        return e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    }
+                    if (!e.conf.feat.avx) try e.copy(.v8i16, t, a);
+                    try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = if (e.conf.feat.avx) a else t, .b = .{ .reg = if (e.conf.feat.avx) a else t } });
+                    try e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    try e.out(.{ .op = .movzx, .ty = .i32, .from = .i8, .d = d, .b = .{ .reg = d } });
                 },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));

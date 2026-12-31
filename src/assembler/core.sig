@@ -930,7 +930,8 @@ pub const Asm = struct {
                 continue;
             }
             if (!active) return directives.condition(a, w, &l, false);
-            if (n == '=') {
+            // On BPF `=` never gives a symbol its value: `r11 = 0` names no register.
+            if (n == '=' and !a.arch().isBpf()) {
                 l.i += 1;
                 const strict = l.at(0) == '=';
                 if (strict) l.i += 1;
@@ -2713,6 +2714,8 @@ pub const Asm = struct {
                 // Only named by a directive such as .type, or by an expression that became a number.
                 continue;
             }
+            // `memcpy = other`: only what this file says to the assembler. `reference` names the other one.
+            if (s.state == .value and !s.binding_set and !s.needed and a.isOutside(@intCast(k))) continue;
             var o = try a.outSymbol(@intCast(k));
             if (s.version_local) o.binding = .local;
             if (s.version_hidden) o.visibility = .hidden;
@@ -2752,6 +2755,22 @@ pub const Asm = struct {
         return out;
     }
 
+    /// Whether symbol `i` stands for one that this file does not have.
+    fn isOutside(a: *Asm, first: u32) bool {
+        var i = first;
+        for (0..100) |_| {
+            const s = a.symbols.at(i);
+            if (s.state != .value) return s.state == .undefined;
+            const saved = a.diag.*;
+            const v = a.eval(s.expr) catch {
+                a.diag.* = saved;
+                return false;
+            };
+            if (v.plus == none or v.minus != none or v.mod != .none) return false;
+            i = v.plus;
+        }
+        return false;
+    }
     fn outSymbol(a: *Asm, i: u32) Error!types.Symbol {
         const s = a.symbols.at(i);
         var o: types.Symbol = .{

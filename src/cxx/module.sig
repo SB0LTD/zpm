@@ -45,6 +45,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
+const ubsan = @import("ubsan.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const recipes = @import("recipes.sig");
@@ -73,17 +74,32 @@ pub const Options = struct {
     unwind_tables: bool = true,
     /// Without `optimize`, variables stay where a debugger finds them.
     debug_lines: bool = false,
-    /// -fsanitize=undefined with traps.
-    trap_undefined: bool = false,
+    /// -fsanitize=undefined
+    ubsan: opt.ubsan.Options = .{},
+    /// -fsanitize=thread
+    tsan: bool = false,
+    /// -fsanitize-coverage=
+    coverage: opt.coverage.Options = .{},
     /// -ftrapv: only where a signed result does not fit.
     trap_overflow: bool = false,
     wrapv: bool = false,
+    /// Functions with the names of the C library's are those; not with -fno-builtin.
+    builtins: bool = true,
+    /// -ftls-model=
+    tls_model: ?@import("cpu.sig").Model = null,
     strict_align: bool = false,
     /// -fvisibility=hidden
     hidden: bool = false,
     /// There is a C library that calls `main`.
     hosted: bool = true,
+    /// -femulated-tls, and systems without another way: see `emulated_prefix`.
+    emulated_tls: bool = false,
 };
+
+/// The system knows no thread-local variables: `__emutls_get_address` of compiler-rt finds those of
+/// a thread, and what it gets has the name of the variable behind this. It is four words: size and
+/// alignment, one of the function's, and the address of the first contents, or zero.
+pub const emulated_prefix = "__emutls_v.";
 
 /// What `aux` of a symbol or of a call names.
 pub const Sym = struct {
@@ -315,6 +331,8 @@ pub const Config = struct {
     path: []const u8 = "",
     /// What a debugger wants to know is written too.
     debug: ?debug_.Config = null,
+    /// Where places in the source are, for the reports of -fsanitize=undefined.
+    sites: ?ubsan.Sites = null,
     caps: Caps = .{},
 };
 
@@ -341,6 +359,9 @@ pub const Module = struct {
     mem: []align(16) u8,
     path: []const u8,
     debug: ?debug_.Debug = null,
+    sites: ?ubsan.Sites = null,
+    /// Some function has places that `coverage` counts.
+    counted: bool = false,
 
     globals: base.List(Global),
     /// (what, declaration, ...) to the global; its name to the global; a symbol's name to the symbol.
@@ -420,6 +441,7 @@ pub const Module = struct {
             .out = c.out,
             .mem = c.mem,
             .path = c.path,
+            .sites = c.sites,
             .debug = if (c.debug) |x| try .init(a, x, k) else null,
             .globals = try .init(a, k.globals),
             .known = try .init(a, k.globals),
@@ -556,7 +578,9 @@ pub const Module = struct {
 
     // ---- functions and variables ----
 
-    pub fn add(m: *Module, key: u64, g: Global) Error!*Global {
+    pub fn add(m: *Module, key: u64, g0: Global) Error!*Global {
+        var g = g0;
+        if (g.thread_local) g.link = try m.threadLink(g.link);
         const i = try m.globals.add(g);
         const x = m.globals.at(i);
         if (x.name.len == 0) x.name = x.link;
@@ -670,6 +694,16 @@ pub const Module = struct {
         return f.body != none or !f.body_tokens.empty() or f.synthesized or f.reading;
     }
 
+    /// The name of thread_local variable `link` for the linker.
+    fn threadLink(m: *Module, link: []const u8) Error![]const u8 {
+        if (!m.o.emulated_tls or std.mem.startsWith(u8, link, emulated_prefix)) return link;
+        return m.kept(try m.fmtText(emulated_prefix ++ "{s}", .{link}));
+    }
+    /// Whether the linker knows `x`, a global or an object, as a thread_local variable.
+    fn isTls(m: *const Module, x: anytype) bool {
+        return x.thread_local and !m.o.emulated_tls and m.hasThreads();
+    }
+
     /// A variable that lives as long as the program or thread.
     pub fn variableOf(m: *Module, d: u32) Error!*Global {
         const key = keyOf(.variable, d, 0);
@@ -677,7 +711,10 @@ pub const Module = struct {
         const u = m.u;
         if (!u.decl(d).flags.defined) if (u.memberOf(d)) |c| try template.defineMembers(m.p, c);
         const x = u.decl(d).*;
-        const alias = m.aliasOf(d);
+        var alias = m.aliasOf(d);
+        if (alias) |to| if (x.flags.thread_local) {
+            alias = try m.threadLink(to);
+        };
         const defined = alias != null or (x.flags.defined and !x.flags.@"extern");
         const k = u.scope(x.scope).kind;
         if (!defined and (k == .block or k == .function)) return m.fail(x.loc, "a declaration inside a function of a variable outside is not supported yet", none);
@@ -705,6 +742,7 @@ pub const Module = struct {
         } else {
             var w: mangle.Mangler = .init(u, m.name_buf);
             g.link = try m.kept(try w.symbol(d, .plain));
+            if (g.thread_local) g.link = try m.threadLink(g.link);
             // Two functions of the file may have one of the same name.
             if (g.binding == .local) if (m.links.get(try u.symbols.intern(g.link)) != null) {
                 g.link = try m.own(g.link);
@@ -1136,6 +1174,9 @@ pub const Module = struct {
         const mark = .{ u.objects.len, u.constants.len };
         u.log.quiet += 1;
         defer u.log.quiet -= 1;
+        const folding = m.p.folding;
+        m.p.folding = true;
+        defer m.p.folding = folding;
         if (is_object) {
             const o = constant_.object(m.p, d) catch {
                 u.objects.len = mark[0];
@@ -1558,6 +1599,7 @@ pub const Module = struct {
             if (x.g) |g| try m.linkage(g, name);
             return m.print("\t.p2align 3\n{s}:\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad {s}\n", .{ name, from });
         }
+        if (x.thread_local and m.o.emulated_tls) return m.writeEmulated(x, name, zero);
         if (x.g) |g| try m.linkage(g, name);
         try m.section(if (x.g) |g| g.section orelse "" else "", if (x.thread_local) (if (zero and m.format != .coff) .tbss else .tdata) else switch (x.kind) {
             .data, .init, .fini => .data,
@@ -1568,12 +1610,31 @@ pub const Module = struct {
         // z/Architecture finds an address by its distance in halves: nothing may begin between two.
         try m.alignTo(if (m.arch == .s390x) @max(2, x.alignment) else x.alignment);
         if (m.format == .elf and x.g != null) {
-            try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (x.thread_local) "tls_object" else "object", name, x.size });
+            try m.print("\t.type {s},{c}{s}\n\t.size {s}, {d}\n", .{ name, m.sigil(), if (m.isTls(x)) "tls_object" else "object", name, x.size });
         }
         try m.print("{s}:\n", .{name});
         // Two names must not share an address, and Mach-O cuts sections at symbols.
         if (x.size == 0) return m.print("\t.zero 1\n", .{});
         try m.writeData(x);
+    }
+    /// What `__emutls_get_address` wants to know, and before it what the variable begins with.
+    fn writeEmulated(m: *Module, x: *const Object, name: []const u8, zero: bool) Error!void {
+        const section_name = if (x.g) |g| g.section orelse "" else "";
+        const separate = m.o.data_sections and x.g != null;
+        const from = try m.quoted(try m.fmtText("__emutls_t.{s}", .{x.link[emulated_prefix.len..]}));
+        if (!zero) {
+            try m.section(section_name, if (x.relocs.len != 0) .relro else .rodata, separate, x.link);
+            try m.alignTo(x.alignment);
+            if (m.format == .elf) try m.print("\t.type {s},{c}object\n\t.size {s}, {d}\n", .{ from, m.sigil(), from, x.size });
+            try m.print("{s}:\n", .{from});
+            try m.writeData(x);
+        }
+        if (x.g) |g| try m.linkage(g, name);
+        const word = m.wordName();
+        try m.section("", .data, separate, x.link);
+        try m.alignTo(m.wordSize());
+        if (m.format == .elf) try m.print("\t.type {s},{c}object\n\t.size {s}, {d}\n", .{ name, m.sigil(), name, 4 * m.wordSize() });
+        return m.print("{s}:\n\t{s} {d}\n\t{s} {d}\n\t{s} 0\n\t{s} {s}\n", .{ name, word, x.size, word, @max(1, x.alignment), word, word, if (zero) "0" else from });
     }
     /// WebAssembly knows only functions for the start. One for the end becomes one that asks the
     /// library to call it then.
@@ -1637,7 +1698,7 @@ pub const Module = struct {
                 const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
-                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local and m.hasThreads()) "tls_object" else "object" });
+                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (m.isTls(g)) "tls_object" else "object" });
                 if (g.kind == .function) try wasm_calls.declare(m, g, true);
                 try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
             } else if (!g.defined) {

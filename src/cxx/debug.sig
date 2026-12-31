@@ -850,7 +850,7 @@ fn finished(m: *Module, w: *const Writer) []const u8 {
 fn room(m: *Module) Writer {
     return .fixed(m.work.mem[m.work.pos..]);
 }
-fn typeName(m: *Module, ty: Type) Error![]const u8 {
+pub fn typeName(m: *Module, ty: Type) Error![]const u8 {
     var w = room(m);
     writeType(m.u, &w, ty, 0) catch return error.NoSpace;
     return finished(m, &w);
