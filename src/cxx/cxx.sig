@@ -7,6 +7,7 @@ pub const base = @import("base.sig");
 pub const lex = @import("lex.sig");
 pub const literal = @import("literal.sig");
 pub const features = @import("features.sig");
+pub const language = @import("language.sig");
 pub const target = @import("target.sig");
 pub const pp = @import("pp.sig");
 pub const types = @import("types.sig");
@@ -59,6 +60,7 @@ test {
     _ = lex;
     _ = literal;
     _ = features;
+    _ = language;
     _ = target;
     _ = @import("target_more.sig");
     _ = @import("asm_more.sig");

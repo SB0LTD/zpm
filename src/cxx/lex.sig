@@ -13,6 +13,8 @@ pub const Kind = enum(u8) {
     string_lit,
     /// A character that begins no token.
     other,
+    /// A word that says nothing to the parser: language.sig. The preprocessor leaves it out.
+    dropped,
     // Only inside the preprocessor.
     placemarker,
     arg_end,
@@ -72,6 +74,8 @@ pub const Kind = enum(u8) {
     minus_minus,
     hash,
     hash_hash,
+    /// In front of the words of Objective-C.
+    at,
 
     kw_alignas,
     kw_alignof,
@@ -178,6 +182,8 @@ pub const Kind = enum(u8) {
     kw__Atomic,
     kw__BitInt,
     kw__Float16,
+    kw__Generic,
+    kw__Noreturn,
 
     pub fn isKeyword(k: Kind) bool {
         return @backingInt(k) >= @backingInt(Kind.kw_alignas);
@@ -241,6 +247,7 @@ pub const Kind = enum(u8) {
             .minus_minus => "--",
             .hash => "#",
             .hash_hash => "##",
+            .at => "@",
             else => "",
         };
     }
@@ -544,6 +551,7 @@ pub const Lexer = struct {
             ';' => return .semi,
             ',' => return .comma,
             '?' => return .question,
+            '@' => return .at,
             '~' => return .tilde,
             ':' => {
                 if (l.eat(':')) return .colon_colon;
@@ -648,6 +656,7 @@ fn expectKinds(src: []const u8, kinds: []const Kind) !void {
 test "operators" {
     try expectKinds("a<<=b<=>c->*d...x.*y", &.{ .ident, .less_less_equal, .ident, .spaceship, .ident, .arrow_star, .ident, .ellipsis, .ident, .dot_star, .ident });
     try expectKinds("<::a> <:b:> <:::c %:%: ..", &.{ .less, .colon_colon, .ident, .greater, .l_square, .ident, .r_square, .l_square, .colon_colon, .ident, .hash_hash, .dot, .dot });
+    try expectKinds("@\"a\" @end", &.{ .at, .string_lit, .at, .ident });
     try expectKinds("a>>b >>= >= > =", &.{ .ident, .greater_greater, .ident, .greater_greater_equal, .greater_equal, .greater, .equal });
 }
 

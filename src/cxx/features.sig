@@ -3,6 +3,7 @@
 //! the libraries take another way when the answer is no.
 
 const std = @import("std");
+const language = @import("language.sig");
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -13,6 +14,15 @@ pub const Options = struct {
     thread_sanitizer: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// C instead of C++; `standard` is then 11, 17 or 23.
+    c: bool = false,
+    /// Objective-C, alone or with C++.
+    objc: bool = false,
+    /// `^{ }`
+    blocks: bool = false,
+    /// Objects are counted by the compiler (-fobjc-arc); `weak`: `__weak` without that.
+    arc: bool = false,
+    weak: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -371,6 +381,7 @@ fn plain(name: []const u8) []const u8 {
 
 pub fn hasFeature(o: *const Options, name: []const u8) bool {
     const f = plain(name);
+    if (language.hasFeature(o, f)) |yes| return yes;
     if (isIn(f, &.{ "cxx_exceptions", "cxx_attributes" })) return o.exceptions or f[4] == 'a';
     if (std.mem.eql(u8, f, "cxx_rtti")) return o.rtti;
     if (std.mem.eql(u8, f, "thread_sanitizer")) return o.thread_sanitizer;

@@ -13,6 +13,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const literal = @import("literal.sig");
 const features = @import("features.sig");
+const language = @import("language.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -50,7 +51,8 @@ pub const Files = struct {
     read: *const fn (ctx: *anyopaque, path: []const u8) ?[]const u8,
 };
 
-pub const Dir = struct { path: []const u8, system: bool = false };
+/// `framework`: `<A/b.h>` is `A.framework/Headers/b.h` there.
+pub const Dir = struct { path: []const u8, system: bool = false, framework: bool = false };
 
 pub const Options = struct {
     /// Only for `#include "..."`.
@@ -168,6 +170,8 @@ pub const File = struct {
 const Loaded = struct {
     src: ?[]const u8,
     once: bool = false,
+    /// It was read before.
+    seen: bool = false,
     /// The whole file is inside `#ifndef guard`.
     guard: Sym = none,
 };
@@ -254,6 +258,7 @@ pub const Preprocessor = struct {
                 .dunder_has_include = try symbols.intern("__has_include"),
             },
         };
+        try language.words(symbols, &options.features);
         for (special_names) |s| {
             const name = try symbols.intern(s[0]);
             symbols.list.at(name).macro = try p.macros.add(.{ .name = name, .special = s[1] });
@@ -278,6 +283,15 @@ pub const Preprocessor = struct {
                 error.Invalid => continue,
                 error.NoSpace => return e,
             };
+            if (t.kind == .at and p.options.features.objc) {
+                const next = p.expanded() catch |e| switch (e) {
+                    error.Invalid => continue,
+                    error.NoSpace => return e,
+                };
+                p.moduleImport(t, next) catch |e| if (e == error.NoSpace) return e;
+                if (next.kind == .eof) break;
+                continue;
+            }
             try p.emit(t);
             if (t.kind == .eof) break;
         }
@@ -286,7 +300,10 @@ pub const Preprocessor = struct {
     fn emit(p: *Preprocessor, t: Token) Error!void {
         var x = t;
         switch (t.kind) {
-            .ident => x.kind = p.symbols.list.at(t.sym).kind,
+            .ident => {
+                x.kind = p.symbols.list.at(t.sym).kind;
+                if (x.kind == .dropped) return;
+            },
             .greater_greater => {
                 x.kind = .greater;
                 x.flags.glued = true;
@@ -883,13 +900,47 @@ pub const Preprocessor = struct {
         }
         while (i < nq + p.options.dirs.len) : (i += 1) {
             const d = if (i < nq) p.options.quote_dirs[i] else p.options.dirs[i - nq];
-            const path = try p.joinPath(d.path, name);
+            var inner = name;
+            if (d.framework) inner = try p.inFramework(name, false) orelse continue;
+            const path = try p.joinPath(d.path, inner);
             if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = i, .system = d.system };
+            if (!d.framework) continue;
+            const private = try p.joinPath(d.path, (try p.inFramework(name, true)).?);
+            if (try p.load(private)) |f| return .{ .path = private, .file = f, .dir = i, .system = d.system };
+        }
+        return try p.inUmbrella(name, current);
+    }
+
+    /// `A/b.h` as `A.framework/Headers/b.h`; null without a directory in the name.
+    fn inFramework(p: *Preprocessor, name: Sym, private: bool) Error!?Sym {
+        const text = p.symbols.text(name);
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return null;
+        var n: usize = 0;
+        try p.put(&n, text[0..slash]);
+        try p.put(&n, if (private) ".framework/PrivateHeaders" else ".framework/Headers");
+        try p.put(&n, text[slash..]);
+        return try p.symbols.intern(p.text_buf[0..n]);
+    }
+
+    /// A header of `X.framework` finds those of the frameworks inside it, `X.framework/Frameworks`.
+    fn inUmbrella(p: *Preprocessor, name: Sym, current: File) Error!?Found {
+        const inner = try p.inFramework(name, false) orelse return null;
+        const own = p.symbols.text(current.path);
+        var end = own.len;
+        while (std.mem.lastIndexOf(u8, own[0..end], ".framework/")) |k| : (end = k) {
+            const dir = own[0 .. k + ".framework/".len];
+            var n: usize = 0;
+            try p.put(&n, dir);
+            try p.put(&n, "Frameworks/");
+            try p.put(&n, p.symbols.text(inner));
+            const path = try p.symbols.intern(p.text_buf[0..n]);
+            if (try p.load(path)) |f| return .{ .path = path, .file = f, .dir = current.dir, .system = current.system };
         }
         return null;
     }
 
-    fn include(p: *Preprocessor, hash: Token, next: bool) Error!void {
+    fn include(p: *Preprocessor, hash: Token, how: Directive) Error!void {
+        const next = how == .include_next;
         const o = p.top();
         // The header's name is read byte by byte.
         const line = o.lexer.restOfLine();
@@ -921,9 +972,50 @@ pub const Preprocessor = struct {
         }
         const f = try p.search(name, quoted, next) orelse return p.log.fail(hash.loc, "file '{s}' not found", name);
         p.finishLine();
+        return p.enterFound(f, hash.loc, how == .import);
+    }
+
+    /// `once`: `#import`; whoever asks for the file again does not get it, however he asks.
+    fn enterFound(p: *Preprocessor, f: Found, loc: u32, once: bool) Error!void {
         const l = p.loaded.at(f.file);
-        if (l.once or (l.guard != none and p.symbols.list.at(l.guard).macro != none)) return;
-        try p.enter(f.path, f.file, hash.loc, f.system, f.dir);
+        if (l.once or (once and l.seen) or (l.guard != none and p.symbols.list.at(l.guard).macro != none)) return;
+        l.seen = true;
+        l.once = once;
+        try p.enter(f.path, f.file, loc, f.system, f.dir);
+    }
+
+    /// Behind `@`: `import A;` reads the header `<A/A.h>`, `import A.B;` `<A/B.h>`. Otherwise `t` goes on.
+    fn moduleImport(p: *Preprocessor, at: Token, t: Token) Error!void {
+        if (t.kind != .ident or !std.mem.eql(u8, p.symbols.text(t.sym), "import")) {
+            try p.emit(at);
+            return p.emit(t);
+        }
+        var first: Sym = none;
+        var last: Sym = none;
+        while (true) {
+            const x = try p.expanded();
+            if (x.kind != .ident) return p.log.fail(x.loc, "the name of a module is expected here", none);
+            if (first == none) first = x.sym;
+            last = x.sym;
+            const y = try p.expanded();
+            if (y.kind == .semi) break;
+            if (y.kind != .dot) return p.log.fail(y.loc, "';' is expected here", none);
+        }
+        // Those of the system that are no frameworks.
+        const special = [_][2][]const u8{ .{ "Dispatch", "dispatch/dispatch.h" }, .{ "ObjectiveC", "objc/NSObject.h" }, .{ "XPC", "xpc/xpc.h" } };
+        var n: usize = 0;
+        for (special) |s| {
+            if (first == last and std.mem.eql(u8, s[0], p.symbols.text(first))) try p.put(&n, s[1]);
+        }
+        if (n == 0) {
+            try p.put(&n, p.symbols.text(first));
+            try p.put(&n, "/");
+            try p.put(&n, p.symbols.text(last));
+            try p.put(&n, ".h");
+        }
+        const name = try p.symbols.intern(p.text_buf[0..n]);
+        const f = try p.search(name, false, false) orelse return p.log.fail(at.loc, "file '{s}' not found", name);
+        return p.enterFound(f, at.loc, true);
     }
 
     // ---- directives ----
@@ -1049,8 +1141,7 @@ pub const Preprocessor = struct {
             .define => try p.define(),
             .undef => p.symbols.list.at(try p.macroName()).macro = none,
             .include, .include_next, .import => {
-                if (d == .import) return p.log.fail(hash.loc, "#import is not supported", none);
-                return p.include(hash, d == .include_next);
+                return p.include(hash, d);
             },
             .line => {
                 const at = p.args.len;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const features = @import("features.sig");
+const language = @import("language.sig");
 const more = @import("target_more.sig");
 
 pub const Target = struct {
@@ -258,6 +259,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         23 => "202302L",
         else => "202400L",
     });
+    if (o.c) try w.writeAll("#undef __cplusplus\n#undef __GNUG__\n#undef __DEPRECATED\n#undef __GXX_WEAK__\n#undef __STDCPP_THREADS__\n");
     for ([_][]const u8{ "BOOL", "CHAR", "CHAR8_T", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |n| {
         const free: u32 = if (std.mem.eql(u8, n, "LLONG") and !more.wideAtomics(t)) 1 else 2;
         try w.print("#define __GCC_ATOMIC_{s}_LOCK_FREE {d}\n#define __CLANG_ATOMIC_{s}_LOCK_FREE {d}\n", .{ n, free, n, free });
@@ -389,6 +391,8 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     if (p_size == 4) try w.writeAll("#define _ILP32 1\n#define __ILP32__ 1\n");
     try define(w, "__clang_wide_literal_encoding__", if (win) "\"UTF-16\"" else "\"UTF-32\"");
 
+    if (o.c or o.objc or o.blocks) try language.predefined(&o, mac, mac and t.arch == .x86_64, w);
+    if (o.c) return if (o.exceptions) w.writeAll("#define __EXCEPTIONS 1\n");
     if (o.exceptions) try w.writeAll("#define __EXCEPTIONS 1\n#define __cpp_exceptions 199711L\n");
     if (o.rtti) try w.writeAll("#define __GXX_RTTI 1\n#define __cpp_rtti 199711L\n");
     try w.writeAll(
