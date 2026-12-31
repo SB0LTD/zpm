@@ -143,6 +143,13 @@ test "macros as text" {
     try std.testing.expectEqualStrings("\n#define A\n#undef A\n", w.buffered());
 }
 
+test "comments in front of directives and at the end" {
+    var buf: [100]u8 = undefined;
+    var w: W = .fixed(&buf);
+    try testText(.assembly, "/* one */\n#define A 1 // two\nint a; // says\n", .{ .assembly = true, .comments = true, .features = .{ .c = true } }, &w);
+    try std.testing.expectEqualStrings(" /* one */\n\nint a;\n // says\n", w.buffered());
+}
+
 test "assembly through the preprocessor" {
     var buf: [1000]u8 = undefined;
     var w: W = .fixed(&buf);
