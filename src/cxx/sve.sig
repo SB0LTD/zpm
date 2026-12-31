@@ -10,7 +10,7 @@
 //! and a `|`, then instructions with `;` between them. In those `%2` is the number of the register that
 //! argument 2 is in, or its value if it has to be a constant, `%r` that of the result, `%2+1` one more and
 //! `%2*4` four times that. The program writes the letter: `z%0.s`, `p%1/m`, `[x%2]`, `#%3`.
-//! Arguments: z0 to z7, p0 to p3, pn8 to pn11, x9 to x15 and x0 to x7. Results: z24 to z27, p4 to p7, pn12,
+//! Arguments: z0 to z7, p0 to p3 and then p8 to p11, pn8 to pn11, x9 to x15 and x0 to x7. Results: z24 to z27, p4 to p7, pn12,
 //! x8. For the instructions themselves: z28 to z31, p13 to p15, x16 and x17.
 //!
 //! Calls. The procedure call standard has such values in z0 to z7 and p0 to p3, and has the function keep
@@ -315,7 +315,7 @@ pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref
         }
         const v = try l.expr(x);
         if (of(t, ty)) |s| {
-            const p = if (s.element == .count) Free.next(&free.pn, s.count, 12) else if (s.element == .bool) Free.next(&free.p, s.count, 4) else Free.next(&free.z, s.count, 8);
+            const p = if (s.element == .count) Free.next(&free.pn, s.count, 12) else if (s.element == .bool) Free.next(&free.p, s.count, 4) orelse Free.next(&free.pn, s.count, 12) else Free.next(&free.z, s.count, 8);
             const g = free.general() orelse return l.no(i, many);
             args[k] = .{ .reg = p orelse return l.no(i, many) };
             try w.move(false, s, p.?, g);
