@@ -870,7 +870,7 @@ test "a tail call gives its frame back and jumps" {
     }
 }
 test "a naked function is its body" {
-    for ([_]bool{ true, false }) |good| {
+    for ([_]bool{ true, true, false }, [_]bool{ false, true, false }) |good, elfv1| {
         var s: ir.Scratch = .{ .mem = &test_mem };
         var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
         const b = try f.newBlock();
@@ -887,7 +887,7 @@ test "a naked function is its body" {
         _ = try f.append(b, .{ .op = .unreach });
         try opt.optimize(&f, &s, .{ .bytes = 0 });
         var p = try code(&s, false);
-        const r = ppc.generate(&f, &s, .{ .naked = true }, &p);
+        const r = ppc.generate(&f, &s, .{ .naked = true, .elfv1 = elfv1 }, &p);
         if (!good) {
             try std.testing.expectError(error.Unsupported, r);
             continue;
