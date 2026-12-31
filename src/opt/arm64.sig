@@ -1444,6 +1444,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     const fwd = try emit.forward(f, s, &e);
     f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
     f.frame_at = if (record) .{ .reg = fp } else .{};
+    f.built = .{ .size = @as(u32, if (record) 16 else 0) + @as(u32, if (conf.varargs) 64 else 0) + e.saved_size + e.size, .saved = 8 * @as(u32, @intCast(n)) };
     try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, k| {
         if (fwd[b] != b) continue;

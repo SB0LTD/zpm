@@ -845,6 +845,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     // rbp and rsp in DWARF.
     f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
     f.frame_at = .{ .reg = 6 };
+    const pushed = 8 * @as(u32, @popCount(frame.saved_gp));
+    f.built = .{ .size = 8 + pushed + conf.extra + frame.size, .saved = pushed };
     const fwd = try forward(f, s, &e);
     for (f.rpo[0..f.nr], 0..) |b, i| {
         if (fwd[b] != b) continue;

@@ -170,7 +170,6 @@ pub const Debug = struct {
         marks: []const Mark = &.{},
         /// The points of `ir.Func.vars`.
         points: []const pdb.model.Point = &.{},
-        frame: ?Frame = null,
     };
     /// The code of the function in `l` is written.
     pub fn function(d: *Debug, l: *lower.Lower, code: Code) Error!void {
@@ -225,7 +224,7 @@ pub const Debug = struct {
             .first_block = first_block,
             .blocks = d.blocks.len - first_block,
             .group = if (l.g.selectany) l.g.link else "",
-            .frame_size = code.frame,
+            .frame_size = if (l.f.built) |x| .{ .size = x.size, .saved = x.saved, .reg = slots.reg } else null,
         });
     }
     const Ranges = struct {

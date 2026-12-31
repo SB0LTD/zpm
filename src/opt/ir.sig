@@ -619,6 +619,10 @@ pub const Scratch = struct {
     }
 };
 
+/// Bytes the prologue takes from the stack below the return address or where that was, and those of
+/// them for registers that are given back. Only of processors Windows runs on.
+pub const Built = struct { size: u32, saved: u32 };
+
 pub const Caps = struct { insts: u32, blocks: u32, extra: u32, slots: u32 };
 
 /// A place in the frame that stays from the end of the prologue to the way out: a register by
@@ -664,6 +668,7 @@ pub const Func = struct {
     /// slots that are `used`, and this is what `frame` with the number 1 gives.
     slots_at: Anchor = .{},
     frame_at: Anchor = .{},
+    built: ?Built = null,
     vars: variables.Vars = .{},
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {

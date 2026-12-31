@@ -1427,6 +1427,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (conf.naked and (frame.size != 0 or frame.realign != 0 or frame.saved_gp != 0)) return error.Unsupported;
     f.slots_at = .{ .reg = as.esp };
     f.frame_at = if (conf.naked) .{} else .{ .reg = as.ebp };
+    const pushed = 4 * @as(u32, @popCount(frame.saved_gp));
+    f.built = if (conf.naked) null else .{ .size = 4 + pushed + frame.size, .saved = pushed };
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;
