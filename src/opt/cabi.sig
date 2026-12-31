@@ -488,6 +488,18 @@ pub const State = struct {
         if (t0.size == 0) return .{ .kind = .ignore };
         var leaf: [1]Leaf = undefined;
         const t = if (s.soft) integers(s.abi, t0, &leaf) else t0;
+        if (s.soft and t.size == 16) switch (s.abi) {
+            // Two doubles: as many registers as arguments of the library have.
+            .o32 => if (t0.complex and t0.leaves[0].kind == .float) return s.row(t, 0, 4, 2, 0, false),
+            // The second half in $4, not in $3: so GCC has it.
+            .n64 => if (isFloat(t0) and !t0.complex) {
+                var p: Pass = .{ .kind = .parts };
+                p.add(0, 8, Loc.gp(2));
+                p.add(8, 8, Loc.gp(4));
+                return p;
+            },
+            else => {},
+        };
         switch (t.vector) {
             .none, .indirect => {},
             .split => return s.retSplit(t),
@@ -1695,6 +1707,21 @@ test "floats in general registers" {
             for (p.slice()) |part| try testing.expectEqual(.gp, @as(Loc, @bitCast(part.loc)).kind);
         }
     }
+    // MIPS: a double from an even register on, the result in $2 and $3; two of them in $2 to $5.
+    var o: State = .init(.o32, false);
+    o.soft = true;
+    try testing.expectEqual(Loc.gp(2), o.ret(f64_).parts[0].loc);
+    try testing.expectEqual(Loc.gp(4), o.arg(int(4), true).parts[0].loc);
+    try testing.expectEqual(Loc.gp(6), o.arg(f64_, true).parts[0].loc);
+    try testing.expectEqual(Loc.stack(16), o.arg(f64_, true).parts[0].loc);
+    const two: Type = .{ .size = 16, .alignment = 8, .complex = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .float }, .{ .off = 8, .size = 8, .kind = .float } } };
+    try testing.expectEqual(4, o.ret(two).n);
+    try testing.expectEqual(Loc.gp(5), o.ret(two).parts[3].loc);
+    var w: State = .init(.n64, false);
+    w.soft = true;
+    try testing.expectEqual(Loc.gp(4), w.ret(long).parts[1].loc);
+    try testing.expectEqual(Loc.gp(4), w.arg(f64_, true).parts[0].loc);
+    try testing.expectEqual(Loc.gp(6), w.arg(long, true).parts[0].loc);
     var q: State = .init(.sysv, false);
     q.soft = true;
     try testing.expectEqual(2, q.ret(f80_).n);
