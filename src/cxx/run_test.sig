@@ -2079,6 +2079,10 @@ test "built-in functions" {
         \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
         \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
         \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(-2) == 2 && __builtin_ffsll(1LL << 40) == 41 && __builtin_parity(7) == 1);
+        \\  int bits = 40, none = 0;
+        \\  if (__builtin_ffs(bits) != 4 || __builtin_ffs(none) != 0 || __builtin_ffsll((long long)bits << 32) != 36 || __builtin_ffsl(none) != 0) return 6;
+        \\  if (__builtin_parity(bits) != 0 || __builtin_parityll(bits + 1) != 1) return 7;
         \\  if (__builtin_is_constant_evaluated()) return 4;
         \\  int n = 3;
         \\  return __builtin_expect(n == 3, 1) ? 0 : 5;
@@ -2585,6 +2589,52 @@ test "attributes for the linker" {
     try std.testing.expect(try x.compile("extern \"C\" int f() __attribute__((alias(\"g\"))); int main() { return f(); }", settings[0]));
     try std.testing.expectError(error.Invalid, x.m.finishText());
     try std.testing.expectEqual(1, x.bench.log.errors);
+}
+
+test "weak names: attributes and #pragma weak" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" int before(int);
+        \\#pragma weak before
+        \\#pragma weak behind
+        \\extern "C" { int behind(int); int strong(int); extern int data __attribute__((weak)); }
+        \\bool is_there = behind != nullptr;
+        \\bool other_there = &data;
+        \\int main() { return (before != nullptr ? before(1) : 2) + (behind ? behind(1) : 3) + strong(1); }
+    , settings[0]));
+    try x.m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak before\n", "\t.weak behind\n", "\t.weak data\n" }) |s| try std.testing.expect(std.mem.indexOf(u8, text, s) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\t.weak strong\n") == null);
+    // Both variables get their values when the program runs.
+    try std.testing.expect(x.m.starts != 0);
+    try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
+}
+
+test "static data with numbers as pointers needs no code" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\typedef void (*handler)(int);
+        \\void *const failed = (void *)-1;
+        \\extern const unsigned long ignore, error;
+        \\const unsigned long ignore = (unsigned long)(handler)1, error = (unsigned long)(handler)-1;
+        \\int number;
+        \\char *bytes = reinterpret_cast<char *>(&number);
+        \\struct S { handler h; void *p; } s = { (handler)1, reinterpret_cast<void *>(16) };
+        \\int main() {
+        \\  if (failed != (void *)-1 || ignore != 1 || error != -1UL) return 1;
+        \\  if (s.h != (handler)1 || (unsigned long)s.p != 16) return 2;
+        \\  *bytes = 1;
+        \\  return number == 0 ? 3 : 0;
+        \\}
+    , settings[0]));
+    try std.testing.expectEqual(@as(u32, 0), x.m.starts);
+    // In a constant expression they are not allowed.
+    try std.testing.expect(!try x.compile("constexpr void *p = (void *)1; int main() { return p != nullptr; }", settings[0]));
 }
 
 test "templates of the compiler" {

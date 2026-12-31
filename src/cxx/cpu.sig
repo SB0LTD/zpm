@@ -12,6 +12,23 @@ const Arch = target.Target.Arch;
 /// Registers by their bits.
 pub const Clobbers = struct { gp: u32 = 0, sse: u32 = 0 };
 pub const Model = enum { local_exec, initial_exec, dynamic };
+/// Instructions that leave the address the thread's variables are found from (ELF) in the first
+/// register. Null: this processor has none to tell.
+pub fn threadPointer(arch: Arch) ?[]const u8 {
+    return switch (arch) {
+        .x86_64 => "\tmovq %fs:0, %rax\n",
+        .x86 => "\tmovl %gs:0, %eax\n",
+        .aarch64 => "\tmrs x0, tpidr_el0\n",
+        .riscv64, .riscv32 => "\tmv a0, tp\n",
+        .loongarch64 => "\tmove $a0, $tp\n",
+        .mips, .mipsel, .mips64, .mips64el => "\trdhwr $4, $29\n",
+        .powerpc64, .powerpc64le => "\tmr 3, 13\n",
+        .powerpc => "\tmr 3, 2\n",
+        .s390x => "\tear %r2, %a0\n\tsllg %r2, %r2, 32\n\tear %r2, %a1\n",
+        .sparc, .sparc64 => "\tmov %g7, %o0\n",
+        else => null,
+    };
+}
 /// Instructions that leave the address of a variable of the thread in the first register.
 pub const Tls = struct { text: []const u8, changed: Clobbers = .{}, stack: u32 = 0 };
 

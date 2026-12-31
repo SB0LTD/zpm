@@ -175,7 +175,12 @@ pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         }
         // The first is the object's own: with it the way to the others is known.
         const r = if (is_part and x.through != none) at(try virtualBase(l, self, d, x.through), @intCast(x.offset)) else at(self, @intCast(x.at));
-        try l.store(l.ptr, r, value, false);
+        if (l.m.o.tsan) {
+            // Writing the pointer again that is there is no race with a call that reads it.
+            l.nothrow = true;
+            _ = try l.callNamed("__tsan_vptr_update", .none, &.{ .{ .v = try l.addr(r) }, .{ .v = value } }, &.{ l.ptrRep(), l.ptrRep() });
+            _ = try l.add(.{ .op = .store, .ty = l.ptr, .a = r.p, .c = value, .imm = r.off, .flags = .{ .constant = true } });
+        } else try l.store(l.ptr, r, value, false);
     }
 }
 

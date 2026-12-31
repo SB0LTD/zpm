@@ -6,6 +6,7 @@ const std = @import("std");
 const opt = @import("opt");
 const lex = @import("lex.sig");
 const lower = @import("lower.sig");
+const ubsan = @import("ubsan.sig");
 const half16 = @import("half.sig");
 const ir = opt.ir;
 const V = ir.V;
@@ -300,7 +301,7 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
 
 pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
-    const checked = (l.m.o.trap_undefined or l.m.o.trap_overflow) and i.signed and i.bits == ty.bits() and ty.size() >= 4;
+    const checked = l.site != null and opt.ubsan.overflowCheck(l, i.signed) != null;
     const o: ir.Op = switch (op) {
         .plus => .add,
         .minus => .sub,
@@ -309,30 +310,19 @@ pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
         .pipe => return l.bin(.@"or", ty, a, b),
         .caret => return l.bin(.xor, ty, a, b),
         .slash, .percent => {
-            if (l.m.o.trap_undefined) {
-                try l.check(try l.cmpc(.eq, ty, b, 0));
-                if (i.signed) {
-                    const low = try l.cmp(.eq, ty, a, try l.con(ty, @as(i64, std.math.minInt(i64)) >> @intCast(64 - ty.bits())));
-                    try l.check(try l.bin(.@"and", .i8, low, try l.cmpc(.eq, ty, b, -1)));
-                }
+            if (l.site) |t| {
+                try opt.ubsan.division(l, i, a, b, t);
+                if (l.traces(.divide)) try opt.coverage.divided(l, i, b);
             }
             const div = op == .slash;
             return l.wrap(try l.bin(if (i.signed) (if (div) .sdiv else .srem) else if (div) .udiv else .urem, ty, a, b), i, null);
         },
-        .less_less => {
-            if (l.m.o.trap_undefined) try l.check(try l.cmpc(.uge, ty, b, i.bits));
-            const r = try l.bin(.shl, ty, a, b);
-            if (checked and l.m.o.trap_undefined) try l.check(try l.cmp(.ne, ty, try l.bin(.sar, ty, r, b), a));
-            return l.wrap(r, i, null);
-        },
-        .greater_greater => {
-            if (l.m.o.trap_undefined) try l.check(try l.cmpc(.uge, ty, b, i.bits));
-            return l.bin(if (i.signed) .sar else .shr, ty, a, b);
-        },
+        .less_less => return l.wrap(try l.bin(.shl, ty, a, b), i, null),
+        .greater_greater => return l.bin(if (i.signed) .sar else .shr, ty, a, b),
         else => return error.Unsupported,
     };
-    const r = try l.add(.{ .op = o, .ty = ty, .a = a, .b = b, .flags = .{ .nsw = i.signed and i.bits == ty.bits() and !l.m.o.wrapv and !checked } });
-    if (checked) try l.check(try l.overflows(op, i, a, b, r));
+    const r = try l.add(.{ .op = o, .ty = ty, .a = a, .b = b, .flags = .{ .nsw = i.signed and i.bits == ty.bits() and !l.m.o.wrapv and opt.ubsan.overflowCheck(l, true) == null } });
+    if (checked) try ubsan.result(l, op, i, a, b, r, l.site.?);
     return l.wrap(r, i, null);
 }
 

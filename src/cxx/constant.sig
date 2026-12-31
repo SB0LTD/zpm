@@ -80,6 +80,13 @@ pub const Value = union(enum) {
     nothing,
 };
 
+/// A weak function or variable has the address 0 when nobody defines it.
+fn mayBeMissing(u: *const unit.Unit, a: Address) bool {
+    if (a.base != .decl or a.offset != 0) return false;
+    const d = u.decl(a.x);
+    return d.flags.weak and (d.kind == .function or d.kind == .variable);
+}
+
 /// One number, pointer or reference in an object.
 pub const Cell = struct {
     value: Value = .nothing,
@@ -1360,6 +1367,7 @@ pub const Runner = struct {
             const same = x.sameObject(y);
             switch (k) {
                 .equal_equal, .bang_equal => {
+                    if ((x.isNull() and mayBeMissing(u, y)) or (y.isNull() and mayBeMissing(u, x))) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                     const equal = same and x.offset == y.offset;
                     return .{ .int = @intFromBool(equal == (k == .equal_equal)) };
                 },
@@ -1419,6 +1427,7 @@ pub const Runner = struct {
                 }
             },
             .address => |a| {
+                if (t.kind(to) == .bool and mayBeMissing(u, a)) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                 if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull() or a.offset != 0) };
                 if (t.kind(to) == .pointer or t.kind(to) == .nullptr or t.kind(to) == .member_ptr) return v;
             },
@@ -1432,6 +1441,9 @@ pub const Runner = struct {
         if (t.sub == @backingInt(unit.CastKind.bit)) return memory.bitCast(r, i, t, null);
         const from = u.tree(t.a);
         const v = try r.eval(t.a);
+        if (r.p.folding and from.category == .prvalue and t.category == .prvalue) {
+            if (try r.folded(v, from.ty, t.ty, t.sub == @backingInt(unit.CastKind.reinterpret))) |x| return x;
+        }
         if (t.sub == @backingInt(unit.CastKind.reinterpret) or t.sub == @backingInt(unit.CastKind.dynamic)) return r.fail(i, "this cast is not allowed in a constant");
         if (u.types.kind(t.ty) == .void) return .nothing;
         // Arrays and functions become pointers.
@@ -1445,6 +1457,28 @@ pub const Runner = struct {
         // Lvalues stay where they are, or give their value.
         if (t.category != .prvalue) return r.moved(i, v, from.ty, t.ty);
         return r.convert(i, try r.load(t.a, v, from.ty), from.ty, t.ty);
+    }
+
+    /// The casts between numbers and pointers that need no code: `(void *)-1`, `(long)(void *)1`,
+    /// and with `again` those from one pointer to another. Null: another cast.
+    fn folded(r: *Runner, v: Value, from: Type, to: Type, again: bool) Error!?Value {
+        const p = r.p;
+        const t = &p.u.types;
+        const pointer = t.kind(to) == .pointer;
+        switch (v) {
+            .int => |x| {
+                if (!pointer or !(t.isInteger(from) or t.kind(from) == .enum_)) return null;
+                return .{ .address = .{ .offset = @truncate(wrap(p, t.differenceType(), x)) } };
+            },
+            .address => |a| {
+                if (t.kind(from) != .pointer) return null;
+                if (pointer) return if (again) v else null;
+                // The address of something is known to the linker only.
+                if (!a.isNull() or t.kind(to) == .bool or !(t.isInteger(to) or t.kind(to) == .enum_)) return null;
+                return .{ .int = wrap(p, to, wrap(p, t.sizeType(), a.offset)) };
+            },
+            else => return null,
+        }
     }
 
     /// An address of a `from`, now of a `to`: a base, a class made from it, or the same with other qualifiers.
@@ -1737,6 +1771,8 @@ pub const Runner = struct {
                 return .{ .int = @ctz(x) };
             },
             .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll => return .{ .int = @popCount(x) },
+            .__builtin_parity, .__builtin_parityl, .__builtin_parityll => return .{ .int = @popCount(x) & 1 },
+            .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => return .{ .int = if (x == 0) 0 else @as(i128, @ctz(x)) + 1 },
             else => return r.fail(i, "this function is no constant"),
         }
     }

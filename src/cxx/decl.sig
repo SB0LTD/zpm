@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const ubsan = @import("opt").ubsan;
 
 const none = base.none;
 const Error = base.Error;
@@ -72,10 +73,15 @@ pub const Attributes = struct {
         const y = &b.linkage;
         if (y.alias != none) x.alias = y.alias;
         if (y.section != none) x.section = y.section;
+        if (y.tls_model) |k| x.tls_model = k;
         x.constructor = y.constructor orelse x.constructor;
         x.destructor = y.destructor orelse x.destructor;
         x.init_priority = @min(x.init_priority, y.init_priority);
         x.dllexport = x.dllexport or y.dllexport;
+        x.no_ubsan |= y.no_ubsan;
+        x.nonnull |= y.nonnull;
+        if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         x.unprotected = x.unprotected or y.unprotected;
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
@@ -267,6 +273,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     if (try linking(p, a, n, open, where)) return;
+    if (try sanitizing(p, a, n, open, where)) return;
     if (open) try p.skipBalanced();
     const Flag = struct { []const u8, []const u8 };
     inline for ([_]Flag{
@@ -296,11 +303,11 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name };
+    const Which = enum { alias, section, tls_model, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
-        .alias, .section, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
+        .alias, .section, .tls_model, .visibility, .type_visibility, .import_module, .import_name, .export_name => {
             try p.expect(.l_paren);
             const s = p.u.text(p.token().sym);
             if (!p.at(.string_lit) or s.len < 3 or s[0] != '"') return p.fail("a name in quotes is expected here");
@@ -313,6 +320,10 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
                     if (links) @field(x, @tagName(k)) = try p.u.symbols.intern(text);
                 },
                 .alias => x.alias = try p.u.symbols.intern(text),
+                .tls_model => {
+                    const eql = std.mem.eql;
+                    x.tls_model = if (eql(u8, text, "local-exec")) .local_exec else if (eql(u8, text, "initial-exec")) .initial_exec else if (eql(u8, text, "local-dynamic") or eql(u8, text, "global-dynamic")) .dynamic else return p.fail("this is no model for variables of a thread");
+                },
                 .section => x.section = try p.u.symbols.intern(text),
                 else => {
                     // What only this program sees is hidden everywhere.
@@ -346,6 +357,59 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
         .dllexport => x.dllexport = true,
         .no_stack_protector => x.unprotected = true,
     }
+    a.links = true;
+    return true;
+}
+
+/// Attributes about checks of the program while it runs, and returns_twice. False when `n` is none of them.
+fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
+    const eql = std.mem.eql;
+    const x = &a.linkage;
+    if (eql(u8, n, "returns_twice")) {
+        if (open) return false;
+        x.returns_twice = true;
+    } else if (eql(u8, n, "no_sanitize_thread")) {
+        x.no_tsan = true;
+    } else if (eql(u8, n, "no_sanitize_coverage")) {
+        x.no_coverage = true;
+    } else if (eql(u8, n, "no_sanitize_undefined")) {
+        x.no_ubsan |= ubsan.Set.all.bits;
+    } else if (open and eql(u8, n, "no_sanitize")) {
+        p.next();
+        while (!p.at(.r_paren)) {
+            if (p.eat(.comma)) continue;
+            const s = p.u.text(p.token().sym);
+            if (!p.at(.string_lit) or s.len < 2 or s[0] != '"') return p.fail("no_sanitize takes the names of sanitizers in quotes");
+            const name = s[1 .. s.len - 1];
+            const all = eql(u8, name, "all");
+            if (all or eql(u8, name, "thread")) x.no_tsan = true;
+            if (all or eql(u8, name, "coverage")) x.no_coverage = true;
+            // Of the others there is nothing to switch off.
+            switch (ubsan.named(name)) {
+                .set => |k| x.no_ubsan |= k.bits,
+                .absent, .unknown => {},
+            }
+            p.next();
+        }
+        p.next();
+    } else if (eql(u8, n, "returns_nonnull") and p.u.options.nonnull) {
+        x.returns_nonnull = true;
+        x.nonnull_loc = where;
+    } else if (eql(u8, n, "nonnull") and p.u.options.nonnull) {
+        x.nonnull_loc = where;
+        if (open) {
+            p.next();
+            while (!p.at(.r_paren)) {
+                if (p.eat(.comma)) continue;
+                const e = try exprs.constantExpression(p);
+                if (p.isDependentTree(e)) continue;
+                const k = try constant.unsigned(p, e);
+                // Those behind are not looked at.
+                if (k >= 1 and k <= 32) x.nonnull |= @as(u32, 1) << @intCast(k - 1);
+            }
+            p.next();
+        } else x.nonnull = std.math.maxInt(u32);
+    } else return false;
     a.links = true;
     return true;
 }
@@ -1492,6 +1556,18 @@ pub fn declaration(p: *Parser) Error!void {
 
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
+    if (std.mem.startsWith(u8, text, "weak ")) {
+        const u = p.u;
+        const name = std.mem.trim(u8, text[4..], " \t");
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t=,()") != null) return p.unsupported("#pragma weak with anything but a name is not supported");
+        // Names of C++ are not looked up by what the linker calls them.
+        if (std.mem.startsWith(u8, name, "_Z")) return p.unsupported("#pragma weak with a mangled name is not supported");
+        if (u.weak_count == u.weak_names.len) return p.unsupported("this many #pragma weak are not supported");
+        u.weak_names[u.weak_count] = try u.symbols.intern(name);
+        u.weak_count += 1;
+        for (0..u.decls.len) |d| u.weaken(@intCast(d));
+        return p.next();
+    }
     if (!std.mem.startsWith(u8, text, "pack")) {
         // Visibility and the like say nothing about what the program does.
         const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute");
