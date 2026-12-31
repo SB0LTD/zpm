@@ -21,6 +21,7 @@ pub const vector = @import("vector.sig");
 pub const counters = @import("counters.sig");
 pub const shape = @import("shape.sig");
 pub const pointers = @import("pointers.sig");
+pub const placement = @import("placement.sig");
 pub const dse = @import("dse.sig");
 pub const combine = @import("combine.sig");
 pub const split64 = @import("split64.sig");
@@ -167,6 +168,7 @@ test {
     _ = counters;
     _ = shape;
     _ = pointers;
+    _ = placement;
     _ = dse;
     _ = combine;
     _ = split64;

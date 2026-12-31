@@ -9,6 +9,7 @@ const sel = @import("select.sig");
 const simplify = @import("simplify.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
+const placement = @import("placement.sig");
 pub const as = @import("arm64_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -1426,7 +1427,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
     f.frame_at = if (record) .{ .reg = fp } else .{};
     try e.enter();
-    for (f.rpo[0..f.nr], 0..) |b, k| {
+    const placed = try placement.order(f, s);
+    for (placed, 0..) |b, k| {
         if (fwd[b] != b) continue;
         try e.rest();
         try sink.label(b);
@@ -1475,7 +1477,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[k + 1 .. f.nr]) |q| if (fwd[q] == q) {
+        for (placed[k + 1 ..]) |q| if (fwd[q] == q) {
             next = q;
             break;
         };

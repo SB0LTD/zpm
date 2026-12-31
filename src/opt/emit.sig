@@ -13,6 +13,7 @@ const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const Op = enum(u8) {
     // general: d <- b, or d <- d op b; ty is the width
@@ -861,7 +862,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
     f.frame_at = .{ .reg = 6 };
     const fwd = try forward(f, s, &e);
-    for (f.rpo[0..f.nr], 0..) |b, i| {
+    const placed = try placement.order(f, s);
+    for (placed, 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);
         if (b == 0) {
@@ -905,7 +907,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {
+        for (placed[i + 1 ..]) |n| if (fwd[n] == n) {
             next = n;
             break;
         };

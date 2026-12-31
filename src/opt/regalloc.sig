@@ -15,6 +15,7 @@ const Error = ir.Error;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const rax = 0;
 pub const rcx = 1;
@@ -319,7 +320,7 @@ pub const run = For(X86).run;
 pub fn freq(f: *const Func, b: B) f32 {
     var x: f32 = 1;
     for (0..@min(f.blocks[b].depth, 6)) |_| x *= 10;
-    return x;
+    return x * placement.weight(f, b);
 }
 
 /// Where the conventions want values, and copies worth saving, on every processor.
