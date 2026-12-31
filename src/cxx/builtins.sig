@@ -25,6 +25,8 @@ const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gnu = @import("gnu.sig");
 const rules = @import("rules.sig");
+const padding = @import("padding.sig");
+const lifetime = @import("lifetime.sig");
 
 const V = opt.ir.V;
 const Ty = opt.ir.Ty;

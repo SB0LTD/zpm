@@ -146,6 +146,9 @@ pub const Frame = struct {
     /// Alignment to force on the stack pointer; 0: it is right already.
     realign: u32,
     saved_gp: u32,
+    /// `size` when nothing but the return address and the saved registers is above, without the
+    /// frame pointer that `size` counts with.
+    bare: u32 = 0,
 };
 
 /// Something of the caller's stack is found from the frame pointer, or the program asks for it.
@@ -971,6 +974,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         } else {
             const above = 16 + 8 * @as(u32, @popCount(saved));
             frame.size = std.mem.alignForward(u32, above + size, need) - above;
+            frame.bare = std.mem.alignForward(u32, above - 8 + size, need) - (above - 8);
         }
     }
     try sink.begin(frame);
