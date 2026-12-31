@@ -470,7 +470,7 @@ pub fn pragma(x: *unit.Vtordisp, text: []const u8) bool {
         any = true;
         if (std.mem.eql(u8, w, "push")) {
             if (x.depth == 32) return false;
-            x.pushed = x.pushed << 2 | @backingInt(x.now);
+            x.pushed = (x.pushed << 2) | @backingInt(x.now);
             x.depth += 1;
         } else if (std.mem.eql(u8, w, "pop")) {
             if (x.depth == 0) return false;
