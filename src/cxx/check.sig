@@ -1564,8 +1564,10 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
             }
         }
     }
-    const c = try convert_.sequence(p, e, target, .{ .explicit = true });
+    var c = try convert_.sequence(p, e, target, .{ .explicit = true });
     if (c.good()) {
+        // The program says that it wants this.
+        if (c.loose) |*how| how.warning = "";
         const v = try convert_.apply(p, e, &c, target);
         var z = u.tree(v).*;
         if (v == e and !t.isRef(target) and z.op != .construct) {

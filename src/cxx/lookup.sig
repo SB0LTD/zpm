@@ -86,8 +86,8 @@ pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32
         const t = u.target_of(d);
         if (passes(u, t, filter)) try push(u, mark, t);
     }
-    // The name of a class is a member of it.
-    if (u.scope(s).kind == .class) {
+    // The name of a class is a member of it, but not in C.
+    if (u.scope(s).kind == .class and !u.options.c) {
         const c = u.scope(s).decl;
         if (u.decl(c).name == name and filter != .namespaces and before == u.stack.len) try push(u, mark, c);
     }
@@ -259,6 +259,8 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
         const x = u.scope(s).*;
         f.scope = s;
         if (x.kind == .class) {
+            // The members of a struct of C are only seen behind `.` and `->`: `struct { T T; T b; }`.
+            if (u.options.c and u.classOf(x.decl).objc == none) continue;
             const c = try inClass(u, x.decl, name, filter);
             if (c.any(u)) return c;
             continue;
