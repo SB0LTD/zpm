@@ -218,6 +218,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             const c = try completeClass(p, a, where) orelse return true;
             const d = try classes.special(p, c, .destructor);
             if (d == none or u.funcOf(d).deleted) return false;
+            if (trait != .__has_trivial_destructor and u.decl(d).flags.access != .public) return false;
             return switch (trait) {
                 .__is_destructible => true,
                 .__is_nothrow_destructible => noThrow(p, d),
@@ -236,12 +237,13 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             if (k == .void or t.kind(b) == .func or t.kind(b) == .array) return false;
             const e = try valueOf(p, a, where);
             const made = try quietly(p, e, b, .{}) orelse return false;
+            if (!isOpen(p, made)) return false;
             return trait == .__is_convertible or try noThrowTree(p, made);
         },
         .__is_assignable, .__is_nothrow_assignable, .__is_trivially_assignable => {
             if (k == .void or t.kind(b) == .void) return false;
             const e = try p.make(.{ .op = .assign, .sub = @backingInt(lex.Kind.equal), .a = try valueOf(p, a, where), .b = try valueOf(p, b, where), .loc = where });
-            if (!try settles(p, e)) return false;
+            if (!try settles(p, e) or !isOpen(p, e)) return false;
             return switch (trait) {
                 .__is_assignable => true,
                 .__is_nothrow_assignable => noThrowTree(p, e),
@@ -384,7 +386,7 @@ fn constructs(p: *Parser, ty: Type, args: []const types.Arg, where: u32) Error!?
     const class = try completeClass(p, of, where);
     if (class) |c| {
         const d = try classes.special(p, c, .destructor);
-        if (d == none or u.funcOf(d).deleted) return null;
+        if (d == none or u.funcOf(d).deleted or u.decl(d).flags.access != .public) return null;
     } else if (args.len == 0 and !t.isRef(ty)) return none;
     const mark = u.stack.len;
     for (args) |a| {
@@ -396,7 +398,35 @@ fn constructs(p: *Parser, ty: Type, args: []const types.Arg, where: u32) Error!?
     }
     const l = try u.popList(mark);
     const e = try p.make(.{ .op = .construct, .b = l, .ty = of, .loc = where });
-    return if (try settles(p, e)) e else null;
+    return if (try settles(p, e) and isOpen(p, e)) e else null;
+}
+
+/// Whether everybody may call what `e` calls to make, convert or assign an object. The traits ask as
+/// somebody who has nothing to do with the classes, [meta.unary.prop]: friends do not matter.
+fn isOpen(p: *const Parser, e: u32) bool {
+    const u = p.u;
+    if (e == none) return true;
+    const x = u.tree(e).*;
+    switch (x.op) {
+        .construct => {
+            if (x.a != none and u.decl(x.a).flags.access != .public) return false;
+            for (u.list(x.b)) |a| if (!isOpen(p, a)) return false;
+            return true;
+        },
+        .call => {
+            for (u.list(x.b)) |a| if (!isOpen(p, a)) return false;
+            const f = u.tree(x.a).*;
+            if (f.op != .member or f.flags.set or u.decl(f.b).kind != .function) return true;
+            var o = f.a;
+            while (u.tree(o).op == .cast or u.tree(o).op == .paren or u.tree(o).op == .materialize) o = u.tree(o).a;
+            // One of a base can have been made public by a using-declaration.
+            const own = u.classType(u.tree(o).ty) orelse return true;
+            return isOpen(p, o) and (u.memberOf(f.b) != own or u.decl(f.b).flags.access == .public);
+        },
+        .cast, .materialize, .paren => return isOpen(p, x.a),
+        .assign => return isOpen(p, x.a) and isOpen(p, x.b),
+        else => return true,
+    }
 }
 
 /// A trait that gives a type, at its name.

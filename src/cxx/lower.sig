@@ -62,7 +62,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16: only moved around.
+    /// _Float16: arith.sig computes with it as a float.
     half,
     mem,
 
@@ -114,6 +114,8 @@ pub const Local = struct {
 pub const Cleanup = struct {
     kind: Kind = .object,
     slot: u32 = none,
+    /// The slot holds its address: a variable in the place of the result (result.sig).
+    behind: bool = false,
     ty: Type = .basic(.void),
     /// A slot that says whether it was made; none: it was.
     flag: u32 = none,
@@ -2038,6 +2040,7 @@ pub const Lower = struct {
             },
             else => return,
         }
+        if (c.behind) return l.destroy(.{ .p = try l.load(l.ptr, try l.slotRef(c.slot), false) }, c.ty);
         if (c.flag == none) return l.destroy(try l.slotRef(c.slot), c.ty);
         const yes = try l.newBlock();
         const end = try l.newBlock();

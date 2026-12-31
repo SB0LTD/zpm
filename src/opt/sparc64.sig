@@ -1128,11 +1128,11 @@ fn E(comptime Sink: type) type {
                 try e.three(.save, sp, sp, t0);
             }
             try e.frame(.window);
-            const whole = e.size & ~@as(i64, 4095);
-            if (e.conf.probe and whole != 0) {
-                try e.addImm(t0, sp, e.conf.bias() + whole);
+            const pages = e.size & ~@as(i64, 4095);
+            if (e.conf.probe and pages != 0) {
+                try e.addImm(t0, sp, e.conf.bias() + pages);
                 try e.addImm(t1, sp, e.conf.bias());
-                if (whole != e.size) try e.imm(.lduw, g0, t0, 0);
+                if (pages != e.size) try e.imm(.lduw, g0, t0, 0);
                 try e.imm(.add, t0, t0, -4096);
                 try e.imm(.lduw, g0, t0, 0);
                 try e.three(.subcc, g0, t0, t1);

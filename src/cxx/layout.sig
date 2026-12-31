@@ -498,36 +498,66 @@ fn claimAll(u: *Unit, s: *State, class: u32) Error!void {
     u.stack.len = vs + @as(u32, @intCast(places.len));
 }
 
-/// `meets` against the bases and members placed before the stack had `end` entries, and against
-/// the virtual bases already placed.
+/// `meets` for a virtual base `d` against the bases and members placed before the stack had `end`
+/// entries, and against the virtual bases already placed.
 fn meetsBelow(s: *State, d: u32, at: u64, end: u32, places: u32) Error!bool {
+    if (s.empties.limit == 0) return false;
+    return eachEmpty(s, d, at, Taken{ .s = s, .end = end, .places = places });
+}
+
+/// Asks `x.at` about every empty subobject of a base of class `d` at `at`, up to the first yes.
+fn eachEmpty(s: *const State, d: u32, at: u64, x: anytype) bool {
     const u = s.u;
     const c = u.classOf(d);
-    if (s.empties.limit == 0) return false;
-    if (c.empty) {
-        const all = u.stack.items[s.empties.mark..end];
-        var i: usize = 0;
-        while (i + 2 < all.len) : (i += 3) {
-            if (all[i] == d and all[i + 1] == @as(u32, @truncate(at)) and all[i + 2] == @as(u32, @truncate(at >> 32))) return true;
-        }
-        const others = u.stack.from(places);
-        i = 0;
-        while (i + 2 < others.len) : (i += 3) {
-            if (holds(u, others[i], others[i + 1] | (@as(u64, others[i + 2]) << 32), d, at)) return true;
+    if (!c.empty and (c.empty_limit == 0 or at >= s.empties.limit)) return false;
+    if (c.empty and x.at(d, at)) return true;
+    for (u.basesOf(d)) |b| if (!b.virtual and eachEmpty(s, b.class, at + b.offset, x)) return true;
+    for (u.fieldsOf(d)) |f| {
+        var t = u.decl(f).ty;
+        var n: u64 = 1;
+        while (u.types.kind(t) == .array and !u.types.node(t).flags.unknown) : (t = u.types.node(t).a) n *|= u.types.arrayLen(t);
+        const e = u.classType(t) orelse continue;
+        const k = u.classOf(e);
+        const from = at + u.fieldOf(f).offset;
+        var i: u64 = 0;
+        while (i < n and from + i * k.size < s.empties.limit) : (i += 1) {
+            if (eachEmpty(s, e, from + i * k.size, x)) return true;
+            for (0..k.nvbases) |v| {
+                const w = u.extra.items[k.vbases + 3 * v ..][0..3];
+                if (eachEmpty(s, w[0], from + i * k.size + (w[1] | (@as(u64, w[2]) << 32)), x)) return true;
+            }
         }
     }
-    for (u.basesOf(d)) |b| if (!b.virtual) {
-        if (try meetsBelow(s, b.class, at + b.offset, end, places)) return true;
-    };
     return false;
 }
 
-/// Whether an object of class `w` at `w_at` has a base of class `d` at `at`, or is one.
-fn holds(u: *const Unit, w: u32, w_at: u64, d: u32, at: u64) bool {
-    if (w == d and w_at == at) return true;
-    for (u.basesOf(w)) |b| if (!b.virtual and holds(u, b.class, w_at + b.offset, d, at)) return true;
-    return false;
-}
+/// Whether an empty class has its place already.
+const Taken = struct {
+    s: *const State,
+    end: u32,
+    places: u32,
+
+    fn at(x: Taken, d: u32, off: u64) bool {
+        const u = x.s.u;
+        const all = u.stack.items[x.s.empties.mark..x.end];
+        var i: usize = 0;
+        while (i + 2 < all.len) : (i += 3) if (all[i] == d and (all[i + 1] | (@as(u64, all[i + 2]) << 32)) == off) return true;
+        const others = u.stack.from(x.places);
+        i = 0;
+        while (i + 2 < others.len) : (i += 3) {
+            if (eachEmpty(x.s, others[i], others[i + 1] | (@as(u64, others[i + 2]) << 32), Same{ .d = d, .off = off })) return true;
+        }
+        return false;
+    }
+};
+const Same = struct {
+    d: u32,
+    off: u64,
+
+    fn at(x: Same, d: u32, off: u64) bool {
+        return x.d == d and x.off == off;
+    }
+};
 
 /// Where a base is in an object. `through`: the last virtual base on the way: its place is known
 /// only at run time when the object may be a part of a larger one.
@@ -697,6 +727,12 @@ test "virtual bases" {
     const both = try m.class(&.{ e1, e2 }, &.{}, .{});
     try m.expect(both, 2, 1, 2);
     try std.testing.expect((try findBase(&u, both, e)).?.ambiguous);
+    // An empty virtual base goes behind the member of another that has its type.
+    const em = try m.class(&.{}, &.{u.decl(e).ty}, .{});
+    u.fieldOf(u.fieldsOf(em)[0]).no_unique_address = true;
+    const v1 = try m.class(&.{ em, e }, &.{}, .{ .virt = true });
+    try std.testing.expectEqual(@as(u64, 0), (try findBase(&u, v1, em)).?.offset);
+    try std.testing.expect((try findBase(&u, v1, e)).?.offset != 0);
 }
 
 test "bit-fields" {

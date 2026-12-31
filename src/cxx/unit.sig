@@ -8,6 +8,7 @@ const lex = @import("lex.sig");
 const pp = @import("pp.sig");
 const types = @import("types.sig");
 const features = @import("features.sig");
+const diagnostic = @import("diagnostic.sig");
 const Target = @import("target.sig").Target;
 const constant = @import("constant.sig");
 
@@ -193,6 +194,10 @@ pub const Func = struct {
     explicit_this: bool = false,
     /// Its body is being read.
     reading: bool = false,
+    /// Declared inline only outside of its class.
+    inline_later: bool = false,
+    /// It has a `return` within an expression, `({ return x; })`.
+    returns_inside: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
     /// Parameters: declarations, `nparams` from `params` in `extra`.
@@ -277,6 +282,8 @@ pub const Class = struct {
     abstract: bool = false,
     has_user_constructor: bool = false,
     has_default_init: bool = false,
+    /// Says `friend` somewhere.
+    has_friends: bool = false,
     /// Has `operator<=> = default`.
     ordered: bool = false,
     aggregate: bool = false,
@@ -395,7 +402,8 @@ pub const Template = struct {
 };
 
 /// A made instance or an explicit specialization: (template, arguments) to its declaration.
-const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State };
+/// `by`: the function or class whose text needed it first (trace.sig).
+const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State, by: u32 = none };
 pub const State = enum(u8) { wanted, being_made, made, explicit };
 
 pub const ScopeKind = enum(u8) { global, namespace, class, enumeration, function, block, template, params };
@@ -548,7 +556,8 @@ pub const TreeFlags = packed struct(u8) {
     open_pack: bool = false,
     /// `b` is a list of declarations.
     set: bool = false,
-    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`.
+    /// constexpr if; `::new`; `delete[]`; a string's prefix is kept in `sub`; a call that is an
+    /// overloaded `=` or `+=`: its operands are computed from right to left.
     alt: bool = false,
     qualified: bool = false,
     /// Its type and conversions are settled.
@@ -615,6 +624,8 @@ pub const Unit = struct {
     target: Target,
     options: features.Options,
     tokens: []const pp.Token,
+    /// `Preprocessor.warnings`; without it nothing is warned about (warnings.sig).
+    warnings: ?*const diagnostic.State = null,
     types: types.Types,
     decls: List(Decl),
     scopes: List(Scope),

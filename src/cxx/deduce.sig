@@ -823,8 +823,14 @@ pub fn moreSpecialized(p: *Parser, a: u32, b: u32) Error!i8 {
     const x = u.templateOf(a).*;
     const y = u.templateOf(b).*;
     if (x.pattern == none or y.pattern == none) return 0;
-    const pa = t.params_of(u.decl(x.pattern).ty);
-    const pb = t.params_of(u.decl(y.pattern).ty);
+    const fa = u.decl(x.pattern).ty;
+    const fb = u.decl(y.pattern).ty;
+    // Conversion functions are told apart by what they give, [temp.func.order].
+    const convert = u.decl(x.pattern).kind == .function and u.decl(y.pattern).kind == .function and u.funcOf(x.pattern).role == .conversion and u.funcOf(y.pattern).role == .conversion;
+    const ra = [1]Type{t.node(fa).a};
+    const rb = [1]Type{t.node(fb).a};
+    const pa: []const Type = if (convert) &ra else t.params_of(fa);
+    const pb: []const Type = if (convert) &rb else t.params_of(fb);
     const a_fits_b = try atLeast(p, y.depth, pb, pa);
     const b_fits_a = try atLeast(p, x.depth, pa, pb);
     if (a_fits_b != b_fits_a) return if (a_fits_b) 1 else -1;
