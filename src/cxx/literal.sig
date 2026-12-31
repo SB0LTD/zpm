@@ -160,6 +160,19 @@ pub fn number(text: []const u8, long_double: u32) Error!Number {
     return n;
 }
 
+/// `wb`, `uwb`, `wbu` of C23: a _BitInt just large enough; whether it is unsigned. null: another suffix.
+pub fn bitPrecise(suffix: []const u8) ?bool {
+    var s = suffix;
+    var unsigned = false;
+    if (s.len == 3) {
+        const first = std.ascii.toLower(s[0]) == 'u';
+        if (!first and std.ascii.toLower(s[2]) != 'u') return null;
+        unsigned = true;
+        s = if (first) s[1..] else s[0..2];
+    }
+    return if (std.mem.eql(u8, s, "wb") or std.mem.eql(u8, s, "WB")) unsigned else null;
+}
+
 /// The suffix of an imaginary number without its `i` or `j`: "", "f", "l"; null: it is none.
 pub fn withoutI(suffix: []const u8) ?[]const u8 {
     const isI = struct {

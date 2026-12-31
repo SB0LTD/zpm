@@ -111,6 +111,38 @@ test "imports, frameworks and modules" {
     }, o, "a #import inner b private d __OBJC__ 0 @end class o");
 }
 
+test "#embed" {
+    const list = [_]testkit.FileText{
+        .{ "dir/main.c",
+            \\#define FILE "data.bin"
+            \\#define N 2
+            \\a
+            \\#embed "data.bin"
+            \\b
+            \\#embed FILE limit(N - 1) prefix(1 +) suffix(, 0)
+            \\c
+            \\#embed <far.bin> __limit__(4) clang::offset(1)
+            \\d
+            \\#embed "none.bin" if_empty(7) prefix(8)
+            \\#if __has_embed("data.bin") == 1 && __has_embed("none.bin") == 2 && __has_embed("data.bin" limit(0)) == 2 && !__has_embed("zz") && !__has_embed("data.bin" zz(1))
+            \\ok
+            \\#endif
+            \\#if __has_c_attribute(nodiscard) == 202311 && !defined(__has_cpp_attribute) && 3wb == 3
+            \\ok
+            \\#endif
+        },
+        .{ "dir/data.bin", "\xff\x00\n" },
+        .{ "dir/none.bin", "" },
+        .{ "embed/far.bin", "xAB" },
+    };
+    try expectText(&list, .{ .features = .{ .c = true, .standard = 23 }, .embed_dirs = &.{.{ .path = "embed" }} }, "a 255, 0, 10 b 1 + 255 , 0 c 65, 66 d 7 ok ok");
+}
+
+test "trigraphs" {
+    try expectText(&.{.{ "main.c", "??=define A 1\nA??(0??) \"??/n\"" }}, .{ .features = .{ .c = true, .standard = 17 }, .trigraphs = true }, "1[0] \"\\n\"");
+    try expectText(&.{.{ "main.c", "\"??!\"" }}, .{ .features = .{ .c = true, .standard = 17 } }, "\"??!\"");
+}
+
 test "built-in macros and pragmas" {
     try expectMacro("__LINE__ __COUNTER__ __COUNTER__\n__LINE__ __FILE__\n#line 50 \"x.y\"\n__LINE__ __FILE__", "1 0 1 2 \"main.cc\" 50 \"x.y\"");
     try expectMacro("#define min 1\n#pragma push_macro(\"min\")\n#undef min\nmin\n_Pragma(\"pop_macro(\\\"min\\\")\") min", "min 1");

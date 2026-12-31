@@ -808,6 +808,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     var is_const = false;
     var is_volatile = false;
     var is_atomic = false;
+    // The `auto` of C, which says something only without a type.
+    var automatic = false;
     p.written = none;
     // Changes only with `s.ty`.
     var shape: u32 = none;
@@ -911,7 +913,9 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 } else is_atomic = true;
                 continue;
             },
-            .kw_auto => {
+            .kw_auto => if (u.options.c and std.mem.eql(u8, u.text(p.token().sym), "auto")) {
+                automatic = true;
+            } else {
                 if (has_type) return p.fail("two types in one declaration");
                 s.ty = .basic(.auto);
             },
@@ -927,6 +931,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 continue;
             },
             .kw___typeof__ => {
+                if (has_type) return p.fail("two types in one declaration");
+                const plain = std.mem.indexOf(u8, u.text(p.token().sym), "unqual") != null;
                 p.next();
                 try p.expect(.l_paren);
                 if (try tryTypeId(p, .paren)) |t| {
@@ -938,6 +944,10 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     shape = p.written;
                     // As of a template's parameter: it is read again when that is known.
                     s.ty = if (p.isDependentTree(e)) try u.types.decltypeOf(e, p.isOpen(e)) else u.types.deref(try check.decltypeOf(p, e, true));
+                }
+                if (plain) {
+                    s.ty = try unqualified(u, u.types.unatomic(s.ty));
+                    shape = none;
                 }
                 try p.expect(.r_paren);
                 continue;
@@ -1015,12 +1025,14 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
         s.ty = .basic(k);
         if (b.complex) s.ty = try u.types.complex(s.ty);
     }
+    // Of C23: the type is that of the value.
+    if (automatic and s.ty == types.no_type and !s.no_type and u.options.standard >= 23) s.ty = .basic(.auto);
     if (s.ty != types.no_type) {
         if (is_atomic) s.ty = try u.types.atomic(s.ty);
         s.ty = try vectorType(p, &s.attributes, s.ty, s.loc);
         ms_attr.storage(&s);
         s.ty = objc_decl.withOwner(p, try u.types.withCv(s.ty, is_const, is_volatile), &s.attributes);
-    } else if (u.options.old == .c90 and !s.no_type and (is_const or is_volatile or s.flags.static or s.flags.@"extern" or s.flags.@"inline" or s.register or s.typedef)) {
+    } else if (u.options.old == .c90 and !s.no_type and (is_const or is_volatile or automatic or s.flags.static or s.flags.@"extern" or s.flags.@"inline" or s.register or s.typedef)) {
         // `static x;`
         s.ty = try u.types.withCv(.basic(.int), is_const, is_volatile);
     } else if (is_const or is_volatile) return p.failAt(s.loc, "a type is expected here", none);
@@ -1028,6 +1040,16 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     if (is_atomic) try kept.around(p, .atomic);
     s.written = p.written;
     return s;
+}
+
+/// `typeof_unqual`: without `const` and `volatile`, which an array has in its elements.
+fn unqualified(u: *unit.Unit, ty: Type) Error!Type {
+    if (u.types.kind(ty) != .array) return ty.bare();
+    const n = u.types.node(ty).*;
+    const e = try unqualified(u, n.a);
+    if (e == n.a) return ty.bare();
+    if (n.flags.unknown and n.flags.by_expr) return u.types.arrayVariable(e, n.b);
+    return if (n.flags.unknown) u.types.arrayUnknown(e) else u.types.array(e, u.types.arrayLen(ty));
 }
 
 /// `decltype(expression)`, `decltype(auto)`.
@@ -2307,6 +2329,7 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_
         const again = !u.funcOf(f).body_tokens.empty() or u.funcOf(f).body != none;
         if (!again) kept.declared(p, f, d.written);
         try access_.settle(p, held, f);
+        if (u.options.c and p.at(.l_brace) and inBlock(p)) return p.failAt(d.loc, "the function '{s}' is defined inside of another one, which is not supported", d.name.sym);
         const has_body = try functionEnd(p, f);
         try kept.item(p, .{ .kind = .function, .a = f, .loc = d.loc, .scope = p.scope, .defines = has_body, .says_inline = s.flags.@"inline" });
         try classes.defaultedOutside(p, f, d.loc);
@@ -2893,6 +2916,8 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
     if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
+    // That of C23 is another one in every file too.
+    if (!local and u.options.c and s.flags.constexpr) flags.static = true;
     // A static member is as visible as its class.
     if (!local and flags.static and u.scope(scope).kind != .class) flags.internal = true;
     if (local) flags.c_linkage = false;

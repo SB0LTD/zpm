@@ -465,14 +465,19 @@ fn taken(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
 
 // ---- compound literals ----
 
-/// At `{` behind `(T)`: an object of the block around, or of the program outside of functions.
-pub fn compoundLiteral(p: *Parser, ty: Type, where: u32) Error!u32 {
+pub const Storage = enum { automatic, static, thread };
+
+/// At `{` behind `(T)`: an object of the block around, or of the program outside of functions and
+/// with `static`.
+pub fn compoundLiteral(p: *Parser, ty: Type, where: u32, storage: Storage) Error!u32 {
     const u = p.u;
     const l = try exprs.bracedList(p);
     if (p.isDependentTree(l) or u.types.isDependent(ty)) return p.failAt(where, "a compound literal that depends on a template parameter is not supported", none);
     var x: unit.Decl = .{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty };
     const k = u.scope(p.scope).kind;
-    if (k == .global or k == .namespace) {
+    if (storage == .thread) return p.failAt(where, "a compound literal of every thread is not supported", none);
+    if (k == .global or k == .namespace or storage == .static) {
+        x.scope = u.namespaceAround(p.scope);
         // A name that no program can write.
         var buf: [32]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, ".compoundliteral.{d}", .{u.decls.len}) catch unreachable;

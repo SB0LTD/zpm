@@ -10,6 +10,7 @@ const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
+const old_c = @import("old_c.sig");
 const exprs = @import("expr.sig");
 const stmts = @import("stmt.sig");
 const template = @import("template.sig");
@@ -126,6 +127,13 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     } else if (!s.flags.friend) u.decl(d).flags.hidden = false;
     if (defines) {
         const c = u.classOf(d);
+        if (u.options.c and u.options.standard >= 23 and c.complete and n.sym != none) {
+            // C23: the same once more is nothing new.
+            const again = try newClass(p, u.decl(d).scope, none, key, n.loc);
+            try define(p, again, a);
+            if (!try old_c.sameMembers(p, d, again, 0)) return p.failAt(n.loc, "the class '{s}' is defined twice, with other members", n.sym);
+            return d;
+        }
         if (c.complete or !c.later.empty()) return p.failAt(n.loc, "the class '{s}' is defined twice", n.sym);
         c.key = key;
         if (!n.qualified and n.sym != none and ofInstance(p) and try overBody(p)) {

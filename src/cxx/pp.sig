@@ -81,6 +81,10 @@ pub const Options = struct {
     macro_comments: bool = false,
     /// `-fmacro-prefix-map=from=to`: how the paths in `__FILE__` begin. The last one that fits counts.
     prefixes: []const [2][]const u8 = &.{},
+    /// `--embed-dir`: where `#embed` looks besides the directory of the file.
+    embed_dirs: []const Dir = &.{},
+    /// `??=` is `#`, and so on.
+    trigraphs: bool = false,
 };
 
 /// `#define`, or `#undef`, in front of the token `at` of `out`.
@@ -119,11 +123,13 @@ pub const Special = enum(u8) {
     // These take arguments.
     has_include,
     has_include_next,
+    has_embed,
     has_builtin,
     has_feature,
     has_extension,
     has_attribute,
     has_cpp_attribute,
+    has_c_attribute,
     has_declspec_attribute,
     has_warning,
     is_identifier,
@@ -144,11 +150,13 @@ const special_names = [_]struct { []const u8, Special }{
     .{ "__pragma", .pragma_tokens },
     .{ "__has_include", .has_include },
     .{ "__has_include_next", .has_include_next },
+    .{ "__has_embed", .has_embed },
     .{ "__has_builtin", .has_builtin },
     .{ "__has_feature", .has_feature },
     .{ "__has_extension", .has_extension },
     .{ "__has_attribute", .has_attribute },
     .{ "__has_cpp_attribute", .has_cpp_attribute },
+    .{ "__has_c_attribute", .has_c_attribute },
     .{ "__has_declspec_attribute", .has_declspec_attribute },
     .{ "__has_warning", .has_warning },
     .{ "__is_identifier", .is_identifier },
@@ -207,6 +215,8 @@ const Loaded = struct {
     once: bool = false,
     /// It was read before.
     seen: bool = false,
+    /// It has no trigraphs any more.
+    plain: bool = false,
     /// The whole file is inside `#ifndef guard`.
     guard: Sym = none,
 };
@@ -232,10 +242,13 @@ const Cond = struct {
 const max_include_depth = 200;
 
 pub const Preprocessor = struct {
+    arena: *base.Arena,
     symbols: *base.Symbols,
     log: *base.Log,
     reader: Files,
     options: Options,
+    /// The files of `#embed`.
+    embedded: List(Sym),
     macros: List(Macro),
     bodies: List(Token),
     work: List(Token),
@@ -281,6 +294,8 @@ pub const Preprocessor = struct {
 
     pub fn init(a: *base.Arena, symbols: *base.Symbols, log: *base.Log, reader: Files, options: Options, caps: Caps) Error!Preprocessor {
         var p: Preprocessor = .{
+            .arena = a,
+            .embedded = try .init(a, caps.files),
             .symbols = symbols,
             .log = log,
             .reader = reader,
@@ -313,6 +328,8 @@ pub const Preprocessor = struct {
         try language.words(symbols, &options.features);
         for (special_names) |s| {
             if (s[1] == .pragma_tokens and !options.features.msvc) continue;
+            if (s[1] == .has_c_attribute and !options.features.c) continue;
+            if (s[1] == .has_cpp_attribute and options.features.c) continue;
             const name = try symbols.intern(s[0]);
             symbols.list.at(name).macro = try p.macros.add(.{ .name = name, .special = s[1] });
         }
@@ -388,7 +405,15 @@ pub const Preprocessor = struct {
     }
 
     fn enter(p: *Preprocessor, path: Sym, file: u32, from: u32, system: bool, dir: u32) Error!void {
-        const src = p.loaded.at(file).src.?;
+        const l = p.loaded.at(file);
+        if (p.options.trigraphs and !l.plain) {
+            l.plain = true;
+            if (std.mem.indexOf(u8, l.src.?, "??") != null) {
+                const to = try p.arena.take(u8, l.src.?.len);
+                l.src = to[0..lex.replaceTrigraphs(to, l.src.?)];
+            }
+        }
+        const src = l.src.?;
         const at = if (from == none) 0 else from;
         if (p.nopen == p.open.len) return p.log.fail(at, "#include is nested too deeply in '{s}'", path);
         const most = if (p.options.features.keep) first_place else none;
@@ -399,6 +424,7 @@ pub const Preprocessor = struct {
         p.open[p.nopen].lexer.assembly = p.options.assembly;
         p.open[p.nopen].lexer.loose = p.options.loose;
         p.open[p.nopen].lexer.dollars = p.options.features.dollars;
+        p.open[p.nopen].lexer.c = p.options.features.c;
         p.nopen += 1;
     }
 
@@ -888,6 +914,7 @@ pub const Preprocessor = struct {
         l.assembly = p.options.assembly;
         l.loose = p.options.loose;
         l.dollars = p.options.features.dollars;
+        l.c = p.options.features.c;
         const r = l.next();
         if (r.end != n or r.kind == .other or r.kind == .eof or r.start != 0) {
             if (p.options.assembly or p.options.loose) return .{ .kind = .other, .flags = .{ .space = a.flags.space }, .sym = try p.symbols.intern(text), .loc = name.loc };
@@ -1022,6 +1049,7 @@ pub const Preprocessor = struct {
                 const text = try p.symbols.intern(std.mem.trim(u8, p.text_buf[0..len], " \t"));
                 return p.pragma(p.symbols.text(text), name);
             },
+            .has_embed => return try p.hasEmbed(name),
             .has_include, .has_include_next => return try p.hasInclude(s == .has_include_next, name),
             else => {
                 var argv: [max_args]Arg = undefined;
@@ -1056,6 +1084,7 @@ pub const Preprocessor = struct {
                     .has_extension => @intFromBool(features.hasExtension(o, w)),
                     .has_attribute => if (features.hasTarget(o, w)) 1 else features.hasAttribute("gnu", w),
                     .has_cpp_attribute => if (scope.len != 0 and features.hasTarget(o, w)) 1 else features.hasAttributeFor(o, scope, w),
+                    .has_c_attribute => if (scope.len != 0 and features.hasTarget(o, w)) 1 else features.hasCAttribute(o, scope, w),
                     .has_declspec_attribute => @intFromBool(o.msvc and features.hasDeclspec(w)),
                     else => unreachable,
                 });
@@ -1064,6 +1093,14 @@ pub const Preprocessor = struct {
     }
 
     fn hasInclude(p: *Preprocessor, next: bool, name: Token) Error!Token {
+        const h = try p.headerName(name);
+        if ((try p.raw()).kind != .r_paren) return p.log.fail(name.loc, "'{s}' has no ')'", name.sym);
+        return p.numberToken(name, @intFromBool(try p.search(h.name, h.quoted, next) != null));
+    }
+
+    const Header = struct { name: Sym, quoted: bool };
+    /// Behind `__has_include` and the like: `(` and the name of a file.
+    fn headerName(p: *Preprocessor, name: Token) Error!Header {
         _ = try p.raw(); // (
         var t = try p.raw();
         // The name may come from a macro.
@@ -1089,9 +1126,171 @@ pub const Preprocessor = struct {
                 try p.put(&n, p.spelled(x));
             }
         } else return p.log.fail(name.loc, "'{s}' needs \"file\" or <file>", name.sym);
-        if ((try p.raw()).kind != .r_paren) return p.log.fail(name.loc, "'{s}' has no ')'", name.sym);
-        const wanted = try p.symbols.intern(p.text_buf[0..n]);
-        return p.numberToken(name, @intFromBool(try p.search(wanted, quoted, next) != null));
+        return .{ .name = try p.symbols.intern(p.text_buf[0..n]), .quoted = quoted };
+    }
+
+    // ---- #embed ----
+
+    /// What stands behind the name of the file: ranges of `args`, from the first to behind the last.
+    const Embed = struct {
+        limit: u64 = std.math.maxInt(u64),
+        offset: u64 = 0,
+        prefix: [2]u32 = .{ 0, 0 },
+        suffix: [2]u32 = .{ 0, 0 },
+        if_empty: [2]u32 = .{ 0, 0 },
+
+        fn part(e: *const Embed, bytes: []const u8) []const u8 {
+            const rest = bytes[@intCast(@min(e.offset, bytes.len))..];
+            return rest[0..@intCast(@min(e.limit, rest.len))];
+        }
+    };
+
+    /// Reads the parameters in `args` from `from` on. null: there is one that nobody knows.
+    fn embedParameters(p: *Preprocessor, from: u32, loc: u32) Error!?Embed {
+        var e: Embed = .{};
+        var i = from;
+        while (i < p.args.len) {
+            if (p.token(i) != .ident) return p.log.fail(loc, "the name of a parameter of #embed is expected here", none);
+            var word = p.symbols.text(p.args.at(i).sym);
+            i += 1;
+            var own = true;
+            if (p.token(i) == .colon_colon) {
+                own = std.mem.eql(u8, word, "clang") or std.mem.eql(u8, word, "gnu");
+                if (p.token(i + 1) != .ident) return p.log.fail(loc, "the name of a parameter of #embed is expected here", none);
+                word = p.symbols.text(p.args.at(i + 1).sym);
+                i += 2;
+                if (!std.mem.eql(u8, word, "offset") and !std.mem.eql(u8, word, "__offset__")) own = false;
+            } else if (std.mem.eql(u8, word, "offset") or std.mem.eql(u8, word, "__offset__")) own = false;
+            if (word.len > 4 and std.mem.startsWith(u8, word, "__") and std.mem.endsWith(u8, word, "__")) word = word[2 .. word.len - 2];
+            var range: [2]u32 = .{ i, i };
+            if (p.token(i) == .l_paren) {
+                var depth: u32 = 0;
+                while (true) : (i += 1) switch (p.token(i)) {
+                    .l_paren, .l_square, .l_brace => depth += 1,
+                    .r_paren, .r_square, .r_brace => {
+                        depth -= 1;
+                        if (depth == 0) break;
+                    },
+                    .newline => return p.log.fail(loc, "a parameter of #embed has no ')'", none),
+                    else => {},
+                };
+                range = .{ range[0] + 1, i };
+                i += 1;
+            } else own = false;
+            const Known = enum { limit, offset, prefix, suffix, if_empty };
+            const which = (if (own) std.meta.stringToEnum(Known, word) else null) orelse return null;
+            switch (which) {
+                .limit, .offset => {
+                    var at = range[0];
+                    const v = try p.conditional(&at, loc, true);
+                    if (at != range[1] or (!v.unsigned and v.v >> 63 != 0)) return p.log.fail(loc, "a number that is not negative is expected in #embed", none);
+                    if (which == .limit) e.limit = v.v else e.offset = v.v;
+                },
+                .prefix => e.prefix = range,
+                .suffix => e.suffix = range,
+                .if_empty => e.if_empty = range,
+            }
+        }
+        return e;
+    }
+
+    /// The number of the file in `loaded`.
+    fn searchEmbed(p: *Preprocessor, name: Sym, quoted: bool) Error!?struct { path: Sym, file: u32 } {
+        const text = p.symbols.text(name);
+        if (text.len == 0) return null;
+        if (text[0] == '/' or text[0] == '\\' or (text.len > 1 and text[1] == ':')) return if (try p.load(name)) |f| .{ .path = name, .file = f } else null;
+        if (quoted) {
+            const own = p.symbols.text(p.topFile().path);
+            const slash = std.mem.lastIndexOfAny(u8, own, "/\\");
+            const path = try p.joinPath(if (slash) |k| own[0 .. k + 1] else "", name);
+            if (try p.load(path)) |f| return .{ .path = path, .file = f };
+        }
+        for (p.options.embed_dirs) |d| {
+            const path = try p.joinPath(d.path, name);
+            if (try p.load(path)) |f| return .{ .path = path, .file = f };
+        }
+        return null;
+    }
+
+    fn hasEmbed(p: *Preprocessor, name: Token) Error!Token {
+        const h = try p.headerName(name);
+        const at = p.args.len;
+        defer p.args.len = at;
+        var depth: u32 = 0;
+        while (true) {
+            const t = try p.expanded();
+            switch (t.kind) {
+                .l_paren => depth += 1,
+                .r_paren => {
+                    if (depth == 0) break;
+                    depth -= 1;
+                },
+                .newline, .eof, .arg_end => return p.log.fail(name.loc, "'{s}' has no ')'", name.sym),
+                else => {},
+            }
+            _ = try p.args.add(t);
+        }
+        const e = try p.embedParameters(at, name.loc) orelse return p.numberToken(name, 0);
+        const f = try p.searchEmbed(h.name, h.quoted) orelse return p.numberToken(name, 0);
+        return p.numberToken(name, if (e.part(p.loaded.at(f.file).src.?).len == 0) 2 else 1);
+    }
+
+    fn embed(p: *Preprocessor, hash: Token) Error!void {
+        const o = p.top();
+        const at = p.args.len;
+        defer p.args.len = at;
+        const line = o.lexer.restOfLine();
+        const lead = std.mem.trimStart(u8, line, " \t");
+        var name: Sym = none;
+        var quoted = true;
+        var from = at;
+        if (lead.len != 0 and (lead[0] == '<' or lead[0] == '"')) {
+            quoted = lead[0] == '"';
+            const end = std.mem.indexOfScalarPos(u8, lead, 1, if (quoted) '"' else '>') orelse
+                return p.log.fail(hash.loc, "#embed has no closing quote", none);
+            name = try p.symbols.intern(lead[1..end]);
+            o.lexer.i += @intCast(line.len - lead.len + end + 1);
+            try p.restExpanded(false);
+        } else {
+            try p.restExpanded(false);
+            const ts = p.args.from(at);
+            if (ts.len != 0 and ts[0].kind == .string_lit and p.symbols.text(ts[0].sym)[0] == '"') {
+                const s = p.symbols.text(ts[0].sym);
+                name = try p.symbols.intern(s[1 .. s.len - 1]);
+                from += 1;
+            } else if (ts.len != 0 and ts[0].kind == .less) {
+                quoted = false;
+                var n: usize = 0;
+                var k: u32 = 1;
+                while (k < ts.len and ts[k].kind != .greater) : (k += 1) {
+                    if (k != 1 and ts[k].flags.space) try p.put(&n, " ");
+                    try p.put(&n, p.spelled(ts[k]));
+                }
+                if (k == ts.len) return p.log.fail(hash.loc, "#embed has no closing quote", none);
+                name = try p.symbols.intern(p.text_buf[0..n]);
+                from += k + 1;
+            } else return p.log.fail(hash.loc, "#embed needs \"file\" or <file>", none);
+        }
+        const e = try p.embedParameters(from, hash.loc) orelse return p.log.fail(hash.loc, "this parameter of #embed is not known", none);
+        const f = try p.searchEmbed(name, quoted) orelse return p.log.fail(hash.loc, "file '{s}' not found", name);
+        _ = try p.embedded.add(f.path);
+        const bytes = e.part(p.loaded.at(f.file).src.?);
+        if (bytes.len == 0) return p.emitArgs(e.if_empty);
+        try p.emitArgs(e.prefix);
+        var names: [256]Sym = @splat(none);
+        for (bytes, 0..) |b, k| {
+            if (k != 0) try p.emit(.{ .kind = .comma, .loc = hash.loc });
+            if (names[b] == none) names[b] = (try p.numberToken(hash, b)).sym;
+            try p.emit(.{ .kind = .number, .flags = .{ .space = true }, .sym = names[b], .loc = hash.loc });
+        }
+        try p.emitArgs(e.suffix);
+    }
+    fn emitArgs(p: *Preprocessor, range: [2]u32) Error!void {
+        for (p.args.items[range[0]..range[1]]) |t| {
+            var x = t;
+            x.flags.space = true;
+            try p.emit(x);
+        }
     }
 
     // ---- includes ----
@@ -1276,6 +1475,7 @@ pub const Preprocessor = struct {
         include,
         include_next,
         import,
+        embed,
         @"if",
         ifdef,
         ifndef,
@@ -1385,6 +1585,7 @@ pub const Preprocessor = struct {
             .include, .include_next, .import => {
                 return p.include(hash, d);
             },
+            .embed => try p.embed(hash),
             .line => {
                 const at = p.args.len;
                 defer p.args.len = at;
@@ -1864,9 +2065,10 @@ pub const Preprocessor = struct {
             },
             .number => {
                 const n = literal.number(p.symbols.text(p.args.at(at).sym), 64) catch return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
-                if (n.float or n.suffix.len != 0 or n.int > std.math.maxInt(u64)) return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
+                const precise = if (p.options.features.c) literal.bitPrecise(n.suffix) else null;
+                if (n.float or (n.suffix.len != 0 and precise == null) or n.int > std.math.maxInt(u64)) return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
                 const v: u64 = @intCast(n.int);
-                return .{ .v = v, .unsigned = n.unsigned or (v >> 63) != 0 };
+                return .{ .v = v, .unsigned = n.unsigned or (precise orelse false) or (v >> 63) != 0 };
             },
             .char_lit => {
                 const t = literal.split(p.symbols.text(p.args.at(at).sym)) catch return p.log.fail(loc, "bad character in the condition", none);

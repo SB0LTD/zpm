@@ -18,6 +18,42 @@ test "GNU C: types that are the same, and only one of two expressions" {
     try t.refusedIn(c_test.c17, "int main(void) { int n = 1; return __builtin_choose_expr(n, 1, 2); }", "");
 }
 
+const c23: @import("features.sig").Options = .{ .c = true, .standard = 23, .exceptions = false, .rtti = false };
+
+test "C23: auto, typeof_unqual, constexpr, _BitInt literals, static literals" {
+    try t.runsIn(c23,
+        \\constexpr int size = 4; static int room[size]; enum E : unsigned char { one = 1 };
+        \\struct P { int x; struct { char c[3]; } in; struct P *next; unsigned b : 3; };
+        \\struct P { int x; struct { char c[3]; } in; struct P *next; unsigned b : 3; };
+        \\static int *counter(void) { return (static int[2]){ 5, 6 }; }
+        \\static int sum(...) { __builtin_va_list l; __builtin_c23_va_start(l); int n = __builtin_va_arg(l, int) + __builtin_va_arg(l, int); __builtin_va_end(l); return n; }
+        \\[[nodiscard]] static int unnamed(int, int b) { return b; }
+        \\int main(void) {
+        \\  auto x = 3L; auto const y = 2.5; auto int z = 1'0; const int k = 1; typeof_unqual(k) m = k; m++;
+        \\  const int list[2] = { 1, 2 }; typeof_unqual(list) copy = { 3, 4 }; copy[0]++;
+        \\  static_assert(sizeof x == sizeof(long) && sizeof y == 8 && sizeof(enum E) == 1 && sizeof room == 16);
+        \\  static_assert(_Generic(3wb, _BitInt(3): 1, default: 0) && _Generic(3uwb, unsigned _BitInt(2): 1, default: 0) && _Generic(0WB, _BitInt(2): 1, default: 0));
+        \\  if (x + z != 13 || y != 2.5 || m != 2 || copy[0] + copy[1] != 8) return 1;
+        \\  counter()[1]++; if (counter()[1] != 7 || counter() != counter()) return 2;
+        \\  int *p = nullptr; bool b = true; struct P q = {}; q.in.c[1] = 4;
+        \\  if (p || !b || q.x || q.in.c[1] != 4 || unnamed(1, 2) != 2) return 3;
+        \\  if (b) goto end;
+        \\end: int last = sum(40, 2); return last != 42;
+        \\}
+    , &.{});
+    try t.refusedIn(c23, "struct S { int a; }; struct S { long a; }; int main(void) { return 0; }", "with other members");
+    try t.refusedIn(c_test.c17, "int main(void) { int f(int a) { return a; } return f(0); }", "inside of another one");
+}
+
+test "C: auto says where a variable is, names behind literals" {
+    try t.runsIn(c_test.c17,
+        \\#define _t "b"
+        \\#define s "c"
+        \\typedef int T;
+        \\int main(void) { auto int a = 1; auto T b = 2; int auto c = 3; return a + b + c != 6 || sizeof("a"_t"d") != 4 || sizeof("a"s) != 3; }
+    , &.{});
+}
+
 test "GNU C: sizes of objects" {
     try t.runsIn(c_test.c17,
         \\typedef __SIZE_TYPE__ size;

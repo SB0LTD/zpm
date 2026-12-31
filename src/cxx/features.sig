@@ -531,6 +531,11 @@ pub fn hasAttributeFor(o: *const Options, scope: []const u8, name: []const u8) u
     }
     return hasAttribute(scope, name);
 }
+/// `__has_c_attribute`: the standard's have the numbers of C23.
+pub fn hasCAttribute(o: *const Options, scope: []const u8, name: []const u8) u32 {
+    if (plain(scope).len != 0) return hasAttributeFor(o, scope, name);
+    return if (isIn(plain(name), &.{ "deprecated", "fallthrough", "maybe_unused", "nodiscard", "noreturn", "_Noreturn" })) 202311 else 0;
+}
 /// `__has_declspec_attribute`.
 pub fn hasDeclspec(name: []const u8) bool {
     return isIn(name, &.{ "align", "allocate", "allocator", "code_seg", "deprecated", "dllexport", "dllimport", "empty_bases", "noalias", "noinline", "noreturn", "nothrow", "novtable", "restrict", "safebuffers", "selectany", "thread", "uuid" });
