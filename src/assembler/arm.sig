@@ -3261,7 +3261,7 @@ test "the most significant byte first" {
     t32.big = true;
     // Instructions turn with the data: a linker turns them back.
     const all = [_]struct { []const u8, []const u8, types.Target }{
-        .{ "bx lr; b 1f; .word 0x01020304; .hword 0x0506; 1:", "\xe1\x2f\xff\x1e\xea\x00\x00\x00\x01\x02\x03\x04\x05\x06", a32 },
+        .{ "bx lr; b 1f; .word 0x01020304; 1: .hword 0x0506", "\xe1\x2f\xff\x1e\xea\x00\x00\x00\x01\x02\x03\x04\x05\x06", a32 },
         .{ "bx lr; b.w 1f; .hword 0x0102; 1:", "\x47\x70\xf0\x00\xb8\x01\x01\x02", t32 },
         .{ "bl f", "\xeb\x00\x00\x00", a32 },
     };
