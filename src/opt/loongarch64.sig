@@ -932,7 +932,7 @@ fn E(comptime Sink: type) type {
             }
             for (e.saved) |g| {
                 off -= 8;
-                const op: as.Op = if (g >= vec) (if (save) .fst_d else .fld_d) else if (save) .st_d else .ld_d;
+                const op: as.Op = if (g >= vec) (if (e.conf.d) (if (save) .fst_d else .fld_d) else if (save) .fst_s else .fld_s) else if (save) .st_d else .ld_d;
                 try e.access(op, g, sp, off);
             }
         }

@@ -867,9 +867,18 @@ const Asm = struct {
 
     fn run(m: *Machine, text: []const u8, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
         var x: Asm = .{ .m = m };
+        // What has no register is at the stack pointer.
+        const high = m.high;
+        defer m.high = high;
+        m.high = std.mem.alignBackward(u64, m.high - info.stack_size, 16);
+        if (!m.arm) x.gp[4] = mem_base + m.high;
         for (args) |h| {
             const loc: Loc = @bitCast(h.loc);
-            if (loc.kind == .gp) x.gp[loc.n] = h.v[0] else x.v[loc.n] = h.v;
+            switch (loc.kind) {
+                .gp => x.gp[loc.n] = h.v[0],
+                .stack => try m.store(mem_base + m.high + loc.n, .i64, h.v),
+                else => x.v[loc.n] = h.v,
+            }
         }
         var lines = std.mem.tokenizeAny(u8, text, "\n;");
         // The label that is jumped to: forwards.
@@ -1023,8 +1032,12 @@ const Asm = struct {
         if (s[0] == '$' or s[0] == '#') return .{ .imm = @bitCast(std.fmt.parseInt(i64, s[1..], 0) catch return error.Unsupported) };
         if (x.m.arm) {
             if (s[0] != '[') return .{ .reg = reg(true, s) orelse return error.Unsupported };
-            const r = reg(true, s[1 .. s.len - 1]) orelse return error.Unsupported;
-            return .{ .mem = x.gp[r.n] };
+            // `[x3]` or `[x3, #32]`
+            const inside = s[1 .. s.len - 1];
+            const comma = std.mem.indexOf(u8, inside, ", #") orelse inside.len;
+            const r = reg(true, inside[0..comma]) orelse return error.Unsupported;
+            const off: i64 = if (comma == inside.len) 0 else std.fmt.parseInt(i64, inside[comma + 3 ..], 0) catch return error.Unsupported;
+            return .{ .mem = x.gp[r.n] +% @as(u64, @bitCast(off)) };
         }
         if (s[0] == '%') return .{ .reg = reg(false, s[1..]) orelse return error.Unsupported };
         const open = std.mem.indexOf(u8, s, "(%") orelse return error.Unsupported;
