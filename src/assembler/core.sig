@@ -382,6 +382,8 @@ pub const Fix = enum(u8) {
     z_imm32,
     // MIPS; aux of m_16: the number has no sign
     m_pc16,
+    m_pc19,
+    m_pc21,
     m_pc26,
     m_26,
     m_16,
@@ -458,7 +460,7 @@ pub const Fix = enum(u8) {
             .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_b9, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20, .r_short_branch, .r_short_jump => true,
             .z_pc16dbl, .z_pc32dbl => true,
-            .m_pc16, .m_pc26 => true,
+            .m_pc16, .m_pc19, .m_pc21, .m_pc26 => true,
             .l_b16, .l_b21, .l_b26, .l_call36 => true,
             .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
             .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,

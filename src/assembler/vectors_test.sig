@@ -145,3 +145,27 @@ test "PowerPC: AltiVec, VSX, the matrix unit, decimal numbers, prefixes" {
     try testing.expectEqual(64, out.relocs[0].offset);
     try testing.expectEqual(133, out.relocs[1].kind);
 }
+
+test "MIPS: MSA, DSP, release 6 and the rest of the table" {
+    const big: Target = .{ .arch = .mips64, .format = .elf };
+    const small: Target = .{ .arch = .mips, .format = .elf };
+    const lists = @import("vectors_mips.sig");
+    try check(lists.known, big, ".set noreorder; .set noat; ");
+    try check(lists.octeon, big, ".set noreorder; .set noat; ");
+    try check(lists.release6, big, ".set mips64r6; .set noreorder; .set noat; ");
+    try check(
+        \\20650002 beqc $5, $3, 8
+        \\f89fffff 1: bnezc $4, 1b
+        \\ec880000 1: lwpc $4, 1b
+        \\5c85ffff 1: bltc $4, $5, 1b
+    , big, ".set mips64r6; ");
+    for ([_][]const u8{
+        "addv.b $w1, $w2",       "addv.b $w1, $w2, $w32", "splati.d $w1, $w2[2]", "ld.w $w1, 2($4)",   "ld.b $w1, 512($4)",  "insert.d $w1[0], $4",
+        "mult $ac4, $4, $5",     "seleqz.s $f1, $f2, $f3", "shll.qb $4, $5, 8",   "insve.b $w1[1], $w2[1]", "dextm $4, $5, 1, 40", "lbe $4, 256($5)",
+        "copy_s.b $4, $w1[$2]",
+    }) |x| try refused(x, small);
+    for ([_][]const u8{ "beqzalc $0, 8", "bgec $4, $4, 8", "crc32b $4, $5, $6", "recip.s $f1, $f2", "beqzc $0, 8", "ldpc $4, 4" }) |x| {
+        var text: [64]u8 = undefined;
+        try refused(try std.fmt.bufPrint(&text, ".set mips64r6; {s}", .{x}), big);
+    }
+}

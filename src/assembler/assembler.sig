@@ -75,6 +75,7 @@ test {
     _ = @import("s390x_more.sig");
     _ = @import("loongarch_more.sig");
     _ = @import("powerpc_more.sig");
+    _ = @import("mips_more.sig");
     _ = @import("arm64_sve.sig");
     _ = @import("mips.sig");
     _ = @import("loongarch.sig");
