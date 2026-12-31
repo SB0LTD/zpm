@@ -1191,6 +1191,8 @@ fn parens(p: *Parser, e: u32, where: u32) Error!u32 {
 
 // ---- literals ----
 
+const odd_text = "the '\\' does nothing to the character behind it";
+
 fn literalError(p: *Parser, e: literal.Error, where: u32) Error {
     return switch (e) {
         error.NoSpace => error.NoSpace,
@@ -1261,7 +1263,9 @@ fn readCharacter(p: *Parser) Error!u32 {
     const where = p.loc();
     const t = literal.split(u.text(p.token().sym)) catch |e| return literalError(p, e, where);
     var multi = false;
-    const v = literal.character(t, u.target.wcharSize(), &multi) catch |e| return literalError(p, e, where);
+    var odd = false;
+    const v = literal.character(t, u.target.wcharSize(), &multi, &odd) catch |e| return literalError(p, e, where);
+    if (odd) u.log.note(.warning, where, odd_text, none);
     p.next();
     const ty: Type = if (multi or (u.options.c and t.encoding == .char)) .basic(.int) else characterType(u, t.encoding);
     // A char is negative where char is signed.
@@ -1324,6 +1328,8 @@ pub fn readString(p: *Parser) Error!u32 {
     while (p.at(.string_lit)) {
         const t = literal.split(u.text(p.token().sym)) catch |e| return literalError(p, e, p.loc());
         literal.decode(t.body, t.raw, &out) catch |e| return literalError(p, e, p.loc());
+        if (out.odd) u.log.note(.warning, p.loc(), odd_text, none);
+        out.odd = false;
         p.next();
     }
     u.strings.len = at + @as(u32, @intCast(out.len));

@@ -455,6 +455,20 @@ test "C: values behind a member that was named inside of another, and more than 
     try std.testing.expectEqual(3, t.warned());
 }
 
+test "C: what is only a warning" {
+    try runs(
+        \\int one(int x) { return x; }
+        \\int main(void) {
+        \\  int i = 7, n = { 3, 4 }; long l = 5; void *v = &i; int (*f)() = one; int (*g)(int) = one;
+        \\  int *p = &i; long *q = &l;
+        \\  *v;
+        \\  if (p == q || *(int *)(i ? p : q) != 7) return 1;
+        \\  return n != 3 || f != g || '\d' != 'd' || "\."[0] != '.';
+        \\}
+    , &.{});
+    try std.testing.expectEqual(6, t.warned());
+}
+
 test "C: types by the name of a mode" {
     try runs(
         \\typedef float _Complex big __attribute__((__mode__(__TC__)));

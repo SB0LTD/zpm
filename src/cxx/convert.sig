@@ -1291,7 +1291,9 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     }
     if (vectors.isWide(t, r)) return vectors.fromList(p, r, xs, x.loc);
     if (xs.len == 0) return zero(p, r, x.loc);
-    if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
+    if (xs.len > 1 and u.options.c) {
+        u.log.note(.warning, x.loc, "there are more initializers than members: the others are left out", none);
+    } else if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
     try refuseNarrowing(p, xs[0], r);
     return into(p, xs[0], r, .{});
 }

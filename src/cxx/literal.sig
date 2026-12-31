@@ -238,6 +238,8 @@ pub const Units = struct {
     out: []u8,
     len: usize = 0,
     size: u32,
+    /// There was a `\` before a character that it does nothing to.
+    odd: bool = false,
 
     fn unit(u: *Units, x: u32) Error!void {
         if (u.out.len - u.len < u.size) return error.NoSpace;
@@ -307,7 +309,11 @@ pub fn decode(body: []const u8, raw: bool, u: *Units) Error!void {
             },
             'u' => try u.code(try digits(body, &i, 16, 4)),
             'U' => try u.code(try digits(body, &i, 16, 8)),
-            else => return error.BadLiteral,
+            // `\d`: only the character itself. The rest of a longer one follows as it is.
+            else => {
+                u.odd = true;
+                if (e < 0x80) try u.unit(e) else i -= 1;
+            },
         }
     }
 }
@@ -339,10 +345,12 @@ fn digits(body: []const u8, i: *usize, base: u8, count: usize) Error!u32 {
 
 /// The value of a character literal's body; `multi` says that it has more than one character
 /// (then an int, for plain literals only).
-pub fn character(t: Text, wchar: u32, multi: *bool) Error!u32 {
+/// `odd`: see `Units`.
+pub fn character(t: Text, wchar: u32, multi: *bool, odd: *bool) Error!u32 {
     var buf: [32]u8 = undefined;
     var u: Units = .{ .out = &buf, .size = unitSize(t.encoding, wchar) };
     try decode(t.body, false, &u);
+    odd.* = u.odd;
     multi.* = false;
     if (u.len == u.size) {
         var x: u32 = 0;
@@ -393,10 +401,11 @@ test "strings" {
     try std.testing.expectEqualSlices(u8, &.{ 0x3d, 0xd8, 0x00, 0xde }, buf[0..u.len]);
     try std.testing.expectError(error.BadLiteral, decode("\\q", false, &u));
     var multi = false;
-    try std.testing.expectEqual(@as(u32, 'a'), try character(try split("'a'"), 4, &multi));
-    try std.testing.expectEqual(@as(u32, '\''), try character(try split("'\\''"), 4, &multi));
-    try std.testing.expectEqual(@as(u32, 0x6162), try character(try split("'ab'"), 4, &multi));
+    var odd = false;
+    try std.testing.expectEqual(@as(u32, 'a'), try character(try split("'a'"), 4, &multi, &odd));
+    try std.testing.expectEqual(@as(u32, '\''), try character(try split("'\\''"), 4, &multi, &odd));
+    try std.testing.expectEqual(@as(u32, 0x6162), try character(try split("'ab'"), 4, &multi, &odd));
     try std.testing.expect(multi);
-    try std.testing.expectEqual(@as(u32, 0x20ac), try character(try split("L'\u{20ac}'"), 4, &multi));
-    try std.testing.expectError(error.TooLarge, character(try split("'\\x100'"), 4, &multi));
+    try std.testing.expectEqual(@as(u32, 0x20ac), try character(try split("L'\u{20ac}'"), 4, &multi, &odd));
+    try std.testing.expectError(error.TooLarge, character(try split("'\\x100'"), 4, &multi, &odd));
 }

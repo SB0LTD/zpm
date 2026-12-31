@@ -1871,7 +1871,8 @@ pub const Preprocessor = struct {
             .char_lit => {
                 const t = literal.split(p.symbols.text(p.args.at(at).sym)) catch return p.log.fail(loc, "bad character in the condition", none);
                 var multi = false;
-                const v = literal.character(t, 4, &multi) catch return p.log.fail(loc, "bad character in the condition", none);
+                var odd = false;
+                const v = literal.character(t, 4, &multi, &odd) catch return p.log.fail(loc, "bad character in the condition", none);
                 if (t.encoding == .char and !multi and v >= 0x80 and !p.options.features.char_unsigned) return .{ .v = @as(u64, v) | 0xffff_ffff_ffff_ff00 };
                 return .{ .v = v };
             },

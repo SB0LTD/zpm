@@ -598,6 +598,11 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const v = try rvalue(p, a);
             if (t.kind(u.tree(v).ty) != .pointer) return p.failAt(x.loc, "only a pointer can be followed", none);
             const to = t.pointee(u.tree(v).ty);
+            if (t.kind(to) == .void and u.options.c) {
+                // Nothing is read.
+                u.log.note(.warning, x.loc, "a void* points to nothing that can be used", none);
+                return .{ .op = .cast, .sub = @backingInt(unit.CastKind.c_style), .a = v, .ty = .basic(.void), .loc = x.loc };
+            }
             if (t.kind(to) == .void) return p.failAt(x.loc, "a void* points to nothing that can be used", none);
             y.a = v;
             y.ty = to;
@@ -957,6 +962,9 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
             if (t.kind(x) != .func and old_c.compatible(p, nx, ny)) {
                 return t.pointer(try t.withCv(old_c.fuller(p, nx, ny), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
             }
+            if (t.kind(x) == .func and old_c.compatible(p, nx, ny)) return t.pointer(old_c.fuller(p, nx, ny));
+            u.log.note(.warning, where, "these pointers have nothing in common", none);
+            return t.pointer(try t.withCv(.basic(.void), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
         }
     }
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
@@ -2280,7 +2288,9 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
             r = try convert_.construct(p, ty, u.list(from.b), .{ .braces = true, .explicit = form == .direct }, where);
         } else r = try convert(p, x, ty);
     } else if (listed) {
-        if (args.len != 1) return p.failAt(where, "one value is expected for '{s}'", u.decl(v).name);
+        if (args.len > 1 and u.options.c) {
+            u.log.note(.warning, where, "there are more initializers than members: the others are left out", none);
+        } else if (args.len != 1) return p.failAt(where, "one value is expected for '{s}'", u.decl(v).name);
         r = try convert_.into(p, args[0], ty, .{ .explicit = true });
     } else r = try fromExpression(p, x, ty, where);
     // `T a[] = {...}` has as many elements as values.

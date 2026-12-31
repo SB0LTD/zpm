@@ -1256,7 +1256,8 @@ pub const Runner = struct {
     pub fn whole(r: *Runner, i: u32, ty: Type, x: i128) Error!Value {
         const y = wrap(r.p, ty, x);
         const v = check.valueType(r.p, ty);
-        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4) return r.fail(i, "this overflows");
+        // In C it is only a bad idea: the value is what the processor gives.
+        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4 and !r.p.u.options.c) return r.fail(i, "this overflows");
         return .{ .int = y };
     }
 
