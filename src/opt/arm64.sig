@@ -913,7 +913,7 @@ fn E(comptime Sink: type) type {
                         .reg => |s| try e.access(.{ .op = .str, .ty = m.ty, .d = s }, d.base, d.disp, t1),
                         .imm => |x| {
                             if (x != 0) {
-                                if (!near) return error.Unsupported;
+                                if (!near) return e.storeFar(m.ty, m.s, d);
                                 try e.movImm(t1, m.ty, x);
                             }
                             try e.access(.{ .op = .str, .ty = m.ty, .d = if (x == 0) zr else t1 }, d.base, d.disp, t1);
@@ -921,7 +921,7 @@ fn E(comptime Sink: type) type {
                         .mem => |x| {
                             const ty: Ty = if (e.conf.general or m.ty.isVec()) m.ty else if (m.ty.size() == 8) .f64 else if (m.ty.size() == 4) .f32 else m.ty;
                             if (ty.isInt()) {
-                                if (!near) return error.Unsupported;
+                                if (!near) return e.storeFar(ty, m.s, d);
                                 try e.access(.{ .op = .ldr, .ty = ty, .d = t1 }, x.base, x.disp, t1);
                                 return e.access(.{ .op = .str, .ty = ty, .d = t1 }, d.base, d.disp, t1);
                             }
@@ -929,7 +929,7 @@ fn E(comptime Sink: type) type {
                             try e.access(.{ .op = .str, .ty = ty, .d = v1 }, d.base, d.disp, t1);
                         },
                         .addr => |x| {
-                            if (!near) return error.Unsupported;
+                            if (!near) return e.storeFar(.i64, m.s, d);
                             try e.addImm(.i64, t1, x.base, x.disp);
                             try e.access(.{ .op = .str, .ty = .i64, .d = t1 }, d.base, d.disp, t1);
                         },
@@ -937,6 +937,20 @@ fn E(comptime Sink: type) type {
                 },
                 else => return error.Unsupported,
             }
+        }
+        /// `s`, which is in no register, to a place that no store reaches at once: x9 has the address, and
+        /// what is in it waits on the stack.
+        fn storeFar(e: *Self, ty: Ty, s: Place, d: emit.Mem) !void {
+            try e.out(.{ .op = .stp_pre, .d = 9, .c = zr, .a = sp, .imm = -16 });
+            try e.addImm(.i64, 9, d.base, d.disp + @as(i64, if (d.base == sp) 16 else 0));
+            switch (s) {
+                .imm => |x| try e.movImm(t1, ty, x),
+                .mem => |x| try e.access(.{ .op = .ldr, .ty = ty, .d = t1 }, x.base, x.disp + @as(i64, if (x.base == sp) 16 else 0), t1),
+                .addr => |x| try e.addImm(.i64, t1, x.base, x.disp + @as(i64, if (x.base == sp) 16 else 0)),
+                else => return error.Unsupported,
+            }
+            try e.access(.{ .op = .str, .ty = ty, .d = t1 }, 9, 0, t0);
+            try e.out(.{ .op = .ldp_post, .d = 9, .c = zr, .a = sp, .imm = 16 });
         }
         fn flush(e: *Self) !void {
             return emit.parallel(e, vec);
