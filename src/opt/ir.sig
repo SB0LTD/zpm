@@ -64,6 +64,10 @@
 //!                                                come from lanes of another type of the same size
 //!                                                These six are for vectors only, and only `vector.run` makes
 //!                                                them, for processors with `Options.masks`
+//!   lengthen         x         -        -        the lowest lanes of x, integers of type `from`, each longer:
+//!                                                as many as `ty` has. imm: 0 with zeros above, 1 with the sign.
+//!                                                x is an f32, an f64 or a vector of 16 bytes: just that many
+//!                                                bytes. Only `vector.run` makes it, with `Options.widen`
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -281,7 +285,7 @@ pub const Op = enum(u8) {
     spill, // a: the value, aux: the spilled value
     copy,
     madd, // c + a * b (ARM64)
-    extr, // the bits of a:b from imm up (ARM64)
+    extr, // the bits of a:b from imm up (ARM64); x86-64: a turned right by imm bits, without b
     msub, // c - a * b
     // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
     addf, // add, and the flags
@@ -298,6 +302,8 @@ pub const Op = enum(u8) {
     blend,
     // control
     invoke,
+    // vectors
+    lengthen,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {

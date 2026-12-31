@@ -34,6 +34,7 @@ pub const Op = enum(u8) {
     shl, // d <- d shl b (imm or cl)
     shr,
     sar,
+    ror, // d <- d turned right by b (imm)
     shlx, // d <- a shl b
     shrx,
     sarx,
@@ -108,6 +109,8 @@ pub const Op = enum(u8) {
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
+    lengthen, // d <- the lowest lanes of b, of type `from`, made as long as those of ty; imm 1: with the sign
+    unpack, // d <- a's and b's lower lanes in turns (16 bytes)
     zero,
 };
 
@@ -431,6 +434,10 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = op, .ty = ty, .d = d, .b = .{ .reg = ra.rcx } });
                 },
+                .extr => {
+                    try e.copy(i.ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                },
                 .mulhu, .mulhs => {
                     try e.copy(i.ty, ra.rax, try e.reg(i.a));
                     const x = if (i.b == none) blk: {
@@ -572,6 +579,21 @@ fn E(comptime Sink: type) type {
                     }
                     try e.out(.{ .op = .splat, .ty = i.ty, .d = d, .b = .{ .reg = if (a < 16) ra.scratch_mem else a } });
                 },
+                .lengthen => {
+                    const a = try e.reg(i.a);
+                    if (e.conf.feat.avx or e.conf.feat.sse41) return e.out(.{ .op = .lengthen, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = a }, .imm = i.imm });
+                    if (i.ty.size() != 16) return error.Unsupported;
+                    // Twice as long each time: what is above comes from a register of zeros or signs.
+                    const t = ra.scratch_mem;
+                    try e.copy(.v4i32, d, a);
+                    var n = i.from.size();
+                    while (n < i.ty.elem().size()) : (n *= 2) {
+                        const ty = Ty.vec(Ty.int(n), 16);
+                        try e.out(.{ .op = .zero, .ty = .v4i32, .d = t });
+                        if (i.imm != 0) try e.out(.{ .op = .vcmpgt, .ty = ty, .d = t, .a = t, .b = .{ .reg = d } });
+                        try e.out(.{ .op = .unpack, .ty = ty, .d = d, .a = d, .b = .{ .reg = t } });
+                    }
+                },
                 .extract => {
                     var a = try e.reg(i.a);
                     const per: i64 = 16 / i.from.elem().size();
@@ -706,7 +728,7 @@ pub fn clearsTop(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     if (i.ty != .i32) return false;
     return switch (i.op) {
-        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi => true,
+        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi, .extr => true,
         .bitcast => i.from == .f32,
         else => false,
     };

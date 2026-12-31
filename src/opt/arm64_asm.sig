@@ -123,6 +123,8 @@ pub const Op = enum(u8) {
     vshl,
     vshr,
     vsar,
+    vushll, // the lower lanes twice as long, with zeros above; ty: the result's type
+    vsshll, // with the sign
     vsmin,
     vsmax,
     vumin,
@@ -430,6 +432,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
             .vumin => 0x6e206c00,
             else => 0x6e206400,
         }) | field(lg, 22) | dab,
+        .vushll, .vsshll => if (lg == 0) error.Unsupported else @as(u32, if (m.op == .vushll) 0x2f00a400 else 0x0f00a400) | (@as(u32, 1) << @intCast(18 + lg)) | a | d,
         .vcmeq => 0x6e208c00 | field(lg, 22) | dab,
         .vcmgt => 0x4e203400 | field(lg, 22) | dab,
         .fcmeq => 0x4e20e400 | dbl | dab,
@@ -485,6 +488,8 @@ test "words" {
         .{ .{ .op = .ret }, 0xd65f03c0 },
         .{ .{ .op = .vsmax, .ty = .v4i32, .d = 32, .a = 33, .b = 34 }, 0x4ea26420 },
         .{ .{ .op = .vumin, .ty = .v16i8, .d = 32, .a = 33, .b = 34 }, 0x6e226c20 },
+        .{ .{ .op = .vushll, .ty = .v8i16, .d = 32, .a = 33 }, 0x2f08a420 },
+        .{ .{ .op = .vsshll, .ty = .v2i64, .d = 32, .a = 33 }, 0x0f20a420 },
         .{ .{ .op = .vcmeq, .ty = .v2i64, .d = 32, .a = 33, .b = 34 }, 0x6ee28c20 },
         .{ .{ .op = .vcmgt, .ty = .v8i16, .d = 32, .a = 33, .b = 34 }, 0x4e623420 },
         .{ .{ .op = .fcmeq, .ty = .v4f32, .d = 32, .a = 33, .b = 34 }, 0x4e22e420 },

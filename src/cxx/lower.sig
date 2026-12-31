@@ -412,6 +412,8 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
             .tables = m.arch == .wasm32 or (m.cpu == null and m.o.jump_tables),
             .masks = m.cpu == null,
             .cmp64 = m.arch == .aarch64 or m.features.sse42,
+            .unaligned = m.cpu == null and !m.o.strict_align,
+            .widen = m.cpu == null,
         });
     } else {
         try opt.cfg.analyze(&f, &s);

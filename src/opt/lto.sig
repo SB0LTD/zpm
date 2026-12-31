@@ -129,7 +129,7 @@ pub const Builder = struct {
 /// Only what a front end makes, before any pass.
 fn isKnown(op: ir.Op) bool {
     return switch (op) {
-        .nop, .frame, .phi, .adc, .sbb, .icmpc, .pack, .unpack, .cmpf, .testf, .fcmpf, .setcc, .selcc, .brcc, .reload, .spill, .madd, .extr, .msub, .addf, .subf, .sbcf, .invoke => false,
+        .nop, .frame, .phi, .adc, .sbb, .icmpc, .pack, .unpack, .cmpf, .testf, .fcmpf, .setcc, .selcc, .brcc, .reload, .spill, .madd, .extr, .msub, .addf, .subf, .sbcf, .invoke, .lengthen => false,
         else => true,
     };
 }

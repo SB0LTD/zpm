@@ -18,6 +18,9 @@ pub const sanitize = @import("sanitize.sig");
 pub const loops = @import("loops.sig");
 pub const switches = @import("switches.sig");
 pub const vector = @import("vector.sig");
+pub const shape = @import("shape.sig");
+pub const dse = @import("dse.sig");
+pub const combine = @import("combine.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
@@ -99,6 +102,8 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         _ = try sanitize.run(f, s, t);
         try watch.after("sanitize");
     }
+    if (o.unaligned and try combine.run(f, s)) try watch.after("combine");
+    if (try dse.run(f, s)) try watch.after("dse");
     if (try loops.hoist(f, s)) try cfg.analyze(f, s);
     try watch.after("hoist");
     _ = try mem2reg.halves(f, s);
@@ -108,6 +113,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try watch.after("last simplify");
     if (cfg.tidy(f)) try cfg.analyze(f, s);
     try watch.after("last tidy");
+    if (o.bytes >= 16 and try shape.run(f, s, o.small)) try watch.after("shape");
     if (try vector.run(f, s, o)) {
         try cfg.analyze(f, s);
         try watch.after("vector");
@@ -150,6 +156,9 @@ test {
     _ = loops;
     _ = switches;
     _ = vector;
+    _ = shape;
+    _ = dse;
+    _ = combine;
     _ = split64;
     _ = softfloat32;
     _ = arm32;

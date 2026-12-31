@@ -40,6 +40,11 @@ pub const Options = struct {
     double: bool = true,
     /// Division of floats (nor that).
     divide: bool = true,
+    /// Integers may be loaded and stored at any address for the same price: accesses byte by byte
+    /// become one (combine.sig).
+    unaligned: bool = false,
+    /// The processor has `lengthen`: loops may read elements shorter than those they compute with.
+    widen: bool = false,
     /// Vectors take floats next to 0 for 0, which other instructions do not: only for operations
     /// marked `fast`.
     flush: bool = false,
@@ -48,9 +53,10 @@ pub const Options = struct {
 const max_insts = 48;
 const max_unroll = 4;
 
-/// `ask`: a comparison that says which of two values an element gets.
-const Kind = enum { index, next, cond, end, sum, load, store, ask, op };
-const Access = struct { v: V, base: V, off: i64, write: bool };
+/// `ask`: a comparison that says which of two values an element gets. `short`: a load of elements
+/// that are shorter than the others, which only extensions and comparisons use.
+const Kind = enum { index, next, cond, end, sum, load, short, store, ask, op };
+const Access = struct { v: V, base: V, off: i64, write: bool, size: u32 };
 
 const Loop = struct {
     f: *Func,
@@ -76,6 +82,27 @@ const Loop = struct {
     }
     fn fixed(l: *const Loop, x: V) bool {
         return l.f.insts[x].block != l.b;
+    }
+    /// The elements of the greatest size, when some may be shorter.
+    fn longest(l: *Loop) void {
+        var most: u32 = 0;
+        for (l.v[0..l.n]) |x| {
+            const i = &l.f.insts[x];
+            if (x == l.index) continue;
+            switch (i.op) {
+                .load, .store, .zext, .sext, .phi, .select => if (!i.ty.isVec()) {
+                    most = @max(most, i.ty.size());
+                },
+                else => {},
+            }
+        }
+        if (most >= 4) l.elem = Ty.int(most);
+    }
+    /// Whether `x` is a load of shorter elements.
+    fn isShort(l: *const Loop, x: V) bool {
+        if (x == none) return false;
+        const i = &l.f.insts[x];
+        return i.block == l.b and i.op == .load and i.ty.isInt() and l.elem != .void and i.ty.size() < l.elem.size();
     }
     fn sized(l: *Loop, ty: Ty) bool {
         if (ty.isVec() or ty == .void) return false;
@@ -147,6 +174,7 @@ fn understand(l: *Loop, o: Options) bool {
     const ix = &f.insts[l.index];
     if (ix.op != .phi or ix.block != b or f.inputs(l.index)[1 - in] != l.next) return false;
     l.start = f.inputs(l.index)[in];
+    if (o.widen) l.longest();
 
     for (l.v[0..l.n], l.kind[0..l.n]) |w, *k| {
         const i = &f.insts[w];
@@ -183,7 +211,11 @@ fn understand(l: *Loop, o: Options) bool {
                 k.* = .sum;
             },
             .load, .store => {
-                if (i.flags.@"volatile" or !l.sized(i.ty) or l.na == l.acc.len) return false;
+                if (i.flags.@"volatile" or l.na == l.acc.len) return false;
+                const short = l.isShort(w);
+                // Four bytes are the least that goes into a vector register by itself.
+                if (short and i.ty.size() * o.bytes / l.elem.size() < 4) return false;
+                if (!short and !l.sized(i.ty)) return false;
                 var base = i.a;
                 var idx = i.b;
                 if (idx == none) return false;
@@ -191,9 +223,9 @@ fn understand(l: *Loop, o: Options) bool {
                 if (idx != l.index or (@as(u32, 1) << @intCast(i.scale)) != i.ty.size()) return false;
                 // A stack address may be written down in the loop itself.
                 if (!l.fixed(base) and f.insts[base].op != .slot) return false;
-                l.acc[l.na] = .{ .v = w, .base = base, .off = i.imm, .write = i.op == .store };
+                l.acc[l.na] = .{ .v = w, .base = base, .off = i.imm, .write = i.op == .store, .size = i.ty.size() };
                 l.na += 1;
-                k.* = if (i.op == .load) .load else .store;
+                k.* = if (short) .short else if (i.op == .load) .load else .store;
                 if (i.op == .store and !(l.fixed(i.c) or l_in(l, i.c))) return false;
             },
             .slot => k.* = .op,
@@ -207,12 +239,26 @@ fn understand(l: *Loop, o: Options) bool {
                 k.* = .op;
             },
             .icmp, .fcmp => {
-                if (!o.masks or !l.sized(i.ty) or (i.op == .fcmp and i.b == none)) return false;
-                if (i.ty == .i64 and !o.cmp64) return false;
+                if (!o.masks or (i.op == .fcmp and i.b == none)) return false;
+                if (i.op == .icmp and (l.isShort(i.a) or l.isShort(i.b))) {
+                    // Both sides are made longer: a short load, or what does not change.
+                    if (l.f.typeOf(i.a) != i.ty or !(l.isShort(i.a) or steady(l, i.a))) return false;
+                    if (i.b != none and !(l.isShort(i.b) or steady(l, i.b))) return false;
+                } else if (!l.sized(i.ty)) return false;
+                if (l.elem == .i64 and i.op == .icmp and !o.cmp64) return false;
                 if (i.op == .fcmp and (o.flush or (i.ty == .f64 and !o.double))) return false;
                 k.* = .ask;
             },
+            .sext => {
+                if (!l.sized(i.ty) or !l.isShort(i.a)) return false;
+                k.* = .op;
+            },
             .select, .zext => {
+                if (i.op == .zext and l.isShort(i.a)) {
+                    if (!l.sized(i.ty)) return false;
+                    k.* = .op;
+                    continue;
+                }
                 // By a comparison of elements of the same size; the end of the loop is none.
                 if (!o.masks or !l.sized(i.ty) or i.a == t.a or !l_in(l, i.a)) return false;
                 const d = f.insts[i.a].op;
@@ -239,10 +285,11 @@ fn understand(l: *Loop, o: Options) bool {
         var n: u32 = 0;
         while (f.operand(w, n)) |p| : (n += 1) {
             if (p.* == none) continue;
-            if (p.* == l.index and k != .next and !(k == .load and n < 2) and !(k == .store and n < 2)) return false;
+            if (p.* == l.index and k != .next and !((k == .load or k == .short) and n < 2) and !(k == .store and n < 2)) return false;
             if (p.* == l.next and k != .cond and k != .index) return false;
             const op = f.insts[w].op;
             if (l.at(p.*)) |q| if (l.kind[q] == .ask and (n != 0 or (op != .select and op != .zext))) return false;
+            if (l.at(p.*)) |q| if (l.kind[q] == .short and (n > 1 or (op != .zext and op != .sext and op != .icmp))) return false;
             for (l.sums[0..l.ns]) |q| {
                 if (p.* == q.phi and w != q.op and w != q.ask) return false;
                 if (p.* == q.ask and w != q.op) return false;
@@ -253,7 +300,7 @@ fn understand(l: *Loop, o: Options) bool {
     // Same base, another offset: a step may read what the step before wrote.
     for (l.acc[0..l.na]) |*x1| for (l.acc[0..l.na]) |*x2| {
         if (!x1.write or x1 == x2) continue;
-        if (sameBase(f, x1.base, x2.base)) |d| if (x1.off +% d != x2.off) return false;
+        if (sameBase(f, x1.base, x2.base)) |d| if (x1.off +% d != x2.off or x1.size != x2.size) return false;
     };
     return true;
 }
@@ -278,6 +325,10 @@ fn extreme(f: *const Func, v: V) ?ir.Op {
         .ugt, .uge => .umax,
         .eq, .ne => null,
     };
+}
+/// The same in every round.
+fn steady(l: *const Loop, x: V) bool {
+    return x != none and (l.fixed(x) or l.f.insts[x].op == .iconst);
 }
 fn l_in(l: *const Loop, x: V) bool {
     return x != none and l.f.insts[x].block == l.b;
@@ -351,7 +402,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
     const size: i64 = l.elem.size();
     const lanes: i64 = @divExact(@as(i64, o.bytes), size);
     var work: usize = 0;
-    for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .op or k == .ask);
+    for (l.kind[0..l.n]) |k| work += @intFromBool(k == .load or k == .short or k == .op or k == .ask);
     const unroll: usize = if (work <= 5) 4 else if (work <= 10) 2 else 1;
     const step = lanes * @as(i64, @intCast(unroll));
 
@@ -383,25 +434,30 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
         const c = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ult, .a = l.start, .b = limit });
         ok = try e.two(.@"and", .i8, ok, c);
     }
-    const sh = try e.con(f.ptr, @ctz(@as(u64, @intCast(size))));
-    var lo: V = none;
-    var hi: V = none;
+    // The first byte and the end, for each size of element.
+    var los: [4]V = @splat(none);
+    var his: [4]V = @splat(none);
     for (l.acc[0..l.na], 0..) |x, i| {
         if (!x.write) continue;
         other: for (l.acc[0..l.na], 0..) |y, j| {
             if (sameBase(f, x.base, y.base) != null or apart(f, x.base, y.base)) continue;
             if (y.write and j < i) continue;
             // Once for each pair of places.
-            for (l.acc[0..j]) |z| if (z.base == y.base and z.off == y.off and z.write == y.write) continue :other;
+            for (l.acc[0..j]) |z| if (z.base == y.base and z.off == y.off and z.size == y.size and z.write == y.write) continue :other;
             for (l.acc[0..i]) |z| if (z.write and z.base == x.base and z.off == x.off) continue :other;
-            if (lo == none) {
-                lo = try e.two(.shl, f.ptr, l.start, sh);
-                hi = try e.two(.shl, f.ptr, limit, sh);
+            for ([_]u32{ x.size, y.size }) |n| {
+                const k = @ctz(n);
+                if (los[k] != none) continue;
+                const sh = try e.con(f.ptr, k);
+                los[k] = try e.two(.shl, f.ptr, l.start, sh);
+                his[k] = try e.two(.shl, f.ptr, limit, sh);
             }
+            const xk = @ctz(x.size);
+            const yk = @ctz(y.size);
             const xb = try e.two(.add, f.ptr, try e.outer(l, x.base), try e.con(f.ptr, x.off));
             const yb = try e.two(.add, f.ptr, try e.outer(l, y.base), try e.con(f.ptr, y.off));
-            const c1 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, xb, hi), .b = try e.two(.add, f.ptr, yb, lo) });
-            const c2 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, yb, hi), .b = try e.two(.add, f.ptr, xb, lo) });
+            const c1 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, xb, his[xk]), .b = try e.two(.add, f.ptr, yb, los[yk]) });
+            const c2 = try e.add(.{ .op = .icmp, .ty = f.ptr, .cc = .ule, .a = try e.two(.add, f.ptr, yb, his[yk]), .b = try e.two(.add, f.ptr, xb, los[xk]) });
             ok = try e.two(.@"and", .i8, ok, try e.two(.@"or", .i8, c1, c2));
         }
     }
@@ -453,7 +509,10 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             .sum => for (l.sums[0..l.ns], 0..) |q, n| if (q.phi == v) {
                 for (0..unroll) |u| m[u] = try w.get(parts[n][u], ty);
             },
-            .load, .store => {
+            .load, .short, .store => {
+                // So many bytes hold a register's worth of short elements.
+                const width: i64 = if (k == .short) @divExact(@as(i64, o.bytes) * i.ty.size(), size) else o.bytes;
+                const part: Ty = if (k != .short) ty else if (width == 4) .f32 else if (width == 8) .f64 else .v4i32;
                 const x = for (l.acc[0..l.na]) |x| {
                     if (x.v == v) break x;
                 } else unreachable;
@@ -461,11 +520,11 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                 for (0..unroll) |u| {
                     m[u] = try w.add(.{
                         .op = i.op,
-                        .ty = ty,
+                        .ty = part,
                         .a = base,
                         .b = vi,
                         .scale = i.scale,
-                        .imm = i.imm + @as(i64, @intCast(u)) * o.bytes,
+                        .imm = i.imm + @as(i64, @intCast(u)) * width,
                         .c = if (k == .store) try operand(l, &e, map, i.c, u, i.ty, o) else none,
                     });
                 }
@@ -473,21 +532,42 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
             .op => {
                 if (i.op == .iconst or i.op == .slot) continue;
                 for (0..unroll) |u| {
+                    if ((i.op == .zext or i.op == .sext) and l.isShort(i.a)) {
+                        m[u] = try w.add(.{ .op = .lengthen, .ty = ty, .from = i.from, .a = map[l.at(i.a).?][u], .imm = @intFromBool(i.op == .sext) });
+                        continue;
+                    }
                     if (i.op == .select or i.op == .zext) {
                         if (i.op == .select) if (extreme(f, v)) |op| if (i.ty.size() < 4 or (i.ty == .i32 and o.mul32)) {
                             m[u] = try w.two(op, ty, try operand(l, &e, map, i.b, u, i.ty, o), try operand(l, &e, map, i.c, u, i.ty, o));
                             continue;
                         };
                         const c = f.insts[i.a];
+                        if (c.op == .icmp and (l.isShort(c.a) or l.isShort(c.b))) {
+                            const sign = c.cc.isSigned();
+                            const x = try longer(l, &w, &e, map, c.a, u, c.ty, sign, o);
+                            const y = if (c.b == none)
+                                try splatOf(&e, l.elem, o.bytes, if (sign) ir.signExtend(c.imm, c.ty.bits()) else ir.zeroExtend(c.imm, c.ty.bits()))
+                            else
+                                try longer(l, &w, &e, map, c.b, u, c.ty, sign, o);
+                            // With zeros above, both are at least 0.
+                            const cc: ir.Cc = switch (c.cc) {
+                                .ult => .slt,
+                                .ule => .sle,
+                                .ugt => .sgt,
+                                .uge => .sge,
+                                else => c.cc,
+                            };
+                            const q = try ask(&w, &e, cc, l.elem, o.bytes, x, y);
+                            m[u] = try chosen(l, &w, &e, map, &i, u, q.mask, q.not, o);
+                            continue;
+                        }
                         const x = try operand(l, &e, map, c.a, u, c.ty, o);
                         const y = if (c.b == none)
                             try e.add(.{ .op = .splat, .ty = Ty.vec(c.ty, o.bytes), .from = c.ty, .a = try e.con(c.ty, c.imm) })
                         else
                             try operand(l, &e, map, c.b, u, c.ty, o);
                         const q = try ask(&w, &e, c.cc, c.ty, o.bytes, x, y);
-                        const yes = if (i.op == .zext) try splatOf(&e, i.ty, o.bytes, 1) else try operand(l, &e, map, i.b, u, i.ty, o);
-                        const no = if (i.op == .zext) try e.con(ty, 0) else try operand(l, &e, map, i.c, u, i.ty, o);
-                        m[u] = try w.add(.{ .op = .blend, .ty = ty, .a = q.mask, .b = if (q.not) no else yes, .c = if (q.not) yes else no });
+                        m[u] = try chosen(l, &w, &e, map, &i, u, q.mask, q.not, o);
                         continue;
                     }
                     if (i.op == .mul and i.b == none and i.imm > 1) {
@@ -558,6 +638,20 @@ fn operand(l: *const Loop, e: *Out, map: []const [max_unroll]V, x: V, u: usize, 
     return e.add(.{ .op = .splat, .ty = Ty.vec(ty, o.bytes), .from = ty, .a = try e.outer(l, x) });
 }
 
+/// What the `select` or `zext` `i` gives where the mask says so.
+fn chosen(l: *const Loop, w: *Out, e: *Out, map: []const [max_unroll]V, i: *const Inst, u: usize, m: V, not: bool, o: Options) Error!V {
+    const ty = Ty.vec(i.ty, o.bytes);
+    const yes = if (i.op == .zext) try splatOf(e, i.ty, o.bytes, 1) else try operand(l, e, map, i.b, u, i.ty, o);
+    const no = if (i.op == .zext) try e.con(ty, 0) else try operand(l, e, map, i.c, u, i.ty, o);
+    return w.add(.{ .op = .blend, .ty = ty, .a = m, .b = if (not) no else yes, .c = if (not) yes else no });
+}
+/// A short load, or a value of its type that does not change, with the length of the others.
+fn longer(l: *const Loop, w: *Out, e: *Out, map: []const [max_unroll]V, x: V, u: usize, from: Ty, sign: bool, o: Options) Error!V {
+    const ty = Ty.vec(l.elem, o.bytes);
+    if (l.isShort(x)) return w.add(.{ .op = .lengthen, .ty = ty, .from = from, .a = map[l.at(x).?][u], .imm = @intFromBool(sign) });
+    const y = try e.add(.{ .op = if (sign) .sext else .zext, .ty = l.elem, .from = from, .a = try e.outer(l, x) });
+    return e.add(.{ .op = .splat, .ty = ty, .from = l.elem, .a = y });
+}
 fn splatOf(e: *Out, ty: Ty, bytes: u8, x: i64) Error!V {
     return e.add(.{ .op = .splat, .ty = Ty.vec(ty, bytes), .from = ty, .a = try e.con(ty, ir.signExtend(x, ty.bits())) });
 }

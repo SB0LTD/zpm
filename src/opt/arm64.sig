@@ -1272,6 +1272,14 @@ fn E(comptime Sink: type) type {
                     const a = try e.reg(i.a);
                     try e.out(.{ .op = if (a < vec) .dup else .dup_lane, .ty = ty, .d = d, .a = a });
                 },
+                .lengthen => {
+                    var a = try e.reg(i.a);
+                    var n = i.from.size() * 2;
+                    while (n <= ty.elem().size()) : (n *= 2) {
+                        try e.out(.{ .op = if (i.imm != 0) .vsshll else .vushll, .ty = Ty.vec(Ty.int(n), 16), .d = d, .a = a });
+                        a = d;
+                    }
+                },
                 .extract => {
                     const a = try e.reg(i.a);
                     if (d < vec) return e.out(.{ .op = .umov, .ty = i.from, .d = d, .a = a, .imm = i.imm });
