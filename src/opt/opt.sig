@@ -55,6 +55,7 @@ pub const m68k_long = @import("m68k_long.sig");
 pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
+pub const prefetch = @import("prefetch.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
 pub const testing_x86_32 = @import("testing_x86_32.sig");
@@ -202,6 +203,7 @@ test {
     _ = slp;
     _ = tails;
     _ = passes;
+    _ = prefetch;
     _ = split64;
     _ = softfloat32;
     _ = arm32;

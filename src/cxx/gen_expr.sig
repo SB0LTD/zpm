@@ -1097,8 +1097,25 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             for (args[1..]) |a| try l.discard(a);
             return v;
         },
-        .__builtin_prefetch, .__builtin_assume_dereferenceable => {
+        .__builtin_assume_dereferenceable => {
             for (args) |a| try l.discard(a);
+            return .none;
+        },
+        .__builtin_prefetch => {
+            const p = (try l.expr(args[0])).v;
+            var how: opt.prefetch.How = .{};
+            for (args[1..], 0..) |a, k| {
+                try l.discard(a);
+                const n = switch (try l.m.tryValue(a) orelse continue) {
+                    .int => |n| n,
+                    else => continue,
+                };
+                if (k == 0) how.write = n == 1 else if (k == 1 and n >= 0 and n < 3) how.locality = @intCast(n);
+            }
+            var buffer: [80]u8 = undefined;
+            // SPARC V8 has no such instruction.
+            const line = if (l.m.arch == .sparc) null else opt.prefetch.line(&buffer, l.m.arch, how) catch unreachable;
+            if (line) |y| _ = try l.blob(y[1], &.{.{ p, Loc.gp(y[0]) }}, .{});
             return .none;
         },
         .__builtin_frame_address, .__builtin_return_address => {

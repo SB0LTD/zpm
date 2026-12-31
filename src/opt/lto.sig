@@ -613,6 +613,8 @@ pub fn isShaped(f: *const Func, v: V) bool {
         .cbr => return A == .i8 and Y == null and C == null,
         .table => return (ty == .i32 or ty == .i64) and A == ty and Y == null and C == null,
         .ret => {
+            // A tail call names its function elsewhere, and nobody wants a copy of one.
+            if (i.imm != 0) return false;
             for (f.rets(v), 0..) |x, k| if (k % 2 == 0 and f.typeOf(x) == .void) return false;
             return A == null and Y == null and C == null;
         },
