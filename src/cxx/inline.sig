@@ -17,6 +17,7 @@ const base = @import("base.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const lto_ = @import("lto.sig");
+const ubsan = @import("ubsan.sig");
 
 const ir = opt.ir;
 const whole = opt.whole;
@@ -34,6 +35,7 @@ pub const Fn = struct {
     /// The symbols of its calls that an exception may leave; none: a call by address.
     throwing: []const u32,
     never: bool = false,
+    leaves_out: u3 = 0,
     state: enum { unknown, busy, quiet, throws } = .unknown,
 };
 
@@ -100,6 +102,22 @@ pub fn isEligible(m: *Module, g: *const Global) bool {
         // In a shared library another one may come before it.
         .external => m.format != .elf or !m.o.pic or m.o.pie or g.visibility != .default,
     };
+}
+
+/// What this file watches or protects its functions with and `g` does not want: such code and other code
+/// are not mixed, unless one has to be copied.
+pub fn leavesOut(m: *Module, g: *const Global) u3 {
+    if (g.decl == none or (g.what != .function and g.what != .coroutine and g.what != .coroutine_end)) return 0;
+    var r: u3 = 0;
+    if (m.o.tsan or m.o.coverage.any()) {
+        const asked = ubsan.asked(m.u, g.decl);
+        if (m.o.tsan and asked.no_tsan) r |= 1;
+        if (m.o.coverage.any() and asked.no_coverage) r |= 2;
+    }
+    if (m.protect != null and g.what == .function) if (m.u.linkageOf(g.decl)) |k| if (k.unprotected) {
+        r |= 4;
+    };
+    return r;
 }
 
 /// Asks for the callees in `l` that nobody has looked at.
@@ -191,6 +209,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
             .sse = l.touched_sse,
         },
         .blobs = list,
+        .leaves_out = leavesOut(m, g),
         .throwing = try copy(x, u32, x.throwing.slice()),
     };
     // Those it calls may come along with it.
@@ -217,20 +236,22 @@ fn copy(x: *State, comptime T: type, from: []const T) Error![]const T {
 
 /// Puts copies in place of the calls in `l` that are worth it.
 pub fn run(l: *Lower, s: *ir.Scratch) Error!void {
-    var host: Host = .{ .l = l };
+    var host: Host = .{ .l = l, .leaves_out = leavesOut(l.m, l.g) };
     return whole.run(l.f, s, l.m.indexOf(l.g), .{ .small = l.m.o.small }, &host);
 }
 
 const Host = struct {
     l: *Lower,
+    leaves_out: u3,
 
     pub fn find(h: *Host, sym: u32) ir.Error!?*const whole.Kept {
         const m = h.l.m;
         const g = globalOf(m, sym) orelse return h.outside(sym, null);
         if (!g.defined) return h.outside(sym, g);
         if (g.kept == none) return null;
-        const k = &m.inl.fns.at(g.kept).kept;
-        if (!m.o.inlining and k.wish != .always) return null;
+        const x = m.inl.fns.at(g.kept);
+        const k = &x.kept;
+        if (k.wish != .always and (!m.o.inlining or x.leaves_out != h.leaves_out)) return null;
         return if (k.body.insts.len == 0) null else k;
     }
     pub fn isEnd(h: *Host, sym: u32) bool {
@@ -240,7 +261,7 @@ const Host = struct {
     fn outside(h: *Host, sym: u32, g: ?*const Global) ?*const whole.Kept {
         const m = h.l.m;
         const k = lto_.find(m, sym, g) orelse return null;
-        return if (!m.o.inlining and k.wish != .always) null else k;
+        return if (k.wish != .always and (!m.o.inlining or h.leaves_out != 0)) null else k;
     }
     pub fn isQuiet(h: *Host, sym: u32) bool {
         return isSilent(h.l.m, sym, 0);

@@ -45,6 +45,7 @@ const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
+const ubsan = @import("ubsan.sig");
 const cpu_ = @import("cpu.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const inline_ = @import("inline.sig");
@@ -74,11 +75,19 @@ pub const Options = struct {
     unwind_tables: bool = true,
     /// Without `optimize`, variables stay where a debugger finds them.
     debug_lines: bool = false,
-    /// -fsanitize=undefined with traps.
-    trap_undefined: bool = false,
+    /// -fsanitize=undefined
+    ubsan: opt.ubsan.Options = .{},
+    /// -fsanitize=thread
+    tsan: bool = false,
+    /// -fsanitize-coverage=
+    coverage: opt.coverage.Options = .{},
     /// -ftrapv: only where a signed result does not fit.
     trap_overflow: bool = false,
     wrapv: bool = false,
+    /// Functions with the names of the C library's are those; not with -fno-builtin.
+    builtins: bool = true,
+    /// -ftls-model=
+    tls_model: ?@import("cpu.sig").Model = null,
     strict_align: bool = false,
     /// -fvisibility=hidden
     hidden: bool = false,
@@ -325,6 +334,8 @@ pub const Config = struct {
     path: []const u8 = "",
     /// What a debugger wants to know is written too.
     debug: ?debug_.Config = null,
+    /// Where places in the source are, for the reports of -fsanitize=undefined.
+    sites: ?ubsan.Sites = null,
     caps: Caps = .{},
     /// For functions that are copied to where they are called; empty: none are. 64 MB is plenty,
     /// and less only means fewer copies.
@@ -352,6 +363,9 @@ pub const Module = struct {
     mem: []align(16) u8,
     path: []const u8,
     debug: ?debug_.Debug = null,
+    sites: ?ubsan.Sites = null,
+    /// Some function has places that `coverage` counts.
+    counted: bool = false,
 
     globals: base.List(Global),
     /// (what, declaration, ...) to the global; its name to the global; a symbol's name to the symbol.
@@ -431,6 +445,7 @@ pub const Module = struct {
             .out = c.out,
             .mem = c.mem,
             .path = c.path,
+            .sites = c.sites,
             .debug = if (c.debug) |x| try .init(a, x, k) else null,
             .globals = try .init(a, k.globals),
             .known = try .init(a, k.globals),
@@ -1150,6 +1165,9 @@ pub const Module = struct {
         const mark = .{ u.objects.len, u.constants.len };
         u.log.quiet += 1;
         defer u.log.quiet -= 1;
+        const folding = m.p.folding;
+        m.p.folding = true;
+        defer m.p.folding = folding;
         if (is_object) {
             const o = constant_.object(m.p, d) catch {
                 u.objects.len = mark[0];

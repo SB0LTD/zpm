@@ -107,8 +107,13 @@ pub fn run(f: *Func, s: *ir.Scratch, c: *const ir.Canary) Error!bool {
         const last = f.term(b);
         if (f.insts[last].op != .ret) continue;
         var to = last;
-        const before = f.insts[last].prev;
-        if (c.last != none and before != none and f.insts[before].op == .call and f.insts[before].aux == c.last) to = before;
+        // ThreadSanitizer hears of the end behind it.
+        var before = if (c.last != none) f.insts[last].prev else none;
+        while (before != none) : (before = f.insts[before].prev) {
+            if (f.insts[before].op != .call or f.insts[before].aux != c.last) continue;
+            to = before;
+            break;
+        }
         _ = try p.look(b, to);
     }
     f.has_call = true;

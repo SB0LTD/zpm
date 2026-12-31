@@ -28,7 +28,7 @@ const none = ir.none;
 
 pub const magic = "SIGL";
 /// Changes whenever `ir.Op`, `ir.Ty`, `ir.Cc` or anything below does.
-pub const version = 2;
+pub const version = 3;
 const header = 20;
 /// More of anything in one body is no function anybody copies.
 const most = 1 << 20;
@@ -183,6 +183,7 @@ fn encode(o: *Out, s: *ir.Scratch, b: inliner.Body, ptr: Ty, numbers: []const u3
     for (b.slots) |x| {
         try o.num(x.size);
         try o.byte(x.log2_align | @as(u8, if (x.keep) 0x40 else 0) | @as(u8, if (x.top) 0x80 else 0));
+        try o.byte(@backingInt(x.holds));
     }
     try o.num(n);
     try o.num(list.len);
@@ -385,7 +386,7 @@ pub fn decode(bytes: []const u8, s: *ir.Scratch, ptr: Ty, kinds: []const Kind) (
         if (size > 1 << 30) return error.Invalid;
         const al = try in.byte();
         if (al & 0x3f > 12) return error.Invalid;
-        x.* = .{ .size = @intCast(size), .log2_align = al & 0x3f, .keep = al & 0x40 != 0, .top = al & 0x80 != 0 };
+        x.* = .{ .size = @intCast(size), .log2_align = al & 0x3f, .keep = al & 0x40 != 0, .top = al & 0x80 != 0, .holds = try in.tag(@FieldType(ir.Slot, "holds")) };
     }
     const n = try in.below(most);
     const nb = try in.below(most);

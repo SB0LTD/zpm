@@ -240,12 +240,19 @@ pub fn end(m: *Module) Error!void {
 }
 fn write(m: *Module) Error!void {
     const count = m.globals.len;
-    for (0..count) |i| {
-        const g = m.globals.at(@intCast(i));
-        if (!isShared(m, g) or g.seen) continue;
-        g.seen = true;
-        _ = try m.inl.wanted.add(@intCast(i));
-        try inline_.summarize(m);
+    {
+        // Data of reports in functions that are only looked at here: nothing in this file names it.
+        const text = if (m.out) |o| o.end else 0;
+        defer if (m.out) |o| {
+            o.end = text;
+        };
+        for (0..count) |i| {
+            const g = m.globals.at(@intCast(i));
+            if (!isShared(m, g) or g.seen) continue;
+            g.seen = true;
+            _ = try m.inl.wanted.add(@intCast(i));
+            try inline_.summarize(m);
+        }
     }
     const a = &m.inl.room;
     const left = a.mem.len - @min(a.mem.len, a.pos + 64);
@@ -287,7 +294,7 @@ fn write(m: *Module) Error!void {
 
 /// Only what has one definition in the whole program.
 fn isShared(m: *Module, g: *const Global) bool {
-    return g.binding == .external and g.what == .function and inline_.isEligible(m, g);
+    return g.binding == .external and g.what == .function and inline_.leavesOut(m, g) == 0 and inline_.isEligible(m, g);
 }
 
 /// Copies of what has no name outside, for `share`.
@@ -301,7 +308,7 @@ const Host = struct {
         if (g.kept == none or (g.binding != .local and g.binding != .once)) return null;
         const x = m.inl.fns.at(g.kept);
         if (x.kept.body.insts.len == 0 or x.blobs.len != 0 or x.kept.gp | x.kept.sse != 0) return null;
-        if (!m.o.inlining and x.kept.wish != .always) return null;
+        if (x.kept.wish != .always and (!m.o.inlining or x.leaves_out != 0)) return null;
         return &x.kept;
     }
     pub fn isQuiet(_: *Host, _: u32) bool {

@@ -435,7 +435,8 @@ pub const Flags = packed struct(u8) {
     nsw: bool = false,
     /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
     fast: bool = false,
-    /// The memory read never changes while the function runs.
+    /// The memory read never changes while the function runs. Of a store: ThreadSanitizer has been
+    /// told already.
     constant: bool = false,
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.
@@ -611,6 +612,29 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Not set: only atomic operations are announced, and where the function begins and ends.
+    accesses: bool = true,
+    /// Null: what is atomic is a call of the library already.
+    atomic: ?Atomic = null,
+
+    /// The operations for 1, 2, 4 and 8 bytes. All of them are as strict as can be.
+    pub const Atomic = struct {
+        /// address, order
+        load: [4]u32,
+        /// address, value, order
+        store: [4]u32,
+        exchange: [4]u32,
+        fetch_add: [4]u32,
+        /// address, what is expected, the new value, order, order where it fails; what was there
+        compare_exchange_val: [4]u32,
+        /// order
+        thread_fence: u32,
+        /// Where numbers go, and where one comes back.
+        args: [5]u32,
+        ret: u32,
+        /// Numbers of 32 bits have copies of their sign above them in a register.
+        extends: bool,
+    };
 };
 
 /// Which functions get a value between their variables and what the caller needs again, and how they

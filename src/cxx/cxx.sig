@@ -58,6 +58,7 @@ pub const result = @import("result.sig");
 pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
 pub const gen_coroutine = @import("gen_coroutine.sig");
+pub const ubsan = @import("ubsan.sig");
 
 test {
     _ = base;

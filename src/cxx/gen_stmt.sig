@@ -14,6 +14,7 @@ const lower = @import("lower.sig");
 const features = @import("features.sig");
 const inline_asm = @import("inline_asm.sig");
 const gen_object = @import("gen_object.sig");
+const ubsan = @import("ubsan.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
@@ -360,6 +361,20 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
         if (!apart) return l.no(i, "two cases of this switch have the same value");
     }
     l.cur = from;
+    if (l.traces(.compare)) {
+        // Of a range its ends.
+        const values = try l.m.work.take(u64, 2 * list.len);
+        for (list, 0..) |c, k| {
+            values[2 * k] = @bitCast(c.lo);
+            values[2 * k + 1] = @bitCast(c.hi);
+        }
+        var n: usize = 0;
+        for (values, 0..) |x_, k| if (k % 2 == 0 or x_ != values[k - 1]) {
+            values[n] = x_;
+            n += 1;
+        };
+        try opt.coverage.chosen(l, rep.int, v.v, values[0..n]);
+    }
     try dispatch(l, v.v, rep.int, list, if (s.default == none) end else s.default);
     l.cur = end;
     return l.leave(outer);
@@ -447,12 +462,16 @@ fn beginAt(l: *Lower, d: u32, to: Ref) Error!void {
 pub fn resultValue(l: *Lower, e: u32) Error!Value {
     const u = l.u;
     if (e == none) return .none;
-    if (u.types.isRef(l.ret_ty)) return .{ .v = try l.address(e) };
+    if (u.types.isRef(l.ret_ty)) return .{ .v = try ubsan.bound(l, e) };
     if (u.types.kind(l.ret_ty) == .void) {
         try l.discard(e);
         return .none;
     }
-    if (!l.isObject(l.ret_ty)) return l.expr(e);
+    if (!l.isObject(l.ret_ty)) {
+        const v = try l.expr(e);
+        if (u.types.kind(l.ret_ty) == .pointer) try ubsan.returned(l, v);
+        return v;
+    }
     if (l.ret.kind == .pointer) {
         const to = try l.load(l.ptr, try l.slotRef(l.ret_slot), false);
         try l.make(e, .{ .p = to }, l.ret_ty.bare());
