@@ -1,6 +1,6 @@
 //! @zpm/cxx: what `asm` statements have to know of the processors besides x86-64 and ARM64: the
 //! names of their registers, which an operand may be given, and what the letters of a constraint
-//! mean there (src/assembler/constraints.sig knows those). As in cfront/inline_asm.sig in Sig.
+//! mean there (src/assembler/constraints.sig knows those).
 
 const std = @import("std");
 const opt = @import("opt");
@@ -53,12 +53,15 @@ pub fn isKnown(a: Arch) bool {
 }
 
 const x86_names = [_][]const u8{ "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
+const x86_64_names = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
 
 /// The register as an operand has it. `buf` has the text.
 pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
     const x: Loc = @bitCast(loc);
     const gp = x.kind == .gp;
     return switch (a) {
+        .x86_64 => if (gp) (if (x.n < 16) x86_64_names[x.n] else error.Unsupported) else print(buf, "xmm{d}", .{x.n}),
+        .aarch64 => if (gp and x.n == 31) "sp" else print(buf, "{c}{d}", .{ @as(u8, if (gp) 'x' else 'v'), x.n }),
         .x86 => if (gp) (if (x.n < 8) x86_names[x.n] else error.Unsupported) else print(buf, "xmm{d}", .{x.n}),
         .arm, .thumb => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
         .riscv64, .riscv32 => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
@@ -84,34 +87,117 @@ fn print(buf: *[8]u8, comptime fmt: []const u8, args: anytype) error{Unsupported
     return std.fmt.bufPrint(buf, fmt, args) catch error.Unsupported;
 }
 
-/// `size` bytes of a register, or all of it if that is no float, to memory whose address is in
-/// another; or null where nobody knows how.
-pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, buf: *[160]u8) error{Unsupported}![]const u8 {
-    const vec = @as(Loc, @bitCast(loc)).kind != .gp;
+/// Writes down what an instruction calls the memory `off` bytes behind the address in register `p`.
+fn address(a: Arch, p: []const u8, off: u32, buf: *[40]u8) error{Unsupported}![]const u8 {
+    return switch (a) {
+        .x86_64, .x86 => if (off == 0) std.fmt.bufPrint(buf, "(%{s})", .{p}) else std.fmt.bufPrint(buf, "{d}(%{s})", .{ off, p }),
+        .aarch64, .arm, .thumb => if (off == 0) std.fmt.bufPrint(buf, "[{s}]", .{p}) else std.fmt.bufPrint(buf, "[{s}, #{d}]", .{ p, off }),
+        .riscv64, .riscv32, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "{d}({s})", .{ off, p }),
+        .loongarch64 => std.fmt.bufPrint(buf, "{s}, {d}", .{ p, off }),
+        .s390x => std.fmt.bufPrint(buf, "{d}(%{s})", .{ off, p }),
+        .sparc, .sparc64 => if (off == 0) std.fmt.bufPrint(buf, "[%{s}]", .{p}) else std.fmt.bufPrint(buf, "[%{s}+{d}]", .{ p, off }),
+        .m68k => if (off == 0) std.fmt.bufPrint(buf, "(%{s})", .{p}) else std.fmt.bufPrint(buf, "({d},%{s})", .{ off, p }),
+        .bpfel, .bpfeb => std.fmt.bufPrint(buf, "*(u64 *)({s} + {d})", .{ p, off }),
+        else => return error.Unsupported,
+    } catch error.Unsupported;
+}
+
+/// `size` bytes of a register, or all of it if that is no float, to the memory `off` bytes behind
+/// the address in another; an error where nobody knows how.
+pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, off: u32, buf: *[160]u8) error{Unsupported}![]const u8 {
+    const x: Loc = @bitCast(loc);
+    const vec = x.kind != .gp;
     const small = size == 4;
     if (a == .avr) {
         // As many registers as there are bytes, and the address is in Z.
-        const n = @as(Loc, @bitCast(loc)).n;
         var w: std.Io.Writer = .fixed(buf);
-        for (0..size) |k| w.print("\tstd Z+{d}, r{d}\n", .{ k, n + k }) catch return error.Unsupported;
+        for (0..size) |k| w.print("\tstd Z+{d}, r{d}\n", .{ off + k, x.n + k }) catch return error.Unsupported;
         return w.buffered();
     }
     var names: [2][8]u8 = undefined;
-    const from = try sizedName(a, loc, size, &names[0]);
-    const p = try regName(a, to, &names[1]);
+    var place: [40]u8 = undefined;
+    const from = if (a == .aarch64 and vec) try print(&names[0], "q{d}", .{x.n}) else try sizedName(a, loc, size, &names[0]);
+    const m = try address(a, try regName(a, to, &names[1]), off, &place);
+    const wide = a.word() == 8;
     return switch (a) {
-        .x86 => std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ if (vec) "movups" else "movl", from, p }),
-        .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, [{s}]\n", .{ if (vec) "vstr" else "str", from, p }),
-        .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "fsw" else "fsd") else if (a == .riscv64) "sd" else "sw", from, p }),
-        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}, 0\n", .{ if (vec) (if (small) "fst.s" else "fst.d") else "st.d", from, p }),
-        .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "swc1" else "sdc1") else if (a.word() == 8) "sd" else "sw", from, p }),
-        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, 0({s})\n", .{ if (vec) (if (small) "stfs" else "stfd") else if (a.word() == 8) "std" else "stw", from, p }),
-        .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, 0(%{s})\n", .{ if (vec) (if (small) "ste" else "std") else "stg", from, p }),
-        .sparc, .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, [%{s}]\n", .{ if (vec) (if (small) "st" else "std") else if (a == .sparc) "st" else "stx", from, p }),
-        .m68k => std.fmt.bufPrint(buf, "\t{s} %{s}, (%{s})\n", .{ if (!vec) "move.l" else if (small) "fmove.s" else "fmove.d", from, p }),
-        .bpfel, .bpfeb => std.fmt.bufPrint(buf, "\t*(u64 *)({s} + 0) = {s}\n", .{ p, from }),
+        .x86_64, .x86 => std.fmt.bufPrint(buf, "\t{s} %{s}, {s}\n", .{ if (vec) "movups" else if (wide) "movq" else "movl", from, m }),
+        .aarch64 => std.fmt.bufPrint(buf, "\tstr {s}, {s}\n", .{ from, m }),
+        // The name says whether it is a double, whatever is in it.
+        .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "vstr" else "str", from, m }),
+        .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "fsw" else "fsd") else if (wide) "sd" else "sw", from, m }),
+        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "fst.s" else "fst.d") else "st.d", from, m }),
+        .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "swc1" else "sdc1") else if (wide) "sd" else "sw", from, m }),
+        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "stfs" else "stfd") else if (wide) "std" else "stw", from, m }),
+        .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, {s}\n", .{ if (vec) (if (small) "ste" else "std") else "stg", from, m }),
+        .sparc, .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, {s}\n", .{ if (vec) (if (small) "st" else "std") else if (wide) "stx" else "st", from, m }),
+        .m68k => std.fmt.bufPrint(buf, "\t{s} %{s}, {s}\n", .{ if (!vec) "move.l" else if (small) "fmove.s" else "fmove.d", from, m }),
+        .bpfel, .bpfeb => std.fmt.bufPrint(buf, "\t{s} = {s}\n", .{ m, from }),
         else => return error.Unsupported,
     } catch error.Unsupported;
+}
+
+/// From one register to another of its kind. `size`: of a float.
+pub fn moveText(a: Arch, to: u32, from: u32, size: u32, buf: *[160]u8) error{Unsupported}![]const u8 {
+    const vec = @as(Loc, @bitCast(from)).kind != .gp;
+    const small = size == 4;
+    var names: [2][8]u8 = undefined;
+    const t = try sizedName(a, to, size, &names[0]);
+    const f = try sizedName(a, from, size, &names[1]);
+    return switch (a) {
+        .x86_64, .x86 => std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (vec) "movaps" else if (a == .x86) "movl" else "movq", f, t }),
+        .aarch64 => if (vec) std.fmt.bufPrint(buf, "\tmov {s}.16b, {s}.16b\n", .{ t, f }) else std.fmt.bufPrint(buf, "\tmov {s}, {s}\n", .{ t, f }),
+        .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "vmov.f64" else "mov", t, f }),
+        .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "mv" else if (small) "fmv.s" else "fmv.d", t, f }),
+        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "move" else if (small) "fmov.s" else "fmov.d", t, f }),
+        .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "move" else if (small) "mov.s" else "mov.d", t, f }),
+        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "fmr" else "mr", t, f }),
+        .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (vec) "ldr" else "lgr", t, f }),
+        // The older ones move only halves.
+        .sparc => if (vec and !small)
+            std.fmt.bufPrint(buf, "\tfmovs %{s}, %{s}\n\tfmovs %f{d}, %f{d}\n", .{ f, t, 2 * @as(Loc, @bitCast(from)).n + 1, 2 * @as(Loc, @bitCast(to)).n + 1 })
+        else
+            std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (vec) "fmovs" else "mov", f, t }),
+        .sparc64 => std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (!vec) "mov" else if (small) "fmovs" else "fmovd", f, t }),
+        .m68k => std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (vec) "fmove.x" else "move.l", f, t }),
+        .bpfel, .bpfeb => std.fmt.bufPrint(buf, "\t{s} = {s}\n", .{ t, f }),
+        else => return error.Unsupported,
+    } catch error.Unsupported;
+}
+
+/// Values of more bytes than the code generator puts into a register: `long double` of m68k, and
+/// the vectors of PowerPC. Text next to the `asm` moves them, from or to the address in `p`.
+pub fn wideText(a: Arch, n: u32, p: u32, store: bool, buf: *[160]u8) error{Unsupported}![]const u8 {
+    var name: [8]u8 = undefined;
+    const at = try regName(a, p, &name);
+    return switch (a) {
+        .m68k => if (store) std.fmt.bufPrint(buf, "\tfmove.x %fp{d}, (%{s})\n", .{ n, at }) else std.fmt.bufPrint(buf, "\tfmove.x (%{s}), %fp{d}\n", .{ at, n }),
+        .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {d}, 0, {s}\n", .{ if (store) "stvx" else "lvx", n, at }),
+        else => return error.Unsupported,
+    } catch error.Unsupported;
+}
+
+/// A value in two registers.
+pub const Pairs = struct {
+    /// How far the second one is behind the first.
+    step: u8 = 1,
+    /// Bits that the number of the first one has not.
+    zero: u8 = 1,
+};
+/// Null: this processor has no such thing. The first one has what comes first in memory.
+pub fn pairs(a: Arch, vec: bool) ?Pairs {
+    if (vec) return switch (a) {
+        // f0 and f2, f1 and f3, f4 and f6
+        .s390x => .{ .step = 2, .zero = 2 },
+        .powerpc, .powerpc64, .powerpc64le => .{ .zero = 0 },
+        // The halves of q0, and of the registers for quadruple numbers.
+        .arm, .thumb, .sparc, .sparc64 => .{},
+        else => null,
+    };
+    return switch (a) {
+        .aarch64, .arm, .thumb, .riscv64, .riscv32, .mips, .mipsel, .mips64, .mips64el => .{},
+        .powerpc, .powerpc64, .powerpc64le, .s390x, .sparc, .sparc64, .m68k => .{},
+        else => null,
+    };
 }
 
 /// The registers that point at the frame and the stack.
@@ -187,6 +273,10 @@ pub fn general(a: Arch) u32 {
         else => 0,
     };
 }
+/// Those of them that can hold an address.
+pub fn addresses(a: Arch) u32 {
+    return if (a == .m68k) general(a) & 0xff00 else general(a);
+}
 pub fn vectors(a: Arch) u32 {
     return switch (a) {
         .x86 => 0x3f,
@@ -207,14 +297,30 @@ pub const Named = union(enum) { loc: u32, nothing };
 
 /// A register by any of its names, without the `%` in front.
 pub fn named(a: Arch, name: []const u8) ?Named {
-    for ([_][]const u8{ "vl", "vtype", "vxsat", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
-    if (a == .loongarch64 and std.mem.startsWith(u8, name, "$fcc")) return .nothing;
-    if (a.isMips()) {
-        const rest = if (name.len > 0 and name[0] == '$') name[1..] else name;
-        if (eql(u8, rest, "hi") or eql(u8, rest, "lo") or std.mem.startsWith(u8, rest, "fcc") or std.mem.startsWith(u8, rest, "ac")) return .nothing;
+    if (a == .riscv64 or a == .riscv32) {
+        for ([_][]const u8{ "vl", "vtype", "vxsat", "vxrm", "vcsr", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
+        // No value is in a vector register.
+        if (name.len > 1 and name[0] == 'v') return if (number(name[1..], 32) != null) .nothing else null;
     }
+    const bare = if (name.len > 0 and name[0] == '$') name[1..] else name;
+    if (a == .loongarch64) {
+        if (std.mem.startsWith(u8, bare, "fcc") or std.mem.startsWith(u8, bare, "fcsr")) return .nothing;
+        // The float registers are the first halves of these.
+        if (std.mem.startsWith(u8, bare, "vr") or std.mem.startsWith(u8, bare, "xr")) return .{ .loc = Loc.sse(number(bare[2..], 32) orelse return null) };
+    }
+    if (a.isMips()) {
+        for ([_][]const u8{ "hi", "lo", "fcc", "fcr", "ac", "cc" }) |x| if (std.mem.startsWith(u8, bare, x)) return .nothing;
+    }
+    // The number alone, as GCC counts them.
+    if (a.isPpc() or a == .s390x) if (number(name, 64)) |n| {
+        const gps: u32 = if (a == .s390x) 16 else 32;
+        if (n < gps) return .{ .loc = Loc.gp(n) };
+        return if (a == .s390x) null else .{ .loc = Loc.sse(n - 32) };
+    };
+    if (a == .s390x and name.len > 1 and name[0] == 'a' and number(name[1..], 16) != null) return .nothing;
     if (a.isPpc()) {
-        for ([_][]const u8{ "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "ca", "fpscr", "vscr" }) |x| if (eql(u8, name, x)) return .nothing;
+        // cr2, cr3 and cr4 belong to the calling function.
+        for ([_][]const u8{ "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "ca", "fpscr", "vscr", "vrsave", "spefscr" }) |x| if (eql(u8, name, x)) return .nothing;
         // Of the vector registers only those that no function has to give back.
         if (name.len > 1 and name[0] == 'v') if (std.fmt.parseInt(u32, name[1..], 10)) |n| {
             return if (n < 20) .nothing else null;
@@ -226,7 +332,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
         return if (n < 16) .{ .loc = Loc.sse(n) } else if (n < 32) .nothing else null;
     }
     if (a == .sparc or a == .sparc64) {
-        for ([_][]const u8{ "icc", "xcc", "fcc0", "fcc1", "fcc2", "fcc3", "y", "asi", "gsr" }) |x| if (eql(u8, name, x)) return .nothing;
+        for ([_][]const u8{ "icc", "xcc", "ccr", "fcc", "fcc0", "fcc1", "fcc2", "fcc3", "y", "asi", "gsr" }) |x| if (eql(u8, name, x)) return .nothing;
         // Those behind %f31 have no value in them.
         if (constraints.byName(name, .sparc64)) |x| if (x.vector >> 16 != 0) return .nothing;
     }
@@ -234,6 +340,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
     if (a == .avr and eql(u8, name, "sreg")) return .nothing;
     if (a.isArm()) {
         if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
+        for ([_][]const u8{ "fpscr", "vfpcc", "apsrq", "apsrge" }) |x| if (eql(u8, name, x)) return .nothing;
         // Two single ones in each of the first 16 double ones.
         if (name.len > 1 and (name[0] == 's' or name[0] == 'd')) {
             const n = std.fmt.parseInt(u32, name[1..], 10) catch 99;
@@ -243,8 +350,8 @@ pub fn named(a: Arch, name: []const u8) ?Named {
     }
     const own = archOf(a) orelse return null;
     var found = constraints.byName(name, own);
-    if (found == null and a == .loongarch64 and name.len > 0 and name.len < 8 and name[0] != '$') {
-        // LoongArch names them with a sign and without.
+    if (found == null and (a == .loongarch64 or a.isMips()) and name.len > 0 and name.len < 8 and name[0] != '$') {
+        // These have names with a sign and without.
         var buf: [8]u8 = undefined;
         buf[0] = '$';
         @memcpy(buf[1..][0..name.len], name);
@@ -259,7 +366,15 @@ pub fn named(a: Arch, name: []const u8) ?Named {
     return .nothing;
 }
 
-/// What the first alternative of a constraint allows.
+/// A decimal number below `end`, and nothing else.
+fn number(text: []const u8, end: u32) ?u32 {
+    if (text.len == 0 or text.len > 2) return null;
+    for (text) |c| if (c < '0' or c > '9') return null;
+    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (n < end) n else null;
+}
+
+/// What one alternative of a constraint allows.
 pub const Letters = struct {
     gp: u32,
     sse: u32,
@@ -272,18 +387,23 @@ pub const Letters = struct {
     tied: ?u32,
     /// BPF: the lower half of a register, which has a name of its own.
     half: bool = false,
+    /// 32-bit x86: `A`, edx and eax together for 8 bytes.
+    pair: bool = false,
+    /// The top of the x87 stack or the place below; any place of it.
+    st: ?u3 = null,
+    any_st: bool = false,
+    /// PowerPC: a register for vectors.
+    wide: bool = false,
 };
 /// Or null for one that is not supported.
 pub fn letters(a: Arch, text: []const u8) ?Letters {
     const own = archOf(a) orelse return null;
-    // edx:eax
-    if (a == .x86 and std.mem.findScalar(u8, text, 'A') != null) return null;
     var diag: assembler.Diag = .{};
     const c = constraints.parse(text, own, &diag) catch return null;
     if (c.flag.len != 0 or c.named.len != 0) return null;
     const x = c.alternatives()[0];
     const r = x.registers;
-    if (r.mmx != 0 or r.mask != 0 or r.x87 != 0) return null;
+    if (r.mmx != 0 or r.mask != 0) return null;
     var w: Letters = .{
         .gp = if (@popCount(r.general) > 1) r.general & general(a) else r.general,
         .sse = if (@popCount(r.vector) > 1) r.vector & vectors(a) else r.vector,
@@ -293,6 +413,10 @@ pub fn letters(a: Arch, text: []const u8) ?Letters {
         .both = c.inout,
         .tied = if (c.tied) |t| t else null,
         .half = a.isBpf() and std.mem.findScalar(u8, text, 'w') != null,
+        .pair = a == .x86 and std.mem.findScalar(u8, text, 'A') != null,
+        .st = if (r.x87 == 1) 0 else if (r.x87 == 2) 1 else null,
+        .any_st = r.x87 > 2,
+        .wide = x.wide,
     };
     switch (w.form) {
         .range => |y| {
@@ -336,17 +460,39 @@ test "registers of the other processors" {
     try testing.expectEqual(Named{ .loc = Loc.sse(9) }, named(.s390x, "v9").?);
     try testing.expectEqual(Named{ .loc = Loc.gp(2) }, named(.s390x, "r2").?);
     var text: [160]u8 = undefined;
-    try testing.expectEqualStrings("\tstd Z+0, r24\n\tstd Z+1, r25\n", try storeText(.avr, Loc.gp(24), 2, Loc.gp(30), &text));
-    try testing.expectEqualStrings("\t*(u64 *)(r2 + 0) = r3\n", try storeText(.bpfel, Loc.gp(3), 8, Loc.gp(2), &text));
-    try testing.expectEqualStrings("\tst %f7, [%g2]\n", try storeText(.sparc64, Loc.sse(3), 4, Loc.gp(2), &text));
-    try testing.expectEqualStrings("\tst %o0, [%g2]\n", try storeText(.sparc, Loc.gp(8), 4, Loc.gp(2), &text));
-    try testing.expectEqualStrings("\tstg %r3, 0(%r2)\n", try storeText(.s390x, Loc.gp(3), 8, Loc.gp(2), &text));
+    try testing.expectEqualStrings("\tstd Z+0, r24\n\tstd Z+1, r25\n", try storeText(.avr, Loc.gp(24), 2, Loc.gp(30), 0, &text));
+    try testing.expectEqualStrings("\t*(u64 *)(r2 + 0) = r3\n", try storeText(.bpfel, Loc.gp(3), 8, Loc.gp(2), 0, &text));
+    try testing.expectEqualStrings("\tst %f7, [%g2]\n", try storeText(.sparc64, Loc.sse(3), 4, Loc.gp(2), 0, &text));
+    try testing.expectEqualStrings("\tst %o0, [%g2]\n", try storeText(.sparc, Loc.gp(8), 4, Loc.gp(2), 0, &text));
+    try testing.expectEqualStrings("\tstg %r3, 0(%r2)\n", try storeText(.s390x, Loc.gp(3), 8, Loc.gp(2), 0, &text));
+    try testing.expectEqualStrings("\tstd %f2, 8(%r2)\n", try storeText(.s390x, Loc.sse(2), 8, Loc.gp(2), 8, &text));
+    try testing.expectEqualStrings("\tstr r3, [r2, #4]\n", try storeText(.arm, Loc.gp(3), 4, Loc.gp(2), 4, &text));
+    try testing.expectEqualStrings("\tmovl %edx, 4(%ecx)\n", try storeText(.x86, Loc.gp(2), 4, Loc.gp(1), 4, &text));
+    try testing.expectEqualStrings("\tmovq %rdx, 8(%rcx)\n", try storeText(.x86_64, Loc.gp(2), 8, Loc.gp(1), 8, &text));
+    try testing.expectEqualStrings("\tstr q2, [x1]\n", try storeText(.aarch64, Loc.sse(2), 16, Loc.gp(1), 0, &text));
+    try testing.expectEqualStrings("\tmr 0, 14\n", try moveText(.powerpc64, Loc.gp(0), Loc.gp(14), 8, &text));
+    try testing.expectEqualStrings("\tlgr %r1, %r2\n", try moveText(.s390x, Loc.gp(1), Loc.gp(2), 8, &text));
+    try testing.expectEqualStrings("\tmove.l %d2, %d1\n", try moveText(.m68k, Loc.gp(1), Loc.gp(2), 4, &text));
+    try testing.expectEqualStrings("\tfmovs %f2, %f0\n\tfmovs %f3, %f1\n", try moveText(.sparc, Loc.sse(0), Loc.sse(1), 8, &text));
+    try testing.expectEqualStrings("\tmov x9, sp\n", try moveText(.aarch64, Loc.gp(9), Loc.gp(31), 8, &text));
+    try testing.expectEqualStrings("\tlvx 3, 0, 14\n", try wideText(.powerpc64le, 3, Loc.gp(14), false, &text));
+    for ([_][]const u8{ "v0", "v31", "vl", "vxrm" }) |x| try testing.expectEqual(Named{ .nothing = {} }, named(.riscv64, x).?);
+    try testing.expectEqual(null, named(.riscv64, "v32"));
+    try testing.expectEqual(Named{ .loc = Loc.gp(12) }, named(.powerpc64, "12").?);
+    try testing.expectEqual(Named{ .loc = Loc.sse(1) }, named(.powerpc64, "33").?);
+    try testing.expectEqual(Named{ .loc = Loc.gp(14) }, named(.s390x, "14").?);
+    try testing.expectEqual(Named{ .loc = Loc.gp(31) }, named(.mips, "ra").?);
 }
 
 test "letters of the other processors" {
     try testing.expectEqual(@as(u32, 1), letters(.x86, "=a").?.gp);
     try testing.expectEqual(@as(u32, 0xcf), letters(.x86, "r").?.gp);
-    try testing.expectEqual(null, letters(.x86, "=A"));
+    try testing.expect(letters(.x86, "=A").?.pair and letters(.x86, "=A").?.gp == 5);
+    try testing.expectEqual(@as(?u3, 0), letters(.x86, "=t").?.st);
+    try testing.expectEqual(@as(?u3, 1), letters(.x86, "u").?.st);
+    try testing.expect(letters(.x86, "fm").?.any_st and letters(.x86, "fm").?.mem);
+    try testing.expectEqual(null, letters(.x86, "y"));
+    try testing.expect(letters(.powerpc64le, "=wa").?.wide and letters(.powerpc64, "v").?.sse == 0);
     const i = letters(.riscv64, "rI").?;
     try testing.expect(i.imm and i.gp == 0xffff_fc00);
     try testing.expect(letters(.loongarch64, "=m").?.mem);

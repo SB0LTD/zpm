@@ -2316,6 +2316,40 @@ test "asm with the x87 stack and with two registers for a value" {
     try refused("int main() { int r; asm(\"\" : \"=t\"(r)); return 0; }", "floating point number");
 }
 
+test "asm that chooses, and registers with a meaning of their own" {
+    try runsOn(
+        \\int main() {
+        \\  int a = 5, r;
+        \\  // Of `i,r` the first one is only for constants.
+        \\  asm("movl %1, %0" : "=r,r"(r) : "i,r"(a));
+        \\  if (r != 5) return 1;
+        \\  asm("movl %1, %0" : "=r,r"(r) : "i,r"(7));
+        \\  if (r != 7) return 2;
+        \\  register unsigned long long sp asm("rsp"); unsigned long long now;
+        \\  asm("" : "=r"(sp));
+        \\  asm("movq %%rsp, %0" : "=r"(now));
+        \\  if (!sp || sp - now + 4096 > 8192) return 3;
+        \\  asm("movq %1, %0" : "=r"(now) : "r"(sp) : "k1");
+        \\  if (sp - now + 4096 > 8192) return 4;
+        \\  double d = 2, e; asm("movaps %1, %0" : "=Yz"(e) : "x"(d));
+        \\  if (e != 2) return 5;
+        \\  long long x, y, z, w;
+        \\  asm("movq $1, %0; movq $2, %1; movq $3, %2; movq $4, %3" : "=a"(x), "=r"(y), "=r"(z), "=c"(w));
+        \\  return x + 10 * y + 100 * z + 1000 * w != 4321;
+        \\}
+    , &.{}, .x86_64);
+    // Not one register is left for the address of the last one.
+    try runsOn(
+        \\int main() {
+        \\  long long r, m = 9;
+        \\  asm("movq %1, %0" : "=a"(r) : "m"(*&m) : "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  asm("addq %2, %0" : "=a"(r) : "0"(r), "g"(m) : "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  return r != 18;
+        \\}
+    , &.{}, .x86_64);
+    try refused("int main() { register long long s asm(\"rsp\") = 1; asm(\"\" : : \"r\"(s)); return 0; }", "nothing can be put there");
+}
+
 test "inline assembly that is wrong or not supported" {
     try refused("int main() { int x; __asm__(\"\" : \"=f\"(x)); return x; }", "constraint");
     try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");

@@ -213,6 +213,36 @@ test "asm that is not possible" {
     try refused("int main() { float z; __asm__(\"testl %1, %1\" : \"=@ccz\"(z) : \"r\"(1)); return z != 0; }", "into an integer");
 }
 
+test "asm on the other processors: registers by name, two of them for a value, addresses" {
+    const main = " int main() { return 0; }";
+    // Those the code generator uses itself, and that of the thread.
+    try compiles(
+        \\long call(long n, long a) { register long r0 asm("r0") = n; register long r3 asm("r3") = a; asm volatile("sc" : "+r"(r0), "+r"(r3) : : "memory", "cr0", "r4", "12", "ctr", "xer"); return r3; }
+        \\unsigned long self() { register unsigned long tp asm("r13"); asm("" : "=r"(tp)); return tp; }
+        \\__int128 both(__int128 a) { asm("mr %0, %L0" : "+r"(a)); return a; }
+        \\typedef int v __attribute__((vector_size(16)));
+        \\void add(v *r, v *a, v *b) { asm("vadduwm %0, %1, %2" : "=v"(*r) : "v"(*a), "v"(*b) : "v3"); asm("xxlor %x0, %x0, %x0" : "+wa"(*r)); }
+    ++ main, .powerpc64le, .elfv2, 3);
+    try compiles(
+        \\long call(long n, long a) { register long r1 asm("r1") = n; register long r2 asm("r2") = a; asm volatile("svc 0" : "+r"(r2) : "r"(r1) : "memory", "cc", "a1", "14"); return r2; }
+        \\long double near(long double x) { asm("fixbra %0, 0, %1, 4" : "=f"(x) : "f"(x)); return x; }
+        \\unsigned __int128 product(unsigned long a, unsigned long b) { unsigned __int128 r; asm("lgr %N0, %1; mlgr %0, %2" : "=&d"(r) : "d"(a), "d"(b)); return r; }
+    ++ main, .s390x, .s390x, 2);
+    try compiles(
+        \\long call(long n, long a) { register long a7 asm("a7") = n; register long a0 asm("a0") = a; asm volatile("ecall" : "=r"(a0) : "r"(a7), "0"(a0) : "v0", "v31", "vl", "vtype", "vxsat", "vxrm", "memory"); return a0; }
+        \\unsigned long self() { register unsigned long tp asm("tp"); asm("" : "=r"(tp)); return tp; }
+        \\__int128 both(__int128 a) { asm("mv %0, %N0" : "+R"(a)); return a; }
+    ++ main, .riscv64, .lp64d, 10);
+    try compiles(
+        \\long call(long n, long a) { register long r7 asm("$7"); register long r2 asm("$2") = n; register long r4 asm("$4") = a; asm volatile("syscall" : "=&r"(r2), "=r"(r7) : "ir"(n), "0"(r2), "r"(r4) : "$1", "$3", "$24", "$25", "hi", "lo", "ra", "memory"); return r7 ? -r2 : r2; }
+        \\long three(long a) { long x, y, z; asm("move %0, %3; move %1, %3; move %2, %3" : "=&r"(x), "=&r"(y), "=r"(z) : "r"(a)); return x + y + z; }
+    ++ main, .mips64, .n64, 4);
+    try compiles(
+        \\long call(long n, long a) { register long g1 asm("g1") = n; register long o0 asm("o0") = a; asm volatile("ta 0x6d" : "+r"(o0) : "r"(g1) : "memory", "cc"); return o0; }
+        \\unsigned long self() { register unsigned long tp asm("g7"); asm("" : "=r"(tp)); return tp; }
+    ++ main, .sparc64, .sparcv9, 8);
+}
+
 test "atomic arithmetic on 16 bytes" {
     try runs(
         \\typedef __int128 T; T n = 5;
