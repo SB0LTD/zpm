@@ -121,7 +121,7 @@ fn waysOf(m: *Module, a: *base.Arena, ty: Type) Error![]Way {
         } else false;
         if (!old) _ = try list.add(way);
     }
-    if ((pointer and u.types.kind(of) != .function and u.types.kind(of) != .void) or u.types.kind(ty) == .nullptr) _ = try list.add(.{ .ty = try u.types.pointer(.basic(.void)) });
+    if ((pointer and u.types.kind(of) != .func and u.types.kind(of) != .void) or u.types.kind(ty) == .nullptr) _ = try list.add(.{ .ty = try u.types.pointer(.basic(.void)) });
     return list.slice();
 }
 

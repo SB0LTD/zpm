@@ -764,8 +764,16 @@ fn elementwise(l: *Lower, i: u32, args: []const u32, ty: Type, what: []const u8)
 fn one(l: *Lower, m: *Make, what: []const u8, v: []const V, e: Lane) Error!?V {
     if (try m.scalar(what, v, e)) |r| return r;
     if (e.kind != .flt or v.len > 3) return null;
+    const max = std.mem.startsWith(u8, what, "max");
+    if (v.len == 2 and (max or std.mem.startsWith(u8, what, "min"))) {
+        // As fmax and fmin have it, one that is no number loses.
+        const t = e.ty();
+        const wins = try l.cmp(if (max) .ugt else .ult, t, v[0], v[1]);
+        const lost = try l.cmp(.ne, t, v[1], v[1]);
+        return try l.sel(t, try l.bin(.@"or", .i8, wins, lost), v[0], v[1]);
+    }
     const names = [_][2][]const u8{
-        .{ "min", "fmin" }, .{ "max", "fmax" }, .{ "minnum", "fmin" }, .{ "maxnum", "fmax" }, .{ "abs", "fabs" },
+        .{ "abs", "fabs" },
     };
     var name = what;
     for (names) |n| if (std.mem.eql(u8, n[0], what)) {

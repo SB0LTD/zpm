@@ -375,7 +375,7 @@ pub const Reader = struct {
 
 /// The body in memory of `s`, which it keeps. Its symbols are the package's, of which `kinds` says what
 /// they are. `ptr` is the type of an address here.
-pub fn decode(bytes: []const u8, s: *ir.Scratch, ptr: Ty, kinds: []const Kind) (Invalid || error{NoSpace})!inliner.Body {
+pub fn decode(bytes: []const u8, s: *ir.Scratch, ptr: Ty, kinds: []const Kind) (Invalid || error{ NoSpace, Unsupported })!inliner.Body {
     var in: In = .{ .bytes = bytes };
     const ns = try in.below(most);
     // What one byte cannot say is not taken memory for.
@@ -418,7 +418,7 @@ pub fn decode(bytes: []const u8, s: *ir.Scratch, ptr: Ty, kinds: []const Kind) (
 }
 
 /// Whether every value is made on all ways to its uses.
-fn isSound(f0: *const Func, s: *ir.Scratch) error{NoSpace}!bool {
+fn isSound(f0: *const Func, s: *ir.Scratch) error{ NoSpace, Unsupported }!bool {
     const mark = s.pos;
     defer s.pos = mark;
     // `analyze` writes to blocks and behind `extra`.
