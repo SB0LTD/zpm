@@ -1939,7 +1939,7 @@ pub const Module = struct {
                 if (m.isShown(g.visibility) and m.format == .elf) try m.print("\t.{s} {s}\n", .{ @tagName(g.visibility), name });
                 if (g.kind == .function) try wasm_calls.declare(m, g, false);
             }
-            if (m.arch == .wasm32) try m.outside(g, name);
+            if (m.arch == .wasm32) try m.aboutOutside(g, name);
         }
         switch (m.format) {
             .elf => if (m.arch != .wasm32) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
@@ -1949,7 +1949,7 @@ pub const Module = struct {
     }
 
     /// WebAssembly: what the linker wants to know about functions besides.
-    fn outside(m: *Module, g: *const Global, name: []const u8) Error!void {
+    fn aboutOutside(m: *Module, g: *const Global, name: []const u8) Error!void {
         if (g.used and g.defined) try m.print("\t.no_dead_strip {s}\n", .{name});
         if (g.what != .function) return;
         if (m.u.linkageOf(g.decl)) |k| inline for (.{ "import_module", "import_name", "export_name" }) |which| {

@@ -1237,7 +1237,7 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
 }
 
 /// The features `names`, as in `target("...")`, over those that every x86-64 has.
-fn features(names: []const u8) !opt.x86_lower.Set {
+fn setOf(names: []const u8) !opt.x86_lower.Set {
     var s: opt.x86_lower.Set = .{};
     s.add(.sse2);
     var wrong: []const u8 = "";
@@ -1249,7 +1249,7 @@ pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void
     for ([_]bool{ false, true }) |optimize| {
         errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
         const x = &outcome;
-        if (!try x.compile(src, .{ .t = .{}, .optimize = optimize, .x86 = try features(names) })) {
+        if (!try x.compile(src, .{ .t = .{}, .optimize = optimize, .x86 = try setOf(names) })) {
             x.print();
             return error.TestUnexpectedResult;
         }
@@ -1272,7 +1272,7 @@ pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void
 pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
     errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
     const x = &outcome;
-    if (!try x.compile(src, .{ .t = .{}, .optimize = false, .x86 = try features(names) })) for (x.bench.log.list.slice()) |e| {
+    if (!try x.compile(src, .{ .t = .{}, .optimize = false, .x86 = try setOf(names) })) for (x.bench.log.list.slice()) |e| {
         var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try base.Log.write(e, &x.bench.symbols, &w);
