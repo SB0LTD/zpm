@@ -28,6 +28,8 @@ pub const chat = @import("chat.sig");
 pub const most_context = 1 << 18;
 pub const most_vocabulary = (1 << 18) + 1024;
 pub const most_slots = 64;
+/// Tokens of answers in one pass, with guesses, when many are served.
+pub const most_said = 192;
 pub const most_adapters = adapter.most;
 
 pub const Options = struct {
@@ -273,11 +275,12 @@ pub const Engine = struct {
             .kind = options.kind,
             .spare = options.spare,
             // Beside a token of every answer there is room for prompts.
-            .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, 2 * most_slots) else 0) / block) * block,
+            .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, most_said + 2 * most_slots) else 0) / block) * block,
             .experts_here = options.experts_here,
             .serve = options.serve,
             // No more rows at once than for the most answers.
-            .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
+            .ahead = if (!guesses) 0 else @min(@min(options.ahead, guess.most), if (options.serve) guess.most else most_slots / slots - 1),
+            .said = if (guesses and options.serve) @min(most_said, slots * (1 + @min(options.ahead, guess.most))) else 0,
         };
         e.look_up = options.look_up and guesses;
         e.guess_always = options.guess_always;
@@ -340,7 +343,7 @@ pub const Engine = struct {
             one.count = @min(1, one.count);
             one.share_count = 0;
             one.each_layer = false;
-            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = plan.ahead, .kind = d.kind, .spare = options.spare, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
+            d.engine.load(io, d.path, .{ .context = plan.context, .slots = plan.slots, .ahead = @min(plan.ahead, most_slots / plan.slots - 1), .kind = d.kind, .spare = options.spare, .card = options.card, .cards = one, .card_layers = d.card_layers, .threads = options.threads, .round = options.round, .exact = options.exact }, e, Silent{}) catch |err| {
                 d.engine.explain(err, plan);
                 const why = d.engine.problem();
                 return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});

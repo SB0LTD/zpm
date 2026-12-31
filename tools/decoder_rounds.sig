@@ -65,8 +65,8 @@ pub const Rounds = struct {
     /// Rows of answers, and of prompts in the same pass.
     said: usize = 0,
     beside: usize = 0,
-    heat: [engine.most_slots]f32 = undefined,
-    few: [engine.most_slots]Few = undefined,
+    heat: [engine.most_said]f32 = undefined,
+    few: [engine.most_said]Few = undefined,
 
     /// `gap`: milliseconds between two tokens of an answer while prompts are
     /// read.

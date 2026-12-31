@@ -139,7 +139,7 @@ pub const Trust = struct {
 /// What a pass with so many tokens takes, measured at the start and on the
 /// way, and with it which guesses pay.
 pub const Cost = struct {
-    pub const most_rows = 64;
+    pub const most_rows = 192;
     /// What guesses must bring for what they take: times are not exact.
     const margin = 1.15;
 
@@ -206,6 +206,25 @@ pub const Cost = struct {
         }
         return count;
     }
+    /// Takes guesses back until no more than `room` are left, always the one
+    /// that is least likely to be reached and right.
+    pub fn fit(counts: []usize, chances: []const []const f32, room: usize) void {
+        var all: usize = 0;
+        for (counts) |n| all += n;
+        while (all > room) : (all -= 1) {
+            var worst: ?usize = null;
+            var least = std.math.inf(f32);
+            for (counts, chances, 0..) |n, its, i| if (n > 0) {
+                var chance: f32 = 1;
+                for (its[0..n]) |x| chance *= x;
+                if (chance < least) {
+                    least = chance;
+                    worst = i;
+                }
+            };
+            counts[worst.?] -= 1;
+        }
+    }
     /// Whether it can pay to have the small model say one more, when those
     /// before it are right with this chance.
     pub fn another(c: *const Cost, answers: usize, rows: usize, count: usize, chance: f32) bool {
@@ -261,6 +280,18 @@ test "a pass for several answers costs each of them less" {
     try t.expect(!c.another(1, 1, 8, 0.95));
     c.small = p.each(4) / 32;
     try t.expect(c.another(1, 1, 8, 0.95));
+}
+
+test "guesses that have no room go, the least likely first" {
+    const t = std.testing;
+    var counts = [_]usize{ 3, 0, 2, 4 };
+    const chances = [_][]const f32{ &.{ 0.9, 0.9, 0.2 }, &.{}, &.{ 0.5, 0.5 }, &.{ 1, 1, 1, 0.9 } };
+    Cost.fit(&counts, &chances, 9);
+    try t.expectEqualSlices(usize, &.{ 3, 0, 2, 4 }, &counts);
+    Cost.fit(&counts, &chances, 6);
+    try t.expectEqualSlices(usize, &.{ 2, 0, 0, 4 }, &counts);
+    Cost.fit(&counts, &chances, 0);
+    try t.expectEqualSlices(usize, &.{ 0, 0, 0, 0 }, &counts);
 }
 
 test "guesses come from the last place that went the same way" {

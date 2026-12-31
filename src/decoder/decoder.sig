@@ -32,6 +32,9 @@ pub const Plan = struct {
     batch: usize = card.batch,
     /// Tokens of an answer that are guessed at once.
     ahead: usize = 0,
+    /// Tokens of answers and guesses in one pass when these share the room, so
+    /// that a few answers may have many guesses; 0: room for all of each.
+    said: usize = 0,
     /// The experts of this many of the first layers stay with the processor,
     /// also when the rest of the layer is on the card.
     experts_here: usize = 0,
@@ -218,7 +221,7 @@ pub const Decoder = struct {
     }
     /// How many tokens may be read other than as a prompt.
     pub fn linesOf(plan: Plan) usize {
-        return @max(@max(plan.slots * (1 + plan.ahead), 4), plan.block);
+        return @max(@max(if (plan.said > 0) @max(plan.said, plan.slots) else plan.slots * (1 + plan.ahead), 4), plan.block);
     }
     fn ownOf(m: *const Model, p: *const Cards) usize {
         return if (p.m != null) p.first else m.layers.len;

@@ -284,8 +284,8 @@ pub const Server = struct {
     /// there yet that this could disturb.
     fn measure(s: *Server) !void {
         const plan = &s.e.decoder.plan;
-        const all = @min(@min(plan.slots * (1 + plan.ahead), guess.Cost.most_rows), plan.context - 1);
-        var points: [8]guess.Cost.Point = undefined;
+        const all = @min(@min(decoder.decoder.Decoder.linesOf(plan.*), guess.Cost.most_rows), plan.context - 1);
+        var points: [10]guess.Cost.Point = undefined;
         var n: usize = 0;
         var rows: usize = 1;
         while (true) : (rows = @min(all, if (rows == 1) 2 else 2 * rows - 1)) {
@@ -1204,6 +1204,16 @@ pub const Server = struct {
             slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
             rows += slot.guess_count;
         };
+        const room = decoder.decoder.Decoder.linesOf(s.e.decoder.plan);
+        if (rows <= room) return;
+        var counts: [engine.most_slots]usize = undefined;
+        var chances: [engine.most_slots][]const f32 = undefined;
+        for (s.slots, counts[0..s.slots.len], chances[0..s.slots.len]) |*slot, *count, *its| {
+            count.* = slot.guess_count;
+            its.* = slot.chances[0..slot.found];
+        }
+        guess.Cost.fit(counts[0..s.slots.len], chances[0..s.slots.len], room - answers);
+        for (s.slots, counts[0..s.slots.len]) |*slot, count| slot.guess_count = count;
     }
     /// The drafter guesses for all of these answers at once. What it takes is
     /// paid for whole blocks, so that all it says is kept: how much of that is
