@@ -414,6 +414,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
             .cmp64 = m.arch == .aarch64 or m.features.sse42,
             .unaligned = m.cpu == null and !m.o.strict_align,
             .widen = m.cpu == null,
+            .off = m.o.off,
         });
     } else {
         try opt.cfg.analyze(&f, &s);

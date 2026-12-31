@@ -14,6 +14,7 @@ const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const simplify = @import("simplify.sig");
 const pointers = @import("pointers.sig");
+const passes = @import("passes.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -51,6 +52,8 @@ pub const Options = struct {
     flush: bool = false,
     /// It has `fma` in all its forms: operations marked `fast` become one (fuse.sig).
     fma: bool = false,
+    /// Passes that are left out, to look for a mistake.
+    off: passes.Off = .{},
 };
 
 const max_insts = 48;
@@ -134,7 +137,7 @@ pub fn run(f: *Func, s: *Scratch, o: Options) Error!bool {
         var l: Loop = .{ .f = f, .b = b };
         if (!understand(&l, o)) {
             // Perhaps it does with one counter for all its pointers.
-            if (l.pre == none) continue;
+            if (l.pre == none or o.off.has(.pointers)) continue;
             if (out == null) out = try pointers.outside(f, s);
             const back = try pointers.run(f, b, l.pre, out.?) orelse continue;
             l = .{ .f = f, .b = b };

@@ -85,6 +85,8 @@ pub const Options = struct {
     jump_tables: bool = true,
     /// A product and a sum of one expression in one step.
     contract: opt.fuse.Allowed = .none,
+    /// Passes of the optimizer to leave out.
+    off: opt.passes.Off = .{},
 };
 
 /// What `aux` of a symbol or of a call names.
