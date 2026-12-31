@@ -134,11 +134,21 @@ pub fn designator(p: *Parser) Error!u32 {
         x.b = if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.readAssignment(p);
     }
     if (x.sub == by_index and x.a != x.c) {
-        // The value stands in several elements: it must not do anything.
-        const v = u.tree(x.b).op;
-        if (v != .int and v != .real and v != .string and v != .braced) return p.unsupported("a range of elements with a value that is computed is not supported");
+        // The value stands in several elements. `aggregate` sees to it that it is computed once, but not for
+        // a part of each.
+        var v = x.b;
+        while (u.tree(v).op == .designated) v = u.tree(v).b;
+        if (v != x.b and isComputed(p, v)) return p.failAt(at, "a range of elements with a value for a part of each that is computed is not supported", none);
     }
     return p.over(.designated, at, &.{x.b}, x);
+}
+
+/// Whether a value may do something, or cost something.
+fn isComputed(p: *const Parser, e: u32) bool {
+    return switch (p.u.tree(e).op) {
+        .int, .real, .string => false,
+        else => true,
+    };
 }
 
 fn indexOf(p: *Parser) Error!u32 {
@@ -254,6 +264,9 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
     // Where the object is a union only one of its members has a value.
     const is_union = !is_array and u.classOf(class).key == .@"union";
     var c: Cursor = .{ .items = args };
+    // Values that several elements have, but which are computed once.
+    var ranged: [64]u32 = undefined;
+    var nranged: u32 = 0;
     while (c.i < args.len) {
         const e = args[c.i];
         const x = u.tree(e).*;
@@ -276,6 +289,11 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
                 if (w.len > 1) value = try p.make(.{ .op = .designated, .sub = by_name, .a = x.a, .b = x.b, .c = x.c, .loc = x.loc, .flags = .{ .checked = true } });
             }
             const nested = u.tree(value).op == .designated;
+            if (is_array and x.a != x.c and !nested and isComputed(p, value)) {
+                if (nranged == ranged.len) return p.failAt(x.loc, "too many ranges of elements with values that are computed", none);
+                ranged[nranged] = value;
+                nranged += 1;
+            }
             while (true) : (at += 1) {
                 try grow(p, mark, at + 1);
                 const slot = mark + @as(u32, @intCast(at));
@@ -313,9 +331,14 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
     }
     // All is in its place: now each becomes what is needed there.
     const n = u.stack.len - mark;
+    // Behind them: which ones are done.
+    if (nranged != 0) for (0..n) |_| {
+        _ = try u.stack.add(0);
+    };
     for (0..n) |i| {
         const slot = mark + @as(u32, @intCast(i));
         const v = u.stack.items[slot];
+        if (nranged != 0 and u.stack.items[slot + n] != 0) continue;
         const of = if (is_array) t.node(ty).a else u.decl(u.fieldsOf(class)[i]).ty;
         if (v == none) {
             const is_class = u.classType(t.cvOf(of)) != null;
@@ -341,8 +364,15 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
         } else if (t.kind(of) == .array and y.op != .braced) {
             return p.failAt(y.loc, "an array is initialized with a list in braces", none);
         } else u.stack.items[slot] = try convert.into(p, v, of, .{});
+        if (std.mem.indexOfScalar(u32, ranged[0..nranged], v) == null) continue;
+        // The same tree for all: see makeArray in gen_object.sig.
+        const own = u.stack.items[slot];
+        for (i + 1..n) |k| if (u.stack.items[mark + k] == v and u.stack.items[mark + n + k] == 0) {
+            u.stack.items[mark + k] = own;
+            u.stack.items[mark + n + k] = 1;
+        };
     }
-    const l = try u.makeList(u.stack.from(mark));
+    const l = try u.makeList(u.stack.items[mark..][0..n]);
     if (!is_array) return p.make(.{ .op = .construct, .b = l, .ty = ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
     const of = t.node(ty).a;
     const whole = if (open) try t.array(of, n) else ty;
@@ -350,7 +380,7 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
     if (!open and n < len and u.classType(t.cvOf(of)) != null) {
         rest = if (u.classType(of) != null) try convert.construct(p, of, &.{}, .{ .braces = true }, where) else try aggregate(p, of, &.{}, where);
     }
-    return p.make(.{ .op = .braced, .b = l, .c = rest, .ty = whole, .loc = where, .flags = .{ .checked = true } });
+    return p.make(.{ .op = .braced, .sub = @intFromBool(nranged != 0), .b = l, .c = rest, .ty = whole, .loc = where, .flags = .{ .checked = true } });
 }
 
 fn grow(p: *Parser, mark: u32, n: u64) Error!void {
@@ -465,6 +495,9 @@ fn taken(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
 
 // ---- compound literals ----
 
+/// What the names of those outside of functions begin with.
+pub const literal_prefix = ".compoundliteral.";
+
 pub const Storage = enum { automatic, static, thread };
 
 /// At `{` behind `(T)`: an object of the block around, or of the program outside of functions and
@@ -480,7 +513,7 @@ pub fn compoundLiteral(p: *Parser, ty: Type, where: u32, storage: Storage) Error
         x.scope = u.namespaceAround(p.scope);
         // A name that no program can write.
         var buf: [32]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, ".compoundliteral.{d}", .{u.decls.len}) catch unreachable;
+        const text = std.fmt.bufPrint(&buf, "{s}{d}", .{ if (k == .global or k == .namespace) literal_prefix else ".staticliteral.", u.decls.len }) catch unreachable;
         x.asm_name = try u.symbols.intern(text);
         x.flags.static = true;
         x.flags.internal = true;

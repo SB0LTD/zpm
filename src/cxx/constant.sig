@@ -441,6 +441,15 @@ pub const Runner = struct {
         const cv = r.p.u.types.cvOf(ty);
         return r.p.folding and r.p.u.options.c and cv.is_const and !cv.is_volatile;
     }
+    /// The same for variable `d`. What static data has from an object `(T){...}` outside of functions is what
+    /// that begins with.
+    fn isFixedVariable(r: *const Runner, d: u32) bool {
+        const u = r.p.u;
+        const x = u.decl(d);
+        if (r.isFixed(x.ty)) return true;
+        if (!r.p.folding or !u.options.c or x.asm_name == none or u.types.cvOf(x.ty).is_volatile) return false;
+        return std.mem.startsWith(u8, u.text(x.asm_name), rules.literal_prefix);
+    }
 
     /// The cells of the object `a` points into.
     pub fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
@@ -465,7 +474,7 @@ pub const Runner = struct {
             .object, .decl => {
                 if (a.base == .decl) {
                     if (u.decl(a.x).kind != .variable) return r.fail(i, "this is no constant");
-                    if (!u.decl(a.x).flags.constexpr and !r.isFixed(u.decl(a.x).ty)) return r.fail(i, "this variable is no constant");
+                    if (!u.decl(a.x).flags.constexpr and !r.isFixedVariable(a.x)) return r.fail(i, "this variable is no constant");
                 }
                 const o = u.objects.at(if (a.base == .object) a.x else try r.objectOf(i, a.x)).*;
                 return u.constants.items[o.first..][0..o.n];
@@ -515,7 +524,7 @@ pub const Runner = struct {
             const k = u.types.kind(d.ty);
             if (d.kind == .variable and !wide.isObject(&u.types, d.ty)) {
                 const plain = d.ty.is_const and !d.ty.is_volatile and (u.types.isInteger(d.ty) or k == .enum_);
-                if (!d.flags.constexpr and !plain and !r.isFixed(d.ty)) return r.fail(i, "this variable is no constant");
+                if (!d.flags.constexpr and !plain and !r.isFixedVariable(a.x)) return r.fail(i, "this variable is no constant");
                 if (d.init == none) return r.fail(i, "the value of this variable is not known here");
                 if (a.offset != 0) return r.fail(i, "this is outside of the object");
                 if (!d.ty.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");

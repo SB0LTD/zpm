@@ -13,7 +13,7 @@ const module = @import("module.sig");
 const wide = @import("wide.sig");
 
 const none = base.none;
-const Error = base.Error;
+const Error = @import("module.sig").Error;
 const Module = module.Module;
 const Type = types.Type;
 const Relocs = base.List(module.Reloc);
