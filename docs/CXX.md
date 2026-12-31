@@ -279,7 +279,7 @@ is about numbers and pointers; `format` knows the `printf` family by its names, 
 ## C, blocks and Objective-C
 
 `Options.c` makes it a front end of C (`language.sig` has the words, `rules.sig` the conversions, initializers and
-`_Generic`); variable length arrays and K&R definitions are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
+`_Generic`); variable length arrays are errors. Blocks (`blocks.sig`, `gen_block.sig`) are closures
 with the layout of Apple's runtime. A block of the function's own is on the stack until somebody copies it.
 
 Objective-C is read by `objc_decl.sig`, `objc_expr.sig` and `objc_stmt.sig`, which make trees of C++: a class is a class
