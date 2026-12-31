@@ -21,6 +21,7 @@ const vectors = @import("vectors.sig");
 const builtins = @import("builtins.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
+const rules = @import("rules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -74,15 +75,8 @@ pub fn bracedList(p: *Parser) Error!u32 {
     defer p.greater_closes = saved;
     const mark = u.stack.len;
     while (!p.at(.r_brace)) {
-        if (p.at(.dot)) {
-            const at = p.loc();
-            p.next();
-            if (!p.at(.ident)) return p.fail("the name of a member is expected here");
-            const name = p.token().sym;
-            p.next();
-            _ = p.eat(.equal);
-            const v = if (p.at(.l_brace)) try bracedList(p) else try readAssignment(p);
-            _ = try u.stack.add(try p.over(.designated, at, &.{v}, .{ .op = .designated, .a = name, .b = v }));
+        if (p.at(.dot) or (p.at(.l_square) and try rules.atDesignator(p))) {
+            _ = try u.stack.add(try rules.designator(p));
         } else try p.element({}, listItem, listOpen);
         if (!p.eat(.comma)) break;
     }
@@ -133,7 +127,7 @@ fn isAssign(k: Kind) bool {
     };
 }
 
-fn readAssignment(p: *Parser) Error!u32 {
+pub fn readAssignment(p: *Parser) Error!u32 {
     const where = p.loc();
     switch (p.kind()) {
         .kw_throw => {
@@ -240,8 +234,8 @@ fn readCast(p: *Parser) Error!u32 {
     if (try decls.tryTypeId(p, .paren)) |t| if (p.eat(.r_paren)) {
         p.greater_closes = m.half;
         if (p.at(.l_brace)) {
-            // A compound literal of C: here the same as `T{...}`.
-            if (p.u.types.kind(t) == .array) return p.unsupported("compound literals of arrays are not supported");
+            // A compound literal of C: in C++ the same as `T{...}`, unless it is an array.
+            if (p.u.options.c or p.u.types.kind(t) == .array) return readPostfix(p, try rules.compoundLiteral(p, t, where));
             return readPostfix(p, try construct(p, t, where));
         }
         if (beginsOperand(p)) {
@@ -658,6 +652,7 @@ fn readPrimary(p: *Parser) Error!u32 {
         },
         .l_paren => return readParen(p),
         .l_square => return lambdas.expression(p),
+        .kw__Generic => return rules.generic(p),
         .kw_requires => return traits.requiresExpression(p),
         .kw_typeid => {
             p.next();
@@ -1162,7 +1157,7 @@ fn readCharacter(p: *Parser) Error!u32 {
     var multi = false;
     const v = literal.character(t, u.target.wcharSize(), &multi) catch |e| return literalError(p, e, where);
     p.next();
-    const ty: Type = if (multi) .basic(.int) else characterType(t.encoding, u.options.standard);
+    const ty: Type = if (multi or (u.options.c and t.encoding == .char)) .basic(.int) else characterType(u, t.encoding);
     // A char is negative where char is signed.
     var x: u128 = v;
     if (!multi and t.encoding == .char and u.types.isSigned(.basic(.char)) and v & 0x80 != 0) x = @bitCast(@as(i128, @as(i8, @bitCast(@as(u8, @truncate(v))))));
@@ -1173,7 +1168,15 @@ pub fn maskOf(bits: u32) u128 {
     return if (bits >= 128) std.math.maxInt(u128) else (@as(u128, 1) << @intCast(bits)) - 1;
 }
 
-fn characterType(e: literal.Encoding, standard: u8) Type {
+fn characterType(u: *const unit.Unit, e: literal.Encoding) Type {
+    const standard = u.options.standard;
+    if (u.options.c) return .basic(switch (e) {
+        .char => .char,
+        .utf8 => if (standard >= 23) .uchar else .char,
+        .wide => if (u.target.wcharSize() == 2) .ushort else if (u.target.wcharSigned()) .int else .uint,
+        .utf16 => .ushort,
+        .utf32 => .uint,
+    });
     return .basic(switch (e) {
         .char => .char,
         .utf8 => if (standard >= 20) .char8 else .char,
@@ -1185,9 +1188,9 @@ fn characterType(e: literal.Encoding, standard: u8) Type {
 
 fn stringTree(p: *Parser, where: u32, at: u32, bytes: u32, encoding: literal.Encoding) Error!u32 {
     const u = p.u;
-    const c = characterType(encoding, u.options.standard);
+    const c = characterType(u, encoding);
     const size = literal.unitSize(encoding, u.target.wcharSize());
-    const t = try u.types.array(try u.types.withCv(c, true, false), bytes / size + 1);
+    const t = try u.types.array(try u.types.withCv(c, !u.options.c, false), bytes / size + 1);
     return p.make(.{ .op = .string, .a = at, .b = bytes, .sub = @backingInt(encoding), .ty = t, .category = .lvalue, .loc = where, .flags = .{ .checked = true } });
 }
 

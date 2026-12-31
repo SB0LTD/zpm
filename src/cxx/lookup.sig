@@ -51,6 +51,8 @@ pub const no_limit: u32 = none;
 
 fn passes(u: *const Unit, d: u32, filter: Filter) bool {
     const k = u.decl(d).kind;
+    // In C the names behind `struct` and `enum` are apart from all others.
+    if (u.options.c and filter == .types) return k == .class or k == .enumeration;
     return switch (filter) {
         .any => true,
         .types => u.isType(d) or k == .template,
@@ -61,6 +63,11 @@ fn passes(u: *const Unit, d: u32, filter: Filter) bool {
 
 fn push(u: *Unit, mark: u32, d: u32) Error!void {
     if (std.mem.indexOfScalar(u32, u.stack.from(mark), d) == null) _ = try u.stack.add(d);
+}
+
+/// Whether the class or enumeration with the same name as `d` cannot be seen beside it.
+fn hides(u: *const Unit, d: u32) bool {
+    return !u.isType(d) or (u.options.c and u.decl(d).kind == .alias);
 }
 
 /// The members of one scope named `name`, without bases and other namespaces. Says whether there are any.
@@ -87,12 +94,12 @@ pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32
     if (filter == .any) {
         const xs = u.stack.from(before);
         var others = false;
-        for (xs) |x| if (!u.isType(x)) {
+        for (xs) |x| if (hides(u, x)) {
             others = true;
         };
         if (others) {
             var n: u32 = before;
-            for (xs) |x| if (!u.isType(x)) {
+            for (xs) |x| if (hides(u, x)) {
                 u.stack.items[n] = x;
                 n += 1;
             };

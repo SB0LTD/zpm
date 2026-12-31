@@ -259,7 +259,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         23 => "202302L",
         else => "202400L",
     });
-    if (o.c) try w.writeAll("#undef __cplusplus\n#undef __GNUG__\n#undef __DEPRECATED\n#undef __GXX_WEAK__\n#undef __STDCPP_THREADS__\n");
+    if (o.c) try w.writeAll("#undef __cplusplus\n#undef __GNUG__\n#undef __DEPRECATED\n#undef __GXX_WEAK__\n#undef __GNUC_GNU_INLINE__\n#define __GNUC_STDC_INLINE__ 1\n#undef __STDCPP_THREADS__\n");
     for ([_][]const u8{ "BOOL", "CHAR", "CHAR8_T", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |n| {
         const free: u32 = if (std.mem.eql(u8, n, "LLONG") and !more.wideAtomics(t)) 1 else 2;
         try w.print("#define __GCC_ATOMIC_{s}_LOCK_FREE {d}\n#define __CLANG_ATOMIC_{s}_LOCK_FREE {d}\n", .{ n, free, n, free });

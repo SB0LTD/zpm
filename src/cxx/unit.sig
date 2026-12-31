@@ -493,6 +493,8 @@ pub const Op = enum(u8) {
     va_arg,
     /// Implicit: `a` is evaluated to a temporary object whose name this is.
     materialize,
+    /// `(T){...}` of C: `a`: the hidden variable of the block around, made where this stands.
+    compound_literal,
     /// A default argument: `a` is the parameter.
     default_arg,
     paren,

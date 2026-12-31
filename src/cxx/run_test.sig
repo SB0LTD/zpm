@@ -19,6 +19,7 @@ const lower = @import("lower.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const testkit = @import("testkit.sig");
 const cpu = @import("cpu.sig");
+const features = @import("features.sig");
 
 const ir = opt.ir;
 const kit = opt.testing;
@@ -939,7 +940,7 @@ const Outcome = struct {
     fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
         x.arena = .{ .mem = &testkit.memory };
         var options: pp.Options = .{};
-        options.features.standard = standard;
+        options.features = language;
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
@@ -975,14 +976,23 @@ var outcome: Outcome = undefined;
 /// Where text goes that only an assembler reads.
 var outcome_text: ?*std.Io.Writer = null;
 
-/// Of C++, for the programs that are compiled next.
-var standard: u8 = 20;
+/// Of the programs that are compiled next.
+var language: features.Options = .{};
 
 /// The same as `runs` with another standard.
 pub fn runsAs(version: u8, src: []const u8, notes: []const i32) !void {
-    standard = version;
-    defer standard = 20;
+    return runsIn(.{ .standard = version }, src, notes);
+}
+/// In another language: C, Objective-C.
+pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    defer language = .{};
     return runs(src, notes);
+}
+pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    return refused(src, part);
 }
 
 /// `main` returns 0, all memory was given back, and these are the notes.

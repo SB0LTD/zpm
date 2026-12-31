@@ -33,6 +33,7 @@ const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
+const rules = @import("rules.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
 
@@ -141,7 +142,7 @@ pub fn nameOf(p: *Parser, d: u32, where: u32) Error!u32 {
 /// Contextually converted to bool.
 pub fn toBool(p: *Parser, e: u32) Error!u32 {
     if (p.isDependentTree(e)) return e;
-    return convert_.into(p, e, .basic(.bool), .{ .explicit = true });
+    return convert_.into(p, rules.truthOf(p, e), .basic(.bool), .{ .explicit = true });
 }
 
 /// The value of a switch: promoted, or of an enumeration.
@@ -193,7 +194,9 @@ pub fn settle(p: *Parser, i: u32) Error!void {
     if (x.flags.checked or x.flags.dependent) return;
     try settleKids(p, &x);
     // The children are ready; a new tree with the same place replaces this one.
-    const y = try typed(p, &x);
+    var y = try typed(p, &x);
+    // Comparisons, `!`, `&&` and `||` give an int in C.
+    if (u.options.c and (y.op == .binary or y.op == .unary) and y.category == .prvalue and u.types.kind(y.ty) == .bool) y = try rules.truthAsInt(p, y);
     u.tree(i).* = y;
     u.tree(i).flags.checked = true;
 }
@@ -324,7 +327,7 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
             return y;
         },
         .nothing => return p.failAt(x.loc, "a value is expected here, not a type", none),
-        .int, .real, .string, .null_ptr, .label_address, .materialize, .default_arg => return y,
+        .int, .real, .string, .null_ptr, .label_address, .materialize, .compound_literal, .default_arg => return y,
         .co_await => return coroutines.waiting(p, x),
         .statement_expr => {
             y.ty = .basic(.void);
@@ -574,7 +577,8 @@ fn unary(p: *Parser, x: *const Tree) Error!Tree {
             const is_atomic = t.kind(u.tree(a).ty) == .atomic;
             const ty = t.unatomic(u.tree(a).ty);
             const of = if (vectors.isWide(t, ty) and !is_atomic) t.node(ty).a else ty;
-            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or t.kind(of) == .bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
+            const no_bool = t.kind(of) == .bool and !(u.options.c and k == .plus_plus);
+            if ((!t.isArithmetic(of) and t.kind(ty) != .pointer) or no_bool) return p.failAt(x.loc, "this cannot be counted up or down", none);
             if (t.kind(ty) == .pointer) try needSize(p, t.pointee(ty), x.loc);
             y.a = a;
             // Of an _Atomic object the value it got: to read it again could give another one.
@@ -887,6 +891,7 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
     const ta = u.tree(a).ty.bare();
     const tb = u.tree(b).ty.bare();
     if (ta == tb) return ta;
+    if (u.options.c) if (try rules.withVoid(p, ta, tb)) |r| return r;
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;
     if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
@@ -2094,7 +2099,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (t.isRef(ty)) return p.failAt(where, "the reference '{s}' needs an initializer", u.decl(v).name);
         if (t.kind(ty) == .array and t.node(ty).flags.unknown) return p.failAt(where, "the length of '{s}' is not known", u.decl(v).name);
         const made = try defaultObject(p, ty, where);
-        if (made == none and (constexpr or t.cvOf(ty).is_const)) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
+        if (made == none and (constexpr or (t.cvOf(ty).is_const and !u.options.c))) return p.failAt(where, "the constant '{s}' needs a value", u.decl(v).name);
         if (made == none) _ = try layout.sizeOf(u, ty, where);
         u.decl(v).init = made;
         if (constexpr and made != none) try keepConstant(p, v);
@@ -2103,6 +2108,8 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     var r: u32 = undefined;
     if (whole != none) {
         r = whole;
+    } else if (rules.literalValue(p, x, ty)) |inner| {
+        r = inner;
     } else if (t.kind(ty) == .record) {
         const from = u.tree(x).*;
         if (listed) {

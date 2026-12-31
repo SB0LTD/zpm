@@ -1067,6 +1067,7 @@ pub const Runner = struct {
                 try r.store(i, .{ .address = at }, ty, v);
                 return .{ .address = at };
             },
+            .compound_literal => return if (u.decl(t.a).flags.static) .{ .address = .{ .base = .decl, .x = t.a } } else r.fail(i, "this is no constant"),
             .default_arg => return r.eval(u.decl(t.a).init),
             .call => return r.call(i, &t, null),
             // Of type void: an empty pack over a comma.

@@ -22,6 +22,7 @@ const deduce = @import("deduce.sig");
 const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
+const rules = @import("rules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -49,6 +50,8 @@ pub const Conv = struct {
     /// The constructor or conversion function of a user-defined conversion; the rank of what follows it.
     by: u32 = none,
     then: Rank = .exact,
+    /// One that only C has: rules.sig.
+    loose: ?rules.Loose = null,
 
     pub fn good(c: Conv) bool {
         return c.rank != .bad;
@@ -135,7 +138,15 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.
-fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
+fn standard(p: *Parser, e: u32, from: Type, to: Type, where: u32) Error!Conv {
+    var c = try strict(p, e, from, to, where);
+    if (c.good() or !p.u.options.c) return c;
+    const t = &p.u.types;
+    c.loose = rules.loosely(p, t.unatomic(from).bare(), t.unatomic(to).bare()) orelse return c;
+    c.rank = .conversion;
+    return c;
+}
+fn strict(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
     const t = &p.u.types;
     // An _Atomic object is read, and what is written to one becomes its value first.
     const from = t.unatomic(from_).bare();
@@ -967,6 +978,8 @@ const Cursor = struct { items: []const u32, i: usize = 0 };
 /// [dcl.init.aggr]: a tree `construct` with braces: one tree for every base and member, none
 /// where nothing was given (zero, or the member's own initializer).
 pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
+    if (p.u.options.c or (p.u.types.kind(ty) == .array and rules.needsRules(p, args))) return rules.aggregate(p, ty, args, where);
+    if (rules.needsRules(p, args)) return p.failAt(where, "designators inside of designators are not supported in C++", none);
     var c: Cursor = .{ .items = args };
     const e = try fill(p, ty, &c, where);
     if (c.i < args.len and p.u.tree(args[c.i]).op == .designated) return p.failAt(p.u.tree(args[c.i]).loc, "the members must be named in their order", none);
@@ -1074,6 +1087,8 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
 pub fn isCharacter(p: *const Parser, t: Type) bool {
     return switch (p.u.types.kind(t)) {
         .char, .schar, .uchar, .char8, .char16, .char32, .wchar => true,
+        // What C calls wchar_t, char16_t and char32_t.
+        .int, .uint, .ushort => p.u.options.c,
         else => false,
     };
 }
@@ -1083,6 +1098,7 @@ fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
     const u = p.u;
     const t = &u.types;
     const x = u.tree(e);
+    if (u.options.c) return;
     const v = t.unatomic(t.deref(target));
     const from = t.unatomic(x.ty);
     if (x.op == .braced or !t.isArithmetic(v) or !(t.isArithmetic(from) or t.kind(from) == .enum_)) return;
@@ -1269,6 +1285,12 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
         return construct(p, target, &.{e}, .{ .converting = true }, x.loc);
     }
     const v = try rvalue(p, e);
+    if (c.loose) |how| {
+        if (how.warning.len != 0) u.log.note(.warning, x.loc, how.warning, none);
+        const y = try implicit(p, v, target.bare());
+        if (how.same_value) u.tree(y).sub = @backingInt(unit.CastKind.reinterpret);
+        return y;
+    }
     return if (u.tree(v).ty.sameBare(target)) v else implicit(p, v, target.bare());
 }
 

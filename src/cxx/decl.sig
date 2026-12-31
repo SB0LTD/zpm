@@ -38,6 +38,7 @@ pub const Attributes = struct {
     deprecated: bool = false,
     always_inline: bool = false,
     no_inline: bool = false,
+    gnu_inline: bool = false,
     no_unique_address: bool = false,
     is_packed: bool = false,
     excluded: bool = false,
@@ -59,7 +60,7 @@ pub const Attributes = struct {
 
     /// Adds those of `b`, which stand further behind.
     pub fn join(a: *Attributes, b: *const Attributes) void {
-        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "no_unique_address", "is_packed", "excluded" }) |f| {
+        inline for (.{ "noreturn", "weak", "used", "deprecated", "always_inline", "no_inline", "gnu_inline", "no_unique_address", "is_packed", "excluded" }) |f| {
             @field(a, f) = @field(a, f) or @field(b, f);
         }
         a.alignment = @max(a.alignment, b.alignment);
@@ -277,6 +278,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         .{ "always_inline", "always_inline" },
         .{ "exclude_from_explicit_instantiation", "excluded" },
         .{ "noinline", "no_inline" },
+        .{ "gnu_inline", "gnu_inline" },
         .{ "no_unique_address", "no_unique_address" },
         .{ "packed", "is_packed" },
     }) |f| if (eql(u8, n, f[0])) {
@@ -470,7 +472,7 @@ const Basic = struct {
 /// Whether a token can only begin a type or a declaration.
 fn isSpecifier(k: Kind) bool {
     return switch (k) {
-        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw___attribute__, .kw_alignas => true,
+        .kw_auto, .kw_bool, .kw_char, .kw_char8_t, .kw_char16_t, .kw_char32_t, .kw_class, .kw_const, .kw_consteval, .kw_constexpr, .kw_constinit, .kw_double, .kw_enum, .kw_explicit, .kw_extern, .kw_float, .kw_friend, .kw_inline, .kw_int, .kw_long, .kw_mutable, .kw_register, .kw_short, .kw_signed, .kw_static, .kw_struct, .kw_thread_local, .kw_typedef, .kw_typename, .kw_union, .kw_unsigned, .kw_virtual, .kw_void, .kw_volatile, .kw_wchar_t, .kw___complex__, .kw___float128, .kw___int128, .kw___restrict, .kw___thread, .kw___typeof__, .kw__Atomic, .kw__BitInt, .kw__Float16, .kw__Noreturn, .kw___attribute__, .kw_alignas => true,
         else => false,
     };
 }
@@ -534,6 +536,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 continue;
             },
             .kw___extension__ => {},
+            .kw__Noreturn => s.attributes.noreturn = true,
             .kw_register => s.register = true,
             .kw_static => s.flags.static = true,
             .kw_extern => s.flags.@"extern" = true,
@@ -932,6 +935,9 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             p.next();
             var len: u32 = none;
             const where = p.loc();
+            // `int a[static 3]`, `int a[*]`: of a parameter, which is a pointer.
+            while (p.at(.kw_static) or p.at(.kw_const) or p.at(.kw_volatile) or p.at(.kw___restrict)) p.next();
+            if (p.at(.star) and p.peek(1) == .r_square) p.next();
             if (!p.at(.r_square)) {
                 const saved = p.greater_closes;
                 p.greater_closes = false;
@@ -1275,7 +1281,7 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     const scope = if (n.scope != none) n.scope else p.scope;
     if (d != none and defines and !n.qualified and u.decl(d).scope != scope) d = none;
     if (d == none) {
-        if (!defines and under == types.no_type) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
+        if (!defines and under == types.no_type and !u.options.c) return p.failAt(where, "the enumeration '{s}' is not declared", n.sym);
         d = try u.declare(.{ .kind = .enumeration, .name = n.sym, .loc = n.loc, .scope = scope });
         u.decl(d).ty = try u.types.enumeration(d);
         u.decl(d).inner = try u.newScope(.enumeration, scope, d);
@@ -1352,7 +1358,10 @@ fn enumerators(p: *Parser, d: u32, scoped: bool) Error!void {
     try p.expect(.r_brace);
     if (fixed == null) x.a = (holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
     var e = u.scope(x.inner).first;
-    while (e != none) : (e = u.decl(e).sibling) u.decl(e).ty = x.ty;
+    // In C they are numbers: an int if all of them fit.
+    const small = fits(p, low, .basic(.int)) and fits(p, high, .basic(.int));
+    const own: Type = if (!u.options.c) x.ty else fixed orelse if (small) .basic(.int) else .of(x.a);
+    while (e != none) : (e = u.decl(e).sibling) u.decl(e).ty = own;
 }
 
 fn fits(p: *const Parser, v: i128, t: Type) bool {
@@ -1378,6 +1387,7 @@ fn inBlock(p: *const Parser) bool {
 
 /// Everything up to the end of the file.
 pub fn translationUnit(p: *Parser) Error!void {
+    if (p.u.options.c) p.c_linkage = true;
     try variadic.declare(p);
     // Clang knows these two without a header.
     if (p.u.target.hasInt128()) for ([_][]const u8{ "__int128_t", "__uint128_t" }, [_]types.Kind{ .int128, .uint128 }) |text, k| {
@@ -1718,6 +1728,8 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.noreturn = a.noreturn;
     f.weak = a.weak;
     f.used = a.used;
+    // `extern inline` of C is a definition for everybody; `inline` alone may stand elsewhere too.
+    if (p.u.options.c and f.@"inline" and f.@"extern" and !a.gnu_inline) f.@"inline" = false;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
     f.no_inline = a.no_inline;
@@ -1980,6 +1992,17 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     if (old == none and n.qualified and !several) old = similar;
     if (old != none) {
         const x = u.decl(old);
+        if (u.options.c and !sameSignature(p, x.ty, ty)) {
+            // `int f();` says nothing about the parameters.
+            const vague = u.funcOf(old).nparams == 0 and !u.types.node(x.ty).flags.variadic and u.funcOf(old).body_tokens.empty();
+            if (vague and u.types.node(x.ty).a == u.types.node(ty).a) {
+                x.ty = ty;
+                u.funcOf(old).nparams = 0;
+                try adoptParameters(p, old, part, false);
+            } else if (u.list(part.params).len != 0) {
+                return p.failAt(d.loc, "'{s}' was declared with other parameters", name);
+            } else return old;
+        }
         if (in_class) return p.failAt(d.loc, "'{s}' is declared twice in the class", name);
         if (u.types.node(x.ty).a != u.types.node(ty).a and role != .constructor and role != .destructor) {
             const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result;
@@ -2240,7 +2263,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     var flags = flagsOf(p, s);
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
-    if (!local and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
+    if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;
     // A static member is as visible as its class.
     if (!local and flags.static and u.scope(scope).kind != .class) flags.internal = true;
     if (local) flags.c_linkage = false;
@@ -2312,6 +2335,12 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    if (u.options.c and !inBlock(p)) {
+        // `int x;` defines it only when nothing else in the file does: `outside` says so.
+        if (form == .none and d.flags.defined) return;
+        if (form != .none and d.flags.defined and d.flags.outside) d.flags.defined = false;
+        d.flags.outside = form == .none;
+    }
     if (form == .none and u.memberOf(v) != null and p.class != none) return;
     if (form == .none and u.memberOf(v) != null and d.flags.static and d.flags.defined and !d.flags.outside) {
         // `const int A::n;`: the value stands in the class.

@@ -22,6 +22,7 @@ pub const stmt = @import("stmt.sig");
 pub const expr = @import("expr.sig");
 pub const check = @import("check.sig");
 pub const convert = @import("convert.sig");
+pub const rules = @import("rules.sig");
 pub const constant = @import("constant.sig");
 pub const template = @import("template.sig");
 pub const deduce = @import("deduce.sig");
@@ -80,6 +81,7 @@ test {
     _ = expr;
     _ = check;
     _ = convert;
+    _ = rules;
     _ = constant;
     _ = template;
     _ = deduce;

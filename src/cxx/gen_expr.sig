@@ -250,6 +250,18 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         },
         .assign => return assign(l, i, &x),
         .index => return vectors.elementAt(l, &x, (try l.place(x.a)).ref),
+        .compound_literal => {
+            const v = u.decl(x.a).*;
+            if (!v.flags.static) {
+                if (lower.needsDestroying(u, v.ty)) return l.no(i, "a compound literal whose object has to be destroyed is not supported");
+                if (try l.localRef(x.a) == null) {
+                    const z = try l.measure(v.ty);
+                    try l.setLocal(x.a, .{ .slot = try l.newSlot(z.size, z.alignment) });
+                }
+                try l.initialize(v.init, .{ .ref = (try l.localRef(x.a)).?, .ty = v.ty });
+            }
+            return named(l, i, x.a, x.ty);
+        },
         .cast => {
             const kind: unit.CastKind = @fromBackingInt(x.sub);
             if (kind == .dynamic) return .{ .ref = .{ .p = try gen_virtual.dynamicCast(l, &x) }, .ty = x.ty };

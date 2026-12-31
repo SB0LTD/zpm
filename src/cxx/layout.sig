@@ -40,8 +40,8 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             try layOut(u, d);
             return .{ .size = c.size, .alignment = c.full_align };
         },
-        .func => return u.fail(loc, "a function has no size", none),
-        .void => return u.fail(loc, "void has no size", none),
+        // GNU C steps over them as over bytes.
+        .func, .void => if (u.options.c) return .{ .size = 1, .alignment = 1 } else return u.fail(loc, if (u.types.kind(t) == .func) "a function has no size" else "void has no size", none),
         .atomic => {
             // Of a class: as large and aligned as an integer that holds it.
             const e = try sizeOf(u, u.types.node(t).a, loc);
