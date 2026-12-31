@@ -319,8 +319,8 @@ pub const Debug = struct {
         }
         if (d.c.codeview != null) {
             // The memory for one function is free too.
-            const left = d.arena.mem.len - @min(d.arena.pos + 16, d.arena.mem.len);
-            return debug_codeview.write(d, m, if (left > m.mem.len) try d.arena.rest() else m.mem);
+            const left = d.arena.left();
+            return debug_codeview.write(d, m, if (left.len > m.mem.len) .{ .mem = left, .commit = d.arena.commit } else .{ .mem = m.mem });
         }
         var top: Entry = .{ .tag = .compile_unit, .children = true };
         top.add(.language, .{ .half = languageOf(&m.u.options, d.c.version) });

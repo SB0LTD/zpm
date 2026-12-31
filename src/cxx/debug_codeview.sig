@@ -24,9 +24,13 @@ const Module = module.Module;
 const Debug = debug.Debug;
 const model = pdb.model;
 
-/// Writes everything into the text of `m`. `mem`: nobody else needs it now.
-pub fn write(d: *Debug, m: *Module, mem: []align(16) u8) Error!void {
-    var a: base.Arena = .{ .mem = mem };
+/// Longer than any name.
+const max_text = 1 << 18;
+
+/// Writes everything into the text of `m`. `room`: nobody else needs it now.
+pub fn write(d: *Debug, m: *Module, room: base.Arena) Error!void {
+    var a = room;
+    const mem = a.mem;
     var nfuncs: usize = 0;
     var nglobals: usize = 0;
     for (d.items.slice()) |x| switch (x.kind) {
@@ -43,7 +47,7 @@ pub fn write(d: *Debug, m: *Module, mem: []align(16) u8) Error!void {
         .functions = try .init(&a, nfuncs),
         .globals = try .init(&a, nglobals),
         .variables = try .init(&a, d.locals.len),
-        .text = .{ .mem = std.mem.sliceAsBytes(try a.take(u128, total / 8 / 16)) },
+        .text = .{ .mem = std.mem.sliceAsBytes(try a.reserve(u128, total / 8 / 16)), .commit = a.commit },
     };
     for (d.items.slice()) |*x| {
         m.work.pos = 0;
@@ -75,12 +79,13 @@ pub fn write(d: *Debug, m: *Module, mem: []align(16) u8) Error!void {
         .variables = b.variables.slice(),
         .globals = b.globals.slice(),
     };
-    const from = std.mem.alignForward(usize, a.pos, 16);
+    const space = a.left();
+    var last: base.Arena = .{ .mem = space[0..@min(space.len, 4 * pdb.codeview.memoryFor(&all)) & ~@as(usize, 15)], .commit = a.commit };
     pdb.codeview.write(&all, .{
         .w = m.out orelse return error.Unsupported,
         .cpu = d.c.codeview.?,
         .files = if (d.c.files) |f| f(d.c.ctx) else &.{},
-        .mem = @alignCast(mem[from..]),
+        .mem = try last.rest(),
     }) catch |e| return switch (e) {
         error.NoSpace => error.NoSpace,
         error.TooLong, error.Invalid => m.fail(0, "a type of this file has too many parts for CodeView: compile with -gdwarf or -g1", none),
@@ -102,7 +107,7 @@ const Builder = struct {
 
     /// What `f` writes, with the spaces of Microsoft.
     fn keep(b: *Builder, comptime f: anytype, args: anytype) Error![]const u8 {
-        var w: std.Io.Writer = .fixed(b.text.mem[b.text.pos..]);
+        var w: std.Io.Writer = .fixed(try b.text.ahead(max_text));
         @call(.auto, f, .{ b.m.u, &w } ++ args) catch return error.NoSpace;
         const s = w.buffered();
         var n: usize = 0;
@@ -141,7 +146,7 @@ const Builder = struct {
         const u = b.m.u;
         for ([_][]const u8{ "(lambda)", "(unnamed)", "`anonymous namespace'" }) |part| {
             if (std.mem.indexOf(u8, name, part) == null) continue;
-            const s = std.fmt.bufPrint(b.text.mem[b.text.pos..], "{s}@{s}@{d}@{d}", .{ name, b.m.path, u.decl(x).loc, x }) catch return error.NoSpace;
+            const s = std.fmt.bufPrint(try b.text.ahead(max_text), "{s}@{s}@{d}@{d}", .{ name, b.m.path, u.decl(x).loc, x }) catch return error.NoSpace;
             b.text.pos += s.len;
             return s;
         }

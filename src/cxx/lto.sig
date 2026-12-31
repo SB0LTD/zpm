@@ -153,7 +153,10 @@ fn make(m: *Module, e: *Entry, id: u32) bool {
     const a = &m.inl.room;
     const mark = a.pos;
     // The body is made where it stays: what is only for a moment is in front of it and small.
-    var s: ir.Scratch = .{ .mem = a.rest() catch return false };
+    // An instruction has a few bytes there, and here a hundred.
+    const left = a.left();
+    var near: base.Arena = .{ .mem = left[0..@min(left.len, (1 << 16) + 256 * e.body.body.len) & ~@as(usize, 15)], .commit = a.commit };
+    var s: ir.Scratch = .{ .mem = near.rest() catch return false };
     const b = format.decode(e.body.body, &s, .int(m.wordSize()), p.kinds) catch return false;
     a.pos = std.mem.alignForward(usize, mark, 16) + s.pos;
     const n: u32 = @intCast(p.symbols.len);

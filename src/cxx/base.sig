@@ -45,8 +45,18 @@ pub const Arena = struct {
         try a.use(start, a.mem.len);
         return @alignCast(a.mem[start..]);
     }
+    /// The next `n` bytes, or what there is: whoever uses some moves `pos`.
+    pub fn ahead(a: *Arena, n: usize) Error![]u8 {
+        const end = a.pos + @min(n, a.mem.len - a.pos);
+        try a.use(a.pos, end);
+        return a.mem[a.pos..end];
+    }
+    /// What is left, for another arena with the same `commit`.
+    pub fn left(a: *const Arena) []align(16) u8 {
+        return @alignCast(a.mem[@min(std.mem.alignForward(usize, a.pos, 16), a.mem.len)..]);
+    }
     /// Not committed.
-    fn reserve(a: *Arena, comptime T: type, n: usize) Error![]T {
+    pub fn reserve(a: *Arena, comptime T: type, n: usize) Error![]T {
         const start = std.mem.alignForward(usize, a.pos, @alignOf(T));
         const len = std.math.mul(usize, n, @sizeOf(T)) catch return error.NoSpace;
         if (start > a.mem.len or len > a.mem.len - start) return error.NoSpace;
