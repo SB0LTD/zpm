@@ -134,6 +134,8 @@ pub const Decoder = struct {
     strengths: []Strengths,
     /// A head that guesses gets what some layers are given.
     ahead: ?*@import("head.sig").Head = null,
+    /// And so does a drafter.
+    drafter: ?*@import("dflash.sig").Drafter = null,
     /// Told what each expert gave, of the layers whose experts are here.
     watched: ?*@import("experts.sig").Scores = null,
     /// Told what goes into the matrices of the layers that are here.
@@ -304,6 +306,7 @@ pub const Decoder = struct {
                     taps.out = taps.out[from * taps.from.len * m.width ..];
                     taps.keep(index, d.x[from * m.width ..][0 .. some.rows.len * m.width], m.width);
                 };
+                if (d.drafter) |x| if (x.tapOf(index)) |tap| x.take(tap, from, d.x[from * m.width ..][0 .. some.rows.len * m.width]);
                 some.layer(l, index);
             }
             if (d.card.m != null or ask.scores == .none or (ask.scores == .last and from + batch < n)) continue;
@@ -315,6 +318,8 @@ pub const Decoder = struct {
         if (ask.look) |l| l.at(0, .away);
         if (d.card.m != null) try d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, Host{ .d = d, .ask = ask }, if (d.ahead) |h| &h.taps else null, stop, scored);
         if (d.ahead) |h| h.saw(ask.rows);
+        // (the last card sees to it when there is one)
+        if (d.card.m == null) if (d.drafter) |x| try x.feed(ask.rows);
         const lines: usize = switch (ask.scores) {
             .none => 0,
             .last => 1,

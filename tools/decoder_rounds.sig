@@ -212,6 +212,7 @@ pub const Rounds = struct {
         s.prepare(slot);
         if (best) |x| if (most >= slot.read + least_copy) {
             try s.e.decoder.copy(s.numberOf(x), s.numberOf(slot), slot.read, most);
+            if (s.e.drafter) |small| try small.copy(s.numberOf(x), s.numberOf(slot), most);
             slot.read = most;
             slot.reused = most;
         };

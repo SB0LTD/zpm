@@ -182,6 +182,8 @@ pub const Server = struct {
     ended: bool,
     rounds: rounds.Rounds,
     cost: guess.Cost,
+    /// Of a drafter that guesses for several answers at once.
+    passes: guess.Passes = .{},
     /// Of the last answer that the small model guessed for.
     known: guess.Trust,
     table: form.Table,
@@ -275,6 +277,7 @@ pub const Server = struct {
         s.known = .{};
         s.cost = .{ .always = e.guess_always };
         try s.rounds.init(s, gap);
+        s.passes = .{};
         if (e.decoder.plan.ahead > 0) try s.measure();
     }
     /// How long passes with more and more tokens take. No conversation is
@@ -301,6 +304,7 @@ pub const Server = struct {
             _ = try s.time(small, 1);
             s.cost.small = @min(try s.time(small, 1), try s.time(small, 1));
         }
+        if (s.e.drafter) |x| try s.measureTogether(x);
         if (s.e.ahead) |h| {
             // Some words, so that there is something to read.
             const words: [6]u32 = @splat(0);
@@ -317,6 +321,40 @@ pub const Server = struct {
                 s.cost.small = @as(f32, @floatFromInt(s.host.nowNs() -| start)) / @as(f32, @floatFromInt(@max(1, found)));
             }
         }
+    }
+    /// How long a drafter's passes take for more and more answers.
+    fn measureTogether(s: *Server, x: *decoder.dflash.Drafter) !void {
+        const read = 5;
+        const words: [read + 1]u32 = @splat(0);
+        const plan = &s.e.decoder.plan;
+        // Some words for each conversation, so that there is something to go by.
+        for (0..read) |at| {
+            var pass: Rows = .{};
+            for (0..plan.slots) |slot| pass.add(slot, at, 0);
+            try s.e.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
+        }
+        var points: [8]guess.Cost.Point = undefined;
+        var n: usize = 0;
+        const most = @min(plan.slots, x.together());
+        var answers: usize = 1;
+        while (true) : (answers = @min(most, 2 * answers)) {
+            var ns = std.math.inf(f32);
+            // The first time wakes the card up.
+            for (0..3) |_| {
+                var tokens: [engine.most_slots][guess.most]u32 = undefined;
+                var shares: [engine.most_slots][guess.most]f32 = undefined;
+                var all: [engine.most_slots]decoder.dflash.Wanted = undefined;
+                for (all[0..answers], 0..) |*one, slot| one.* = .{ .slot = slot, .tokens = &words, .out = tokens[slot][0..plan.ahead], .shares = shares[slot][0..plan.ahead] };
+                const start = s.host.nowNs();
+                x.guess(all[0..answers]);
+                ns = @min(ns, @as(f32, @floatFromInt(s.host.nowNs() -| start)));
+            }
+            points[n] = .{ .rows = answers, .ns = ns };
+            n += 1;
+            if (answers == most) break;
+        }
+        s.passes.set(points[0..n]);
+        s.cost.small = s.passes.each(1) / @as(f32, @floatFromInt(plan.ahead));
     }
     fn time(s: *Server, e: *engine.Engine, rows: usize) !f32 {
         if (s.rounds.on and e == s.e) return s.rounds.time(s, rows, null);
@@ -709,6 +747,7 @@ pub const Server = struct {
         slot.read = s.blocksOf(slot.common);
         slot.drafted = @min(slot.drafted, slot.common);
         if (e.draft) |small| slot.drafted = small.decoder.reusable(number, slot.drafted);
+        if (e.drafter) |x| x.cut(number, slot.common);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
             if (shelf.find(&e.decoder, s.printOf(slot), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
                 if (shelf.load(&e.decoder, number, &found)) slot.read = s.blocksOf(found.common) else |err| {
@@ -1126,6 +1165,8 @@ pub const Server = struct {
         var wants: [engine.most_slots]usize = undefined;
         var answers: usize = 0;
         for (s.slots) |*slot| answers += @intFromBool(slot.state == .writing);
+        // Those that are written together share the drafter's pass.
+        if (s.e.drafter != null) s.cost.small = s.passes.each(@max(1, answers)) / @as(f32, @floatFromInt(@max(1, s.e.decoder.plan.ahead)));
         var some = false;
         for (s.slots, wants[0..s.slots.len]) |*slot, *want| {
             want.* = 0;
@@ -1149,12 +1190,12 @@ pub const Server = struct {
                 }
             }
             // The small model has no ears.
-            if ((s.e.draft == null and s.e.ahead == null) or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
+            if ((s.e.draft == null and s.e.ahead == null and s.e.drafter == null) or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
             slot.found = 0;
             want.* = most;
             some = true;
         }
-        if (some) if (s.e.ahead) |h| s.lookAhead(h, wants[0..s.slots.len], answers) else try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
+        if (some) if (s.e.drafter) |x| s.guessTogether(x, wants[0..s.slots.len]) else if (s.e.ahead) |h| s.lookAhead(h, wants[0..s.slots.len], answers) else try s.draft(s.e.draft.?, wants[0..s.slots.len], answers);
         var rows = answers;
         for (s.slots) |*slot| if (slot.found > 0) {
             if (slot.talk.on and !slot.talk.answering()) {
@@ -1163,6 +1204,38 @@ pub const Server = struct {
             slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
             rows += slot.guess_count;
         };
+    }
+    /// The drafter guesses for all of these answers at once. What it takes is
+    /// paid for whole blocks, so that all it says is kept: how much of that is
+    /// read with the next tokens is decided by what reading it costs.
+    fn guessTogether(s: *Server, x: *decoder.dflash.Drafter, wants: []const usize) void {
+        var shares: [engine.most_slots][guess.most]f32 = undefined;
+        var tokens: [engine.most_slots][guess.most]u32 = undefined;
+        var all: [engine.most_slots]decoder.dflash.Wanted = undefined;
+        var n: usize = 0;
+        for (s.slots, wants, 0..) |*slot, want, i| if (want > 0 and x.knows(i, slot.len)) {
+            all[n] = .{ .slot = i, .tokens = slot.tokens[0..slot.len], .out = tokens[n][0..want], .shares = shares[n][0..want] };
+            n += 1;
+        };
+        if (n == 0) return;
+        const start = s.host.nowNs();
+        x.guess(all[0..n]);
+        const took: f32 = @floatFromInt(s.host.nowNs() -| start);
+        s.passes.saw(n, took);
+        for (all[0..n]) |*one| {
+            const slot = &s.slots[one.slot];
+            slot.asked_small = true;
+            slot.spent = took / @as(f32, @floatFromInt(n)) / s.cost.unit;
+            for (one.out[0..one.found], one.shares[0..one.found]) |token, share_of_it| {
+                // The end is for the large model alone to say.
+                if (token >= s.e.text.texts.len or s.e.text.isEnd(token)) break;
+                const kind = guess.kindOfShare(share_of_it);
+                slot.guesses[slot.found] = token;
+                slot.kinds[slot.found] = kind;
+                slot.chances[slot.found] = slot.trust.chance(kind);
+                slot.found += 1;
+            }
+        }
     }
     /// The head guesses, one conversation after the other: it needs only what
     /// the last pass left behind.

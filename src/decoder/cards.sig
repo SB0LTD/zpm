@@ -36,6 +36,8 @@ pub const Wish = struct {
     /// Then: what they give is added up in system memory, also when the cards
     /// can copy from each other.
     in_memory: bool = false,
+    /// Bytes of each card that are left to a drafter that is to go there.
+    aside: u64 = 0,
 
     /// Its place in the driver's list, or the number that Windows or, on
     /// other systems, the driver has for it.
@@ -194,7 +196,7 @@ pub const Cards = struct {
             const free = p.card.free() catch return c.none(c.trouble());
             const allowed = limit -| if (other) |o| o.usedOn(p.card.device) else 0;
             if (allowed > 0) taken = false;
-            p.room = @min(allowed, free / same -| spare);
+            p.room = @min(allowed, free / same -| spare) -| wish.aside;
         }
         if (!named) std.sort.insertion(Part, c.parts[0..c.count], {}, roomier);
         if (wish.each_layer and try c.divide(m, wish, named, wanted, space)) return;

@@ -213,6 +213,56 @@ pub const Cost = struct {
     }
 };
 
+/// What a pass takes in which a drafter guesses for so many answers at once,
+/// measured at the start and on the way.
+pub const Passes = struct {
+    const most_answers = Cost.most_rows;
+    /// Nanoseconds.
+    of: [most_answers + 1]f32 = @splat(0),
+
+    /// From some measurements, the first of them for one answer. More answers
+    /// than in the last take as many times longer.
+    pub fn set(p: *Passes, points: []const Cost.Point) void {
+        const last = points[points.len - 1];
+        for (&p.of, 0..) |*to, n| to.* = last.ns * @as(f32, @floatFromInt(n)) / @as(f32, @floatFromInt(last.rows));
+        for (points[0 .. points.len - 1], points[1..]) |a, b| for (a.rows..b.rows) |n| {
+            const part = @as(f32, @floatFromInt(n - a.rows)) / @as(f32, @floatFromInt(b.rows - a.rows));
+            p.of[n] = a.ns + (b.ns - a.ns) * part;
+        };
+    }
+    /// One that was held up by something else must not count for much.
+    pub fn saw(p: *Passes, answers: usize, ns: f32) void {
+        const now = &p.of[answers];
+        now.* += (std.math.clamp(ns, now.* / 1.5, now.* * 1.5) - now.*) / 8;
+    }
+    /// The part of one answer.
+    pub fn each(p: *const Passes, answers: usize) f32 {
+        return p.of[answers] / @as(f32, @floatFromInt(@max(1, answers)));
+    }
+};
+test "a pass for several answers costs each of them less" {
+    const t = std.testing;
+    var p: Passes = .{};
+    p.set(&.{ .{ .rows = 1, .ns = 1000 }, .{ .rows = 2, .ns = 1200 }, .{ .rows = 8, .ns = 2400 } });
+    try t.expectApproxEqAbs(1000, p.each(1), 1e-3);
+    try t.expectApproxEqAbs(400, p.each(4), 1e-3);
+    try t.expectApproxEqAbs(300, p.each(8), 1e-3);
+    try t.expectApproxEqAbs(300, p.each(64), 1e-3);
+    // One slow pass moves it little, many do.
+    p.saw(8, 100_000);
+    try t.expectApproxEqAbs(2550, p.of[8], 1e-2);
+    for (0..100) |_| p.saw(8, 4000);
+    try t.expectApproxEqAbs(4000, p.of[8], 1);
+    // One answer finds it too dear where four together do not.
+    var c: Cost = .{};
+    c.set(&.{ .{ .rows = 1, .ns = 1000 }, .{ .rows = 64, .ns = 1010 } });
+    p.set(&.{ .{ .rows = 1, .ns = 8000 }, .{ .rows = 4, .ns = 8000 } });
+    c.small = p.each(1) / 8;
+    try t.expect(!c.another(1, 1, 8, 0.95));
+    c.small = p.each(4) / 32;
+    try t.expect(c.another(1, 1, 8, 0.95));
+}
+
 test "guesses come from the last place that went the same way" {
     var out: [4]u32 = undefined;
     const said = [_]u32{ 1, 2, 3, 4, 5, 6, 9, 2, 3, 4, 7, 8, 1, 2, 3, 4 };

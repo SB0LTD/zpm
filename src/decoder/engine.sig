@@ -21,6 +21,7 @@ const folder = @import("folder.sig");
 const ears = @import("ears.sig");
 const pages = @import("pages.sig");
 const Head = @import("head.sig").Head;
+const Drafter = @import("dflash.sig").Drafter;
 const Look = @import("look.sig").Look;
 pub const chat = @import("chat.sig");
 
@@ -103,6 +104,8 @@ pub const Engine = struct {
     draft: ?*Engine = null,
     /// Or a head that reads what this model's layers make.
     ahead: ?*Head = null,
+    /// Or one that guesses a block of tokens in one pass.
+    drafter: ?*Drafter = null,
     ears: ?*ears.Ears = null,
     /// The token that stands before a recording.
     sound_begins: u32 = 0,
@@ -298,7 +301,29 @@ pub const Engine = struct {
             if (e.own_template) e.chat.source = ears.template;
         }
         // The small model comes first: it gains only when it is fast.
-        if (options.draft) |d| if (plan.ahead > 0) {
+        var wish = options.cards;
+        const reads = @max(Decoder.linesOf(plan), @max(plan.batch, decoder.batch));
+        if (options.draft) |d| if (plan.ahead > 0 and !folder.isOne(d.path)) {
+            var its = map(io, d.path) catch |err| return m.no("the model that guesses can not be read: {s}", .{@errorName(err)});
+            if (Drafter.isOne(its.memory, &e.space)) {
+                errdefer its.destroy(io);
+                const x = &(try e.space.take(Drafter, 1))[0];
+                x.* = .{ .map = its };
+                x.open(its.memory, m, slots, &e.space) catch |err| {
+                    if (err == error.NotEnoughMemory) return err;
+                    const why = x.problem();
+                    return m.no("the model that guesses can not be used: {s}", .{why[0..@min(why.len, 180)]});
+                };
+                e.drafter = x;
+                if (d.card_layers > 0) wish.aside = x.aside(@max(@min(plan.batch, card.batch), Decoder.linesOf(plan)));
+            } else its.destroy(io);
+        };
+        errdefer if (e.drafter) |x| {
+            x.close();
+            x.map.?.destroy(io);
+            e.drafter = null;
+        };
+        if (options.draft) |d| if (plan.ahead > 0 and e.drafter == null) {
             const h = &(try e.space.take(Head, 1))[0];
             h.* = .{};
             if (Head.kindAt(&h.memory, d.path) != null) {
@@ -309,7 +334,7 @@ pub const Engine = struct {
             } else h.close();
         };
         errdefer if (e.ahead) |h| h.close();
-        if (options.draft) |d| if (plan.ahead > 0 and e.ahead == null) {
+        if (options.draft) |d| if (plan.ahead > 0 and e.ahead == null and e.drafter == null) {
             // It is small: of the cards that were named it gets the first.
             var one = options.cards;
             one.count = @min(1, one.count);
@@ -322,7 +347,7 @@ pub const Engine = struct {
             };
             e.draft = d.engine;
         };
-        if (options.card > 0 and options.card_layers > 0 and !options.exact) e.card.open(m, plan, &options.cards, options.card, options.card_layers, if (e.draft) |d| &d.card else null, &e.space) catch |err| return switch (err) {
+        if (options.card > 0 and options.card_layers > 0 and !options.exact) e.card.open(m, plan, &wish, options.card, options.card_layers, if (e.draft) |d| &d.card else null, &e.space) catch |err| return switch (err) {
             error.NoSuchCard => m.no("a graphics card that was chosen for it is not there", .{}),
             else => err,
         };
@@ -332,11 +357,20 @@ pub const Engine = struct {
             times.every = options.times;
             e.card.parts[0].card.times = times;
         }
+        if (e.drafter) |x| {
+            // Before the card is closed, should something fail from here on.
+            errdefer x.close();
+            try x.settle(&e.decoder, &e.card, e.workers, reads, options.draft.?.card_layers > 0, options.exact);
+            if (x.why.len > 0) std.log.warn("the model that guesses runs on the processor: {s}", .{x.why});
+            for (e.card.parts[0..e.card.count]) |*p| p.drafter = x;
+        }
+        errdefer if (e.drafter) |x| x.close();
         e.body = try page_region.reserve(Decoder.bytesFor(m, &e.card, plan, e.workers.helpers + 1));
         e.rooms = .init(e.body.bytes);
         try e.decoder.open(m, &e.card, e.workers, plan, &e.rooms);
         e.decoder.engine.exact = options.exact;
         e.decoder.ahead = e.ahead;
+        e.decoder.drafter = e.drafter;
 
         // Every page that the processor needs is read once, so that the first
         // answer does not wait for the disk.
@@ -369,6 +403,13 @@ pub const Engine = struct {
             var bytes = try page_region.reserve(card.Part.staging);
             defer bytes.close();
             try e.card.load(e.workers, bytes.bytes, &counted);
+            if (e.drafter) |x| {
+                try x.load(bytes.bytes);
+                var i: usize = 0;
+                while (x.gone(i)) |old| : (i += 1) {
+                    if (builtin.os.tag == .windows) _ = VirtualUnlock(old.ptr, old.len) else if (x.map.?.section != null) pages.drop(old);
+                }
+            }
         }
         for (e.decoder.strengths) |*all| all.* = e.usual();
         e.print = e.fingerprint(options.exact);
@@ -520,6 +561,10 @@ pub const Engine = struct {
     pub fn close(e: *Engine, io: std.Io) void {
         if (e.draft) |d| d.close(io);
         if (e.ahead) |h| h.close();
+        if (e.drafter) |x| {
+            x.close();
+            x.map.?.destroy(io);
+        }
         e.look.close();
         if (e.ears) |x| x.close();
         e.pool.stop();
