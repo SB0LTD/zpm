@@ -271,6 +271,21 @@ test "C: designators" {
         \\  return l.p[2].y != 11 || l.p[2].x || l.last != 12 || l.i;
         \\}
     , &.{});
+    // A value for several elements is computed once.
+    try runs(
+        \\struct P { int x, y; }; static int count; static int next(void) { return ++count; }
+        \\static struct P pair(int n) { return (struct P){ n, next() }; }
+        \\static int *const same[] = { [0 ... 6] = &count, [3] = 0 };
+        \\int main(void) {
+        \\  int a[20] = { [2 ... 15] = next(), [7] = 50, 51, [17 ... 18] = next() };
+        \\  if (count != 2 || a[1] || a[2] != 1 || a[6] != 1 || a[7] != 50 || a[8] != 51 || a[9] != 1 || a[15] != 1 || a[16] || a[18] != 2) return 1;
+        \\  char c[8] = { [0 ... 7] = next() + 256 }; struct P p[6] = { [1 ... 5] = pair(9) }, q[3] = { [0 ... 2] = { next(), 7 } };
+        \\  if (c[0] != 3 || c[7] != 3 || p[0].x || p[1].y != 4 || p[5].x != 9 || p[5].y != 4 || q[2].x != 5 || q[2].y != 7) return 2;
+        \\  int in[2][2] = { [0 ... 1] = { [0 ... 1] = next() } };
+        \\  return in[0][0] != 6 || in[1][1] != 6 || same[2] != &count || same[3] || same[6] != &count;
+        \\}
+    , &.{});
+    try refused("int f(void); int main(void) { struct { int a; } s[3] = { [0 ... 2].a = f() }; return s[1].a; }", "computed");
     try refused("int a[2] = { [2] = 1 }; int main(void) { return 0; }", "not in the array");
     try refused("struct { int a; } s = { .b = 1 }; int main(void) { return 0; }", "no member 'b'");
 }

@@ -615,7 +615,8 @@ pub const Op = enum(u8) {
     /// `flags.alt`: the object is zeroed first. Without a constructor (an aggregate) `b` has a tree
     /// for every base and field, none for a field where nothing was given.
     construct,
-    /// `b`: list. Of an array: its elements; `c`: what makes each of those not given, none: zero.
+    /// `b`: list. Of an array: its elements; `c`: what makes each of those not given, none: zero. `sub` 1:
+    /// some have the same tree, which is evaluated once.
     braced,
     /// `.name = value`: `a`: name, `b`: value.
     designated,

@@ -30,6 +30,7 @@ const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
+const twin = @import("twin.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
@@ -171,7 +172,7 @@ pub fn real(l: *Lower, ty: Type, v: f128) Error!Value {
     switch (l.repOf(ty)) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) std.mem.readInt(u32, b[0..4], .little) else std.mem.readInt(u64, b[0..8], .little)) },
         .half => return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) },
-        .x87, .quad => {
+        .x87, .quad, .twin => {
             const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;
             l.m.ordered(b[0..size]);
             return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b[0..size], 16) }) } };
@@ -1351,7 +1352,7 @@ pub fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) E
     }
     if (x.loc != 0) l.loc = x.loc;
     try ubsan.libraryArguments(l, name, values[0..args.len]);
-    return l.callNamed(name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
+    return l.callNamed(if (try twin.libraryName(l, name, l.repOf(x.ty), reps[0..args.len])) |n| n else name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
 }
 
 pub fn leadingZeros(l: *Lower, ty: Ty, v: V) Error!V {

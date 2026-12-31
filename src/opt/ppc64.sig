@@ -64,6 +64,9 @@ pub const Config = struct {
     part: bool = false,
     ldbrx: bool = false,
     p9: bool = false,
+    /// 64 bits: the address of a function is that of a description, with the address of the code, the table of
+    /// contents and a word for other languages; and every call leaves room for eight arguments in memory.
+    elfv1: bool = false,
     /// A frame, with the link register saved, even where nothing needs it.
     frame: bool = false,
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
@@ -81,7 +84,11 @@ pub const Config = struct {
     }
     /// Bytes from the stack pointer to the arguments on the stack.
     pub fn header(c: Config) u32 {
-        return if (c.ppc32) 8 else 32;
+        return if (c.ppc32) 8 else if (c.elfv1) 48 else 32;
+    }
+    /// Where a caller keeps its table of contents.
+    fn table(c: Config) i64 {
+        return if (c.elfv1) 40 else 24;
     }
     /// Where a function saves the link register, from the stack pointer of its caller.
     fn link(c: Config) i64 {
@@ -933,6 +940,14 @@ fn E(comptime Sink: type) type {
         fn two(e: *Self, op: as.Op, d: u8, a: u8) !void {
             try e.out(.{ .op = op, .d = d, .a = a });
         }
+        /// The next jump goes to the function whose address is in `t1`.
+        fn aim(e: *Self) !void {
+            if (!e.conf.elfv1) return e.two(.mtctr, 0, t1);
+            try e.access(.ld, t0, t1, 0);
+            try e.two(.mtctr, 0, t0);
+            try e.access(.ld, t2, t1, 16);
+            try e.access(.ld, as.toc, t1, 8);
+        }
         fn imm(e: *Self, op: as.Op, d: u8, a: u8, x: i64) !void {
             try e.out(.{ .op = op, .d = d, .a = a, .imm = x });
         }
@@ -1701,10 +1716,10 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .call, .aux = i.aux });
                     } else {
                         // Another module has a table of its own, which it finds by its address in r12.
-                        if (!e.conf.ppc32) try e.access(.std, as.toc, sp, 24);
-                        try e.two(.mtctr, 0, t1);
+                        if (!e.conf.ppc32) try e.access(.std, as.toc, sp, e.conf.table());
+                        try e.aim();
                         try e.out(.{ .op = .bctrl });
-                        if (!e.conf.ppc32) try e.access(.ld, as.toc, sp, 24);
+                        if (!e.conf.ppc32) try e.access(.ld, as.toc, sp, e.conf.table());
                     }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, e.whole(ty));
                     if (i.next != none and f.insts[i.next].op == .callres) {
@@ -1734,7 +1749,7 @@ fn E(comptime Sink: type) type {
                         0 => try e.leave(.{ .op = .blr }),
                         1 => try e.leave(.{ .op = .tail, .aux = i.info }),
                         2 => {
-                            try e.two(.mtctr, 0, t1);
+                            try e.aim();
                             try e.leave(.{ .op = .bctr });
                         },
                         else => return error.Unsupported,
@@ -1768,6 +1783,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (conf.naked and (i.op == .frame or i.op == .param or i.op == .ret)) return error.Unsupported;
         }
     }
+    // Also for a call in assembly text.
+    if (conf.elfv1 and record) f.out_args = @max(f.out_args, header + 64);
     const lay = try emit.layout(f, r);
     var buf: [37]u8 = undefined;
     var n: usize = 0;

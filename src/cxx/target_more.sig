@@ -76,9 +76,12 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
             try ones(w, &.{ "__ppc__", "__PPC__", "_ARCH_PPC", "__powerpc__", "__POWERPC__" });
             if (t.arch != .powerpc) {
                 try ones(w, &.{ "_ARCH_PPC64", "__powerpc64__", "__PPC64__", "__ppc64__" });
-                try w.writeAll("#define _CALL_ELF 2\n");
+                try w.writeAll(if (t.elfv1) "#define _CALL_ELF 1\n" else "#define _CALL_ELF 2\n");
             } else try ones(w, &.{"_CALL_SYSV"});
             try ones(w, if (t.isBig()) &.{"_BIG_ENDIAN"} else &.{"_LITTLE_ENDIAN"});
+            // As GCC: only there everything has the registers for it.
+            if (t.arch == .powerpc64le) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n#define __ieee128 __float128\n");
+            if (t.twoDoubles()) try w.writeAll("#define __SIZEOF_IBM128__ 16\n#define __ibm128 long double\n");
         },
         .s390x => try ones(w, &.{ "__s390__", "__s390x__", "__zarch__" }),
         .sparc, .sparc64 => {

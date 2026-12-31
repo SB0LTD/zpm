@@ -11,6 +11,7 @@ const unit = @import("unit.sig");
 const Kind = @import("lex.sig").Kind;
 const features = @import("features.sig");
 const names = @import("gnu_names.sig");
+const twin = @import("twin.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
@@ -199,7 +200,8 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
         // Every call of `X_chk` is looked at on its own: the next one may not find the function by its name.
         var buf: [40]u8 = undefined;
         const key = if (std.mem.endsWith(u8, word, "_chk")) try u.symbols.intern(std.fmt.bufPrint(&buf, "{s} ", .{word}) catch return error.NoSpace) else name;
-        return try checks.callFunction(p, try declared(p, key, f.name, f.signature), args, x.loc);
+        var room: [48]u8 = undefined;
+        return try checks.callFunction(p, try declared(p, key, twin.formatName(u.target, f.name, &room), f.signature), args, x.loc);
     }
     if (names.overflow(word)) |w| {
         try count(p, x, args, 3);
@@ -257,6 +259,8 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
             return try without(p, x, try checks.builtin(p, x, .__builtin_memset, &.{ args[0], try exprs.integer(p, x.loc, 0, int), args[1] }));
         },
         .powi, .powif, .powil => {
+            // compiler-rt has no function for those of IEEE that C could call.
+            if (b == .powil and u.target.quadIsLong()) return try checks.callFunction(p, try declared(p, name, "__powieee128", "DDD"), args, x.loc);
             const real: types.Kind = if (b == .powi) .double else if (b == .powif) .float else .ldouble;
             const to: []const u8 = switch (if (real == .float) 32 else if (real == .double) 64 else u.target.longDoubleBits()) {
                 32 => "__powisf2",

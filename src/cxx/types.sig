@@ -638,6 +638,10 @@ pub const Types = struct {
     pub fn deref(s: *const Types, t: Type) Type {
         return if (s.isRef(t)) s.node(t).a else t;
     }
+    /// `__float128`
+    pub fn quad(s: *const Types) Kind {
+        return if (s.target.quadIsLong()) .ldouble else .float128;
+    }
     pub fn pointee(s: *const Types, t: Type) Type {
         return s.node(t).a;
     }

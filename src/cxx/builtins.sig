@@ -254,7 +254,7 @@ pub fn smallest(p: *const Parser, ty: Type) f128 {
         .fp16, .float16 => std.math.floatMin(f16),
         .float => std.math.floatMin(f32),
         .double => std.math.floatMin(f64),
-        .ldouble => if (p.u.target.longDoubleBits() == 64) std.math.floatMin(f64) else std.math.floatMin(f128),
+        .ldouble => if (p.u.target.longDoubleBits() == 64) std.math.floatMin(f64) else if (p.u.target.twoDoubles()) 0x1p-969 else std.math.floatMin(f128),
         else => std.math.floatMin(f128),
     };
 }
@@ -435,6 +435,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
                 .flt => |t| if (t == .f32) 3 else 7,
                 .x87 => 9,
                 .quad => 15,
+                .twin => 7,
                 else => return error.Unsupported,
             };
             if (l.isBig()) last = 0;
@@ -554,11 +555,8 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
             return .{ .v = try l.floatCon(t, std.mem.readInt(u64, b[0..8], .little)) };
         },
         .x87 => b[7] |= 0x20,
-        .quad => if (l.u.target.twoDoubles()) {
-            b[14] |= 0x04;
-        } else {
-            b[13] |= if (old) 0x80 else 0x40;
-        },
+        .quad => b[13] |= if (old) 0x80 else 0x40,
+        .twin => b[if (l.isBig()) 14 else 6] |= 0x04,
         else => return error.Unsupported,
     }
     const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;

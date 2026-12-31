@@ -640,7 +640,7 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     }
     // In front of `mode(SC)` and the like is `_Complex float`, or any other complex type.
     const complex = n.len == 2 and n[1] == 'C' and count == 0;
-    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, BF, HF, SF, DF, XF, TF, KF, HC, SC, DC, XC, TC, KC };
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, BF, HF, SF, DF, XF, TF, KF, IF, HC, SC, DC, XC, TC, KC, IC };
     const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
     if (count != 0) switch (m) {
         .QI, .HI, .SI, .DI, .TI, .BF, .HF, .SF, .DF => {},
@@ -670,6 +670,8 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         .XF, .XC => .ldouble,
         // long double where that is one.
         .TF, .TC => if (bits == 128) .ldouble else .float128,
+        // IBM's, which only is a type here where `long double` is that.
+        .IF, .IC => if (p.u.target.twoDoubles()) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
         .KF, .KC => if (bits == 128 and !p.u.target.twoDoubles()) .ldouble else .float128,
     };
     var r: Type = if (real or complex or t.isSigned(ty) or t.isFloat(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
@@ -899,7 +901,7 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                     .kw_float => .float,
                     .kw_double => .double,
                     .kw___int128 => .int128,
-                    .kw___float128 => .float128,
+                    .kw___float128 => p.u.types.quad(),
                     .kw___fp16 => .fp16,
                     .kw___bf16 => .bf16,
                     else => .float16,

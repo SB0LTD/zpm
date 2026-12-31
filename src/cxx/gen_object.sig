@@ -359,6 +359,35 @@ fn repeat(l: *Lower, e: u32, to: Ref, ty: Type, n: u64) Error!void {
     try finish(l, &x);
 }
 
+/// Elements of which some have the same tree, `[2 ... 9] = f()` of GNU C: it is evaluated for the first of
+/// them, and the others are copies of that.
+fn makeShared(l: *Lower, e: u32, xs: []const u32, to: Ref, of: Type, size: u64) Error!void {
+    const u = l.u;
+    const y = elements(l, of).of;
+    if (lower.needsDestroying(u, y) or (!u.options.c and !u.types.isPlain(y))) return l.no(e, "a range of elements with a value that is computed is not supported for objects of this type");
+    var i: usize = 0;
+    while (i < xs.len) {
+        const from = std.mem.indexOfScalar(u32, xs[0..i], xs[i]) orelse i;
+        var n: usize = 1;
+        while (i + n < xs.len and xs[i + n] == xs[i]) n += 1;
+        const end = i + n;
+        if (from == i) {
+            try l.initialize(xs[i], .{ .ref = at(to, @intCast(i * size)), .ty = of });
+            i += 1;
+        }
+        const first = at(to, @intCast(from * size));
+        if (end - i <= 4) {
+            while (i < end) : (i += 1) try l.copy(at(to, @intCast(i * size)), first, size);
+            continue;
+        }
+        const start = try l.addr(at(to, @intCast(i * size)));
+        const x = try begin(l, start, try l.binc(.add, l.ptr, start, @intCast((end - i) * size)), size, false, null);
+        try l.copy(.{ .p = x.p, .loose = to.loose }, first, size);
+        try finish(l, &x);
+        i = end;
+    }
+}
+
 fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
     const u = l.u;
     const of = u.types.node(ty).a;
@@ -376,7 +405,9 @@ fn makeArray(l: *Lower, e: u32, x: *const Tree, to: Ref, ty: Type) Error!void {
             const xs = u.list(x.b);
             const done = try Made.start(l, to, of);
             defer done.end(l);
-            for (xs, 0..) |k, i| {
+            if (x.sub == 1) {
+                try makeShared(l, e, xs, to, of, size);
+            } else for (xs, 0..) |k, i| {
                 try l.initialize(k, .{ .ref = at(to, @intCast(i * size)), .ty = of });
                 try done.upTo(l, at(to, @intCast((i + 1) * size)));
             }
