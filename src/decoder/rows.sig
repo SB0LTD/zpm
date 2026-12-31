@@ -8,8 +8,9 @@ const Pool = @import("task_pool").Pool;
 const Matrix = @import("model.sig").Matrix;
 
 pub const V = @Vector(8, f32);
-/// Numbers in the longest row.
-pub const most_in = 1 << 15;
+/// Numbers in the longest row: five rows of 6656 side by side, which the
+/// drafter of a Muse takes, are 33280.
+pub const most_in = 1 << 16;
 
 /// How a type is multiplied.
 const Way = enum { q4k, q5k, q6k, bytes, open };

@@ -14,6 +14,7 @@ const watching = @import("card_look.sig");
 const form = @import("look_form.sig");
 const pages = @import("pages.sig");
 const Look = @import("look.sig").Look;
+const Drafter = @import("dflash.sig").Drafter;
 const Op = @import("look.sig").Op;
 const Storage = exported.Storage;
 const Args = kernels.Args;
@@ -68,8 +69,16 @@ pub const Card = struct {
     pub fn label(c: *const Card) []const u8 {
         return std.mem.sliceTo(&c.name_room, 0);
     }
+    /// A kernel of another program that this card has loaded.
+    pub fn launch(c: *Card, name: []const u8, function: ?*anyopaque, blocks: usize, threads: u32, items: usize, args: Args) Error!void {
+        try c.start(name, function, blocks, threads, items, args);
+    }
+    /// What stands on the card, after all that was started before.
+    pub fn fetch(c: *Card, bytes: []u8, from: u64) Error!void {
+        try c.get(bytes, from);
+    }
     /// What this thread asks for next is for this card.
-    fn here(c: *Card) Error!void {
+    pub fn here(c: *Card) Error!void {
         try c.check("cuCtxSetCurrent", c.driver.cuCtxSetCurrent(c.context));
     }
     /// The kernels.
@@ -105,7 +114,7 @@ pub const Card = struct {
         const log = if (std.mem.eql(u8, c.call, "cuModuleLoadDataEx")) std.mem.sliceTo(&c.log, 0) else "";
         return std.fmt.bufPrint(&c.words, "{s} gave {d} {s}", .{ c.call, c.code, log }) catch c.call;
     }
-    fn check(c: *Card, call: []const u8, code: c_int) Error!void {
+    pub fn check(c: *Card, call: []const u8, code: c_int) Error!void {
         if (code == 0) return;
         c.call = call;
         c.code = code;
@@ -122,14 +131,14 @@ pub const Card = struct {
         try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, bytes));
     }
     /// The bytes may change afterwards.
-    fn put(c: *Card, to: u64, bytes: []const u8) Error!void {
+    pub fn put(c: *Card, to: u64, bytes: []const u8) Error!void {
         try c.check("cuMemcpyHtoD", c.driver.cuMemcpyHtoD_v2(to, bytes.ptr, bytes.len));
     }
     /// After all that was started before.
     fn get(c: *Card, bytes: []u8, from: u64) Error!void {
         try c.check("cuMemcpyDtoH", c.driver.cuMemcpyDtoH_v2(bytes.ptr, from, bytes.len));
     }
-    fn wait(c: *Card) Error!void {
+    pub fn wait(c: *Card) Error!void {
         try c.check("cuCtxSynchronize", c.driver.cuCtxSynchronize());
     }
     /// Whether what stands on `other` can be copied here without a way
@@ -151,10 +160,10 @@ pub const Card = struct {
         } else try c.check("cuMemcpyPeer", c.driver.cuMemcpyPeer(to, c.context, from, other.context, bytes));
         try c.wait();
     }
-    fn each(c: *Card, kernel: kernels.Kernel, items: usize, args: Args) Error!void {
+    pub fn each(c: *Card, kernel: kernels.Kernel, items: usize, args: Args) Error!void {
         try c.start(@tagName(kernel), c.functions[@backingInt(kernel)], (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
     }
-    fn team(c: *Card, which: kernels.Team, args: Args) Error!void {
+    pub fn team(c: *Card, which: kernels.Team, args: Args) Error!void {
         const blocks = switch (which) {
             inline else => |w| @field(kernels.teams, @tagName(w)).blocks(args),
         };
@@ -172,7 +181,7 @@ pub const Card = struct {
     }
 };
 
-fn argsOf(p: anytype, n: anytype, f: f32) Args {
+pub fn argsOf(p: anytype, n: anytype, f: f32) Args {
     var a: Args = .{ .f = .{ f, 1 } };
     inline for (0..p.len) |i| a.p[i] = p[i];
     inline for (0..n.len) |i| a.n[i] = @intCast(n[i]);
@@ -310,7 +319,7 @@ const Slice = struct {
 /// What an adapter adds; see `model.Added`.
 const Pair = struct { adapter: usize, down: Held, up: Held, scale: f32 };
 /// How a type lies on the card. Rare ones are opened to halves.
-fn kindOf(t: model.Type) kernels.Kind {
+pub fn kindOf(t: model.Type) kernels.Kind {
     return switch (t) {
         .bf16 => .bf16,
         .q4_0 => .q4_0,
@@ -469,6 +478,8 @@ pub const Part = struct {
     order: u64 = 0,
     answers: u64 = 0,
     lists: []u32 = &.{},
+    /// A drafter that is given what goes into some of the layers.
+    drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
     /// they gave among themselves.
     theirs: u64 = 0,
@@ -822,6 +833,7 @@ pub const Part = struct {
             try p.fetch(x, p.x);
             return p.endLook();
         }
+        if (p.drafter) |drafter| try drafter.feed(ask.rows);
         const from = firstScore(&s);
         var i = from;
         p.mark(m.layers.len, .word);
@@ -868,6 +880,7 @@ pub const Part = struct {
                 try p.seen(s, &p.layers[i], p.first + i, false);
             }
         }
+        if (one.drafter) |drafter| try drafter.feed(ask.rows);
         const from = firstScore(&passes[0]);
         var i = from;
         while (i < ask.rows.len) : (i += parts[0].lines) {
@@ -1035,6 +1048,7 @@ pub const Part = struct {
         try c.here();
         try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
+        if (p.drafter) |drafter| if (p.last and p.cut.index == 0) try drafter.begin(ask.rows);
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
         for (0..tables) |i| try c.put(p.turns + 8 * i * p.batch * turned, std.mem.sliceAsBytes(turns[i * table_line * turned ..][0 .. n * turned]));
         var work: Work = .{ .n = n, .prompt = ask.prompt };
@@ -1082,6 +1096,12 @@ pub const Part = struct {
         if (s.taps) |t| if (t.wants(layer)) {
             try p.fetch(t.room[0 .. n * m.width], p.x);
             t.keep(layer, t.room[0 .. n * m.width], m.width);
+        };
+        if (p.drafter) |drafter| if (p.cut.index == 0) if (drafter.tapOf(layer)) |tap| {
+            if (drafter.isOn(p)) try drafter.takeHere(tap, p.x, n) else {
+                try p.fetch(drafter.room[0 .. n * m.width], p.x);
+                drafter.take(tap, 0, drafter.room[0 .. n * m.width]);
+            }
         };
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
         const turning = if (m.still(layer)) 0 else turned;

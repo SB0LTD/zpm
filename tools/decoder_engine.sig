@@ -69,8 +69,11 @@
 //!   --draft PATH         guesses them with a small model that has the same
 //!                        tokens, or with a head made for this one, of
 //!                        the kind EAGLE-3 or DSpark: a folder, or the
-//!                        GGUF that export_model makes of it
-//!   --draft-card-layers N  how many of its layers may go to the card (all)
+//!                        GGUF that export_model makes of it. Or the GGUF of
+//!                        a DFlash-2 drafter, which guesses up to 15 at once,
+//!                        for all answers that are being written together
+//!   --draft-card-layers N  how many of its layers may go to the card (all); a
+//!                        drafter goes there whole, or with 0 not at all
 //!   --draft-cache-type T   f16, q8 or q4: its memory of what was read (f16)
 //!   --guesses N          tokens guessed at once (8, up to 16); only as many
 //!                        are read as pay by the measured times
@@ -342,6 +345,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     if (server.shows()) out.look = layoutOf();
     if (it.draft) |d| out.draft = .{ .name = d.model.name, .layers = @intCast(d.model.layers.len), .card_layers = @intCast(d.card.layers()), .card_mb = megabytes(d.card.used()), .cache_type = @tagName(d.decoder.plan.kind) };
     if (it.ahead) |h| out.draft = .{ .name = h.name(), .layers = @intCast(h.plan.shape.layers), .card_layers = 0, .card_mb = 0, .cache_type = "f32" };
+    if (it.drafter) |x| out.draft = .{ .name = x.title(), .layers = @intCast(x.net.layers.len), .card_layers = if (x.on_card) @intCast(x.net.layers.len) else 0, .card_mb = megabytes(x.cardBytes()), .cache_type = "f16" };
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {

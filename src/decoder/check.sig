@@ -14,11 +14,19 @@
 //!                                   block and its tokens, -1 where it is
 //!                                   blank. The scores of the block in each
 //!                                   round go to FILE as f32, if it is not -
+//!   check MODEL drafts STEP IDS..   what the drafter given with --draft says
+//!                                   after every STEP tokens, for as many
+//!                                   conversations as there are slots at once.
+//!                                   The second begins 3 tokens later, and so
+//!                                   on. A line: which one, how many tokens
+//!                                   the model has read of it, and each guess
+//!                                   with its share
 //!
 //! `--exact`, `--threads N`, `--context N`, `--card MB` (0: none), `--layers N`
 //! (on the card), `--batch N`, `--keep-back N`, `--cards 0,0` and
 //! `--card-shares 70,30` as the engine has them, `--each-layer` and `--meet-in-memory` too, `--step N` (tokens read at once),
 //! `--block N`, `--block-rounds N` and `--block-sure X` (of a diffusion model),
+//! `--draft PATH` and `--draft-card-layers N` (0: on the processor),
 //! `--slots N`, `--cache-type T`, `--load WAY`, `--round T` and `--lora PATH STRENGTH` go in
 //! front of the rest.
 //! Of a model made of experts `scores` also writes, to FILE.experts, which of
@@ -33,6 +41,7 @@ const decoder = @import("decoder");
 const engine = decoder.engine;
 
 var e: engine.Engine = .{};
+var small: engine.Engine = .{};
 /// Which conversation: the last there is.
 var slot: u32 = 0;
 var ids: [1 << 16]u32 = undefined;
@@ -105,6 +114,7 @@ pub fn main(init: std.process.Init) !u8 {
     var way: decoder.blocks.Way = .{};
     var options: engine.Options = .{ .threads = 16, .context = 2048 };
     var step: usize = 512;
+    var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var given: [engine.most_adapters]engine.Options.Given = undefined;
     const what = while (args.keep()) |a| {
         if (std.mem.eql(u8, a, "--exact")) options.exact = true else if (std.mem.eql(u8, a, "--threads")) {
@@ -135,6 +145,10 @@ pub fn main(init: std.process.Init) !u8 {
             options.cards.in_memory = true;
         } else if (std.mem.eql(u8, a, "--card-shares")) {
             try options.cards.readShares(args.next().?);
+        } else if (std.mem.eql(u8, a, "--draft")) {
+            draft.path = args.keep().?;
+        } else if (std.mem.eql(u8, a, "--draft-card-layers")) {
+            draft.card_layers = try std.fmt.parseInt(usize, args.next().?, 10);
         } else if (std.mem.eql(u8, a, "--slots")) {
             options.slots = try std.fmt.parseInt(usize, args.next().?, 10);
             slot = @intCast(options.slots - 1);
@@ -153,6 +167,10 @@ pub fn main(init: std.process.Init) !u8 {
         } else break a;
     } else return 2;
     options.blocks = way;
+    if (draft.path.len > 0) {
+        options.draft = draft;
+        options.ahead = decoder.guess.most;
+    }
     const io = init.io;
     e.open(io, path, options, Quiet{}) catch {
         std.debug.print("{s}\n", .{e.problem()});
@@ -229,6 +247,42 @@ pub fn main(init: std.process.Init) !u8 {
     if (block > 1 and (std.mem.eql(u8, what, "same") or std.mem.eql(u8, what, "near"))) {
         std.debug.print("`same` and `near` are for models that write one token after the other\n", .{});
         return 1;
+    }
+    if (std.mem.eql(u8, what, "drafts")) {
+        const x = e.drafter orelse {
+            std.debug.print("there is no drafter\n", .{});
+            return 1;
+        };
+        std.debug.print("the drafter is {s} {s}\n", .{ if (x.on_card) "on the card" else "on the processor", x.why });
+        const by = try std.fmt.parseInt(usize, args.next().?, 10);
+        var n: usize = 0;
+        while (args.next()) |a| : (n += 1) ids[n] = try std.fmt.parseInt(u32, a, 10);
+        const slots = e.decoder.plan.slots;
+        const most = decoder.guess.most;
+        var tokens: [engine.most_slots][most]u32 = undefined;
+        var shares: [engine.most_slots][most]f32 = undefined;
+        var wanted: [engine.most_slots]decoder.dflash.Wanted = undefined;
+        const each = @min(most, x.longest());
+        var at: usize = 0;
+        while (at + by + 1 + 3 * (slots - 1) <= n) : (at += by) {
+            for (0..slots) |i| {
+                slot = @intCast(i);
+                var from = at;
+                while (from < at + by) {
+                    const some = @min(@min(step, e.decoder.batch), at + by - from);
+                    go(ids[3 * i + from ..][0..some], from, null);
+                    from += some;
+                }
+                wanted[i] = .{ .slot = i, .tokens = ids[3 * i ..][0 .. at + by + 1], .out = tokens[i][0..each], .shares = shares[i][0..each] };
+            }
+            x.guess(wanted[0..slots]);
+            for (wanted[0..slots]) |*one| {
+                try out.print("{d} {d}", .{ one.slot, at + by });
+                for (one.out[0..one.found], one.shares[0..one.found]) |token, share| try out.print(" {d} {d:.6}", .{ token, share });
+                try out.print("\n", .{});
+            }
+        }
+        return 0;
     }
     if (std.mem.eql(u8, what, "scores")) {
         const to = args.keep().?;

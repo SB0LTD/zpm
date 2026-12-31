@@ -15,6 +15,7 @@ pub const cards = @import("cards.sig");
 pub const guess = @import("guess.sig");
 pub const look = @import("look.sig");
 pub const head = @import("head.sig");
+pub const dflash = @import("dflash.sig");
 pub const blocks = @import("blocks.sig");
 pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
@@ -41,6 +42,8 @@ test {
     _ = look;
     _ = look.form;
     _ = head;
+    _ = dflash;
+    _ = @import("card_dflash.sig");
     _ = blocks;
     _ = ears;
     _ = decide;
@@ -50,4 +53,5 @@ test {
     _ = @import("pages.sig");
     _ = @import("tests.sig");
     _ = @import("muse_tests.sig");
+    _ = @import("dflash_tests.sig");
 }

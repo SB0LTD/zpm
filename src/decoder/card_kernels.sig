@@ -37,8 +37,8 @@ pub inline fn at(comptime T: type, address: u64) if (card) [*]addrspace(.global)
     return @ptrFromInt(address);
 }
 /// 16 bytes at once.
-const Eight = @Vector(4, u32);
-inline fn eight(address: u64) Eight {
+pub const Eight = @Vector(4, u32);
+pub inline fn eight(address: u64) Eight {
     return at(Eight, address)[0];
 }
 /// 0, 1 .. as short numbers, to count known things with.
@@ -57,7 +57,7 @@ inline fn real(x: u32) f32 {
 pub inline fn half(x: u32) f32 {
     return @as(f16, @bitCast(@as(u16, @truncate(x))));
 }
-inline fn brain(x: u32) f32 {
+pub inline fn brain(x: u32) f32 {
     return @bitCast(x << 16);
 }
 /// To the nearest, ties to even.
@@ -66,13 +66,13 @@ inline fn toBrain(x: f32) u32 {
     return (b +% 0x7fff +% ((b >> 16) & 1)) >> 16;
 }
 /// Two at once; a tie goes away from zero, which costs less to do.
-inline fn twoBrains(x: f32, y: f32) u32 {
+pub inline fn twoBrains(x: f32, y: f32) u32 {
     return ((@as(u32, @bitCast(x)) +% 0x8000) >> 16) | ((@as(u32, @bitCast(y)) +% 0x8000) & 0xffff0000);
 }
-inline fn toHalf(x: f32) u32 {
+pub inline fn toHalf(x: f32) u32 {
     return @as(u16, @bitCast(@as(f16, @floatCast(x))));
 }
-inline fn store(kind: u32, address: u64, i: u64, x: f32) void {
+pub inline fn store(kind: u32, address: u64, i: u64, x: f32) void {
     if (kind == @backingInt(Store.f32)) at(f32, address)[i] = x else at(u16, address)[i] = @truncate(if (kind == @backingInt(Store.bf16)) toBrain(x) else toHalf(x));
 }
 pub inline fn exp(x: f32) f32 {
@@ -459,7 +459,7 @@ pub inline fn wait() void {
     asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 }
 /// The value of the thread of 32 whose number differs in the bits of `by`.
-inline fn other(x: f32, comptime by: u32) f32 {
+pub inline fn other(x: f32, comptime by: u32) f32 {
     return @bitCast(asm volatile ("shfl.sync.bfly.b32 %[r], %[x], %[by], 31, -1;"
         : [r] "=r" (-> u32),
         : [x] "r" (@as(u32, @bitCast(x))),
@@ -479,7 +479,7 @@ pub inline fn mostOf32(x: f32) f32 {
 
 /// c += a . b on 32 threads. Which thread holds which numbers of the three
 /// matrices is laid down in the PTX manual and written out in `Hold`.
-inline fn tensor(comptime kind: []const u8, a: [4]u32, b: [2]u32, c: *[4]f32) void {
+pub inline fn tensor(comptime kind: []const u8, a: [4]u32, b: [2]u32, c: *[4]f32) void {
     var r0: f32 = undefined;
     var r1: f32 = undefined;
     var r2: f32 = undefined;
@@ -502,17 +502,17 @@ inline fn tensor(comptime kind: []const u8, a: [4]u32, b: [2]u32, c: *[4]f32) vo
     );
     c.* = .{ r0, r1, r2, r3 };
 }
-const Hold = struct {
+pub const Hold = struct {
     /// a[row][k], for the i-th register: two values, at k and k + 1.
-    inline fn a(lane: u32, i: u32) [2]u32 {
+    pub inline fn a(lane: u32, i: u32) [2]u32 {
         return .{ lane / 4 + (i & 1) * 8, (lane % 4) * 2 + (i >> 1) * 8 };
     }
     /// b[k][column]: two values, at k and k + 1.
-    inline fn b(lane: u32, i: u32) [2]u32 {
+    pub inline fn b(lane: u32, i: u32) [2]u32 {
         return .{ (lane % 4) * 2 + i * 8, lane / 4 };
     }
     /// c[row][column], one value for each register.
-    inline fn c(lane: u32, i: u32) [2]u32 {
+    pub inline fn c(lane: u32, i: u32) [2]u32 {
         return .{ lane / 4 + (i >> 1) * 8, (lane % 4) * 2 + (i & 1) };
     }
 };
@@ -837,7 +837,7 @@ pub const teams = struct {
                 return @floatFromInt(@as(i8, @bitCast(@as(u8, @truncate(x)))));
             }
             /// 8 numbers from `lane` on, a multiple of 8, as halves.
-            inline fn halves(group: u64, size: u32, places: u32, place: u32, lane: u32) Eight {
+            pub inline fn halves(group: u64, size: u32, places: u32, place: u32, lane: u32) Eight {
                 const from = group + @as(u64, place) * line(size) + line(lane);
                 if (kind == .f16) return eight(from);
                 const scale = scaleAt(group, size, places, place, lane);
