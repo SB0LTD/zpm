@@ -656,3 +656,59 @@ test "what is not supported is said" {
         \\int x = f(1);
     , "not supported");
 }
+
+test "names of constrained functions are those of Clang 18" {
+    const c = "template<class> concept C = true; template<class, class> concept D = true; template<class T> concept True = true; ";
+    // Constrained parameters, with and without arguments, for `auto`, and for constants.
+    try symbol(c ++ "template<C T> void f() {} void g() { f<int>(); }", "f", "_Z1fITk1CiEvv");
+    try symbol(c ++ "template<D<int> T> void f() {} void g() { f<int>(); }", "f", "_Z1fITk1DIiEiEvv");
+    try symbol(c ++ "namespace n { void f(C auto) {} } void g() { n::f(1); }", "f", "_ZN1n1fITk1CiEEvT_");
+    try symbol(c ++ "template<class T> void f(D<T> auto) {} void g() { f<int>(1); }", "f", "_Z1fIiTk1DIT_EiEvT0_");
+    try symbol(c ++ "template<auto> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDaLi0EEvv");
+    try symbol(c ++ "template<C auto> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDk1CLi0EEvv");
+    try symbol(c ++ "template<C decltype(auto)> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDK1CLi0EEvv");
+    try symbol("template<class T, T v> void f() {} void g() { f<int, 3>(); }", "f", "_Z1fIiTnT_Li3EEvv");
+    try symbol(c ++ "template<class... Ts> requires (C<Ts> && ...) void f(Ts...) {} void g() { f(1); }", "f", "_Z1fIJiEQfraa1CIT_EEvDpS0_");
+    try symbol("namespace n { template<class T, class... Ts> concept C = true; } template<n::C<int, float> T> void f(T) {} void g() { f(1); }", "f", "_Z1fITkN1n1CIifEEiEvT_");
+    // What stands behind the parameters names them.
+    try symbol(c ++ "template<class T> void f(T t) requires C<decltype(t)> {} void g() { f(1); }", "f", "_Z1fIiEvT_Q1CIDtfp_EE");
+    try symbol(c ++ "template<class T> void f(T t, D<decltype(t)> auto) {} void g() { f(1, 2); }", "f", "_Z1fIiTk1DIDtfL0p_EEiEvT_T0_");
+    try symbol(c ++ "namespace n { template<class T> concept C = true; } template<class T> requires n::C<T> void f(T) {} void g() { f(1); }", "f", "_Z1fIiQsr1nE1CIT_EEvS0_");
+    try symbol("template<class T> void f(T a, decltype(a) b) {} void g() { f(1, 2); }", "f", "_Z1fIiEvT_DtfL0p_E");
+    // Requires-expressions.
+    try symbol(
+        \\template <typename T, int N> concept SmallerThan = sizeof(T) < N; template <typename T> concept Small = SmallerThan<T, 1000>;
+        \\template <typename T> struct X { using type = T; };
+        \\template <typename T> void f(int n) requires requires {
+        \\  T(); n; n == T(); {T() + 1} -> Small; {T() - 1} noexcept; {T() * 2} noexcept -> SmallerThan<1234>;
+        \\  typename T; typename X<T>; typename X<T>::type; typename X<decltype(n)>; requires SmallerThan<T, 256>;
+        \\} {}
+        \\void g() { f<int>(1); }
+    , "f", "_Z1fIiEviQrqXcvT__EXfp_Xeqfp_cvS0__EXplcvS0__ELi1ER5SmallXmicvS0__ELi1ENXmlcvS0__ELi2ENR11SmallerThanILi1234EETS0_T1XIS0_ETNS3_4typeETS2_IiEQ11SmallerThanIS0_Li256EEE");
+    try symbol("template <class T> void f(int n) requires requires (T m) { n + m; } {} void g() { f<int>(1); }", "f", "_Z1fIiEviQrQT__XplfL0p_fp_E");
+    // Template template parameters are written when the argument's header is another one.
+    const t = c ++ "template<typename T, T V> struct X {}; template<typename T, T V> requires C<T> struct Y {}; template<C T, T V> struct Z {}; ";
+    try symbol(t ++ "template<template<typename T, T> typename> void f() {} void g() { f<X>(); }", "f", "_Z1fI1XEvv");
+    try symbol(t ++ "template<template<typename T, T> typename> void f() {} void g() { f<Y>(); }", "f", "_Z1fITtTyTnTL0__E1YEvv");
+    try symbol(t ++ "template<template<typename T, T> requires C<T> typename> void f() {} void g() { f<X>(); }", "f", "_Z1fITtTyTnTL0__Q1CIS0_EE1XEvv");
+    try symbol(t ++ "template<template<typename T, T> requires C<T> typename> void f() {} void g() { f<Y>(); }", "f", "_Z1fI1YEvv");
+    try symbol(t ++ "template<template<C T, T> typename...> void f() {} void g() { f<X, Y>(); }", "f", "_Z1fITpTtTk1CTnTL0__EJ1X1YEEvv");
+    try symbol(t ++ "template<template<C T, T> typename...> void f() {} void g() { f<Z, X>(); }", "f", "_Z1fIJ1Z1XEEvv");
+    // Friends of an instance, and members: the parameters of the class are written.
+    const a = c ++ "template<class T> struct A { friend void f(...) requires True<T> {} template<class U = void> friend void g(...) requires True<T> && True<U> {} template<class U = void> friend void h(...) requires True<U> {} " ++
+        "template<class U = void> requires True<T> && True<U> friend void i(...) {} template<True U = void> requires True<T> friend void k(...) {} void m() requires True<T> {} template<class U> void n(U) requires True<U> {} }; A<int> a; ";
+    try symbol(a ++ "void use() { f(a); }", "f", "_ZN1AIiEF1fEzQ4TrueIT_E");
+    try symbol(a ++ "void use() { g(a); }", "g", "_ZN1AIiEF1gIvEEvzQaa4TrueIT_E4TrueITL0__E");
+    try symbol(a ++ "void use() { h(a); }", "h", "_Z1hIvEvzQ4TrueITL0__E");
+    try symbol(a ++ "void use() { i(a); }", "i", "_ZN1AIiEF1iIvQaa4TrueIT_E4TrueITL0__EEEvz");
+    try symbol(a ++ "void use() { k(a); }", "k", "_ZN1AIiEF1kITk4TruevQ4TrueIT_EEEvz");
+    try symbol(a ++ "void use() { a.m(); }", "m", "_ZN1AIiE1mEvQ4TrueIT_E");
+    try symbol(a ++ "void use() { a.n('c'); }", "n", "_ZN1AIiE1nIcEEvT_Q4TrueITL0__E");
+    // Lambdas say what they were written with, and are numbered among those that say the same.
+    const l = c ++ "template<class T> void f() { ([]<class U> requires C<T> && C<U> (auto x) requires C<decltype(x)> {}).template operator()<int>(0); ([]<class V> requires C<T> && C<V> (auto x) {}).template operator()<int>(0); ([]<class U>(auto x) {}).template operator()<int>(0); } void g() { f<int>(); }";
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyQaa1CIT_E1CITL0__ET0_E_clIiiEEDaS2_Q1CIDtfp_EE");
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyQaa1CIT_E1CITL0__ET0_E0_clIiiEEDaS2_");
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyT0_E_clIiiEEDaS0_");
+    // Dependent names have the namespaces that were written.
+    try symbol("namespace n { template<class T> struct is { static const bool value = true; }; template<bool, class T = void> struct enable {}; template<class T> struct enable<true, T> { typedef T type; }; } template<class T> typename n::enable<n::is<T>::value>::type f(T) {} void g() { f(1); }", "f", "_Z1fIiEN1n6enableIXsr1n2isIT_EE5valueEvE4typeES2_");
+}

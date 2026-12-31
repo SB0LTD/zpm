@@ -30,6 +30,7 @@ const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const trace = @import("trace.sig");
 const access_ = @import("access.sig");
+const written = @import("written.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -117,7 +118,7 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
         const n = p.name(.{});
         u.log.quiet -= 1;
         if (n) |y| {
-            if (decls.conceptOf(p, &y) != none and !p.at(.kw_auto)) {
+            if (decls.conceptOf(p, &y) != none and !p.at(.kw_auto) and !p.at(.kw_decltype)) {
                 x.constraint = .{ .start = m.pos, .end = p.pos };
                 return typeParam(p, x, d);
             }
@@ -130,7 +131,10 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
             x.kind = .template;
             const inner = p.scope;
             p.next();
-            _ = try header(p);
+            const h = try header(p);
+            x.inner = h.params;
+            x.ninner = h.count;
+            x.inner_requires = h.requires;
             p.scope = inner;
             p.greater_closes = true;
             if (!p.eat(.kw_class) and !p.eat(.kw_typename)) return p.fail("'class' is expected here");
@@ -160,6 +164,7 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
     const start = p.pos;
     const s = try decls.specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a template parameter is expected here");
+    x.constraint = s.concept;
     const v = try decls.declarator(p, s.ty, .either);
     x.pack = p.u.tokens[p.pos].kind == .ellipsis;
     if (x.pack) p.next();
@@ -398,7 +403,7 @@ pub fn invent(p: *Parser, old: ?Header) Error!?Header {
             .scope = h.scope,
             .ty = try u.types.param(depth, count, pack),
         });
-        buf[count] = .{ .kind = .type, .depth = depth, .index = count, .pack = pack, .decl = d, .constraint = conceptBefore(p, at) };
+        buf[count] = .{ .kind = .type, .depth = depth, .index = count, .pack = pack, .decl = d, .constraint = conceptBefore(p, p.pos, at) };
         count += 1;
     }
     const first = try u.template_params.addAll(buf[0..count]);
@@ -413,13 +418,14 @@ pub fn invent(p: *Parser, old: ?Header) Error!?Header {
     return h;
 }
 
-/// `C<int>` of `C<int> auto x`: its tokens, or none.
-fn conceptBefore(p: *const Parser, at: u32) Range {
+/// `C<int>` of `C<int> auto x`: its tokens, or none. `least`: where the declaration begins.
+pub fn conceptBefore(p: *const Parser, least: u32, at: u32) Range {
     const ts = p.u.tokens;
     var i = at;
+    if (i <= least) return .{};
     if (ts[i - 1].kind == .greater) {
         var depth: u32 = 0;
-        while (i > p.pos) {
+        while (i > least) {
             i -= 1;
             if (ts[i].kind == .greater) depth += 1;
             if (ts[i].kind == .less) {
@@ -428,11 +434,11 @@ fn conceptBefore(p: *const Parser, at: u32) Range {
             }
         }
     }
-    if (ts[i - 1].kind != .ident) return .{};
+    if (i <= least or ts[i - 1].kind != .ident) return .{};
     i -= 1;
-    while (ts[i - 1].kind == .colon_colon) {
+    while (i > least and ts[i - 1].kind == .colon_colon) {
         i -= 1;
-        if (ts[i - 1].kind == .ident) i -= 1;
+        if (i > least and ts[i - 1].kind == .ident) i -= 1;
     }
     return .{ .start = i, .end = at };
 }
@@ -652,7 +658,7 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     if (old != none) {
         // The same once more.
         const x = u.templateOf(old).*;
-        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and sameConstraints(p, x.params, h.params, h.count, .{ 0, 0 });
+        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and try sameConstraints(p, x.params, h.params, h.count, .{ 0, 0 });
         if (!same) return p.failAt(where, "'{s}' is declared twice", name);
         try merge(p, old, h, outer, x.lexical, x.tokens, false, where);
         return p.next();
@@ -796,8 +802,11 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
         if (o.pattern == none or o.nparams != h.count or u.decl(o.pattern).kind != .function) continue;
         // A friend in an instance of a class template has a header inside of one that is known.
         const depths: [2]u32 = if (h.count != 0 and u.template_params.at(h.params).depth != o.depth) .{ o.depth, u.template_params.at(h.params).depth } else .{ 0, 0 };
-        if (!sameTemplateSignature(p, o.pattern, f, depths) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
-        if (!sameConstraints(p, o.params, h.params, h.count, depths)) continue;
+        if (!sameTemplateSignature(p, o.pattern, f, depths) or !try sameConstraints(p, o.params, h.params, h.count, depths)) continue;
+        if (!try sameRequires(p, o.requires, o.params, h.requires, h.params, depths)) continue;
+        if (!try written.same(p, .{ .range = u.funcOf(o.pattern).requires_tokens, .scope = u.decl(o.pattern).inner, .outer = depths[0] }, .{ .range = own.requires_tokens, .scope = u.decl(f).inner, .outer = depths[1] })) continue;
+        // One that says something about the class around is another function in every instance.
+        if (s.flags.friend and u.decl(x).b != p.class and isAround(p, h, own.requires_tokens)) continue;
         // Default arguments given before.
         const before = o.defined and !isMemberSpecialization(p, outer);
         // The declaration that stays, and the other.
@@ -864,17 +873,33 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32, depths: [2]u32) bool 
 
 /// `integral T` and `class T` are different parameters, and so are constants of different types:
 /// `enable_if<A, int>::type = 0` and `enable_if<!A, int>::type = 0`.
-fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32, depths: [2]u32) bool {
+fn sameConstraints(p: *Parser, a: u32, b: u32, n: u32, depths: [2]u32) Error!bool {
     const u = p.u;
     for (0..n) |i| {
         const k: u32 = @intCast(i);
         const x = u.template_params.at(a + k);
         const y = u.template_params.at(b + k);
-        if (x.kind != y.kind or x.pack != y.pack or !sameTokens(p, x.constraint, y.constraint)) return false;
+        if (x.kind != y.kind or x.pack != y.pack) return false;
+        if (!try written.sameConcept(p, .{ .range = x.constraint, .scope = u.decl(x.decl).scope, .outer = depths[0] }, .{ .range = y.constraint, .scope = u.decl(y.decl).scope, .outer = depths[1] })) return false;
         // Types with expressions in them are never equal: then the spelling decides.
         if (x.kind == .value and !mangle.sameSpellingIn(u, u.decl(x.decl).ty, depths[0], u.decl(y.decl).ty, depths[1]) and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
     return true;
+}
+
+/// The same for `requires` behind the headers from `x` and `y` on.
+fn sameRequires(p: *Parser, a: Range, x: u32, b: Range, y: u32, depths: [2]u32) Error!bool {
+    if (a.empty() or b.empty()) return a.empty() and b.empty();
+    const u = p.u;
+    return written.same(p, .{ .range = a, .scope = u.decl(u.template_params.at(x).decl).scope, .outer = depths[0] }, .{ .range = b, .scope = u.decl(u.template_params.at(y).decl).scope, .outer = depths[1] });
+}
+
+/// Whether a constraint of a template declared here names parameters of a class template around it.
+fn isAround(p: *const Parser, h: Header, requires: Range) bool {
+    const u = p.u;
+    if (written.isAround(u, h.requires, p.scope) or written.isAround(u, requires, p.scope)) return true;
+    for (0..h.count) |i| if (written.isAround(u, u.template_params.at(h.params + @as(u32, @intCast(i))).constraint, p.scope)) return true;
+    return false;
 }
 
 /// Constraints are the same when they are spelled the same.
@@ -1876,6 +1901,7 @@ pub fn finish(p: *Parser) Error!void {
             };
         }
     }
+    try written.prepare(p);
 }
 
 // ---- explicit ones ----

@@ -17,6 +17,7 @@ const constant = @import("constant.sig");
 const convert = @import("convert.sig");
 const check = @import("check.sig");
 const constraints = @import("constraints.sig");
+const written = @import("written.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -625,6 +626,14 @@ fn value(p: *Parser) Error!bool {
     return constant.truth(p, e);
 }
 
+/// Of `C auto N` the concept is about the type.
+fn typeOfConstant(a: types.Arg) types.Arg {
+    return switch (a.kind) {
+        .value, .address => .{ .kind = .type, .ty = a.ty },
+        else => a,
+    };
+}
+
 /// Constraints of a template's header for all its arguments.
 pub fn templateHolds(p: *Parser, t: u32, args: types.Args) Error!bool {
     const u = p.u;
@@ -639,8 +648,8 @@ pub fn templateHolds(p: *Parser, t: u32, args: types.Args) Error!bool {
         if (q.constraint.empty()) continue;
         const a = u.types.argsOf(args)[i];
         if (q.pack) {
-            for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, u.types.argsOf(a.x)[k], scope)) return false;
-        } else if (!try typeConstraint(p, q.constraint, a, scope)) return false;
+            for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, typeOfConstant(u.types.argsOf(a.x)[k]), scope)) return false;
+        } else if (!try typeConstraint(p, q.constraint, typeOfConstant(a), scope)) return false;
     }
     return satisfied(p, x.requires, scope);
 }
@@ -699,11 +708,11 @@ fn conceptHolds(p: *Parser, c: u32, written: types.Args, where: u32) Error!bool 
     return yes;
 }
 
-/// `Concept<args>` as an expression.
-pub fn conceptValue(p: *Parser, c: u32, args: types.Args, where: u32) Error!u32 {
+/// `Concept<args>` as an expression that begins at token `start`.
+pub fn conceptValue(p: *Parser, c: u32, args: types.Args, start: u32, where: u32) Error!u32 {
     const u = p.u;
-    if (u.types.argsDependent(args)) {
-        const e = try p.make(.{ .op = .name, .a = c, .b = args, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
+    if (p.spelled or u.types.argsDependent(args)) {
+        const e = try p.make(.{ .op = .name, .a = c, .b = args, .value = @as(u64, start) + 1, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
         u.tree(e).flags.open_pack = u.types.argsOpen(args);
         return e;
     }
@@ -732,6 +741,7 @@ fn isConstrained(p: *const Parser, t: u32) bool {
 
 /// `requires (T a) { a + 1; typename T::x; { a } noexcept -> C<int>; requires B<T>; }`
 pub fn requiresExpression(p: *Parser) Error!u32 {
+    if (p.spelled) return written.requiresTree(p);
     const u = p.u;
     const where = p.loc();
     p.next();

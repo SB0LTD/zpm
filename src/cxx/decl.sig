@@ -22,6 +22,7 @@ const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
 const access_ = @import("access.sig");
+const written = @import("written.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -2004,7 +2005,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (!sameSignature(p, x.ty, ty) and !both_c) continue;
         if (role == .conversion and u.types.node(x.ty).a != u.types.node(ty).a) continue;
         const constraint = u.funcOf(old).requires_tokens;
-        if (!template.sameTokens(p, constraint, part.requires_tokens)) {
+        // A friend with a constraint is another function for every instance of its class, [temp.friend].
+        if (!constraint.empty() and x.b != (if (s.flags.friend) p.class else none) and isInInstance(u, if (x.b != none) x.b else p.class)) continue;
+        if (!try written.same(p, .{ .range = constraint, .scope = x.inner }, .{ .range = part.requires_tokens, .scope = part.scope })) {
             if (!constraint.empty() and !part.requires_tokens.empty()) {
                 several = similar != none;
                 similar = old;
@@ -2108,6 +2111,15 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         // Of an instance only when somebody asks.
     }
     return f;
+}
+
+/// Whether class `c` is made from a template, or inside of one that is.
+pub fn isInInstance(u: *const unit.Unit, c: u32) bool {
+    if (c == none) return false;
+    var s = u.decl(c).inner;
+    if (u.decl(c).from != none) return true;
+    while (s != none) : (s = u.scope(s).parent) if (u.scope(s).kind == .template and u.scope(s).first != none) return true;
+    return false;
 }
 
 fn newDetached(u: *unit.Unit, d: unit.Decl, f: unit.Func) Error!u32 {

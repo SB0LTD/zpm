@@ -57,6 +57,8 @@ pub const Name = struct {
     ambiguous: bool = false,
     /// The class it was looked up in, or none (access.sig).
     naming: u32 = none,
+    /// Its first token.
+    start: u32 = 0,
     /// Written template arguments.
     args: types.Args = none,
     /// The type it names with its arguments, for class and alias templates and for dependent names after `typename`.
@@ -148,6 +150,8 @@ pub const Parser = struct {
     /// expression is read more than once, and what stands in its `<...>` would be read again for each.
     /// All of them are there from the beginning.
     names: base.List(Read),
+    /// Trees are only written into names: concepts and requirements are not answered (written.sig).
+    spelled: bool = false,
     /// access.sig: how `private` and `protected` are judged now; the declaration that asks besides those
     /// around `scope`; questions that wait for the declarator behind them; whether a conversion to a
     /// base that nobody may name is no error here.
@@ -408,6 +412,7 @@ pub const Parser = struct {
         p.access = .now;
         p.who = none;
         p.open_bases = false;
+        p.spelled = false;
         var s = scope;
         while (s != none) : (s = p.u.scope(s).parent) {
             const x = p.u.scope(s);
@@ -588,7 +593,8 @@ pub const Parser = struct {
         const unsure = u.unsure;
         const refused = u.log.refused;
         const waiting = p.pending.len;
-        const n = try p.readName(how);
+        var n = try p.readName(how);
+        n.start = start;
         // One token is read faster than it is found here.
         if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused or p.pending.len != waiting) return n;
         p.names.items[i] = .{
@@ -611,6 +617,10 @@ pub const Parser = struct {
 
     fn readName(p: *Parser, how: How) Error!Name {
         var n: Name = .{ .loc = p.loc() };
+        // Arguments mean what they mean everywhere.
+        const spelled = p.spelled;
+        p.spelled = false;
+        defer p.spelled = spelled;
         if (p.at(.colon_colon)) {
             p.next();
             n.qualified = true;

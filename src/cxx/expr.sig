@@ -866,11 +866,11 @@ fn readName(p: *Parser, address: bool) Error!u32 {
     return nameTree(p, &n, address);
 }
 
-fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
+pub fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     const u = p.u;
     const where = n.loc;
     if (n.dependent(u)) {
-        const e = try p.make(.{ .op = .dependent_name, .a = n.qualifier.raw(), .b = n.sym, .c = n.args, .ty = .basic(.dependent), .flags = .{ .dependent = true }, .loc = where });
+        const e = try p.make(.{ .op = .dependent_name, .a = n.qualifier.raw(), .b = n.sym, .c = n.args, .value = @as(u64, n.start) + 1, .ty = .basic(.dependent), .flags = .{ .dependent = true }, .loc = where });
         u.tree(e).flags.open_pack = u.types.node(n.qualifier).open_pack or (n.args != none and u.types.argsOpen(n.args));
         return e;
     }
@@ -887,7 +887,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
     const concept = decls.conceptOf(p, n);
     if (concept != none) {
         if (n.args == none) return p.failAt(where, "the concept '{s}' needs arguments", n.sym);
-        return traits.conceptValue(p, concept, n.args, where);
+        return traits.conceptValue(p, concept, n.args, n.start, where);
     }
     if (try decls.typeOfName(p, n)) |t| return p.make(.{ .op = .nothing, .a = t.raw(), .loc = where });
     if (n.decl == none or isFunction(p, n.decl)) {
@@ -923,7 +923,7 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
             // A variable template; without arguments it means nothing.
             if (n.args == none) return p.failAt(where, "the template '{s}' needs arguments", n.sym);
             if (u.types.argsDependent(n.args)) {
-                return p.make(.{ .op = .name, .a = d, .b = n.args, .ty = .basic(.dependent), .flags = .{ .dependent = true, .open_pack = u.types.argsOpen(n.args) }, .loc = where });
+                return p.make(.{ .op = .name, .a = d, .b = n.args, .value = @as(u64, n.start) + 1, .ty = .basic(.dependent), .flags = .{ .dependent = true, .open_pack = u.types.argsOpen(n.args) }, .loc = where });
             }
             d = try template.variableFor(p, d, n.args, where);
         },

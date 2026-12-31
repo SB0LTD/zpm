@@ -219,6 +219,8 @@ pub const Func = struct {
     sees: u32 = none,
     /// Of a coroutine: its record in `Unit.coroutines`.
     co: u32 = none,
+    /// Index in `Unit.says`, or none.
+    says: u32 = none,
 };
 
 /// What a coroutine does besides its body (coroutine.sig). All but the lists are settled trees.
@@ -361,6 +363,40 @@ pub const TemplateParam = struct {
     default_header: u32 = none,
     /// The concept in front of it: tokens of the constraint.
     constraint: Range = .{},
+    /// The same as it is written (written.sig): the concept and its arguments.
+    concept: u32 = none,
+    with: types.Args = none,
+    /// Of `template <...> class C`: the header in it, its `requires` and the tree of that.
+    inner: u32 = none,
+    ninner: u32 = 0,
+    inner_requires: Range = .{},
+    inner_says: u32 = none,
+};
+
+/// The constraints of a function or function template as they are written, for its name (written.sig).
+pub const Says = struct {
+    /// Trees: `requires` behind the header and behind the parameters, or none.
+    header: u32 = none,
+    function: u32 = none,
+    /// `C<int> auto f()`: the concept of the result and its arguments.
+    result: u32 = none,
+    result_args: types.Args = none,
+    /// Headers around it without parameters, `template <>`: no depth of a parameter counts them.
+    empty: u32 = 0,
+    /// It names parameters of a class template around it.
+    around: bool = false,
+    /// There is something in it that cannot be written: its name has a hash of the tokens then.
+    failed: bool = false,
+};
+
+/// What a requirement in a requires-expression is; none of these: an expression that has to be valid.
+pub const Requirement = packed struct(u8) {
+    type: bool = false,
+    nested: bool = false,
+    no_throw: bool = false,
+    /// `-> C<int>`
+    result: bool = false,
+    _: u4 = 0,
 };
 
 pub const Template = struct {
@@ -392,6 +428,8 @@ pub const Template = struct {
     requires: Range = .{},
     /// The declaration with its dependent types: for deduction and mangling.
     pattern: u32 = none,
+    /// Index in `Unit.says`, or none.
+    says: u32 = none,
     /// Default arguments that stand in another declaration than the one in `tokens`: its header, the
     /// names they were written with, and the scope around it.
     defaults: struct { params: u32 = none, lexical: u32 = none } = .{},
@@ -449,6 +487,7 @@ pub const Op = enum(u8) {
     /// Overloaded functions or templates: `a`: list of declarations; `b`: arguments or none; `c`: name.
     overloads,
     /// `a`: raw qualifier type or none; `b`: name; `c`: arguments or none. Found at instantiation.
+    /// `value`: 1 and the token it begins at; the same for the name of a template with arguments.
     dependent_name,
     /// `a`: object; `b`: declaration or list of them (then `flags.set`); `c`: written arguments or none.
     member,
@@ -496,7 +535,8 @@ pub const Op = enum(u8) {
     /// `a` op ... op `b`; one of the two may be none; `sub`: operator.
     fold,
     expansion,
-    /// `b`: list of requirements.
+    /// Only in constraints that are written into names (written.sig) with `a`: list of parameters, `flags.alt`: it
+    /// has brackets for them, and `b`: list of four words for each requirement.
     requires,
     /// `sub`: features.Trait; `b`: args.
     trait,
@@ -643,6 +683,7 @@ pub const Unit = struct {
     classes: List(Class),
     bases: List(Base),
     friends: List(Friend),
+    says: List(Says),
     fields: List(Field),
     templates: List(Template),
     template_params: List(TemplateParam),
@@ -732,6 +773,7 @@ pub const Unit = struct {
             .classes = try .init(a, caps.classes),
             .bases = try .init(a, caps.bases),
             .friends = try .init(a, 20_000),
+            .says = try .init(a, 40_000),
             .fields = try .init(a, caps.fields),
             .templates = try .init(a, caps.templates),
             .template_params = try .init(a, caps.template_params),

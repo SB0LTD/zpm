@@ -71,6 +71,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `dealloc.sig` | which `operator delete` of a class is used |
 | `template.sig`, `deduce.sig`, `traits.sig` | instances; deduction and partial order; traits, constraints, concepts |
 | `constraints.sig` | which of two constraints says more |
+| `written.sig` | constraints as they are written: for names, and to compare declarations |
 | `guides.sig` | arguments of class templates found from an initializer, deduction guides |
 | `compare.sig` | `<=>` of numbers and pointers, comparisons by `= default`, `a ?: b` |
 | `bindings.sig` | structured bindings: arrays, classes, tuples |
@@ -216,15 +217,16 @@ Differences without an error at the place:
 - Access (`private`, `protected`) is checked everywhere (`access.sig`), after the choice between overloads, and counts in SFINAE.
   A friend that depends on parameters of its own template (`template <class T> friend class A<T>::B;`) opens the class to
   everybody. Not asked about: the destructor of a temporary, and the `operator delete` that a `new` would call.
-- Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
-  expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
+- Names of constrained functions are those of Clang 18 and later (`Q`, `Tk`, `Tn`, `Tt`, `rq`; `written.sig` reads the
+  constraints for them). Where a constraint has something in it that cannot be written (a lambda, `new`), a hash of its
+  tokens stands for it: then objects of this front end fit each other, but not those of other compilers. GCC writes
+  qualified names in expressions in another way than Clang.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
 - A constructor whose parameters need members of the class other than aliases gives no deduction guide.
-- Signatures of redeclared templates are not seen to be the same when a dependent type in them has a name of more than 16 KB,
-  or an expression that has no name (a lambda).
+- Signatures of redeclared templates are not seen to be the same when a dependent type in them has an expression that has
+  no name (a lambda). Constraints are compared as expressions, whatever the parameters are called.
 - `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
   what they stand for, and lambdas and unnamed classes do not say where they stand.
-- Friend class templates only say that their class has friends; a friend with a qualified name does not see the class's parameters.
 - The type of a handler is not checked against those before it, which may take everything.
 - In constants, operands of an overloaded `=` are not evaluated from right to left; in code they are.
 - A returned variable is made in the place of the result (`result.sig`) when its class is returned in memory and every

@@ -7,6 +7,10 @@
 //!
 //! An instance of a function template is named after the template's signature with its dependent
 //! types, so that two templates that give the same function type have two names.
+//!
+//! Constraints are written as Clang 18 and later do (`Q`, `Tk`, `Tn`, `Tt`, `Tp`, `Dk`, `rq`, `rQ`): the
+//! trees come from written.sig. In them parameters have the depth they were written with; in the
+//! rest of a name the templates around whose arguments are known do not count.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -45,10 +49,28 @@ pub const Mangler = struct {
     loc: u32 = 0,
     /// The depth of the headers whose parameters are T_, T0_: those further out have their arguments.
     outer: u32 = 0,
+    /// Parameter lists around what is written, and whether it is behind the innermost one: `fp_`, `fL0p_`.
+    nest: u32 = 0,
+    behind: bool = false,
+    /// What `outer` is where a concept stands in front of a parameter.
+    empty: u32 = 0,
+    /// The concept in front of the next `auto`, and its arguments.
+    concept: u32 = none,
+    with: types.Args = none,
+    /// Set: nothing is kept but what tells two texts apart, and namespaces that are only written once
+    /// make no difference.
+    digest: ?*Digest = null,
 
     const type_key: u64 = 1 << 32;
     const decl_key: u64 = 2 << 32;
     const template_key: u64 = 3 << 32;
+    const param_key: u64 = 4 << 32;
+
+    /// Of a type with parameters in it: the same with another depth is another.
+    fn keyOf(m: *const Mangler, t: Type) u64 {
+        const k = type_key | t.raw();
+        return if (m.outer != 0 and m.u.types.isDependent(t)) k | (@as(u64, m.outer) << 40) else k;
+    }
 
     pub fn init(u: *Unit, out: []u8) Mangler {
         return .{ .u = u, .out = out };
@@ -57,11 +79,16 @@ pub const Mangler = struct {
     // ---- writing ----
 
     fn put(m: *Mangler, s: []const u8) Error!void {
+        if (m.digest) |d| return d.add(s);
         if (s.len > m.out.len - m.len) return error.NoSpace;
         @memcpy(m.out[m.len..][0..s.len], s);
         m.len += s.len;
     }
     fn print(m: *Mangler, comptime f: []const u8, args: anytype) Error!void {
+        if (m.digest) |d| {
+            var buf: [256]u8 = undefined;
+            return d.add(std.fmt.bufPrint(&buf, f, args) catch return error.NoSpace);
+        }
         const s = std.fmt.bufPrint(m.out[m.len..], f, args) catch return error.NoSpace;
         m.len += s.len;
     }
@@ -69,7 +96,8 @@ pub const Mangler = struct {
         return m.u.fail(m.loc, what, none);
     }
     fn source(m: *Mangler, s: []const u8) Error!void {
-        try m.print("{d}{s}", .{ s.len, s });
+        try m.print("{d}", .{s.len});
+        try m.put(s);
     }
     /// `_`, `0_`, `1_`, ... of counted things.
     fn seq(m: *Mangler, n: u32) Error!void {
@@ -97,7 +125,7 @@ pub const Mangler = struct {
         return true;
     }
     fn remember(m: *Mangler, key: u64) Error!void {
-        if (m.nsubs == max_subs) return error.NoSpace;
+        if (m.nsubs == max_subs) return if (m.digest != null) {} else error.NoSpace;
         m.subs[m.nsubs] = key;
         m.nsubs += 1;
     }
@@ -240,8 +268,13 @@ pub const Mangler = struct {
     fn encoding(m: *Mangler, d: u32, v: Variant) Error!void {
         const u = m.u;
         const x = u.decl(d);
-        const outer = m.outer;
-        defer m.outer = outer;
+        const saved = .{ m.outer, m.nest, m.behind };
+        defer {
+            m.outer, m.nest, m.behind = saved;
+        }
+        m.outer = 0;
+        m.nest = 0;
+        m.behind = false;
         if (m.templateFor(d)) |t| m.outer = u.templateOf(t).depth;
         try m.nameOf(d, v);
         if (x.kind != .function) return;
@@ -252,17 +285,62 @@ pub const Mangler = struct {
             const p = u.templateOf(t).pattern;
             if (p == none) return m.refuse("this template's signature is not known");
             ty = u.decl(p).ty;
-            if (f.role != .constructor and f.role != .destructor and f.role != .conversion) try m.typeName(u.types.node(ty).a);
+            if (f.role != .constructor and f.role != .destructor and f.role != .conversion) {
+                if (m.saysOf(d)) |s| {
+                    m.concept = s.result;
+                    m.with = s.result_args;
+                }
+                defer m.concept = none;
+                try m.behindParameters(u.types.node(ty).a);
+            }
         }
         try m.parameters(ty);
         try m.constraint(d);
     }
 
-    /// Functions that differ in their constraints only have different names. The ABI spells the
-    /// expression; here `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
+    /// The type of a result: parameters of the function in it are those of the list it stands behind.
+    fn behindParameters(m: *Mangler, t: Type) Error!void {
+        const saved = .{ m.nest, m.behind };
+        defer {
+            m.nest, m.behind = saved;
+        }
+        m.nest += 1;
+        m.behind = true;
+        return m.typeName(t);
+    }
+
+    /// What written.sig has read of the constraints of function `d`; null: there are none, or they cannot be written.
+    fn saysOf(m: *const Mangler, d: u32) ?*const unit.Says {
+        const u = m.u;
+        var i = if (u.decl(d).kind == .function) u.funcOf(d).says else none;
+        if (i == none) if (m.templateFor(d)) |t| {
+            i = u.templateOf(t).says;
+        };
+        if (i == none) return null;
+        const s = u.says.at(i);
+        return if (s.failed) null else s;
+    }
+
+    /// `Q` and a constraint.
+    fn required(m: *Mangler, e: u32, s: *const unit.Says) Error!void {
+        if (e == none) return;
+        const saved = .{ m.outer, m.nest, m.behind };
+        defer {
+            m.outer, m.nest, m.behind = saved;
+        }
+        m.outer = s.empty;
+        m.nest += 1;
+        m.behind = true;
+        try m.put("Q");
+        return m.expression(e);
+    }
+
+    /// Functions that differ in their constraints only have different names. Where an expression is one that
+    /// nobody can write, `Q` is followed by a vendor's expression, `u <name> E`, whose name is a hash of the
     /// tokens: every file that sees the same text gets the same name, but another compiler does not.
     fn constraint(m: *Mangler, d: u32) Error!void {
         const u = m.u;
+        if (m.saysOf(d)) |s| return m.required(s.function, s);
         var h: std.hash.Fnv1a_64 = .init();
         var some = false;
         if (m.templateFor(d)) |t| {
@@ -292,6 +370,12 @@ pub const Mangler = struct {
     fn parameters(m: *Mangler, ty: Type) Error!void {
         const u = m.u;
         const ps = u.types.params_of(ty);
+        const saved = .{ m.nest, m.behind };
+        defer {
+            m.nest, m.behind = saved;
+        }
+        m.nest += 1;
+        m.behind = false;
         for (ps) |p| try m.typeName(p);
         if (u.types.node(ty).flags.variadic) try m.put("z") else if (ps.len == 0) try m.put("v");
     }
@@ -340,7 +424,7 @@ pub const Mangler = struct {
             // Members of local classes are named from the class on.
             if (m.u.scope(m.context(d)).kind != .function) return m.nested(d, v);
             try m.unqualified(d, v);
-            if (m.templateFor(d) != null) try m.arguments(x.args);
+            if (m.templateFor(d) != null) try m.argumentsOf(d);
             // Later ones of the same name are numbered (`b` of variables, set when it is declared).
             if (x.kind == .variable and x.b != none and x.b != 0) {
                 if (x.b - 1 < 10) try m.print("_{d}", .{x.b - 1}) else try m.print("__{d}_", .{x.b - 1});
@@ -349,14 +433,14 @@ pub const Mangler = struct {
         }
         const s = m.context(d);
         const t = m.templateFor(d);
-        if (u.scope(s).kind == .global or m.isStd(s)) {
+        if (m.friendOf(d) == null and (u.scope(s).kind == .global or m.isStd(s))) {
             if (t) |tt| {
                 if (!try m.substituted(template_key | tt)) {
                     if (m.isStd(s)) try m.put("St");
                     try m.unqualified(d, v);
                     try m.remember(template_key | tt);
                 }
-                try m.arguments(x.args);
+                try m.argumentsOf(d);
             } else {
                 if (m.isStd(s)) try m.put("St");
                 try m.unqualified(d, v);
@@ -366,11 +450,31 @@ pub const Mangler = struct {
         return m.nested(d, v);
     }
 
+    fn isInInstance(u: *const Unit, c: u32) bool {
+        if (u.decl(c).from != none) return true;
+        var i = u.decl(c).inner;
+        while (i != none) : (i = u.scope(i).parent) if (u.scope(i).kind == .template and u.scope(i).first != none) return true;
+        return false;
+    }
+
+    /// The class whose constrained friend `d` is, when it is another function for every instance of that:
+    /// then its name is that of a member with `F` in front.
+    fn friendOf(m: *const Mangler, d: u32) ?u32 {
+        const u = m.u;
+        if (u.decl(d).kind != .function) return null;
+        const t = m.templateFor(d);
+        const c = u.decl(t orelse d).b;
+        if (c == none or u.memberOf(d) != null) return null;
+        const s = m.saysOf(d) orelse return null;
+        return if (if (t == null) isInInstance(u, c) else s.around) c else null;
+    }
+
     /// `N <qualifiers> <where> <name> E`
     fn nested(m: *Mangler, d: u32, v: Variant) Error!void {
         const u = m.u;
         const x = u.decl(d);
-        const s = m.context(d);
+        const friend = m.friendOf(d);
+        const around = friend orelse u.scope(m.context(d)).decl;
         try m.put("N");
         if (x.kind == .function) {
             const n = u.types.node(x.ty);
@@ -385,13 +489,15 @@ pub const Mangler = struct {
         }
         if (m.templateFor(d)) |tt| {
             if (!try m.substituted(template_key | tt)) {
-                try m.prefix(u.scope(s).decl);
+                try m.prefix(around);
+                if (friend != null) try m.put("F");
                 try m.unqualified(d, v);
                 try m.remember(template_key | tt);
             }
-            try m.arguments(x.args);
+            try m.argumentsOf(d);
         } else {
-            try m.prefix(u.scope(s).decl);
+            try m.prefix(around);
+            if (friend != null) try m.put("F");
             try m.unqualified(d, v);
         }
         try m.put("E");
@@ -538,10 +644,14 @@ pub const Mangler = struct {
                     try m.put("Ul");
                     if (c.call == none) return m.refuse("the lambda is not complete");
                     const call = u.decl(c.call);
+                    const saved = .{ m.outer, m.nest, m.behind };
+                    defer {
+                        m.outer, m.nest, m.behind = saved;
+                    }
+                    m.nest = 0;
                     if (call.kind == .template) {
-                        const outer = m.outer;
-                        defer m.outer = outer;
                         m.outer = u.templateOf(c.call).depth;
+                        try m.lambdaHeader(c.call);
                         try m.parameters(u.decl(u.templateOf(c.call).pattern).ty);
                     } else try m.parameters(call.ty);
                     try m.put("E");
@@ -619,12 +729,18 @@ pub const Mangler = struct {
         const k = u.types.kind(t);
         // An array has none of its own: those of the elements are written with the elements.
         if (t.hasCv() or t.is_restrict) {
-            if (try m.substituted(type_key | t.raw())) return;
+            if (try m.substituted(m.keyOf(t))) return;
             if (t.is_restrict) try m.put("r");
             if (t.is_volatile) try m.put("V");
             if (t.is_const) try m.put("K");
             try m.typeName(t.bare());
-            return m.remember(type_key | t.raw());
+            return m.remember(m.keyOf(t));
+        }
+        if ((k == .auto or k == .decltype_auto) and m.concept != none) {
+            const c = m.concept;
+            m.concept = none;
+            try m.put(if (k == .auto) "Dk" else "DK");
+            return m.typeConstraint(c, m.with);
         }
         if (builtin(k)) |s| return m.put(s);
         const n = u.types.node(t).*;
@@ -644,7 +760,7 @@ pub const Mangler = struct {
             },
             else => {},
         }
-        const key = type_key | t.raw();
+        const key = if (k == .param) m.paramKey(n.b) else m.keyOf(t);
         if (try m.substituted(key)) return;
         switch (k) {
             .pointer => {
@@ -692,12 +808,18 @@ pub const Mangler = struct {
                 if (n.cv & 2 != 0) try m.put("V");
                 if (n.cv & 1 != 0) try m.put("K");
                 if (n.hi != none) {
+                    const saved = .{ m.nest, m.behind };
+                    defer {
+                        m.nest, m.behind = saved;
+                    }
+                    m.nest += 1;
+                    m.behind = true;
                     try m.put("DO");
                     try m.expression(n.hi);
                     try m.put("E");
                 } else if (n.flags.noexcept) try m.put("Do");
                 try m.put("F");
-                try m.typeName(n.a);
+                try m.behindParameters(n.a);
                 try m.parameters(t);
                 switch (n.flags.ref) {
                     .none => {},
@@ -711,9 +833,9 @@ pub const Mangler = struct {
                 const d = u.decl(n.b);
                 if (d.kind == .template_param) {
                     // A template template parameter with arguments.
-                    const pk = template_key | n.b;
+                    const p = u.paramOf(n.b);
+                    const pk = m.paramKey((p.depth << 16) | p.index);
                     if (!try m.substituted(pk)) {
-                        const p = u.paramOf(n.b);
                         try m.templateParam((p.depth << 16) | p.index);
                         try m.remember(pk);
                     }
@@ -750,7 +872,13 @@ pub const Mangler = struct {
         try m.remember(key);
     }
 
+    fn paramKey(m: *const Mangler, at: u32) u64 {
+        return param_key | (((at >> 16) -| m.outer) << 16) | (at & 0xffff);
+    }
+
     fn templateParam(m: *Mangler, at: u32) Error!void {
+        // Where headers are compared, one of those around is not one of them.
+        if (m.digest != null and at >> 16 < m.outer) try m.put("?");
         const depth = (at >> 16) -| m.outer;
         const n = at & 0xffff;
         try m.put("T");
@@ -765,20 +893,20 @@ pub const Mangler = struct {
         switch (n.kind) {
             .record => return m.prefix(n.b),
             .member_of => {
-                if (try m.substituted(type_key | t.raw())) return;
+                if (try m.substituted(m.keyOf(t))) return;
                 try m.dependentPrefix(n.a);
                 try m.source(u.text(n.b));
                 if (n.hi != none) try m.arguments(n.hi);
             },
             .template_id => {
                 if (u.decl(n.b).kind == .template_param) return m.typeName(t);
-                if (try m.substituted(type_key | t.raw())) return;
+                if (try m.substituted(m.keyOf(t))) return;
                 try m.templateName(n.b);
                 try m.arguments(n.hi);
             },
             else => return m.typeName(t),
         }
-        try m.remember(type_key | t.raw());
+        try m.remember(m.keyOf(t));
     }
 
     /// A template without arguments, inside `N...E` when it is nested.
@@ -791,6 +919,197 @@ pub const Mangler = struct {
         if (in_std) try m.put("St") else try m.prefix(u.scope(s).decl);
         try m.source(u.text(u.decl(t).name));
         try m.remember(template_key | t);
+    }
+
+    // ---- constraints ----
+
+    /// The name of a concept with its arguments, if it has some besides the one it is about.
+    fn typeConstraint(m: *Mangler, c: u32, args: types.Args) Error!void {
+        const u = m.u;
+        const s = m.context(c);
+        const wrapped = u.scope(s).kind != .global and !m.isStd(s);
+        if (wrapped) try m.put("N");
+        if (args != none) {
+            try m.templateName(c);
+            try m.arguments(args);
+        } else {
+            if (m.isStd(s)) try m.put("St") else try m.prefix(u.scope(s).decl);
+            try m.source(u.text(u.decl(c).name));
+        }
+        if (wrapped) try m.put("E");
+    }
+
+    /// Whether the kind of parameter cannot be told from its argument `a`: then it is written in front.
+    fn needsParameter(m: *Mangler, q: *const unit.TemplateParam, a: types.Arg) Error!bool {
+        const u = m.u;
+        if (q.kind == .type) return !q.constraint.empty();
+        if (a.kind == .pack) {
+            const as = u.types.argsOf(a.x);
+            return as.len == 0 or try m.needsParameter(q, as[0]);
+        }
+        if (q.kind == .value) return u.types.isDependent(u.decl(q.decl).ty) or hasAuto(u, u.decl(q.decl).ty);
+        if (a.kind != .template or u.decl(a.x).kind != .template) return true;
+        const t = u.templateOf(a.x);
+        const e = if (t.requires.empty() or t.says == none) none else u.says.at(t.says).header;
+        if (t.nparams != q.ninner or !isRead(u, t.params, t.nparams, t.requires, e)) return true;
+        var x: Digest = .{};
+        var y: Digest = .{};
+        var one: Mangler = .init(u, &.{});
+        one.digest = &x;
+        one.outer = q.depth + 1;
+        try one.parameterList(q.inner, q.ninner, q.inner_requires, q.inner_says);
+        var two: Mangler = .init(u, &.{});
+        two.digest = &y;
+        two.outer = t.depth;
+        try two.parameterList(t.params, t.nparams, t.requires, e);
+        return !x.same(&y);
+    }
+
+    /// Whether written.sig has understood all constraints of a header.
+    fn isRead(u: *const Unit, first: u32, n: u32, r: unit.Range, e: u32) bool {
+        if (!r.empty() and e == none) return false;
+        for (0..n) |i| {
+            const q = u.template_params.at(first + @as(u32, @intCast(i)));
+            if (!q.constraint.empty() and q.concept == none) return false;
+            if (q.kind == .template and !isRead(u, q.inner, q.ninner, q.inner_requires, q.inner_says)) return false;
+        }
+        return true;
+    }
+
+    fn hasAuto(u: *const Unit, t: Type) bool {
+        return switch (u.types.kind(t)) {
+            .auto, .decltype_auto => true,
+            .pointer, .lref, .rref, .expansion => hasAuto(u, u.types.node(t).a),
+            else => false,
+        };
+    }
+
+    /// `Ty`, `Tk <concept>`, `Tn <type>`, `Tt ... E`, with `Tp` in front of a pack.
+    fn parameter(m: *Mangler, q: *const unit.TemplateParam) Error!void {
+        const u = m.u;
+        const saved = .{ m.nest, m.behind };
+        defer {
+            m.nest, m.behind = saved;
+        }
+        m.nest += 1;
+        m.behind = false;
+        if (q.pack) try m.put("Tp");
+        switch (q.kind) {
+            .type => {
+                if (q.constraint.empty()) return m.put("Ty");
+                if (q.concept == none) return m.refuse("a concept in this place is not supported in a name");
+                try m.put("Tk");
+                const outer = m.outer;
+                defer m.outer = outer;
+                m.outer = m.empty;
+                try m.typeConstraint(q.concept, q.with);
+            },
+            .value => {
+                if (!q.constraint.empty() and q.concept == none) return m.refuse("a concept in this place is not supported in a name");
+                m.concept = q.concept;
+                m.with = q.with;
+                defer m.concept = none;
+                try m.put("Tn");
+                var t = u.decl(q.decl).ty;
+                if (u.types.kind(t) == .expansion) t = u.types.node(t).a;
+                try m.typeName(t);
+            },
+            .template => try m.parameterList(q.inner, q.ninner, q.inner_requires, q.inner_says),
+        }
+    }
+
+    fn parameterList(m: *Mangler, first: u32, n: u32, r: unit.Range, e: u32) Error!void {
+        try m.put("Tt");
+        for (0..n) |i| try m.parameter(m.u.template_params.at(first + @as(u32, @intCast(i))));
+        if (!r.empty()) {
+            if (e == none) return m.refuse("a constraint in this place is not supported in a name");
+            try m.put("Q");
+            try m.expression(e);
+        }
+        try m.put("E");
+    }
+
+    /// The arguments of a function template's instance with what tells it from another template of that name.
+    fn argumentsOf(m: *Mangler, d: u32) Error!void {
+        const u = m.u;
+        const t = m.templateFor(d).?;
+        const args = u.decl(d).args;
+        const x = u.templateOf(t);
+        const as = u.types.argsOf(args);
+        const of_lambda = if (u.memberOf(t)) |c| u.classOf(c).lambda else false;
+        if (x.kind != .function or of_lambda or as.len != x.nparams) return m.arguments(args);
+        const s = m.saysOf(d);
+        const empty = m.empty;
+        defer m.empty = empty;
+        m.empty = if (s) |y| y.empty else 0;
+        try m.put("I");
+        for (0..as.len) |i| {
+            const a = u.types.argsOf(args)[i];
+            const q = u.template_params.at(x.params + @as(u32, @intCast(i)));
+            // Constraints that cannot be written are all in the hash at the end.
+            const plain = s == null and (!q.constraint.empty() or (q.kind == .template and !isRead(u, q.inner, q.ninner, q.inner_requires, q.inner_says)));
+            if (!plain and try m.needsParameter(q, a)) try m.parameter(q);
+            try m.argument(a);
+        }
+        if (s) |y| try m.required(y.header, y);
+        try m.put("E");
+    }
+
+    /// The written parameters of a generic lambda and the constraint behind them.
+    fn lambdaHeader(m: *Mangler, t: u32) Error!void {
+        const u = m.u;
+        const x = u.templateOf(t);
+        const s: ?*const unit.Says = if (x.says == none or u.says.at(x.says).failed) null else u.says.at(x.says);
+        const empty = m.empty;
+        defer m.empty = empty;
+        m.empty = if (s) |y| y.empty else 0;
+        for (0..x.nparams) |i| {
+            const q = u.template_params.at(x.params + @as(u32, @intCast(i)));
+            // Made for an `auto`.
+            if (std.mem.startsWith(u8, u.text(u.decl(q.decl).name), "auto@")) continue;
+            if (s == null and (q.kind == .template or !q.constraint.empty())) {
+                try m.put(if (q.pack) "TpTy" else "Ty");
+                continue;
+            }
+            try m.parameter(q);
+        }
+        if (s) |y| try m.required(y.header, y);
+    }
+
+    fn requirements(m: *Mangler, e: *const unit.Tree) Error!void {
+        const u = m.u;
+        const saved = .{ m.nest, m.behind };
+        defer {
+            m.nest, m.behind = saved;
+        }
+        if (e.flags.alt) {
+            try m.put("rQ");
+            m.nest += 1;
+            m.behind = false;
+            const ps = u.list(e.a);
+            for (ps) |d| try m.typeName(u.decl(d).ty.bare());
+            if (ps.len == 0) try m.put("v");
+            try m.put("_");
+            m.behind = true;
+        } else try m.put("rq");
+        const qs = u.list(e.b);
+        var i: usize = 0;
+        while (i + 3 < qs.len) : (i += 4) {
+            const r: unit.Requirement = @bitCast(@as(u8, @intCast(qs[i])));
+            if (r.type) {
+                try m.put("T");
+                try m.typeName(.of(qs[i + 1]));
+                continue;
+            }
+            try m.put(if (r.nested) "Q" else "X");
+            try m.expression(qs[i + 1]);
+            if (r.no_throw) try m.put("N");
+            if (r.result) {
+                try m.put("R");
+                try m.typeConstraint(qs[i + 2], qs[i + 3]);
+            }
+        }
+        return m.put("E");
     }
 
     // ---- template arguments ----
@@ -820,9 +1139,10 @@ pub const Mangler = struct {
                 const d = u.decl(a.x);
                 if (d.kind == .template_param) {
                     const p = u.paramOf(a.x);
-                    if (try m.substituted(template_key | a.x)) return;
+                    const key = m.paramKey((p.depth << 16) | p.index);
+                    if (try m.substituted(key)) return;
                     try m.templateParam((p.depth << 16) | p.index);
-                    return m.remember(template_key | a.x);
+                    return m.remember(key);
                 }
                 const s = m.context(a.x);
                 const wrapped = u.scope(s).kind != .global and !m.isStd(s) and !m.isKnown(template_key | a.x);
@@ -1026,13 +1346,92 @@ pub const Mangler = struct {
         for (0..m.u.list(l).len) |i| try m.expression(m.u.list(l)[i]);
     }
 
-    fn unresolved(m: *Mangler, qualifier: u32, name: base.Sym, args: u32) Error!void {
-        if (qualifier != none) {
-            try m.put("sr");
-            try m.typeName(.of(qualifier));
-        }
+    /// A name that is looked up later. `at`: 1 and its first token, or 0.
+    fn unresolved(m: *Mangler, qualifier: u32, name: base.Sym, args: u32, at: u64) Error!void {
+        if (qualifier != none) try m.qualifiers(.of(qualifier), at) else if (try m.namespaces(name, at, false)) try m.put("E");
         try m.source(m.u.text(name));
         if (args != none) try m.arguments(args);
+    }
+
+    /// `gs`, and `sr` with the namespaces that are written in front of `name` from token `at - 1` on. Whether there
+    /// was one: then `E` follows. `more`: more than namespaces follow.
+    fn namespaces(m: *Mangler, name: base.Sym, at: u64, more: bool) Error!bool {
+        const u = m.u;
+        if (at == 0 or m.digest != null) {
+            if (more) try m.put("sr");
+            return more;
+        }
+        const start: usize = @intCast(at - 1);
+        var i = start;
+        const global = u.tokens[i].kind == .colon_colon;
+        if (global) i += 1;
+        const first = i;
+        while (i + 1 < u.tokens.len and u.tokens[i].kind == .ident and u.tokens[i + 1].kind == .colon_colon) i += 2;
+        // An alias of a class can stand there as well: then no namespace is known.
+        const fits = i < u.tokens.len and u.tokens[i].kind == .ident and u.tokens[i].sym == name;
+        if (fits and global) try m.put("gs");
+        const some = more or (fits and i != first);
+        if (some) try m.put("sr");
+        if (fits) {
+            var k = first;
+            while (k < i) : (k += 2) try m.source(u.text(u.tokens[k].sym));
+        }
+        return some;
+    }
+
+    /// The class in front of `::`, which depends on a parameter.
+    fn qualifiers(m: *Mangler, t: Type, at: u64) Error!void {
+        const u = m.u;
+        // The member types behind the first one, from the last on.
+        var levels: [32]Type = undefined;
+        var n: usize = 0;
+        var root = t.bare();
+        while (u.types.kind(root) == .member_of) {
+            if (n == levels.len) return error.NoSpace;
+            levels[n] = root;
+            n += 1;
+            root = u.types.node(root).a.bare();
+        }
+        const r = u.types.node(root).*;
+        const is_class = r.kind == .record or (r.kind == .template_id and u.decl(r.b).kind != .template_param);
+        if (is_class) {
+            const d = u.decl(r.b);
+            _ = try m.namespaces(d.name, at, true);
+            if (d.name == none) return m.refuse("a class without a name in a signature is not supported");
+            try m.source(u.text(d.name));
+            const args = if (r.kind == .template_id) r.hi else d.args;
+            if (args != none) try m.arguments(args);
+        } else {
+            try m.put(if (n == 0) "sr" else "srN");
+            try m.typeName(root);
+        }
+        while (n > 0) {
+            n -= 1;
+            const l = u.types.node(levels[n]).*;
+            try m.source(u.text(l.b));
+            if (l.hi != none) try m.arguments(l.hi);
+        }
+        if (is_class or u.types.kind(t) == .member_of) try m.put("E");
+    }
+
+    /// Parameter `i` of the function around, or of one that is further out.
+    fn functionParam(m: *Mangler, i: u32) Error!void {
+        const u = m.u;
+        const d = u.decl(i);
+        // The lists around that it is declared in.
+        var depth: u32 = 0;
+        var s = if (d.scope == none) none else u.scope(d.scope).parent;
+        while (s != none) : (s = u.scope(s).parent) switch (u.scope(s).kind) {
+            .params, .function => depth += 1,
+            .template, .block => {},
+            else => break,
+        };
+        const levels = m.nest -| depth -| @intFromBool(m.behind);
+        if (levels == 0) try m.put("fp") else try m.print("fL{d}p", .{levels - 1});
+        if (d.ty.is_restrict) try m.put("r");
+        if (d.ty.is_volatile) try m.put("V");
+        if (d.ty.is_const) try m.put("K");
+        return m.seq(if (d.a == none) 0 else d.a);
     }
 
     pub fn expression(m: *Mangler, i: u32) Error!void {
@@ -1050,33 +1449,34 @@ pub const Mangler = struct {
                         return m.templateParam((p.depth << 16) | p.index);
                     },
                     // `a`: the parameter's number.
-                    .parameter => {
-                        try m.put("fp");
-                        return m.seq(if (d.a == none) 0 else d.a);
-                    },
+                    .parameter => return m.functionParam(e.a),
                     .enumerator => return m.constant(d.ty, d.a | (@as(u64, d.b) << 32), 0),
                     .function => if (e.c == none and u.memberOf(e.a) == null) {
                         // An unqualified name in a call may find more later.
-                        return m.unresolved(none, d.name, e.b);
+                        return m.unresolved(none, d.name, e.b, 0);
                     },
                     // A variable template or a concept with arguments that are not known.
-                    .template => return m.unresolved(none, d.name, e.b),
+                    .template => return m.unresolved(none, d.name, e.b, e.value),
                     else => {},
                 }
-                if (e.c != none) return m.unresolved(e.c, d.name, e.b);
+                if (e.c != none) return m.unresolved(e.c, d.name, e.b, 0);
                 try m.put("L");
                 try m.linked(e.a);
                 return m.put("E");
             },
-            .overloads => return m.unresolved(none, e.c, e.b),
-            .dependent_name => return m.unresolved(e.a, e.b, e.c),
+            .overloads => return m.unresolved(none, e.c, e.b, 0),
+            .dependent_name => return m.unresolved(e.a, e.b, e.c, e.value),
+            .requires => {
+                if (e.b == none) return m.refuse("this expression in a signature is not supported");
+                return m.requirements(&e);
+            },
             .member, .dependent_member => {
                 const is_this = u.tree(e.a).op == .this;
                 try m.put(if (e.flags.arrow) "pt" else "dt");
                 if (is_this) try m.put("fpT") else try m.expression(e.a);
-                if (e.op == .dependent_member) return m.unresolved(none, e.b, e.c);
-                if (e.flags.set) return m.unresolved(none, u.decl(u.list(e.b)[0]).name, e.c);
-                return m.unresolved(none, u.decl(e.b).name, e.c);
+                if (e.op == .dependent_member) return m.unresolved(none, e.b, e.c, 0);
+                if (e.flags.set) return m.unresolved(none, u.decl(u.list(e.b)[0]).name, e.c, 0);
+                return m.unresolved(none, u.decl(e.b).name, e.c, 0);
             },
             .this => return m.put("fpT"),
             .unary, .postfix => {
@@ -1161,8 +1561,7 @@ pub const Mangler = struct {
                     const p = u.paramOf(e.a);
                     return m.templateParam((p.depth << 16) | p.index);
                 }
-                try m.put("fp");
-                return m.seq(if (d.a == none) 0 else d.a);
+                return m.functionParam(e.a);
             },
             .noexcept_value => {
                 try m.put("nx");
@@ -1238,8 +1637,26 @@ const Spelled = union(enum) {
     }
 };
 
-fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bool {
-    // What has no name is not equal to anything; nobody needs to hear of it.
+/// A text that is only compared: two sums over it and its length.
+pub const Digest = struct {
+    a: u64 = 0xcbf2_9ce4_8422_2325,
+    b: u64 = 0x9e37_79b9_7f4a_7c15,
+    len: u64 = 0,
+
+    fn add(d: *Digest, s: []const u8) void {
+        for (s) |c| {
+            d.a = (d.a ^ c) *% 0x100_0000_01b3;
+            d.b = std.math.rotl(u64, (d.b +% c) *% 0xff51_afd7_ed55_8ccd, 29);
+        }
+        d.len += s.len;
+    }
+    fn same(x: *const Digest, y: *const Digest) bool {
+        return x.a == y.a and x.b == y.b and x.len == y.len;
+    }
+};
+
+/// Writes `what` into a digest. Null: it has no name; nobody hears of that.
+fn digestOf(u: *Unit, outer: u32, what: anytype) ?Digest {
     const log = u.log;
     const refused = .{ log.refused, log.refused_text, log.refused_loc, log.refused_arg };
     log.quiet += 1;
@@ -1247,15 +1664,71 @@ fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bo
         log.quiet -= 1;
         log.refused, log.refused_text, log.refused_loc, log.refused_arg = refused;
     }
-    var x: [16384]u8 = undefined;
-    var y: [16384]u8 = undefined;
-    var m: Mangler = .init(u, &x);
-    m.outer = outer_a;
-    a.put(&m) catch return false;
-    var n: Mangler = .init(u, &y);
-    n.outer = outer_b;
-    b.put(&n) catch return false;
-    return std.mem.eql(u8, x[0..m.len], y[0..n.len]);
+    var x: Digest = .{};
+    var m: Mangler = .init(u, &.{});
+    m.digest = &x;
+    m.outer = outer;
+    what.put(&m) catch return null;
+    return x;
+}
+
+fn spelledAlike(u: *Unit, a: Spelled, outer_a: u32, b: Spelled, outer_b: u32) bool {
+    // What has no name is not equal to anything.
+    const x = digestOf(u, outer_a, a) orelse return false;
+    const y = digestOf(u, outer_b, b) orelse return false;
+    return x.same(&y);
+}
+
+/// The same for lists from two headers that stand inside of so many others.
+pub fn sameArgumentsIn(u: *Unit, a: types.Args, outer_a: u32, b: types.Args, outer_b: u32) bool {
+    return a == b or spelledAlike(u, .{ .args = a }, outer_a, .{ .args = b }, outer_b);
+}
+
+/// The same for expressions; null when one of them cannot be written.
+pub fn sameTrees(u: *Unit, a: u32, outer_a: u32, b: u32, outer_b: u32) ?bool {
+    const x = digestOf(u, outer_a, Expression{ .tree = a }) orelse return null;
+    const y = digestOf(u, outer_b, Expression{ .tree = b }) orelse return null;
+    return x.same(&y);
+}
+const Expression = struct {
+    tree: u32,
+    fn put(e: Expression, m: *Mangler) Error!void {
+        return m.expression(e.tree);
+    }
+};
+
+/// Whether all that `s` says of template `t` (or none: of a function) can be written into a name.
+pub fn hasNames(u: *Unit, t: u32, s: *const unit.Says) bool {
+    const All = struct {
+        t: u32,
+        s: *const unit.Says,
+        fn put(x: @This(), m: *Mangler) Error!void {
+            if (x.s.header != none) try m.expression(x.s.header);
+            if (x.s.function != none) try m.expression(x.s.function);
+            if (x.s.result != none) try m.typeConstraint(x.s.result, x.s.result_args);
+            if (x.t == none) return;
+            const y = m.u.templateOf(x.t);
+            for (0..y.nparams) |i| {
+                const q = m.u.template_params.at(y.params + @as(u32, @intCast(i)));
+                // The others are written as they always were.
+                if (!q.constraint.empty() or q.kind == .template) try m.parameter(q);
+            }
+        }
+    };
+    return digestOf(u, 0, All{ .t = t, .s = s }) != null;
+}
+
+/// Whether the headers of two generic lambdas are written alike.
+pub fn sameHead(u: *Unit, a: u32, b: u32) bool {
+    const Head = struct {
+        t: u32,
+        fn put(x: @This(), m: *Mangler) Error!void {
+            return m.lambdaHeader(x.t);
+        }
+    };
+    const x = digestOf(u, u.templateOf(a).depth, Head{ .t = a }) orelse return true;
+    const y = digestOf(u, u.templateOf(b).depth, Head{ .t = b }) orelse return true;
+    return x.same(&y);
 }
 
 /// The two letters of an operator; `one`: it has one operand.

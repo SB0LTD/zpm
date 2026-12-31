@@ -398,3 +398,30 @@ test "friends of many kinds" {
         \\}
     , &.{});
 }
+
+test "constraints of two declarations are compared by what they say" {
+    try runs(
+        \\template <class T> concept Small = sizeof(T) < 4; template <class T> concept Big = !Small<T>;
+        \\template <class T> requires Small<T> int f(T); template <class T> requires Big<T> int f(T);
+        \\template <class U> requires Small<U> int f(U) { return 1; } template <class V> requires Big<V> int f(V) { return 2; }
+        \\template <class A, class B> int g(A, B) requires Small<A>; template <class A, class B> int g(A, B) requires Small<B> && Big<A>;
+        \\template <class B, class A> int g(B b, A) requires Small<B> { return 3; } template <class B, class A> int g(B, A) requires Small<A> && Big<B> { return 4; }
+        \\template <class T> struct S { int m() requires Small<T>; int m() requires Big<T>; template <class U> int k(U u) requires requires { u + 1; } && Small<T>; };
+        \\template <class X> int S<X>::m() requires Small<X> { return 5; } template <class X> int S<X>::m() requires Big<X> { return 6; }
+        \\template <class X> template <class Y> int S<X>::k(Y y) requires requires { y + 1; } && Small<X> { return 7; }
+        \\template <int N> int (&array())[N + 1]; template <int M> int (&array())[M + 1] { static int a[M + 1]; return a; }
+        \\int main() {
+        \\  if (f('a') != 1 || f(1) != 2 || g('a', 1) != 3 || g(1, 'a') != 4) return 1;
+        \\  return S<char>().m() == 5 && S<int>().m() == 6 && S<char>().k(1) == 7 && sizeof(array<3>()) == 16 ? 0 : 2;
+        \\}
+    , &.{});
+}
+
+test "a constrained friend is another function for every instance" {
+    try runs(
+        \\template <class T> concept Any = sizeof(T) != 0;
+        \\template <class T> struct A { friend int f(A) requires Any<T> { return sizeof(T); } template <class U> requires (Any<T> && Any<U>) friend int g(A, U) { return sizeof(T) + sizeof(U); } };
+        \\template <Any auto N> int n() { return N; } template <class T> concept Int = __is_same(T, int); template <Int auto N> char pick(); template <auto N> long pick();
+        \\int main() { return f(A<char>()) == 1 && f(A<int>()) == 4 && g(A<char>(), 'a') == 2 && g(A<int>(), 1) == 8 && n<5>() == 5 && sizeof(pick<1>()) == 1 && sizeof(pick<'a'>()) == sizeof(long) ? 0 : 1; }
+    , &.{});
+}
