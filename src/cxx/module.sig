@@ -43,6 +43,7 @@ const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
+const static_data = @import("static_data.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const debug_ = @import("debug.sig");
 const ubsan = @import("ubsan.sig");
@@ -317,7 +318,8 @@ pub const Object = struct {
 };
 
 /// How a variable begins.
-pub const Start = union(enum) { zero, object: u32, value: constant_.Value, dynamic };
+/// `tree`: a large object of C, whose initializer static_data.sig writes.
+pub const Start = union(enum) { zero, object: u32, value: constant_.Value, tree, dynamic };
 
 /// Keys of 64 bits to numbers.
 pub const Table = struct {
@@ -1445,19 +1447,43 @@ pub const Module = struct {
                 for (u.list(x.b)) |k| if (!m.isZero(k)) break :blk false;
                 break :blk true;
             },
-            .construct => x.a != none and u.funcOf(x.a).trivial and u.list(x.b).len == 0,
+            .construct => blk: {
+                if (x.a != none) break :blk u.funcOf(x.a).trivial and u.list(x.b).len == 0;
+                // Elsewhere members may have values of their own.
+                if (!u.options.c) break :blk false;
+                for (u.list(x.b)) |k| if (k != none and !m.isZero(k)) break :blk false;
+                break :blk true;
+            },
+            .null_ptr => u.options.c,
+            .cast => u.options.c and x.category == .prvalue and u.tree(x.a).category == .prvalue and m.isZero(x.a),
             else => false,
         };
     }
 
+    /// What static variable `d` begins with. In C it is never code: what is not constant is an error.
     pub fn startOf(m: *Module, d: u32) Error!Start {
+        const s = try m.beginning(d);
+        const u = m.u;
+        if (s != .dynamic or !u.options.c) return s;
+        // Once more, to say what it is.
+        const folding = m.p.folding;
+        m.p.folding = true;
+        defer m.p.folding = folding;
+        const x = u.decl(d).*;
+        if (wide.isObject(&u.types, x.ty)) _ = try constant_.object(m.p, d) else _ = try constant_.value(m.p, x.init);
+        return m.fail(x.loc, "the value of '{s}' is not known before the program runs", x.name);
+    }
+
+    fn beginning(m: *Module, d: u32) Error!Start {
         const u = m.u;
         const x = u.decl(d).*;
         if (x.init == none or m.isZero(x.init)) return .zero;
         const is_object = wide.isObject(&u.types, x.ty);
         if (is_object and x.x != none) return .{ .object = x.x };
         // What makes a constant too large, or is not constant, is code.
-        if (is_object and (try layout.sizeOf(u, x.ty, x.loc)).size > 1 << 20) return .dynamic;
+        const size = if (is_object) (try layout.sizeOf(u, x.ty, x.loc)).size else 0;
+        if (u.options.c and size > static_data.limit) return .tree;
+        if (size > 1 << 20) return .dynamic;
         const mark = .{ u.objects.len, u.constants.len };
         u.log.quiet += 1;
         defer u.log.quiet -= 1;
@@ -1471,7 +1497,11 @@ pub const Module = struct {
                 return .dynamic;
             };
             const y = u.objects.at(o).*;
-            for (u.constants.items[y.first..][0..y.n]) |c| if (c.set and try m.isElsewhere(c.value)) return .dynamic;
+            for (u.constants.items[y.first..][0..y.n]) |c| {
+                if (c.set and try m.isElsewhere(c.value)) return .dynamic;
+                // The linker writes whole words.
+                if (c.set and c.is_bits and c.value == .address) return .dynamic;
+            }
             return .{ .object = o };
         }
         const v = constant_.value(m.p, x.init) catch return .dynamic;
@@ -1581,8 +1611,10 @@ pub const Module = struct {
                 }
                 try tables.pointersIn(m, &relocs, u.constants.items[y.first..][0..y.n], g.ty, 0, loc);
             },
+            .tree => try static_data.write(m, bytes, &relocs, u.decl(g.decl).init, g.ty, 0, loc),
             else => {},
         }
+        if (behind == .tree) try static_data.write(m, bytes, &relocs, u.decl(tail).init, u.decl(tail).ty, behind_at, loc);
         if (behind == .object) {
             const y = u.objects.at(behind.object).*;
             for (0..y.n) |k| {
@@ -1676,7 +1708,7 @@ pub const Module = struct {
         } else std.mem.reverse(u8, b);
     }
 
-    fn writeCell(m: *Module, bytes: []u8, relocs: *base.List(Reloc), c: *const constant_.Cell, loc: u32) Error!void {
+    pub fn writeCell(m: *Module, bytes: []u8, relocs: *base.List(Reloc), c: *const constant_.Cell, loc: u32) Error!void {
         const u = m.u;
         const first: usize = @intCast(c.at / 8);
         const ty = u.types.unatomic(c.ty);

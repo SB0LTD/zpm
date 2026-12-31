@@ -399,7 +399,12 @@ test "strings" {
     u = .{ .out = &buf, .size = 2 };
     try decode("\\U0001F600", false, &u);
     try std.testing.expectEqualSlices(u8, &.{ 0x3d, 0xd8, 0x00, 0xde }, buf[0..u.len]);
-    try std.testing.expectError(error.BadLiteral, decode("\\q", false, &u));
+    try std.testing.expect(!u.odd);
+    u = .{ .out = &buf, .size = 1 };
+    try decode("\\q", false, &u);
+    try std.testing.expect(u.odd);
+    try std.testing.expectEqualStrings("q", buf[0..u.len]);
+    try std.testing.expectError(error.BadLiteral, decode("\\x", false, &u));
     var multi = false;
     var odd = false;
     try std.testing.expectEqual(@as(u32, 'a'), try character(try split("'a'"), 4, &multi, &odd));

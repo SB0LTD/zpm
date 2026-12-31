@@ -418,6 +418,48 @@ test "C: elements of a vector of bool are assigned to" {
     try refused("typedef _Bool b4 __attribute__((ext_vector_type(4))); int main(void) { const b4 r = { 1 }; r[0] = 0; return 0; }", "const");
 }
 
+test "C: static data is never code" {
+    try runs(
+        \\typedef unsigned long long word; typedef void (*call)(void);
+        \\struct S { int a; char b[6]; long c; } s, t[4]; int f(void); char *name; call first = 0;
+        \\const word u1 = (word)&s; word u2 = (word)(&first + 1), u3 = (word)f + 4 - 1; __INTPTR_TYPE__ u4 = 16 + (__INTPTR_TYPE__)t;
+        \\struct T { word a, b; unsigned c; void *back; } u5 = { (word)&name, (word)&t[1] - 8, (unsigned)0, (void *)((word)&s + 4) };
+        \\static struct S *made = &(struct S){ 1, "ab", 3 }; static int *some = (int[]){ 4, 5, 6 };
+        \\static long apart = &t[3] - &t[1], bytes = (char *)&t[1].c - (char *)t, away = (word)&t[2] - (word)&t[1];
+        \\static __SIZE_TYPE__ off = (__SIZE_TYPE__)&((struct S *)0)->b[2]; int sized[(__SIZE_TYPE__)&((struct S *)0)->b];
+        \\static double inf = 1.0 / 0.0, third = 1.0 / 3; static const double pi = 3.25; static double two = pi * 2; static int big = 1e30;
+        \\static _Bool there = &s; static int is = &s ? 3 : 4, no = !&s, same = &t[1] == t + 1; static const struct S fixed = { 7 }; static struct S copy = fixed;
+        \\static struct { struct S in; int n; } holds = { (struct S){ 8 }, (int){ 9 } }; static _Complex double z = 1.0 + 2.0i;
+        \\int f(void) { return 1; }
+        \\int jump(int n) { static const int to[] = { &&a - &&a, &&b - &&a }; goto *(&&a + to[n]); a: return 5; b: return 6; }
+        \\int main(void) {
+        \\  if (u1 != (word)&s || u2 != (word)(&first + 1) || u3 != (word)f + 3 || u4 != (__INTPTR_TYPE__)t + 16) return 1;
+        \\  if (u5.a != (word)&name || u5.b != (word)&t[1] - 8 || u5.c || u5.back != (char *)&s + 4) return 2;
+        \\  if (made->a != 1 || made->b[1] != 'b' || made->c != 3 || some[2] != 6) return 3;
+        \\  if (apart != 2 || bytes != sizeof(struct S) + 16 || away != sizeof(struct S) || off != 6 || sizeof sized != 16) return 4;
+        \\  if (!(inf > 1e300) || third * 3 != 1 || two != 6.5 || big != 0x7fffffff) return 5;
+        \\  if (!there || is != 3 || no || !same || copy.a != 7 || holds.in.a != 8 || holds.n != 9 || __imag__ z != 2) return 6;
+        \\  return jump(0) != 5 || jump(1) != 6;
+        \\}
+    , &.{});
+    try runs(
+        \\static struct { int n; char text[70000]; } zeros = { 0 };
+        \\static struct E { char name[6]; short k; unsigned lo : 3, hi : 5; int *p; double d; } table[4000] = { { "abc", 1, 2, 3, 0, 1.5 }, [2].p = &table[1].name[0] == 0 ? 0 : (int *)&zeros, [3999] = { .hi = 9, .k = -2 } };
+        \\static unsigned short wide[40000] = { [0 ... 39998] = 3, 4 };
+        \\int main(void) {
+        \\  if (zeros.n || zeros.text[69999] || table[0].name[2] != 'c' || table[0].lo != 2 || table[0].hi != 3 || table[0].d != 1.5) return 1;
+        \\  if (table[2].p != &zeros.n || table[3999].hi != 9 || table[3999].k != -2 || table[3998].k) return 2;
+        \\  return wide[0] != 3 || wide[39998] != 3 || wide[39999] != 4;
+        \\}
+    , &.{});
+    try refused("int f(void); int x = f(); int main(void) { return x; }", "constant");
+    try refused("int f(void); int main(void) { static int x = 1 + f(); return x; }", "constant");
+    try refused("int y; int x = y; int main(void) { return x; }", "no constant");
+    try refused("int y; unsigned x = (unsigned)(unsigned long)&y; int main(void) { return x; }", "constant");
+    try refused("int y; char a[(unsigned long)&y]; int main(void) { return 0; }", "");
+    try refused("int f(void); int x[40000] = { 1, f() }; int main(void) { return x[1]; }", "");
+}
+
 test "C: values for the array at the end of a static object" {
     try runs(
         \\struct S { short n; char s[]; };
