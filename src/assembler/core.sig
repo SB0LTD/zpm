@@ -357,6 +357,7 @@ pub const Fix = enum(u8) {
     a_bl26,
     a_b19,
     a_b14,
+    a_b9,
     a_ldr19,
     a_tlsdesc_call,
     // RISC-V
@@ -450,7 +451,7 @@ pub const Fix = enum(u8) {
         return switch (f) {
             .p8, .p16, .p32, .p64 => true,
             .x_rip32, .x_rip32_relax, .x_rip32_rex_relax, .x_call32, .x_jmp32, .x_rel8, .x_rel16 => true,
-            .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => true,
+            .a_adrp, .a_adr, .a_b26, .a_bl26, .a_b19, .a_b14, .a_b9, .a_ldr19 => true,
             .r_branch, .r_jal, .r_call, .r_pcrel_hi20, .r_short_branch, .r_short_jump => true,
             .z_pc16dbl, .z_pc32dbl => true,
             .m_pc16, .m_pc26 => true,

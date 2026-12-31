@@ -104,3 +104,17 @@ test "LoongArch: LSX, LASX and the rest of the table" {
         "vld $vr1, $r2, 2048",       "vldi $vr1, 4096",            "vld $f1, $r2, 0",          "vadd.x $vr1, $vr2, $vr3",   "x86adc.b $r1, $r2",
     }) |x| try refused(x, elf);
 }
+
+test "ARM64: SVE, SVE2, SME and the rest of the table" {
+    const elf: Target = .{ .arch = .aarch64, .format = .elf };
+    try check(@import("vectors_arm64_sve.sig").known, elf, "");
+    for ([_][]const u8{
+        "add z0.b, p8/m, z0.b, z1.b",      "add z0.b, p0/m, z1.b, z1.b",       "add z0.b, z1.b, z2.h",           "add z0.b, z0.b, #256",          "mul z0.d, z1.d, z16.d[0]",
+        "ld1b {z0.b}, p0/z, [x0, xzr]",    "ld1b {z0.b}, p0/z, [x0, #8, mul vl]", "ld1h {z0.h}, p0/z, [x0, x1]",   "ld2b {z0.b, z2.b}, p0/z, [x0]", "and z0.b, z0.b, #5",
+        "lsr z0.b, z0.b, #9",              "dup z0.d, w1",                     "whilelt p0.b, w1, x2",           "sdiv z0.b, p0/m, z0.b, z1.b",   "cpyfp [x0]!, [x0]!, x1!",
+        "mova za0h.s[w11, 0], p0/m, z0.s", "ldr za[w12, 1], [x0, #2, mul vl]", "add za.s[w8, 0, vgx2], {z0.s-z1.s}", "rcwcasp x1, x2, x4, x5, [x6]", "cbgt w0, #64, #8",
+    }) |x| try refused(x, elf);
+    try check(
+        \\1f2003d542000174e1ffff54 nop; 1: cbgt w2, w1, 2f; b.ne 1b; 2:
+    , elf, "");
+}
