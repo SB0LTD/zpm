@@ -173,6 +173,11 @@ pub const Cleanup = struct {
         byref,
         /// Statement `n` of the tree `at_exit`; `noisy`: when an exception passes too.
         run,
+        /// The stack pointer goes back to what it was before the array `decl` of variable length: that
+        /// is in `slot`.
+        stack,
+        /// The length of such an array: nothing to do, but no jump may pass it by.
+        length,
         // The others but `frame` do nothing on ordinary ways.
         try_,
         /// Part of an object that is not complete yet.
@@ -2210,6 +2215,12 @@ pub const Lower = struct {
         return (try l.blob(if (x86) "\tmovq %rsp, %rax\n" else "\tmov x0, sp\n", &.{}, .{ .ret = .{ .{ .ty = .i64, .loc = Loc.gp(0) }, .{} } }))[0];
     }
 
+    /// `p` is what `stackPointer` gave.
+    pub fn setStack(l: *Lower, p: V) Error!void {
+        const text = if (l.m.cpu) |c| c.set_stack else if (l.m.arch == .x86_64) "\tmovq %rax, %rsp\n" else "\tmov sp, x0\n";
+        _ = try l.blob(text, &.{.{ p, l.reg(0) }}, .{});
+    }
+
     /// `alloca`. The arguments of later calls lie below, so the memory starts above them: the text
     /// says `@OUT@` for their size, which is known only when the function is written.
     pub fn allocate(l: *Lower, size: V, alignment: u32) Error!V {
@@ -2311,6 +2322,7 @@ pub const Lower = struct {
             .frame => return gen_coroutine.release(l, c),
             .byref => return gen_block.release(l, c),
             .run => return l.stmt(c.n),
+            .stack => return l.setStack(try l.load(l.ptr, try l.slotRef(c.slot), false)),
             .end_catch => {
                 l.nothrow = !c.noisy;
                 _ = try l.call(.{ .sym = try l.m.library(if (c.objc) "objc_end_catch" else try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);

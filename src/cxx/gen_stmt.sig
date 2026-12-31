@@ -24,6 +24,7 @@ const gen_block = @import("gen_block.sig");
 const blocks = @import("blocks.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
+const vla = @import("vla.sig");
 
 const ir = opt.ir;
 const V = ir.V;
@@ -431,6 +432,7 @@ pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void
 
 fn variable(l: *Lower, d: u32) Error!void {
     try oneVariable(l, d);
+    if (vla.isLength(l.u, d) and l.san.on.has(.vla_bound)) try vla.checkLength(l, d);
     // References to the parts of a tuple.
     for (bindings.others(l.u, d)) |k| try oneVariable(l, k);
     if (atEndOf(l, d)) |s| _ = try l.m.cleanups.add(.{ .kind = .run, .n = s, .noisy = l.u.options.exceptions, .scope = l.scope, .child = l.child });
@@ -446,6 +448,8 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     if (x.kind != .variable or x.flags.@"extern") return;
     if (x.loc != 0) l.loc = x.loc;
     if (x.flags.static or x.flags.thread_local) return gen_object.localStatic(l, d);
+    if (u.types.isVariable(x.ty)) return vla.code(l, d);
+    if (vla.isLength(u, d)) _ = try l.m.cleanups.add(.{ .kind = .length, .decl = d, .scope = l.scope, .child = l.child });
     if (blocks.isByref(u, d)) return gen_block.variable(l, d);
     if (u.types.isRef(x.ty)) {
         const slot = try l.newSlot(8, 8);
@@ -594,7 +598,7 @@ fn computedGoto(l: *Lower, i: u32, e: u32) Error!void {
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind != .label or !u.decl(d).flags.used) continue;
         const depth = try depthAt(l, i, d);
-        for (l.m.cleanups.from(depth)) |c| if (!c.kind.isExceptional() and c.kind != .try_ and c.kind != .dead) return l.no(i, "a computed goto out of a block with objects that are destroyed at its end");
+        for (l.m.cleanups.from(depth)) |c| if (!c.kind.isExceptional() and c.kind != .try_ and c.kind != .dead and c.kind != .length) return l.no(i, "a computed goto out of a block with objects that are destroyed at its end");
     }
     if (l.goto_block == none) {
         l.goto_block = try l.newBlock();
@@ -691,6 +695,10 @@ fn alive(l: *Lower, jump: u32, d: u32, depth: u32) Error!void {
         for (l.m.cleanups.items[0..depth]) |c| {
             if (c.kind == .run and c.n == s) break;
         } else return l.no(jump, jumps_past);
+    }
+    if (vla.isLength(u, d) or (x.kind == .variable and u.types.isVariable(x.ty))) {
+        for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;
+        return l.no(jump, "a jump past the declaration of an array whose length is not constant");
     }
     if (x.kind != .variable or x.flags.static or x.flags.thread_local or u.types.isRef(x.ty) or !lower.needsDestroying(u, x.ty)) return;
     for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;

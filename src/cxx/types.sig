@@ -8,7 +8,8 @@
 //!   pointer       pointee
 //!   lref rref     referent
 //!   member_ptr    pointee         class
-//!   array         element         length         hi: upper half of the length; flags unknown, by_expr (b: node)
+//!   array         element         length         hi: upper half of the length; flags unknown, by_expr (b: node),
+//!                                                both (b: the variable with the length, vla.sig)
 //!   func          result          parameters     flags; hi: node of a dependent noexcept, or none
 //!   record enum_  -               declaration
 //!   vector        element         count          flag unsigned: one of `ext_vector_type`; by_expr (b: node); hi: `Neon`
@@ -320,6 +321,39 @@ pub const Types = struct {
     pub fn arrayByExpr(s: *Types, of: Type, expr: u32, open_pack: bool) Error!Type {
         return s.intern(.{ .kind = .array, .flags = .{ .by_expr = true }, .a = of, .b = expr, .dependent = true, .open_pack = open_pack or s.node(of).open_pack });
     }
+    /// Of C: the variable `decl` has the length.
+    pub fn arrayVariable(s: *Types, of: Type, decl: u32) Error!Type {
+        return s.intern(.{ .kind = .array, .flags = .{ .unknown = true, .by_expr = true }, .a = of, .b = decl });
+    }
+    /// An array with such a length, its own or that of its elements.
+    pub fn isVariable(s: *const Types, t: Type) bool {
+        var x = t;
+        while (s.kind(x) == .array) : (x = s.node(x).a) if (s.node(x).flags.unknown and s.node(x).flags.by_expr) return true;
+        return false;
+    }
+    /// The type has such an array in it.
+    pub fn isModified(s: *const Types, t: Type) bool {
+        var x = t;
+        while (true) : (x = s.node(x).a) switch (s.kind(x)) {
+            .array => if (s.node(x).flags.unknown and s.node(x).flags.by_expr) return true,
+            .pointer, .func, .atomic => {},
+            else => return false,
+        };
+    }
+    /// The type without the variables: `int (*)[]` for `int (*)[n]`. As the type of a parameter it says
+    /// the same to everybody.
+    fn withoutVariables(s: *Types, t: Type) Error!Type {
+        if (!s.isModified(t)) return t;
+        var n = s.node(t).*;
+        n.a = try s.withoutVariables(n.a);
+        if (n.kind == .array and n.flags.by_expr) {
+            n.flags.by_expr = false;
+            n.b = 0;
+        }
+        var r = t;
+        r.id = (try s.intern(n)).id;
+        return r;
+    }
     pub fn arrayLen(s: *const Types, t: Type) u64 {
         const n = s.node(t);
         return n.b | (@as(u64, n.hi) << 32);
@@ -395,7 +429,8 @@ pub const Types = struct {
         var open = s.node(result).open_pack;
         const at = s.params.len;
         _ = try s.params.add(@intCast(params.len));
-        for (params) |p| {
+        for (params) |param_| {
+            const p = try s.withoutVariables(param_);
             const n = s.node(p);
             dependent = dependent or n.dependent;
             open = open or n.open_pack;

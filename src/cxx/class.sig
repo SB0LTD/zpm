@@ -35,6 +35,10 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     const u = p.u;
     const where = p.loc();
     const start = p.pos;
+    // Its members have sizes that are known.
+    const lengths = p.lengths;
+    p.lengths = .refuse;
+    defer p.lengths = lengths;
     const key: unit.ClassKey = switch (p.kind()) {
         .kw_class => .class,
         .kw_struct => .@"struct",

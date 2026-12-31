@@ -47,6 +47,7 @@ pub fn loosely(p: *const Parser, from: Type, to: Type) ?Loose {
     if (objc.ownersDiffer(p.u, a, b)) return null;
     const drops = !t.cvOf(b).covers(t.cvOf(a));
     if (t.kind(a) == .void or t.kind(b) == .void) return .{ .warning = if (drops) "this conversion forgets 'const'" else "" };
+    if (!drops and t.kind(a) == .array and old_c.compatible(p, a, b)) return .{};
     if (t.cvOf(a).sameBare(t.cvOf(b))) return .{ .warning = "this conversion forgets 'const'" };
     // `int (*)()` and `int (*)(int)`.
     if (!drops and old_c.compatible(p, a.bare(), b.bare())) return .{};

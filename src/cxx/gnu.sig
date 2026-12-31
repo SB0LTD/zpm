@@ -358,7 +358,7 @@ fn letter(p: *Parser, c: u8) Error!Type {
 }
 
 /// The integer that `e` is, when it is a constant.
-fn number(p: *Parser, e: u32) Error!?i128 {
+pub fn number(p: *Parser, e: u32) Error!?i128 {
     const log = p.u.log;
     const refused = log.refused;
     log.quiet += 1;

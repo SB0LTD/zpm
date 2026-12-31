@@ -32,6 +32,7 @@ const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
 const pragmas = @import("pragmas.sig");
+const vla = @import("vla.sig");
 const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
@@ -1213,7 +1214,7 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
             if (!p.at(.r_square)) {
                 const saved = p.greater_closes;
                 p.greater_closes = false;
-                len = try exprs.constantExpression(p);
+                len = if (p.lengths == .refuse) try exprs.constantExpression(p) else try exprs.assignment(p);
                 p.greater_closes = saved;
             }
             try p.expect(.r_square);
@@ -1225,6 +1226,8 @@ fn suffixes(p: *Parser, d: *Declarator, mode: Mode, near: bool) Error!void {
                 d.ty = try u.types.arrayUnknown(rest.ty);
             } else if (p.isDependentTree(len)) {
                 d.ty = try u.types.arrayByExpr(rest.ty, try template.sharedTree(p, len), p.isOpen(len));
+            } else if (try vla.length(p, len, where)) |v| {
+                d.ty = try u.types.arrayVariable(rest.ty, v);
             } else {
                 const n = try constant.integer(p, len);
                 if (n < 0 or n > 1 << 60) return p.failAt(where, "the length of an array must not be negative or this large", none);
@@ -1290,6 +1293,9 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
         c.explicit_this = true;
     }
     const start = p.pos;
+    const lengths = p.lengths;
+    p.lengths = if (u.options.c) .declare else .refuse;
+    defer p.lengths = lengths;
     const around = p.strong_said;
     defer p.strong_said = around;
     p.strong_said = false;
@@ -2089,6 +2095,9 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
     // In front of a member or friend stand names that only it may use.
     const held = access_.hold(p, !inBlock(p));
     defer access_.release(p, &held);
+    const lengths = p.lengths;
+    p.lengths = if (u.options.c and inBlock(p)) .declare else .refuse;
+    defer p.lengths = lengths;
     var s = try specifiers(p, false);
     if (one) s.flags.@"extern" = true;
     if (p.at(.semi)) {
@@ -2660,6 +2669,7 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
     var ty = d.ty;
     if (s.flags.constexpr) ty = try u.types.withCv(ty, true, false);
     var flags = flagsOf(p, s);
+    try vla.checkDeclared(p, ty, flags, local, d.loc);
     // const at namespace scope is static, unless it says otherwise.
     const cv = u.types.cvOf(ty);
     if (!local and !u.options.c and cv.is_const and !cv.is_volatile and !flags.@"extern" and !flags.@"inline" and u.scope(scope).kind != .class) flags.static = true;

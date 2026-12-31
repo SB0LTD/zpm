@@ -112,6 +112,8 @@ test {
     _ = gnu;
     _ = @import("gnu_names.sig");
     _ = @import("pragmas.sig");
+    _ = @import("vla.sig");
+    _ = @import("vla_test.sig");
     _ = blocks;
     _ = objc;
     _ = encode;
