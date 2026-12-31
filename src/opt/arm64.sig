@@ -1212,9 +1212,9 @@ fn E(comptime Sink: type) type {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
                     const c = try e.reg(i.c);
-                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c });
-                    try e.copy(ty, d, c);
-                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b });
+                    if (!ty.isVec()) return e.out(.{ .op = .fmadd, .ty = ty, .d = d, .a = a, .b = b, .c = c, .imm = i.imm });
+                    if (i.imm & 2 != 0) try e.out(.{ .op = .fneg, .ty = ty, .d = d, .a = c }) else try e.copy(ty, d, c);
+                    try e.out(.{ .op = .fmla, .ty = ty, .d = d, .a = a, .b = b, .imm = i.imm & 1 });
                 },
                 .fneg, .fabs, .fsqrt, .fround => try e.out(.{ .op = switch (i.op) {
                     .fneg => .fneg,

@@ -104,8 +104,8 @@ pub const Op = enum(u8) {
     fabs,
     fsqrt,
     frint, // imm: 1 down, 2 up, 3 to zero
-    fmadd, // d <- a * b + c
-    fmla, // d <- d + a * b
+    fmadd, // d <- a * b + c; imm 1: -(a * b) + c, 2: a * b - c, 3: -(a * b) - c
+    fmla, // d <- d + a * b; imm 1: d - a * b
     fcmp,
     fcmp_zero,
     fcsel,
@@ -410,8 +410,14 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
             3 => @as(u32, if (v) 0x4ea19800 else 0x1e25c000),
             else => return error.Unsupported,
         } | dbl | a | d,
-        .fmadd => 0x1f000000 | dbl | c | dab,
-        .fmla => 0x4e20cc00 | dbl | dab,
+        .fmadd => @as(u32, switch (m.imm) {
+            0 => 0x1f000000,
+            1 => 0x1f008000,
+            2 => 0x1f208000,
+            3 => 0x1f200000,
+            else => return error.Unsupported,
+        }) | dbl | c | dab,
+        .fmla => @as(u32, if (m.imm != 0) 0x4ea0cc00 else 0x4e20cc00) | dbl | dab,
         .fcmp => 0x1e202000 | dbl | a | b,
         .fcmp_zero => 0x1e202008 | dbl | a,
         .fcsel => 0x1e200c00 | dbl | cc | dab,

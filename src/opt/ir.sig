@@ -224,7 +224,7 @@ pub const Op = enum(u8) {
     fdiv,
     fmin, // x86 minps: b when either is NaN
     fmax,
-    fma, // a * b + c, one rounding
+    fma, // a * b + c, one rounding. x86-64, ARM64: imm 1: -(a * b) + c, 2: a * b - c, 3: both
     fneg,
     fabs,
     fsqrt,

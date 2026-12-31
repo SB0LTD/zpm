@@ -213,6 +213,8 @@ pub const Preprocessor = struct {
     saved: List([2]u32),
     /// Libraries named by `#pragma comment(lib, ...)`.
     libs: List(Sym),
+    /// Somewhere a pragma forbids `a * b + c` in one step; it holds for the whole file here.
+    no_contract: bool = false,
     text_buf: []u8,
     counter: u32 = 0,
     /// Inside a directive's line.
@@ -1243,6 +1245,7 @@ pub const Preprocessor = struct {
         }
         if (eql(u8, first, "GCC") or eql(u8, first, "clang")) {
             const second = wordOf(&l);
+            if (eql(u8, second, "fp") and std.mem.find(u8, text, "contract") != null and std.mem.find(u8, text, "off") != null) p.no_contract = true;
             if (eql(u8, second, "system_header")) {
                 p.topFile().system = true;
                 return null;
@@ -1251,6 +1254,10 @@ pub const Preprocessor = struct {
             if (eql(u8, second, "error")) return p.log.fail(at.loc, "#pragma {s}", try p.symbols.intern(text));
             if (eql(u8, second, "visibility") or eql(u8, second, "attribute")) return try p.pragmaToken(text, at);
             // diagnostic, optimize hints, loop, unroll, ivdep, assume_nonnull ...
+            return null;
+        }
+        if (eql(u8, first, "STDC")) {
+            if (eql(u8, wordOf(&l), "FP_CONTRACT") and !eql(u8, wordOf(&l), "ON")) p.no_contract = true;
             return null;
         }
         if (eql(u8, first, "comment")) {

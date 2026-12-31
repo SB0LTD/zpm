@@ -577,7 +577,7 @@ pub fn isShaped(f: *const Func, v: V) bool {
         .clz, .ctz, .popcnt, .bswap => return ty.isInt() and A == ty and Y == null and C == null,
         .fadd, .fsub, .fmul, .fdiv => return ty.isFloat() and A == ty and (Y == null or Y == ty) and C == null,
         .fmin, .fmax => return ty.isFloat() and A == ty and Y == ty and C == null,
-        .fma => return ty.isFloat() and A == ty and Y == ty and C == ty,
+        .fma => return ty.isFloat() and A == ty and Y == ty and C == ty and i.imm >= 0 and i.imm <= 3,
         .fneg, .fabs, .fsqrt => return ty.isFloat() and A == ty and Y == null and C == null,
         .fround => return ty.isFloat() and A == ty and Y == null and C == null and @backingInt(i.cc) >= 1 and @backingInt(i.cc) <= 3,
         .icmp => return ty.isInt() and A == ty and (Y == null or Y == ty) and C == null,

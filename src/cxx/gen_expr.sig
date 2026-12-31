@@ -489,7 +489,7 @@ fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const rep = l.repOf(common);
     const a = try convertTo(l, i, old, p.ty, common, .implicit);
     const b = try l.convert(v, l.repOf(from), rep);
-    _ = try l.set(p, try convertTo(l, i, try l.arith(op, rep, a, b), common, p.ty, .implicit));
+    _ = try l.set(p, try convertTo(l, i, try l.sourceArith(op, rep, a, b), common, p.ty, .implicit));
     return p;
 }
 
@@ -554,7 +554,7 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
         return l.convert(.{ .v = n }, .{ .int = l.ptrDiff() }, l.repOf(x.ty));
     }
     // Shifts have sides of different types.
-    return l.arith(k, rep, a, try l.convert(b, l.repOf(tb), rep));
+    return l.sourceArith(k, rep, a, try l.convert(b, l.repOf(tb), rep));
 }
 
 /// `a ? b : c` for values.

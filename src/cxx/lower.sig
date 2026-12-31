@@ -517,6 +517,7 @@ pub const Lower = struct {
     pub const x87ToInt = numbers.x87ToInt;
     pub const truth = numbers.truth;
     pub const arith = numbers.arith;
+    pub const sourceArith = numbers.sourceArith;
     pub const intArith = numbers.intArith;
     pub const overflows = numbers.overflows;
     pub const wideArith = numbers.wideArith;

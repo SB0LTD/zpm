@@ -24,6 +24,7 @@ pub const pointers = @import("pointers.sig");
 pub const placement = @import("placement.sig");
 pub const dse = @import("dse.sig");
 pub const combine = @import("combine.sig");
+pub const fuse = @import("fuse.sig");
 pub const split64 = @import("split64.sig");
 pub const softfloat32 = @import("softfloat32.sig");
 pub const select = @import("select.sig");
@@ -141,6 +142,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         if (cfg.tidy(f)) try cfg.analyze(f, s);
         try watch.after("simplify after carry");
     }
+    if (o.fma and try fuse.run(f, s)) try watch.after("fuse");
     if (try loops.reduce(f, s)) try watch.after("reduce");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
@@ -171,6 +173,7 @@ test {
     _ = placement;
     _ = dse;
     _ = combine;
+    _ = fuse;
     _ = split64;
     _ = softfloat32;
     _ = arm32;

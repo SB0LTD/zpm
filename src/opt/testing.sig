@@ -97,6 +97,12 @@ pub fn laneOp(op: ir.Op, e: Ty, a: u64, b: u64, c: u64) Failure!u64 {
         else => error.Unsupported,
     };
 }
+/// `fma` in its four forms.
+pub fn fused(ty: Ty, a: Val, b: Val, c: Val, sign: i64) Failure!Val {
+    const x = if (sign & 1 != 0) try alu(.fneg, ty, a, zero, zero) else a;
+    const z = if (sign & 2 != 0) try alu(.fneg, ty, c, zero, zero) else c;
+    return alu(.fma, ty, x, b, z);
+}
 pub fn alu(op: ir.Op, ty: Ty, a: Val, b: Val, c: Val) Failure!Val {
     var r = zero;
     switch (op) {
@@ -313,6 +319,7 @@ pub fn interpretWith(f: *const ir.Func, s: *ir.Scratch, in: Inputs, budget: u32,
                 .mask => r = maskOf(i.cc, i.ty, a, y),
                 .blend => r = blend(a, y, c),
                 .lengthen => r = lengthen(i.ty, i.from, a, i.imm != 0),
+                .fma => r = try fused(i.ty, a, y, c, i.imm),
                 .zext => r = mask(a, i.from),
                 .sext => r[0] = @bitCast(ir.signExtend(@bitCast(a[0]), i.from.bits())),
                 .trunc, .bitcast, .copy => r = a,
@@ -653,7 +660,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
             .sse_to_gp => try c.gp(i.d, i.ty, c.r[i.a][0]),
             .zero => c.r[i.d] = zero,
             .fsqrt => c.r[i.d] = try alu(.fsqrt, i.ty, c.r[i.b.reg], zero, zero),
-            .fma213 => c.r[i.d] = try alu(.fma, i.ty, c.r[i.d], c.r[i.a], c.r[i.b.reg]),
+            .fma213 => c.r[i.d] = try fused(i.ty, c.r[i.d], c.r[i.a], c.r[i.b.reg], i.imm),
             .fcmp => c.flags = .{ .float = .{ .a = toF(i.ty, c.r[i.a][0]), .b = toF(i.ty, (try c.arg(i.b, i.ty))[0]) } },
             .cvt_int_float => c.r[i.d][0] = if (i.ty == .f32) @as(u32, @bitCast(@as(f32, @floatFromInt(ir.signExtend(@bitCast(c.r[i.b.reg][0]), i.from.bits()))))) else @bitCast(@as(f64, @floatFromInt(ir.signExtend(@bitCast(c.r[i.b.reg][0]), i.from.bits())))),
             .cvt_float_int => try c.gp(i.d, i.ty, toInt(i.ty, toF(i.from, c.r[i.b.reg][0]), false)),
@@ -784,6 +791,8 @@ pub const Gen = struct {
     arm: bool = false,
     /// For processors without vectors.
     scalar: bool = false,
+    /// `fma` in all its forms.
+    fused: bool = false,
     /// The type of an address; i32: a 32-bit processor, which has no vectors either; i16: AVR,
     /// which has no floats besides.
     ptr: Ty = .i64,
@@ -920,6 +929,7 @@ pub const Gen = struct {
                 },
                 else => {},
             }
+            if (g.fused and g.r.uintLessThan(u32, 5) == 0) return g.add(.{ .op = .fma, .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n), .c = try g.expr(ty, n), .imm = g.r.uintLessThan(u32, 4) });
             const ops = [_]ir.Op{ .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax };
             return g.same(try g.add(.{ .op = ops[g.r.uintLessThan(usize, 6)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) }));
         }
@@ -1225,7 +1235,10 @@ pub const Gen = struct {
                     else => try g.add(.{ .op = .load, .ty = ty, .a = at[g.r.uintLessThan(usize, 3)], .b = i, .scale = sc, .imm = if (g.r.boolean()) 0 else g.r.uintLessThan(u32, 16 / size) * size }),
                 };
                 const old = x;
-                x = try g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = x, .b = y });
+                x = if (g.fused and !ty.isInt() and g.r.uintLessThan(u32, 3) == 0)
+                    try g.add(.{ .op = .fma, .ty = ty, .a = x, .b = y, .c = other, .imm = g.r.uintLessThan(u32, 4) })
+                else
+                    try g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = x, .b = y });
                 if (g.r.uintLessThan(u32, 4) == 0) {
                     // One of two by a comparison: the greater or smaller one, or any.
                     const c = try g.compared(ty, x, y);
@@ -1362,7 +1375,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
     const r = prng.random();
     var s: ir.Scratch = .{ .mem = mem };
     var f: ir.Func = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
-    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm };
+    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .fused = true };
     try g.run();
     try opt.cfg.analyze(&f, &s);
     if (verbose) |w| {
@@ -1825,8 +1838,8 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
                 for (0..8) |k| n += lane(c.r[i.a], .i8, @intCast(k));
                 try c.setV(i.d, .f64, .{ n & 0xff, 0, 0, 0 });
             },
-            .fmadd => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.c])),
-            .fmla => try c.setV(i.d, ty, try alu(.fma, ty, c.r[i.a], c.r[i.b], c.r[i.d])),
+            .fmadd => try c.setV(i.d, ty, try fused(ty, c.r[i.a], c.r[i.b], c.r[i.c], i.imm)),
+            .fmla => try c.setV(i.d, ty, try fused(ty, c.r[i.a], c.r[i.b], c.r[i.d], i.imm)),
             .fneg, .fabs, .fsqrt, .fadd, .fsub, .fmul, .fdiv, .vadd, .vsub, .vmul, .vand, .vorr, .veor, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax => {
                 const y: Val = switch (i.op) {
                     .vshl, .vshr, .vsar => blk: {

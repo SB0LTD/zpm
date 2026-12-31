@@ -84,7 +84,7 @@ pub const Op = enum(u8) {
     fxor,
     fsqrt,
     fround, // imm: mode
-    fma213, // d <- d * a + b
+    fma213, // d <- d * a + b; imm 1: -(d * a) + b, 2: d * a - b, 3: -(d * a) - b
     fcmp, // ucomis a, b
     cvt_int_float, // from: general type
     cvt_float_int, // from: float type
@@ -520,7 +520,7 @@ fn E(comptime Sink: type) type {
                 },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
-                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });
+                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) }, .imm = i.imm });
                 },
                 .fneg, .fabs => {
                     if (i.ty.isVec()) return error.Unsupported;

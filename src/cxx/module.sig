@@ -83,6 +83,8 @@ pub const Options = struct {
     vectorize: bool = true,
     /// `switch` may jump through a table.
     jump_tables: bool = true,
+    /// A product and a sum of one expression in one step.
+    contract: opt.fuse.Allowed = .none,
 };
 
 /// What `aux` of a symbol or of a call names.

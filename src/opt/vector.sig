@@ -49,6 +49,8 @@ pub const Options = struct {
     /// Vectors take floats next to 0 for 0, which other instructions do not: only for operations
     /// marked `fast`.
     flush: bool = false,
+    /// It has `fma` in all its forms: operations marked `fast` become one (fuse.sig).
+    fma: bool = false,
 };
 
 const max_insts = 48;
@@ -623,7 +625,7 @@ fn rewrite(l: *Loop, s: *Scratch, o: Options) Error!void {
                         .flags = i.flags,
                         .a = try operand(l, &e, map, i.a, u, i.ty, o),
                         .b = y,
-                        .imm = if (shift) i.imm else 0,
+                        .imm = if (shift or i.op == .fma) i.imm else 0,
                         .c = if (i.op == .fma) try operand(l, &e, map, i.c, u, i.ty, o) else none,
                     });
                 }
