@@ -375,7 +375,19 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
-    if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
+    var last: u32 = none;
+    if (l.dynamic) if (m.cpu) |c| if (c.has_base) {
+        last = try l.endStacks(c.end_stack);
+    };
+    var canary: ir.Canary = undefined;
+    if (m.protect) |*x| if (g.what != .function or !(if (m.u.linkageOf(g.decl)) |k| k.unprotected else false)) {
+        canary = try x.canary(m);
+        canary.dynamic = l.dynamic;
+        canary.last = last;
+        // An exception that finds nobody in this function leaves it without a return.
+        canary.noreturn_ = gen_unwind.on(&l);
+        f.canary = &canary;
+    };
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
     if (full) {
         try opt.optimize(&f, &s, .{
@@ -389,6 +401,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
         if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
+        if (f.canary) |c| _ = try opt.protect.run(&f, &s, c);
     }
     try backend.function(&l, &s);
 }
@@ -563,7 +576,7 @@ pub const Lower = struct {
     }
 
     /// `alloca` moved the stack pointer: every return puts it back first.
-    fn endStacks(l: *Lower, text: []const u8) Error!void {
+    fn endStacks(l: *Lower, text: []const u8) Error!u32 {
         const sym = try l.m.blob(text);
         for (0..l.f.nb) |b| {
             const t = l.f.blocks[b].last;
@@ -572,6 +585,7 @@ pub const Lower = struct {
             l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, 0 };
             _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
         }
+        return sym;
     }
 
     // ---- addresses ----
@@ -702,6 +716,32 @@ pub const Lower = struct {
         const most = if (l.m.cpu) |c| c.stack_align else 16;
         return l.f.newSlot(n, std.math.log2_int(u32, if (alignment <= 16) @min(alignment, most) else @min(alignment, 128)));
     }
+    /// For the stack protector: what of this type a program may run over the end of.
+    pub fn marked(l: *Lower, slot: u32, ty: Type) Error!u32 {
+        if (l.m.protect) |*x| l.f.slots[slot].holds = try l.holds(x, ty);
+        return slot;
+    }
+    fn holds(l: *Lower, x: *const opt.protect.Source, ty: Type) Error!opt.protect.Holds {
+        const u = l.u;
+        switch (u.types.kind(ty)) {
+            .array => {
+                // The last member may have as many as there is memory.
+                const size = if (u.types.node(ty).flags.unknown) 0 else (try l.measure(ty)).size;
+                return x.array(size, switch (u.types.kind(u.types.node(ty).a)) {
+                    .char, .schar, .uchar, .char8 => true,
+                    else => false,
+                });
+            },
+            .record => {
+                const class = u.classType(ty) orelse return .value;
+                var all: opt.protect.Holds = .value;
+                for (u.basesOf(class)) |b| all = opt.protect.worse(all, try l.holds(x, b.ty));
+                for (u.fieldsOf(class)) |d| all = opt.protect.worse(all, try l.holds(x, u.decl(d).ty));
+                return all;
+            },
+            else => return .value,
+        }
+    }
     pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
         std.debug.assert(slot != none);
         return .{ .p = try l.add(.{ .op = .slot, .ty = l.ptr, .aux = slot }) };
@@ -711,7 +751,7 @@ pub const Lower = struct {
     }
     pub fn tempFor(l: *Lower, ty: Type) Error!Ref {
         const z = try l.measure(ty);
-        return l.temp(z.size, z.alignment);
+        return l.slotRef(try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty));
     }
     pub fn addr(l: *Lower, r: Ref) Error!V {
         if (r.off == 0) return r.p;
@@ -1298,6 +1338,7 @@ pub const Lower = struct {
             },
             .parts => blk: {
                 const slot = try l.newSlot(@max(16, t.size + 7), @max(8, t.alignment));
+                if (!by_address) _ = try l.marked(slot, ty);
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
                     const word_ = l.word();

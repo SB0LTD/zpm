@@ -401,7 +401,7 @@ fn oneVariable(l: *Lower, d: u32) Error!void {
     }
     const z = try l.measure(x.ty);
     if (!gen_coroutine.fits(l, @max(x.alignment, z.alignment))) return l.fail("a variable with this alignment in a coroutine is not supported yet");
-    const slot = try l.newSlot(z.size, @max(x.alignment, z.alignment));
+    const slot = try l.marked(try l.newSlot(z.size, @max(x.alignment, z.alignment)), x.ty);
     try l.setLocal(d, .{ .slot = slot });
     if (x.flags.constexpr and x.x != none and u.types.kind(x.ty) == .array and !lower.needsDestroying(u, x.ty)) {
         // Its value is known as bytes.

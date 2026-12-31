@@ -117,6 +117,8 @@ pub const Linkage = struct {
     destructor: ?u16 = null,
     init_priority: u16 = 65535,
     dllexport: bool = false,
+    /// Never gets a stack protector.
+    unprotected: bool = false,
     /// WebAssembly: names outside of the module.
     import_module: Sym = none,
     import_name: Sym = none,

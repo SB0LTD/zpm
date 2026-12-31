@@ -783,7 +783,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
     if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try l.address(e) }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (l.u.types.kind(ty) == .record) {
         const z = try l.measure(ty);
-        const slot = try l.newSlot(z.size, @max(8, z.alignment));
+        const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
         try l.make(e, try l.slotRef(slot), ty.bare());
         // The caller destroys it.
         try l.later(slot, ty, false);

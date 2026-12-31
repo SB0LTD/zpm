@@ -295,6 +295,8 @@ pub const Config = struct {
     lse: bool = false,
     /// What the optimizer's user knows about the other processors than x86-64 and ARM64.
     cpu: ?*const cpu_.Cpu = null,
+    /// -fstack-protector: which functions get one, and where the value is.
+    protect: ?opt.protect.Source = null,
     /// Where text goes: a fixed buffer. A backend that makes no text needs none.
     out: ?*std.Io.Writer = null,
     /// For one function or variable at a time; its size limits theirs. 64 MB is plenty.
@@ -320,6 +322,7 @@ pub const Module = struct {
     features: opt.select.Features,
     lse: bool,
     cpu: ?*const cpu_.Cpu = null,
+    protect: ?opt.protect.Source = null,
     o: Options,
     out: ?*std.Io.Writer,
     mem: []align(16) u8,
@@ -397,6 +400,7 @@ pub const Module = struct {
             .features = c.features,
             .lse = c.lse,
             .cpu = c.cpu,
+            .protect = c.protect,
             .o = c.o,
             .out = c.out,
             .mem = c.mem,

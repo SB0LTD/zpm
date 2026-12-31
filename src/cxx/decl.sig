@@ -76,6 +76,7 @@ pub const Attributes = struct {
         x.destructor = y.destructor orelse x.destructor;
         x.init_priority = @min(x.init_priority, y.init_priority);
         x.dllexport = x.dllexport or y.dllexport;
+        x.unprotected = x.unprotected or y.unprotected;
         inline for (.{ "import_module", "import_name", "export_name" }) |f| {
             if (@field(y, f) != none) @field(x, f) = @field(y, f);
         }
@@ -296,7 +297,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
 
 /// Attributes for the linker, with their arguments. False when `n` is none of them.
 fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport, import_module, import_name, export_name };
+    const Which = enum { alias, section, visibility, type_visibility, constructor, destructor, init_priority, dllexport, no_stack_protector, import_module, import_name, export_name };
     const x = &a.linkage;
     const which = std.meta.stringToEnum(Which, n) orelse return false;
     switch (which) {
@@ -344,6 +345,7 @@ fn linking(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Er
             }
         },
         .dllexport => x.dllexport = true,
+        .no_stack_protector => x.unprotected = true,
     }
     a.links = true;
     return true;

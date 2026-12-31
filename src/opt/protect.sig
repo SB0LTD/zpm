@@ -19,6 +19,62 @@ const V = ir.V;
 const B = ir.B;
 const none = ir.none;
 
+/// What a front end is told about it: names and instructions instead of numbers.
+pub const Source = struct {
+    which: @FieldType(ir.Canary, "which"),
+    /// An array of so many bytes is a large one: `--param ssp-buffer-size`.
+    buffer: u32 = 8,
+    guard: union(enum) {
+        variable: Name,
+        /// Instructions that leave the value in `ret`, and change `gp_clobber`.
+        code: struct { text: []const u8, ret: u32, gp_clobber: u32 },
+    },
+    mixed: bool = false,
+    fail: Name,
+    argument: @FieldType(@FieldType(ir.Canary, "fail"), "argument") = .none,
+    /// Where that goes.
+    loc: u32 = none,
+    stack: u32 = 0,
+    pop: u32 = 0,
+    gp_clobber: u32,
+    sse_clobber: u32,
+
+    /// As the assembler has it, without quotes. `indirect`: its address comes from a table.
+    pub const Name = struct { link: []const u8, indirect: bool = false };
+
+    /// `m` is the module of C's or C++'s front end: it numbers symbols.
+    pub fn canary(x: *const Source, m: anytype) !ir.Canary {
+        return .{
+            .which = x.which,
+            .from = switch (x.guard) {
+                .variable => |v| .{ .variable = try m.symNamed(v.link, v.indirect) },
+                .code => |c| .{ .code = .{ .sym = try m.blob(c.text), .ret = c.ret, .gp_clobber = c.gp_clobber } },
+            },
+            .mixed = x.mixed,
+            .fail = .{
+                .sym = try m.symNamed(x.fail.link, x.fail.indirect),
+                .argument = x.argument,
+                .loc = x.loc,
+                .stack = x.stack,
+                .pop = x.pop,
+                .gp_clobber = x.gp_clobber,
+                .sse_clobber = x.sse_clobber,
+            },
+        };
+    }
+    /// What an array is to a slot: `bytes` of it, or 0 where nobody knows how many.
+    pub fn array(x: *const Source, bytes: u64, chars: bool) Holds {
+        // Without `strong` only text counts.
+        if (x.which == .buffers and !chars) return .array;
+        return if (bytes >= x.buffer) .buffer else .array;
+    }
+};
+pub const Holds = @FieldType(ir.Slot, "holds");
+/// Of two members of an object.
+pub fn worse(a: Holds, b: Holds) Holds {
+    return if (@backingInt(a) >= @backingInt(b)) a else b;
+}
+
 /// Needs the order of the blocks (cfg.sig), and leaves it right. False: the function needs nothing.
 pub fn run(f: *Func, s: *ir.Scratch, c: *const ir.Canary) Error!bool {
     if (!wanted(f, c)) return false;
