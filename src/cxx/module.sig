@@ -1760,7 +1760,7 @@ pub const Module = struct {
             if (g.alias) |to| {
                 const loc = m.u.decl(g.decl).loc;
                 if (m.format == .macho) return m.fail(loc, "there are no aliases on macOS", none);
-                const target = m.links.get(try m.u.symbols.intern(try m.kept(to)));
+                const target = m.links.get(try m.u.symbols.intern(try m.kept(if (m.u.target.msvc()) try m.linkName(to) else to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
                 if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (g.thread_local and m.hasThreads()) "tls_object" else "object" });
