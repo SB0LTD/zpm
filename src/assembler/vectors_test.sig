@@ -67,3 +67,20 @@ test "AVX-512, AMX, XOP and the other vector instructions of x86" {
         "vaddps (%rax,%zmm1), %zmm2, %zmm3",         "vaddps %zmm32, %zmm1, %zmm2",      "{evex2} vaddps %xmm1, %xmm2, %xmm3",
     }) |x| try refused(x, elf);
 }
+
+test "RISC-V: vectors, bit manipulation, codes, compressed instructions, .insn" {
+    const rv64: Target = .{ .arch = .riscv64, .format = .elf };
+    const rv32: Target = .{ .arch = .riscv32, .format = .elf };
+    const known = @import("vectors_riscv.sig");
+    try check(known.rv64, rv64, "");
+    try check(known.jumps, rv64, "");
+    try check(known.rv32, rv32, "");
+    for ([_][]const u8{
+        "vadd.vi v1, v2, 16",       "vadd.vv v0, v2, v3, v0.t", "vadd.vv v1, v2, v3, v1.t", "vmv8r.v v8, v4",      "vl2re8.v v1, (a0)",
+        "vsetvli a0, a1, e128, m1", "vle8.v v1, 4(a0)",         "vmsge.vx v0, v1, a0, v0.t", "vmsltu.vi v1, v2, 0", "fli.d fa0, 0.3",
+        "prefetch.r 4(a0)",         "aes32dsi a0, a1, a2, 1",   "ror a0, a1, 64",            "sspush a0",           "c.addi a0, 0",
+        "c.lw a0, 2(a1)",           "c.lw t0, 0(a1)",           "c.addi zero, 1",            "cm.push {ra, s0-s10}, -112", "cm.push {ra}, -80",
+        "cm.jalt 3",                "cm.mvsa01 s0, s0",         ".insn 2, 0x13",             "csrr a0, cycleh",     "amocas.q a1, a2, (a0)",
+    }) |x| try refused(x, rv64);
+    for ([_][]const u8{ "add.uw a0, a1, a2", "vluxei64.v v8, (a0), v4", "amocas.d a1, a2, (a0)" }) |x| try refused(x, rv32);
+}
