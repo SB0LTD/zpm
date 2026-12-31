@@ -17,6 +17,7 @@ const gen_object = @import("gen_object.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const bindings = @import("bindings.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
+const result = @import("result.sig");
 
 const ir = opt.ir;
 const V = ir.V;
