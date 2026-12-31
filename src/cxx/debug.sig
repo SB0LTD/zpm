@@ -55,6 +55,8 @@ pub const Config = struct {
     version: u16 = 4,
     /// Where the compiler was started.
     directory: []const u8 = "",
+    /// The entries go to sections for a file of their own.
+    split: ?dwarf.Split = null,
     ctx: *anyopaque,
     /// The number `.file` gave the file a position is in, and the line; null: it is in none.
     place: *const fn (ctx: *anyopaque, loc: u32) Error!?Place,
@@ -274,6 +276,8 @@ pub const Debug = struct {
             .sigil = m.sigil(),
             .version = d.c.version,
             .shapes = &d.shapes,
+            .split = d.c.split,
+            .big = m.arch.isBig(),
         };
     }
 

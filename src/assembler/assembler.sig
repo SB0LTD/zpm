@@ -20,12 +20,14 @@ pub const constraints = @import("constraints.sig");
 pub const arm_attributes = @import("arm_attributes.sig");
 pub const powerpc = @import("powerpc.sig");
 pub const wasm = @import("wasm.sig");
+pub const split = @import("split.sig");
 
 pub const Error = types.Error;
 pub const Arch = types.Arch;
 pub const Format = types.Format;
 pub const Target = types.Target;
 pub const Diag = types.Diag;
+pub const Arena = types.Arena;
 pub const Include = types.Include;
 pub const Options = types.Options;
 pub const Output = types.Output;
@@ -78,6 +80,7 @@ test {
     _ = @import("wasm_object.sig");
     _ = @import("wasm_tests.sig");
     _ = object;
+    _ = split;
     _ = inline_asm;
     _ = constraints;
     _ = @import("tests.sig");

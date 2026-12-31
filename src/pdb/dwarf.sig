@@ -3,6 +3,10 @@
 //! `model.Model`, as C has it.
 //!
 //! The line table is the assembler's, from `.loc`.
+//!
+//! With `Split` the entries go to sections that end in `.dwo` and need nothing from the linker: they
+//! name addresses by their number in `.debug_addr`, which stays in the object with the line table
+//! and a unit that says where the rest is.
 
 const std = @import("std");
 const model = @import("model.sig");
@@ -49,6 +53,12 @@ pub const At = enum(u16) {
     high_pc = 0x12,
     language = 0x13,
     comp_dir = 0x1b,
+    dwo_name = 0x76,
+    addr_base = 0x73,
+    gnu_dwo_name = 0x2130,
+    gnu_dwo_id = 0x2131,
+    gnu_ranges_base = 0x2132,
+    gnu_addr_base = 0x2133,
     const_value = 0x1c,
     containing_type = 0x1d,
     accessibility = 0x32,
@@ -158,11 +168,15 @@ pub const Value = union(enum) {
     /// Bytes between two labels.
     length: [2][]const u8,
     offset: []const u8,
+    /// Of `Split`.
+    identity: u64,
     /// Number of a list of ranges.
     ranges: u32,
     expression: Expression,
 
-    fn form(v: Value) u32 {
+    /// `split`: the version of DWARF if addresses are numbers, or 0.
+    fn form(v: Value, split: u16) u32 {
+        if (v == .address and split != 0) return if (split < 5) 0x1f01 else 0x1b;
         return switch (v) {
             .flag => 0x19,
             .byte => 0x0b,
@@ -173,6 +187,7 @@ pub const Value = union(enum) {
             .type, .member, .inner => 0x13,
             .address => 0x01,
             .length => 0x06,
+            .identity => 0x07,
             .offset, .ranges => 0x17,
             .expression => 0x18,
         };
@@ -198,14 +213,16 @@ pub const Entry = struct {
 pub const Shapes = struct {
     words: []u32,
     len: u32 = 0,
+    /// Of `Split`: how many addresses `.debug_addr` has.
+    addresses: u32 = 0,
 
     /// The number of the shape of `e`.
-    fn number(s: *Shapes, e: *const Entry) Error!u32 {
+    fn number(s: *Shapes, e: *const Entry, split: u16) Error!u32 {
         var words: [1 + 2 * 14]u32 = undefined;
         words[0] = (@as(u32, @backingInt(e.tag)) << 1) | @intFromBool(e.children);
         for (0..e.n) |k| {
             words[1 + 2 * k] = @backingInt(e.at[k]);
-            words[2 + 2 * k] = e.values[k].form();
+            words[2 + 2 * k] = e.values[k].form(split);
         }
         const want = words[0 .. 1 + 2 * e.n];
         var at: u32 = 0;
@@ -225,6 +242,20 @@ pub const Shapes = struct {
 
 pub const Format = enum { elf, coff, macho };
 
+/// Where the entries are: only ELF has it.
+pub const Split = struct {
+    /// The file, from where the compiler was started, and that place.
+    name: []const u8,
+    directory: []const u8 = "",
+
+    /// The same in both files, and another one when the code has changed: what is written so far. So
+    /// the writer has to have all of it.
+    fn id(y: *const Split, w: *const std.Io.Writer) u64 {
+        const hash = std.hash.Wyhash.hash;
+        return hash(hash(0, y.name), w.buffered());
+    }
+};
+
 pub const Sink = struct {
     w: *std.Io.Writer,
     format: Format,
@@ -235,6 +266,9 @@ pub const Sink = struct {
     /// 4 or 5.
     version: u16 = 4,
     shapes: *Shapes,
+    split: ?Split = null,
+    /// The highest byte of a number comes first.
+    big: bool = false,
 
     pub fn print(x: *const Sink, comptime fmt: []const u8, args: anytype) Error!void {
         x.w.print(fmt, args) catch return error.NoSpace;
@@ -284,10 +318,29 @@ pub const Sink = struct {
         try x.print("{s}", .{name});
     }
 
+    /// The section of the entries, `.debug_abbrev` for their shapes and so on, wherever they are.
+    fn inner(x: *const Sink, name: []const u8) Error!void {
+        if (x.split == null) return x.section(name);
+        try x.print("\t.section .{s}.dwo,\"e\",{c}progbits\n", .{ name, x.sigil });
+    }
+    fn splitVersion(x: *const Sink) u16 {
+        return if (x.split != null) x.version else 0;
+    }
+    /// The number of a new address; the section that is open afterwards is another one.
+    fn newAddress(x: *const Sink, text: []const u8) Error!u32 {
+        try x.section("debug_addr");
+        try x.print("\t{s} ", .{x.wordName()});
+        try x.symbol(text);
+        try x.print("\n", .{});
+        x.shapes.addresses += 1;
+        return x.shapes.addresses - 1;
+    }
+
     /// Begins all sections and the unit. `ranges`: the code of the file, function by function.
     /// `unit`: what stands in its entry besides that.
     pub fn begin(x: *const Sink, unit: *const Entry, ranges: anytype) Error!void {
         const l = x.local();
+        if (x.split) |*y| return x.beginSplit(y, unit, ranges);
         try x.section("debug_line");
         try x.print("{s}debug_line0:\n", .{l});
         try x.section("debug_abbrev");
@@ -311,6 +364,70 @@ pub const Sink = struct {
         e.add(.ranges, .{ .ranges = 0 });
         try x.put(&e);
     }
+    fn beginSplit(x: *const Sink, y: *const Split, unit: *const Entry, ranges: anytype) Error!void {
+        const l = x.local();
+        const five = x.version >= 5;
+        const id = y.id(x.w);
+        try x.section("debug_line");
+        try x.print("{s}debug_line0:\n", .{l});
+        // The lists of the program: with addresses. Those of version 4 for blocks are here too.
+        if (five) {
+            try x.section("debug_rnglists");
+            try x.print("\t.long {s}debug_lists4-{s}debug_lists3\n{s}debug_lists3:\n\t.short 5\n\t.byte {d}, 0\n\t.long 0\n", .{ l, l, l, x.word });
+        } else try x.section("debug_ranges");
+        try x.rangeList("debug_ranges0", ranges);
+        if (five) try x.print("{s}debug_lists4:\n", .{l});
+        try x.section("debug_addr");
+        if (five) try x.print("\t.long {s}debug_addr2-{s}debug_addr1\n{s}debug_addr1:\n\t.short 5\n\t.byte {d}, 0\n", .{ l, l, l, x.word });
+        try x.print("{s}debug_addr0:\n", .{l});
+
+        // The unit in the object. Its entry is the only one, so its shape stands here.
+        try x.section("debug_abbrev");
+        try x.print("{s}debug_abbrev3:\n", .{l});
+        try x.print("\t.uleb128 1, {d}\n\t.byte 0\n", .{@as(u32, if (five) 0x4a else 0x11)});
+        const Pair = struct { At, u32 };
+        const old = [_]Pair{ .{ .stmt_list, 0x17 }, .{ .comp_dir, 0x08 }, .{ .gnu_dwo_name, 0x08 }, .{ .gnu_dwo_id, 0x07 }, .{ .gnu_addr_base, 0x17 }, .{ .gnu_ranges_base, 0x17 }, .{ .low_pc, 0x01 }, .{ .ranges, 0x17 } };
+        const new = [_]Pair{ .{ .stmt_list, 0x17 }, .{ .comp_dir, 0x08 }, .{ .dwo_name, 0x08 }, .{ .addr_base, 0x17 }, .{ .low_pc, 0x01 }, .{ .ranges, 0x17 } };
+        for (if (five) @as([]const Pair, &new) else @as([]const Pair, &old)) |p| try x.print("\t.uleb128 {d}, {d}\n", .{ @backingInt(p[0]), p[1] });
+        try x.print("\t.byte 0, 0, 0\n", .{});
+        try x.section("debug_info");
+        try x.print("\t.long {s}debug_info4-{s}debug_info3\n{s}debug_info3:\n\t.short {d}\n", .{ l, l, l, x.version });
+        if (five) try x.print("\t.byte 4, {d}\n", .{x.word});
+        try x.offsetFrom("debug_abbrev3", "debug_abbrev3");
+        if (five) try x.identity(id) else try x.print("\t.byte {d}\n", .{x.word});
+        try x.print("\t.uleb128 1\n", .{});
+        try x.offsetFrom("debug_line0", "debug_line0");
+        try x.string(y.directory);
+        try x.string(y.name);
+        if (!five) try x.identity(id);
+        try x.offsetFrom("debug_addr0", "debug_addr0");
+        if (!five) try x.offsetFrom("debug_ranges0", "debug_ranges0");
+        try x.print("\t{s} 0\n", .{x.wordName()});
+        try x.offsetFrom("debug_ranges0", "debug_ranges0");
+        try x.print("{s}debug_info4:\n", .{l});
+
+        // And the one with everything.
+        if (five) {
+            try x.inner("debug_rnglists");
+            try x.print("{s}debug_lists0:\n\t.long {s}debug_lists2-{s}debug_lists1\n{s}debug_lists1:\n\t.short 5\n\t.byte {d}, 0\n\t.long 0\n", .{ l, l, l, l, x.word });
+        }
+        try x.inner("debug_info");
+        try x.print("{s}debug_info0:\n\t.long {s}debug_info2-{s}debug_info1\n{s}debug_info1:\n\t.short {d}\n", .{ l, l, l, l, x.version });
+        if (five) try x.print("\t.byte 5, {d}\n", .{x.word});
+        // Its shapes are the first ones of their section.
+        try x.print("\t.long 0\n", .{});
+        if (five) try x.identity(id) else try x.print("\t.byte {d}\n", .{x.word});
+        var e = unit.*;
+        if (!five) e.add(.gnu_dwo_id, .{ .identity = id });
+        try x.put(&e);
+    }
+    /// Eight bytes, the half that is stored first in front.
+    fn identity(x: *const Sink, number: u64) Error!void {
+        const first: u32 = @truncate(if (x.big) number >> 32 else number);
+        const second: u32 = @truncate(if (x.big) number else number >> 32);
+        try x.print("\t.long 0x{x}, 0x{x}\n", .{ first, second });
+    }
+
     /// Ranges of code under `name`, in the section that is open: anything with `start` and `end`. What
     /// has no `start` is left out.
     pub fn rangeList(x: *const Sink, name: []const u8, ranges: anytype) Error!void {
@@ -327,12 +444,27 @@ pub const Sink = struct {
     /// which is not 0.
     pub fn moreRanges(x: *const Sink, number: u32, ranges: anytype) Error!void {
         var buf: [32]u8 = undefined;
-        try x.toRanges();
-        try x.rangeList(std.fmt.bufPrint(&buf, "debug_ranges{d}", .{number}) catch unreachable, ranges);
-        try x.section("debug_info");
+        const name = std.fmt.bufPrint(&buf, "debug_ranges{d}", .{number}) catch unreachable;
+        if (x.split != null and x.version >= 5) {
+            try x.toRanges();
+            try x.print("{s}{s}:\n", .{ x.local(), name });
+            for (ranges) |*r| {
+                if (r.start.len == 0) continue;
+                const start = try x.newAddress(r.start);
+                const end_ = try x.newAddress(r.end);
+                try x.toRanges();
+                try x.print("\t.byte 2\n\t.uleb128 {d}, {d}\n", .{ start, end_ });
+            }
+            try x.print("\t.byte 0\n", .{});
+        } else {
+            try x.toRanges();
+            try x.rangeList(name, ranges);
+        }
+        try x.inner("debug_info");
     }
+    /// Those of version 4 have addresses, and stay with the object.
     fn toRanges(x: *const Sink) Error!void {
-        try x.section(if (x.version < 5) "debug_ranges" else "debug_rnglists");
+        if (x.version < 5) try x.section("debug_ranges") else try x.inner("debug_rnglists");
     }
     /// Ends the unit and writes the shapes.
     pub fn end(x: *const Sink) Error!void {
@@ -342,8 +474,12 @@ pub const Sink = struct {
         if (x.version >= 5) {
             try x.toRanges();
             try x.print("{s}debug_lists2:\n", .{l});
+            if (x.split != null) {
+                try x.section("debug_addr");
+                try x.print("{s}debug_addr2:\n", .{l});
+            }
         }
-        try x.section("debug_abbrev");
+        try x.inner("debug_abbrev");
         var at: u32 = 0;
         var code: u32 = 1;
         while (at < x.shapes.len) : (code += 1) {
@@ -359,8 +495,23 @@ pub const Sink = struct {
 
     pub fn put(x: *const Sink, e: *const Entry) Error!void {
         const l = x.local();
-        try x.print("\t.uleb128 {d}\n", .{try x.shapes.number(e)});
-        for (e.values[0..e.n]) |v| switch (v) {
+        const code = try x.shapes.number(e, x.splitVersion());
+        // Numbers of the addresses, in order.
+        var addresses: [14]u32 = undefined;
+        if (x.split != null) {
+            var any = false;
+            for (e.values[0..e.n], addresses[0..e.n]) |*v, *to| {
+                to.* = try x.newAddress(switch (v.*) {
+                    .address => |y| y,
+                    .expression => |*y| y.link orelse continue,
+                    else => continue,
+                });
+                any = true;
+            }
+            if (any) try x.inner("debug_info");
+        }
+        try x.print("\t.uleb128 {d}\n", .{code});
+        for (e.values[0..e.n], 0..) |v, k| switch (v) {
             .flag => {},
             .byte => |y| try x.print("\t.byte {d}\n", .{y}),
             .half => |y| try x.print("\t.short {d}\n", .{y}),
@@ -370,15 +521,27 @@ pub const Sink = struct {
             .type => |y| try x.print("\t.long {s}debug_type{d}-{s}debug_info0\n", .{ l, y, l }),
             .member => |y| try x.print("\t.long {s}debug_member{d}-{s}debug_info0\n", .{ l, y, l }),
             .inner => |y| try x.print("\t.long {s}debug_inner{d}-{s}debug_info0\n", .{ l, y, l }),
-            .address => |y| try x.print("\t{s} {s}\n", .{ x.wordName(), y }),
+            .identity => |y| try x.identity(y),
+            .address => |y| if (x.split != null) try x.print("\t.uleb128 {d}\n", .{addresses[k]}) else try x.print("\t{s} {s}\n", .{ x.wordName(), y }),
             .length => |y| try x.print("\t.long {s}-{s}\n", .{ y[1], y[0] }),
             .offset => |y| try x.offsetFrom(y, y),
-            .ranges => |y| {
+            .ranges => |y| if (x.split != null) {
+                // From the start of the lists of this file.
+                try x.print("\t.long {s}debug_ranges{d}-{s}{s}\n", .{ l, y, l, if (x.version < 5) "debug_ranges0" else "debug_lists0" });
+            } else {
                 var buf: [32]u8 = undefined;
                 const name = std.fmt.bufPrint(&buf, "debug_ranges{d}", .{y}) catch unreachable;
                 try x.offsetFrom(name, if (x.version < 5) "debug_ranges0" else "debug_lists0");
             },
-            .expression => |*y| {
+            .expression => |*y| if (x.split != null and y.link != null) {
+                // The last operation is the one for the address: it takes the number instead.
+                var number = addresses[k];
+                var size: u32 = 1;
+                while (number >= 0x80) : (number >>= 7) size += 1;
+                try x.print("\t.uleb128 {d}\n", .{y.len + size});
+                for (y.bytes[0 .. y.len - 1]) |b| try x.print("\t.byte {d}\n", .{b});
+                try x.print("\t.byte {d}\n\t.uleb128 {d}\n", .{ @as(u8, if (x.version < 5) 0xfb else 0xa1), addresses[k] });
+            } else {
                 try x.print("\t.uleb128 {d}\n", .{@as(u32, y.len) + if (y.link != null) x.word else 0});
                 for (y.bytes[0..y.len]) |b| try x.print("\t.byte {d}\n", .{b});
                 if (y.link) |link| {
@@ -403,6 +566,8 @@ pub const Options = struct {
     version: u16 = 4,
     /// Registers are locals of WebAssembly.
     wasm: bool = false,
+    split: ?Split = null,
+    big: bool = false,
     /// Room for the shapes of entries: a few thousand words.
     shapes: []u32,
 };
@@ -411,7 +576,7 @@ pub const Options = struct {
 /// that are not virtual.
 pub fn write(m: *const model.Model, o: Options) Error!void {
     var shapes: Shapes = .{ .words = o.shapes };
-    const x: Sink = .{ .w = o.w, .format = o.format, .word = o.word, .sigil = o.sigil, .version = o.version, .shapes = &shapes };
+    const x: Sink = .{ .w = o.w, .format = o.format, .word = o.word, .sigil = o.sigil, .version = o.version, .shapes = &shapes, .split = o.split, .big = o.big };
     var unit: Entry = .{ .tag = .compile_unit, .children = true };
     if (m.producer.len != 0) unit.add(.producer, .{ .text = m.producer });
     // C99, C++14; from version 5 on C11 and C++17 have numbers.
@@ -714,5 +879,41 @@ test write {
                 std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
                 return error.TestUnexpectedResult;
             };
+    }
+}
+
+test "split: nothing for the linker in the other file" {
+    const m: model.Model = .{
+        .path = "a.c",
+        .types = &.{.{ .kind = .base, .name = "int", .size = 4, .encoding = .signed }},
+        .functions = &.{.{ .name = "main", .link = "main", .external = true, .start = ".Lb", .end = ".Le", .scopes = 2, .n = 1 }},
+        .scopes = &.{ .{}, .{ .parent = 0, .first = 0, .n = 2 } },
+        .ranges = &.{ .{ .start = ".L1", .end = ".L2" }, .{ .start = ".L3", .end = ".Le" } },
+        .variables = &.{.{ .name = "i", .type = 0, .scope = 1, .place = .{ .memory = .{ .reg = 6, .off = -24 } } }},
+        .globals = &.{.{ .name = "g", .type = 0, .link = "g", .external = true }},
+    };
+    for ([_]u16{ 4, 5 }) |version| {
+        var buf: [16 << 10]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var shapes: [500]u32 = undefined;
+        try write(&m, .{ .w = &w, .format = .elf, .word = 8, .version = version, .shapes = &shapes, .split = .{ .name = "a.dwo", .directory = "/src" } });
+        const text = w.buffered();
+        for ([_][]const u8{
+            "\t.asciz \"/src\"\n\t.asciz \"a.dwo\"\n",
+            "\t.section .debug_info.dwo,\"e\",@progbits\n",
+            "\t.section .debug_addr,\"\",@progbits\n\t.quad .Lb\n",
+            "\t.section .debug_addr,\"\",@progbits\n\t.quad g\n",
+            // The number of the variable's address.
+            if (version == 4) "\t.uleb128 2\n\t.byte 251\n\t.uleb128 1\n" else "\t.uleb128 2\n\t.byte 161\n\t.uleb128 5\n",
+        }) |part| if (std.mem.indexOf(u8, text, part) == null) {
+            std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+            return error.TestUnexpectedResult;
+        };
+        // No address in a section that is not linked.
+        var parts = std.mem.splitSequence(u8, text, "\t.section ");
+        while (parts.next()) |part| {
+            const name = part[0 .. std.mem.indexOfScalar(u8, part, ',') orelse continue];
+            if (std.mem.endsWith(u8, name, ".dwo")) try std.testing.expect(std.mem.indexOf(u8, part, ".quad") == null);
+        }
     }
 }
