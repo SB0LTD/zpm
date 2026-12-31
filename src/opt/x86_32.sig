@@ -1473,6 +1473,16 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (lay.has_call) need = @max(need, conf.call_align);
     var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp };
     if (size != lay.size) frame.saved_gp |= 1 << as.ebx;
+    // cmpxchg8b wants a half in ebx, where no value may ever have been.
+    if (!conf.naked) for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+            .cas, .swap, .fetchadd => if (isEight(&f.insts[v])) {
+                frame.saved_gp |= conf.saved_gp & (1 << as.ebx);
+            },
+            else => {},
+        };
+    };
     if (size + 256 >= far) {
         // The loop counts in edi, which has to be this function's own.
         if ((conf.saved_gp >> as.edi) & 1 == 0) return error.Unsupported;
