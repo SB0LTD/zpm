@@ -106,15 +106,12 @@ pub fn region(p: *Parser, text: []const u8) base.Error!void {
         var k = p.nregions;
         while (k > 0) {
             k -= 1;
-            if (p.regions[k].end != none) continue;
+            if (p.regions[k].end != none or p.regions[k].kind != .attribute) continue;
             p.regions[k].end = p.pos;
             return;
         }
         return p.fail("this #pragma clang attribute pop has no push");
     }
-    // The strings behind `target(` or `__target__(`.
-    var buf: [1024]u8 = undefined;
-    var len: usize = 0;
     const has = std.mem.indexOf(u8, rest, "target(") orelse std.mem.indexOf(u8, rest, "target__(");
     if (!std.mem.startsWith(u8, rest, "push")) {
         if (has != null) return p.unsupported("this form of #pragma clang attribute is not supported yet");
@@ -123,36 +120,61 @@ pub fn region(p: *Parser, text: []const u8) base.Error!void {
     var target = regionOf(p);
     const applies = std.mem.indexOf(u8, rest, "apply_to") orelse rest.len;
     if (has) |at_| if (std.mem.indexOf(u8, rest[applies..], "function") != null) {
-        if (target != none) {
-            const outer = u.text(target);
-            if (outer.len >= buf.len) return error.NoSpace;
-            @memcpy(buf[0..outer.len], outer);
-            len = outer.len;
-        }
-        var i = std.mem.indexOfScalarPos(u8, rest, at_, '(').? + 1;
-        var inside = false;
-        while (i < rest.len) : (i += 1) {
-            const c = rest[i];
-            if (c == '"') {
-                if (!inside and len != 0) {
-                    if (len == buf.len) return error.NoSpace;
-                    buf[len] = ',';
-                    len += 1;
-                }
-                inside = !inside;
-            } else if (inside) {
-                if (len == buf.len) return error.NoSpace;
-                buf[len] = c;
-                len += 1;
-            } else if (c == ')') break;
-        }
-        var wrong: []const u8 = "";
-        if ((Set{}).target(buf[0..len], &wrong) == null) return p.failAt(p.loc(), "not supported: target(\"{s}\")", try u.symbols.intern(wrong));
-        target = try u.symbols.intern(buf[0..len]);
+        target = try joined(p, target, rest[at_..]);
     };
-    if (p.nregions == p.regions.len) return p.unsupported("there are too many #pragma clang attribute");
-    p.regions[p.nregions] = .{ .start = p.pos, .target = target };
+    return addRegion(p, .attribute, target);
+}
+pub fn addRegion(p: *Parser, kind: parser.Region.Kind_, target: base.Sym) base.Error!void {
+    if (p.nregions == p.regions.len) return p.unsupported("there are too many of these pragmas");
+    p.regions[p.nregions] = .{ .start = p.pos, .target = target, .kind = kind };
     p.nregions += 1;
+}
+/// `#pragma GCC target("...")`: for the functions behind it, up to the end of the options around it.
+pub fn optionRegion(p: *Parser, text: []const u8) base.Error!void {
+    return addRegion(p, .option, try joined(p, regionOf(p), text));
+}
+/// `#pragma GCC pop_options`
+pub fn endOptions(p: *Parser) void {
+    var k = p.nregions;
+    while (k > 0) {
+        k -= 1;
+        const r = &p.regions[k];
+        if (r.end != none or r.kind == .attribute) continue;
+        r.end = p.pos;
+        if (r.kind == .push) return;
+    }
+}
+/// `target`, and the strings in the first parentheses of `rest`: those of `target(` or `__target__(`.
+fn joined(p: *Parser, target: base.Sym, rest: []const u8) base.Error!base.Sym {
+    const u = p.u;
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    if (target != none) {
+        const outer = u.text(target);
+        if (outer.len >= buf.len) return error.NoSpace;
+        @memcpy(buf[0..outer.len], outer);
+        len = outer.len;
+    }
+    var i = (std.mem.indexOfScalar(u8, rest, '(') orelse return p.fail("'(' is expected here")) + 1;
+    var inside = false;
+    while (i < rest.len) : (i += 1) {
+        const c = rest[i];
+        if (c == '"') {
+            if (!inside and len != 0) {
+                if (len == buf.len) return error.NoSpace;
+                buf[len] = ',';
+                len += 1;
+            }
+            inside = !inside;
+        } else if (inside) {
+            if (len == buf.len) return error.NoSpace;
+            buf[len] = c;
+            len += 1;
+        } else if (c == ')') break;
+    }
+    var wrong: []const u8 = "";
+    if ((Set{}).target(buf[0..len], &wrong) == null) return p.failAt(p.loc(), "not supported: target(\"{s}\")", try u.symbols.intern(wrong));
+    return u.symbols.intern(buf[0..len]);
 }
 /// What the pragmas around the token at hand say, or none.
 pub fn regionOf(p: *const Parser) base.Sym {

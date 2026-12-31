@@ -238,14 +238,22 @@ pub fn enter(l: *Lower, i: u32, x: *const Tree) Error!Inside {
     const depth = l.m.cleanups.len;
     const scope = l.scope;
     const child = l.child;
+    if (l.ninside == l.inside.len) return l.no(i, "statement expressions inside of each other this deep are not supported");
+    l.inside[l.ninside] = .{ .tree = i, .depth = depth };
+    l.ninside += 1;
+    for (l.u.list(x.b), 0..) |s, k| {
+        l.scope = i;
+        l.child = @intCast(k);
+        try l.stmt(s);
+    }
     l.scope = i;
-    l.child = 0;
-    for (l.u.list(x.b)) |s| try l.stmt(s);
+    l.child = @intCast(l.u.list(x.b).len);
     return .{ .depth = depth, .scope = scope, .child = child, .full = l.beginFull() };
 }
 pub fn exit(l: *Lower, w: *const Inside) Error!void {
     try l.endFull(w.full);
     try l.leave(w.depth);
+    l.ninside -= 1;
     l.scope = w.scope;
     l.child = w.child;
 }
@@ -542,7 +550,7 @@ const Path = struct {
         if (i == none) return false;
         const x = u.tree(i).*;
         switch (x.op) {
-            .compound => for (u.list(x.b), 0..) |s, k| if (try w.inside(u, i, @intCast(k), s, label)) return true,
+            .compound, .statement_expr => for (u.list(x.b), 0..) |s, k| if (try w.inside(u, i, @intCast(k), s, label)) return true,
             .@"if" => return try w.inside(u, i, 1, x.b, label) or try w.inside(u, i, 2, x.c, label),
             .@"while" => return w.inside(u, i, 1, x.b, label),
             .do => return w.inside(u, i, 0, x.b, label),
@@ -618,9 +626,17 @@ pub fn computedGotos(l: *Lower, f: u32) Error!void {
 fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     const u = l.u;
     var w: Path = .{};
-    if (!try w.find(u, l.body, d)) return l.no(i, "the label is not in the body of this function");
-    // What was made in blocks around both, before the label, lives on.
+    // What was made in blocks around both, before the label, lives on; so does what is around `({ })`.
     var depth: u32 = 0;
+    var n = l.ninside;
+    while (n > 0) {
+        n -= 1;
+        depth = l.inside[n].depth;
+        if (try w.find(u, l.inside[n].tree, d)) break;
+    } else {
+        depth = 0;
+        if (!try w.find(u, l.body, d)) return l.no(i, "a jump into a statement expression");
+    }
     const list = l.m.cleanups.slice();
     while (depth < list.len) : (depth += 1) {
         const c = list[depth];
@@ -634,7 +650,7 @@ fn depthAt(l: *Lower, i: u32, d: u32) Error!u32 {
     for (w.items[0..w.len]) |p| {
         const x = u.tree(p.tree).*;
         switch (x.op) {
-            .compound => for (u.list(x.b)[0..p.child]) |s| try passes(l, i, s, depth),
+            .compound, .statement_expr => for (u.list(x.b)[0..p.child]) |s| try passes(l, i, s, depth),
             .@"if", .@"while" => try passes(l, i, x.a, depth),
             .@"for" => for (u.list(x.b)[0..2]) |s| try passes(l, i, s, depth),
             .range_for => {

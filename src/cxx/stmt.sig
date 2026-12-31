@@ -510,10 +510,7 @@ pub fn statement(p: *Parser) Error!u32 {
             return p.make(.{ .op = .empty, .loc = where });
         },
         .pragma => {
-            // Only advice reaches a function: loop hints and the like.
-            const text = u.text(p.token().sym);
-            if (decls.changesCode(text)) return p.unsupported("this pragma is not supported yet");
-            p.next();
+            try decls.pragma(p);
             return p.make(.{ .op = .empty, .loc = where });
         },
         .ident => if (p.peek(1) == .colon) {

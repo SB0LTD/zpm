@@ -115,7 +115,27 @@ test "pragmas of others" {
         \\  return sizeof(struct A) != 6 || sizeof(struct B) != 8;
         \\}
     , &.{});
-    try t.refusedIn(c_test.c17, "\n#pragma STDC FENV_ACCESS ON\nint main(void) { return 0; }", "pragma");
+    try t.refusedIn(c_test.c17, "\n#pragma ms_struct on\nint main(void) { return 0; }", "pragma");
+    try t.refusedIn(c_test.c17, "\n#pragma weak a = b\nint main(void) { return 0; }", "is not defined in this file");
+    try t.runsIn(c_test.c17,
+        \\#pragma STDC FENV_ACCESS ON
+        \\static double third(double x) { return x / 3.0; }
+        \\#pragma STDC FENV_ACCESS OFF
+        \\static double half(double x) {
+        \\#pragma STDC FENV_ACCESS ON
+        \\  return x * 0.5;
+        \\}
+        \\#pragma weak other = first
+        \\int first(void) { return 7; }
+        \\int other(void);
+        \\#pragma redefine_extname called made
+        \\int called(void);
+        \\int made(void) { return 3; }
+        \\#pragma GCC push_options
+        \\#pragma GCC optimize("O3")
+        \\#pragma GCC pop_options
+        \\int main(void) { return third(9) != 3 || half(5) != 2.5 || other() != 7 || called() != 3; }
+    , &.{});
 }
 
 const small =

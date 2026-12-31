@@ -480,6 +480,14 @@ fn isAddress(t: *const types.Types, ty: Type) bool {
     return t.kind(ty) == .pointer or t.kind(ty) == .array;
 }
 
+/// Whether the last member of the class is an array that does not say how many it has.
+fn endsOpen(u: *const unit.Unit, class: u32) bool {
+    const fields = u.fieldsOf(class);
+    if (fields.len == 0) return false;
+    const ty = u.decl(fields[fields.len - 1]).ty;
+    return u.types.kind(ty) == .array and u.types.node(ty).flags.unknown;
+}
+
 /// The object that the settled lvalue `e` is.
 fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
     if (depth > 50) return null;
@@ -492,6 +500,8 @@ fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
             const d = u.decl(x.a);
             // Another definition of a weak one may be larger.
             if (d.kind != .variable or d.flags.weak) return null;
+            // One with a value for the array at its end is larger than its type.
+            if (u.classType(d.ty)) |c| if (endsOpen(u, c)) return null;
             return whole(p, d.ty, x.loc);
         },
         .string, .compound_literal => return whole(p, x.ty, x.loc),
@@ -509,9 +519,8 @@ fn object(p: *Parser, e: u32, depth: u32) Error!?Room {
             const r = try (if (x.flags.arrow) pointed(p, x.a, depth + 1) else object(p, x.a, depth + 1)) orelse return null;
             const ty = u.decl(x.b).ty;
             const at = r.moved(try builtins.offsetIn(p, class, x.b, x.loc), 1).at;
-            const fields = u.fieldsOf(class);
-            // The last array may be longer than it says.
-            if (t.kind(ty) == .array and (t.node(ty).flags.unknown or (fields.len != 0 and fields[fields.len - 1] == x.b))) return .{ .size = r.size, .at = at, .part = r.size -| at };
+            // The array at the end has what is left of the object.
+            if (t.kind(ty) == .array and t.node(ty).flags.unknown) return .{ .size = r.size, .at = at, .part = r.size -| at };
             const own = try whole(p, ty, x.loc) orelse return null;
             return .{ .size = r.size, .at = at, .part = own.size };
         },

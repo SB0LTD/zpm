@@ -111,6 +111,7 @@ test {
     _ = old_c;
     _ = gnu;
     _ = @import("gnu_names.sig");
+    _ = @import("pragmas.sig");
     _ = blocks;
     _ = objc;
     _ = encode;

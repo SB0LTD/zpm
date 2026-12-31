@@ -326,7 +326,7 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
     var text = if (m.out) |w| w.end else 0;
     var insts: u32 = 32_000;
     while (insts > 4000 and sizeFor(insts) > m.mem.len) insts /= 2;
-    var full = m.o.optimize;
+    var full = m.o.optimize and !isExact(m, g);
     while (true) {
         attempt(m, g, insts, full, backend) catch |e| {
             if (m.out) |w| w.end = text;
@@ -350,6 +350,11 @@ pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
         };
         return;
     }
+}
+/// Whether its results may depend on the state of the floating-point unit.
+fn isExact(m: *const Module, g: *const Global) bool {
+    if (g.what != .function and g.what != .coroutine) return false;
+    return if (m.u.linkageOf(g.decl)) |k| k.exact_math else false;
 }
 fn sizeFor(insts: u32) usize {
     return @as(usize, insts) * 260 + (1 << 16);
@@ -582,6 +587,9 @@ pub const Lower = struct {
     goto_block: B = none,
     goto_slot: u32 = none,
     body: u32 = none,
+    /// The `({ ... })` that are being made, the inner ones last, and the cleanups that were there before.
+    inside: [64]struct { tree: u32, depth: u32 } = undefined,
+    ninside: u32 = 0,
 
     full: Full = .{},
     extended: Extended = .{},

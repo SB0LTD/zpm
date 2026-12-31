@@ -31,6 +31,7 @@ const written = @import("written.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
+const pragmas = @import("pragmas.sig");
 const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
@@ -113,7 +114,7 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
         x.unprotected = x.unprotected or y.unprotected;
@@ -1697,6 +1698,7 @@ pub fn translationUnit(p: *Parser) Error!void {
         };
     }
     try template.finish(p);
+    return pragmas.finish(p);
 }
 
 /// After an error: goes to where the next declaration can start.
@@ -1813,53 +1815,9 @@ pub fn declaration(p: *Parser) Error!void {
     return simpleDeclaration(p, false);
 }
 
-/// Whether the pragma `text`, which nothing here carries out, would change what the program does.
-/// The others are for other compilers, or advice.
-pub fn changesCode(text: []const u8) bool {
-    const eql = std.mem.eql;
-    var it = std.mem.tokenizeAny(u8, text, " \t(,");
-    const first = it.next() orelse return false;
-    const second = it.next() orelse "";
-    const Word = struct { []const u8, []const u8 };
-    for ([_]Word{
-        .{ "STDC", "FENV_ACCESS" }, .{ "STDC", "FENV_ROUND" }, .{ "GCC", "target" },          .{ "GCC", "push_target" }, .{ "clang", "section" },
-        .{ "clang", "fp" },         .{ "redefine_extname", "" }, .{ "scalar_storage_order", "" }, .{ "ms_struct", "" },     .{ "float_control", "" },
-        .{ "fenv_access", "" },     .{ "init_seg", "" },         .{ "code_seg", "" },             .{ "data_seg", "" },      .{ "bss_seg", "" },
-        .{ "const_seg", "" },       .{ "alloc_text", "" },       .{ "options", "align" },         .{ "weak", "" },          .{ "extern_prefix", "" },
-    }) |w| if (eql(u8, first, w[0]) and (w[1].len == 0 or eql(u8, second, w[1]))) {
-        // What is so already.
-        if (eql(u8, second, "FENV_ACCESS") or eql(u8, first, "ms_struct")) {
-            const state = if (eql(u8, first, "ms_struct")) second else it.next() orelse "";
-            if (std.ascii.startsWithIgnoreCase(state, "off") or eql(u8, state, "reset") or eql(u8, state, "DEFAULT")) return false;
-        }
-        return true;
-    };
-    return false;
-}
-
 pub fn pragma(p: *Parser) Error!void {
     const text = p.u.text(p.token().sym);
-    if (std.mem.startsWith(u8, text, "weak ")) {
-        const u = p.u;
-        const name = std.mem.trim(u8, text[4..], " \t");
-        if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t=,()") != null) return p.unsupported("#pragma weak with anything but a name is not supported");
-        // Names of C++ are not looked up by what the linker calls them.
-        if (std.mem.startsWith(u8, name, "_Z")) return p.unsupported("#pragma weak with a mangled name is not supported");
-        if (u.weak_count == u.weak_names.len) return p.unsupported("this many #pragma weak are not supported");
-        u.weak_names[u.weak_count] = try u.symbols.intern(name);
-        u.weak_count += 1;
-        for (0..u.decls.len) |d| u.weaken(@intCast(d));
-        return p.next();
-    }
-    if (!std.mem.startsWith(u8, text, "pack")) {
-        // Visibility and the like say nothing about what the program does.
-        const known = std.mem.startsWith(u8, text, "GCC visibility") or std.mem.startsWith(u8, text, "clang attribute") or
-            // Visual C++ wants a section announced; what is put into one says what it is made for.
-            (p.u.target.msvc() and std.mem.startsWith(u8, text, "section"));
-        if (!known and changesCode(text)) return p.unsupported("this pragma is not supported yet");
-        if (std.mem.cutPrefix(u8, text, "clang attribute")) |rest| try x86_vectors.region(p, rest);
-        return p.next();
-    }
+    if (!std.mem.startsWith(u8, text, "pack")) return pragmas.take(p);
     var it = std.mem.tokenizeAny(u8, text[4..], "(), \t");
     var n: ?u32 = null;
     var pushes = false;
@@ -2276,6 +2234,7 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     } else try p.skipBalanced();
     x.body_tokens = .{ .start = start, .end = p.pos };
     u.decl(f).flags.defined = true;
+    if (p.exact_math) try pragmas.markExact(p, f);
     if (p.aside) {
         if (p.open_classes != 0) u.decl(f).flags.@"inline" = true;
         _ = try p.late.add(.{ .kind = .body, .decl = f });
