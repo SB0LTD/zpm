@@ -1678,11 +1678,19 @@ fn enumerators(p: *Parser, d: u32, scoped: bool, short: bool, after: *Attributes
     const tight = short or after.is_packed;
     // For Visual C++ it is always int, and larger values lose their upper bits.
     const is_int = fixed == null and u.target.msvc();
-    if (is_int) x.a = Type.basic(.int).raw() else if (fixed == null) x.a = ((if (tight) tightHolder(p, low, high) else null) orelse holder(p, low, high) orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name)).raw();
+    const least: ?Type = if (tight) tightHolder(p, low, high) else null;
+    const all: ?Type = if (least) |t| t else holder(p, low, high);
+    if (is_int) {
+        x.a = Type.basic(.int).raw();
+    } else if (fixed == null) {
+        const chosen: Type = all orelse return p.failAt(x.loc, "no integer type holds all values of '{s}'", x.name);
+        x.a = chosen.raw();
+    }
     var e = u.scope(x.inner).first;
     // In C they are numbers: an int if all of them fit.
     const small = fits(p, low, .basic(.int)) and fits(p, high, .basic(.int));
-    const own: Type = if (!u.options.c) x.ty else fixed orelse if (small) .basic(.int) else .of(x.a);
+    const usual: Type = if (small) .basic(.int) else .of(x.a);
+    const own: Type = if (!u.options.c) x.ty else (fixed orelse usual);
     while (e != none) : (e = u.decl(e).sibling) {
         u.decl(e).ty = own;
         if (is_int) u.decl(e).b = if (u.decl(e).a >> 31 != 0) ~@as(u32, 0) else 0;

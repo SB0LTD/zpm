@@ -94,10 +94,10 @@ fn numberOf(l: *Lower, i: u32) Error!?i64 {
 
 /// What the place behind an argument of type `void *` is a multiple of: for BPF, where nothing else
 /// may be loaded, the type without the conversion says it. As in `Ref.loose`: 0 is enough for all.
-fn looseOf(l: *Lower, i0: u32) u32 {
+fn looseOf(l: *Lower, start: u32) u32 {
     if (!l.m.arch.isBpf()) return 1;
     const u = l.u;
-    var i = i0;
+    var i = start;
     while (true) {
         const x = u.tree(i).*;
         const of = switch (u.types.kind(x.ty)) {
