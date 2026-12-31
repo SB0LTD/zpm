@@ -480,6 +480,8 @@ fn memberDefault(l: *Lower, e: u32, d: u32, to: Ref) Error!void {
 // ---- zero ----
 
 fn clearPlace(l: *Lower, p: LVal) Error!void {
+    // A flexible array member: nothing of it is in the object.
+    if (l.u.types.kind(p.ty) == .array and l.u.types.node(p.ty).flags.unknown) return;
     if (p.bits == null) return clear(l, p.ref, p.ty, false);
     var to = p;
     to.ty = p.ty.bare();

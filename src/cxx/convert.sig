@@ -1187,7 +1187,10 @@ pub fn rvalue(p: *Parser, e: u32) Error!u32 {
     const x = u.tree(e).*;
     if (x.flags.dependent) return e;
     const k = u.types.kind(x.ty);
-    if (k == .overloaded) return p.failAt(x.loc, "it is not clear which function is meant", none);
+    if (k == .overloaded) {
+        if (isOneFunction(p, e)) return rvalue(p, try check.single(p, e));
+        return p.failAt(x.loc, "it is not clear which function is meant", none);
+    }
     if (k == .bound_member) return p.failAt(x.loc, "a member function can only be called", none);
     if (k == .array or k == .func) return implicit(p, e, try u.types.decay(x.ty));
     if (k == .atomic) return implicit(p, e, u.types.unatomic(x.ty).bare());

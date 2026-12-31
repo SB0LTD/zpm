@@ -476,7 +476,8 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
     }
     // The way to members of unnamed unions goes through their variable.
     const own = u.memberOf(x.b).?;
-    y.a = if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
+    const known = if (u.options.c) try rules.throughUnnamed(p, y.a, &y, own) else null;
+    y.a = if (known) |o| o else if (u.decl(own).flags.anonymous) try throughUnnamed(p, y.a, &y, own) else try toOwner(p, y.a, x.flags.arrow, own, x.loc);
     return y;
 }
 
@@ -944,6 +945,18 @@ fn compositePointer(p: *Parser, a: u32, b: u32, where: u32) Error!Type {
         // With a number, which becomes a pointer: `convert` warns, unless it is 0.
         if (t.kind(ta) == .pointer and t.kind(tb) != .pointer) return ta;
         if (t.kind(tb) == .pointer and t.kind(ta) != .pointer) return tb;
+        if (t.kind(ta) == .pointer and t.kind(tb) == .pointer) {
+            // Of `T const*` and `T*` the one with the qualifiers of both.
+            const x = t.pointee(ta);
+            const y = t.pointee(tb);
+            const cx = t.cvOf(x);
+            const cy = t.cvOf(y);
+            const nx = try t.withoutCv(x);
+            const ny = try t.withoutCv(y);
+            if (t.kind(x) != .func and old_c.compatible(p, nx, ny)) {
+                return t.pointer(try t.withCv(old_c.fuller(p, nx, ny), cx.is_const or cy.is_const, cx.is_volatile or cy.is_volatile));
+            }
+        }
     }
     if ((try convert_.sequence(p, a, tb, .{ .user = false })).good()) return tb;
     if ((try convert_.sequence(p, b, ta, .{ .user = false })).good()) return ta;

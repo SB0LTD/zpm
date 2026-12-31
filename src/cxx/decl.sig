@@ -2198,6 +2198,36 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     return f;
 }
 
+/// Whether a body behind these is only for copies: `extern inline` of GNU C.
+fn isBorrowed(p: *const Parser, s: *const Spec) bool {
+    const o = &p.u.options;
+    if (!o.c or !s.flags.@"inline" or !s.flags.@"extern" or s.flags.static) return false;
+    return s.attributes.gnu_inline or o.gnu_inline or o.old == .c90;
+}
+/// What another declaration of the C function `f` says about where its body is. A name declared once
+/// without `inline` belongs to a function of this file.
+fn joinInline(p: *Parser, f: u32, s: *const Spec) void {
+    const u = p.u;
+    const x = u.decl(f);
+    const o = u.funcOf(f);
+    const here = flagsOf(p, s).@"inline";
+    const body = p.at(.l_brace);
+    if (body and isBorrowed(p, s)) {
+        if (x.flags.defined) return;
+        o.borrowed = true;
+        x.flags.@"inline" = true;
+    } else if (body and o.borrowed) {
+        // The function itself: what was there is forgotten.
+        o.borrowed = false;
+        o.body = none;
+        o.body_tokens = .{};
+        o.pack_tokens = .{};
+        x.flags.defined = false;
+        x.flags.always_inline = false;
+        x.flags.@"inline" = here;
+    } else if (!o.borrowed and !inBlock(p)) x.flags.@"inline" = x.flags.@"inline" and here;
+}
+
 /// Specifiers and declarators up to `;` or the end of a function's body.
 /// `one`: after `extern "C"` without braces: a variable is only declared.
 pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
@@ -2215,6 +2245,7 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
         p.next();
         try access_.settle(p, &held, s.tag);
         if (s.tag == none and s.ty == types.no_type) return p.failAt(s.loc, "this declares nothing", none);
+        if (s.tag == none and u.options.c and !s.typedef) u.log.note(.warning, s.loc, "this declares nothing", none);
         if (s.tag != none and u.decl(s.tag).kind == .class and u.decl(s.tag).name == none and u.classOf(s.tag).key == .@"union" and u.classOf(s.tag).complete) {
             _ = try classes.anonymousUnion(p, s.tag, flagsOf(p, &s), s.loc);
         }
@@ -2376,7 +2407,9 @@ pub fn functionEnd(p: *Parser, f: u32) Error!bool {
     // Inline functions of the system's headers are read when they are used.
     const system = u.tokens[start].flags.system;
     const flags = u.decl(f).flags;
-    const waits = !u.options.keep and system and (flags.@"inline" or flags.constexpr or flags.static or u.decl(f).from != none);
+    const local = flags.@"inline" or flags.constexpr or flags.static or u.decl(f).from != none;
+    // What names the arguments behind its parameters has a meaning only in its copies (arg_pack.sig).
+    const waits = !u.options.keep and local and (system or !x.pack_tokens.empty());
     if (waits) classes.keepView(p, f);
     if (!waits and p.u.log.quiet == 0 and p.depth == 0 and p.unbound == 0) try stmts.functionBody(p, f);
     return true;
@@ -2412,6 +2445,17 @@ fn partOf(p: *Parser, ty: Type, where: u32) Error!FuncPart {
 
 /// Declares a function, or finds the declaration it repeats.
 pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Access) Error!u32 {
+    const u = p.u;
+    const inner = p.scope;
+    const f = try declareAround(p, spec, d, access);
+    if (u.options.c or !inBlock(p) or spec.flags.friend or d.name.special != .plain or d.name.qualified or d.name.sym == none) return f;
+    // `int f(int);` in a block: one of the namespace around, known here, and here it hides others.
+    var old = u.named(inner, d.name.sym);
+    while (old != none) : (old = u.decl(old).next) if (u.target_of(old) == f) return f;
+    _ = try u.declare(.{ .kind = .using_shadow, .name = d.name.sym, .loc = d.loc, .scope = inner, .a = f });
+    return f;
+}
+fn declareAround(p: *Parser, spec: *const Spec, d: Declarator, access: unit.Access) Error!u32 {
     const u = p.u;
     const part = d.func orelse try partOf(p, d.ty, d.loc);
     var whole = spec.*;
@@ -2518,7 +2562,9 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
             const waiting = check.hasAuto(p, u.types.node(ty).a) or u.funcOf(old).deduce_result or (u.options.c and old_c.compatible(p, u.types.node(x.ty).a, u.types.node(ty).a));
             if (!waiting) return p.failAt(d.loc, "'{s}' was declared with another result type", name);
         }
-        const @"inline" = s.flags.@"inline" or s.flags.constexpr;
+        const by_c = u.options.c and !x.flags.static;
+        if (by_c) joinInline(p, old, s);
+        const @"inline" = !by_c and (s.flags.@"inline" or s.flags.constexpr);
         if (@"inline" and !x.flags.@"inline" and u.memberOf(old) != null) u.funcOf(old).inline_later = true;
         x.flags.@"inline" = x.flags.@"inline" or @"inline";
         x.flags.constexpr = x.flags.constexpr or s.flags.constexpr;
@@ -2604,6 +2650,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .returns_retained = s.attributes.objc.returns_retained,
     };
     const f = if (detached != none) try newDetached(u, own, how) else try u.newFunction(own, how);
+    if (isBorrowed(p, s) and p.at(.l_brace)) u.funcOf(f).borrowed = true;
     if (!s.explicit_condition.empty()) u.funcOf(f).explicit = try readCondition(p, s.explicit_condition);
     u.decl(f).inner = part.scope;
     try setLinkage(p, f, &s.attributes);
@@ -2917,6 +2964,12 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
         if (form == .none and d.flags.defined) return;
         if (form != .none and d.flags.defined and d.flags.outside) d.flags.defined = false;
         d.flags.outside = form == .none;
+        if (form == .none and isOpen(u, d.ty)) {
+            // `static const int a[];`: what follows says how large it is; an array that stays like
+            // this has one element (module.sig).
+            d.flags.defined = true;
+            return;
+        }
     }
     if (form == .none and u.memberOf(v) != null and p.class != none) return;
     if (form == .none and u.memberOf(v) != null and d.flags.static and d.flags.defined and !d.flags.outside) {
@@ -2932,6 +2985,13 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     try check.initialize(p, v, form, e, where);
     u.decl(v).flags.defined = true;
     if (blocks.isByref(u, v)) try blocks.checkByref(p, v);
+}
+
+/// An array of unknown length, or a class whose members nobody has said yet.
+fn isOpen(u: *const unit.Unit, ty: Type) bool {
+    if (u.types.kind(ty) == .array and u.types.node(ty).flags.unknown and !u.types.isVariable(ty)) return true;
+    const class = u.classType(ty) orelse return false;
+    return !u.classOf(class).complete;
 }
 
 /// `auto [a, b] = x;`

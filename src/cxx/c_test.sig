@@ -296,6 +296,95 @@ test "C: compound literals" {
     , &.{});
 }
 
+test "C: a body for copies and the function itself" {
+    try runs(
+        \\extern inline __attribute__((gnu_inline)) int one(int a) { return a + 100; }
+        \\int one(int a);
+        \\int one(int a) { return a + 1; }
+        \\inline int two(int a) { return a + 2; }
+        \\extern int two(int a);
+        \\inline int three(int a);
+        \\int three(int a) { return a + 3; }
+        \\static int four(int);
+        \\inline int four(int a) { return a + 4; }
+        \\int main(void) { return one(1) != 2 || two(1) != 3 || three(1) != 4 || four(1) != 5; }
+    , &.{});
+    try refused("inline int f(void) { return 1; } int f(void) { return 2; } int main(void) { return 0; }", "defined twice");
+    try refused("int f(void) { return 1; } int f(void) { return 2; } int main(void) { return 0; }", "defined twice");
+}
+
+test "C: members that declare nothing" {
+    const src =
+        \\typedef struct { int a, b; } T;
+        \\struct U { char c; union { int d; float e; }; };
+        \\int;
+    ;
+    try t.runsIn(c17, src ++
+        \\
+        \\struct S { int first; T; struct U; struct V; int; };
+        \\struct V { int x; };
+        \\int main(void) { struct S s = { 7 }; return sizeof s != 4 || s.first != 7; }
+    , &.{});
+    var ms = c17;
+    ms.ms_extensions = true;
+    try t.runsIn(ms, src ++
+        \\
+        \\struct S { int first; T; struct U; };
+        \\struct R { struct S; char last; };
+        \\static struct S whole = { 1, { 2, 3 }, { 4, { 5 } } };
+        \\static struct R named = { .b = 8, .d = 9, .last = 1 };
+        \\_Static_assert(__builtin_offsetof(struct S, b) == 8 && __builtin_offsetof(struct R, d) == 16, "");
+        \\int main(void) {
+        \\  T t = { 10, 11 }; struct U u = { 12, { 13 } }; struct S *p = &whole; struct R r = named;
+        \\  if (t.b != 11 || u.d != 13 || u.c != 12) return 1;
+        \\  if (p->a != 2 || p->b != 3 || p->c != 4 || p->d != 5 || whole.first != 1) return 2;
+        \\  p->b = 6; r.a = 7; r.d++;
+        \\  return whole.b != 6 || r.a != 7 || r.b != 8 || r.d != 10 || r.last != 1 || named.d != 9;
+        \\}
+    , &.{});
+}
+
+test "C: arrays whose length is said later or never" {
+    try runs(
+        \\static const unsigned char tab[];
+        \\static const int rows[][2];
+        \\int never[];
+        \\static struct Later later;
+        \\static int sum(void) { return tab[2] + rows[1][1]; }
+        \\static const unsigned char tab[] = { 1, 2, 3 };
+        \\static const int rows[][2] = { { 1, 2 }, { 3, 4 } };
+        \\struct Later { int x, y; };
+        \\_Static_assert(sizeof tab == 3 && sizeof rows == 16, "");
+        \\struct match { struct match *next; char name[]; };
+        \\static struct match first = { .next = 0 };
+        \\int main(void) {
+        \\  struct match head = { .next = &first }, other = { &head, {} };
+        \\  never[0] = 5;
+        \\  return sum() != 7 || never[0] != 5 || later.y || head.next->next || other.next != &head;
+        \\}
+    , &.{});
+    try refused("struct S { int n; char s[]; }; struct S x = { 1, \"abc\" }; int main(void) { return x.n; }", "without a length");
+    try refused("int main(void) { int a[]; return 0; }", "length");
+}
+
+test "C: qualifiers of both, and what is left of a complex number" {
+    try runs(
+        \\#define CMPLX(x, y) ((union { _Complex double z; double xy[2]; }){ .xy = { (x), (y) } }.z)
+        \\static double given(double x) { return x; }
+        \\int main(void) {
+        \\  static const int c = 1; static int v = 2; volatile int w = 3; int a[2] = { 4, 5 };
+        \\  const int *p = v ? &c : &v;
+        \\  const volatile int *q = v ? &c : &w;
+        \\  _Static_assert(_Generic(1 ? &c : &v, const int *: 1, default: 0), "");
+        \\  _Static_assert(_Generic(1 ? a : &c, const int *: 1, default: 0), "");
+        \\  _Complex double z = CMPLX(3, 4), y = CMPLX(z, 5);
+        \\  double d = z; int i = z;
+        \\  return *p != 1 || *q != 1 || d != 3 || i != 3 || given(z) != 3 || __real__ y != 3 || __imag__ y != 5;
+        \\}
+    , &.{});
+    try std.testing.expectEqual(0, t.warned());
+}
+
 test "C: _Generic" {
     try runs(
         \\#define kind(x) _Generic((x), int: 1, char *: 2, const char *: 3, double: 4, default: 5)
@@ -303,5 +392,13 @@ test "C: _Generic" {
         \\  const int c = 1; const char *s = ""; char a[2];
         \\  return !(kind(c) == 1 && kind(a) == 2 && kind(s) == 3 && kind(1.0) == 4 && kind(1.0f) == 5 && kind('a') == 1);
         \\}
+    , &.{});
+}
+
+test "C: a function as the operand of inline assembly" {
+    try runs(
+        \\int one(int); int one(int a);
+        \\__attribute__((noinline)) int one(int a) { return a; }
+        \\int main(void) { __asm__ volatile ("" :: "i" (one)); __asm__ volatile ("" :: "i" (&one), "r" (one)); return one(0); }
     , &.{});
 }

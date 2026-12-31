@@ -428,6 +428,14 @@ fn member(p: *Parser, m: *Members) Error!void {
         p.next();
         // `friend X;`, `friend class X;`, `friend A<T>;`: a type that is no class has no functions.
         if (s.flags.friend) return access_.befriend(u, p.class, u.classType(s.ty) orelse if (s.tag != none and u.decl(s.tag).kind == .class) s.tag else none);
+        if (u.options.c and s.ty != types.no_type and (s.tag == none or u.decl(s.tag).name != none)) {
+            const inner = u.classType(s.ty) orelse none;
+            // `struct { T; }`: with -fms-extensions the members of T are found here too.
+            if (u.options.ms_extensions and inner != none and inner != p.class and u.classOf(inner).complete) {
+                _ = try u.stack.add(try namedMember(p, inner, s.ty, s.loc));
+            } else if (s.tag == none or u.decl(s.tag).kind != .enumeration) u.log.note(.warning, s.loc, "this declares nothing", none);
+            return;
+        }
         if (s.tag == none) return p.failAt(s.loc, "this declares nothing", none);
         const t = u.decl(s.tag);
         if (s.tag >= before) t.flags.access = m.access;
@@ -568,6 +576,18 @@ pub fn anonymousUnion(p: *Parser, tag: u32, flags: unit.DeclFlags, where: u32) E
     }
     try expose(p, tag, p.scope, where);
     return v;
+}
+
+/// The same for a class that has a name of its own, and can be used elsewhere: only the field says that
+/// it has none (rules.throughUnnamed).
+fn namedMember(p: *Parser, class: u32, ty: Type, where: u32) Error!u32 {
+    const u = p.u;
+    var d: unit.Decl = .{ .kind = .field, .loc = where, .scope = p.scope, .ty = ty };
+    d.flags.anonymous = true;
+    d.x = try u.fields.add(.{});
+    const f = try u.declare(d);
+    try expose(p, class, p.scope, where);
+    return f;
 }
 
 /// The fields keep their own declarations; expr.sig finds the way through the unnamed ones.

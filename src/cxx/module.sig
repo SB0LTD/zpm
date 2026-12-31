@@ -869,6 +869,11 @@ pub const Module = struct {
         if (m.known.get(key)) |g| return m.globals.at(g);
         const u = m.u;
         if (!u.decl(d).flags.defined) if (u.memberOf(d)) |c| try template.defineMembers(m.p, c);
+        if (u.options.c and u.decl(d).flags.defined and !u.decl(d).flags.@"extern") {
+            const ty = u.decl(d).ty;
+            // `int a[];` that nothing in the file completes.
+            if (u.types.kind(ty) == .array and u.types.node(ty).flags.unknown) u.decl(d).ty = try u.types.array(u.types.node(ty).a, 1);
+        }
         const x = u.decl(d).*;
         var alias = m.aliasOf(d);
         if (alias) |to| if (x.flags.thread_local) {

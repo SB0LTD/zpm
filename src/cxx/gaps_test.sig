@@ -508,3 +508,19 @@ test "objects with unnamed unions as template arguments" {
         \\int main() { get<box(5)>(); return get<box(5)>() == 205 && get<box(6)>() == 106 && get<box('a')>() == 197 && __is_same(decltype(&get<box(5)>), int (*)()) ? 0 : 1; }
     , &.{});
 }
+
+test "a function that is declared inside of another one" {
+    try runs(
+        \\double f(double x) { return x * 2; }
+        \\inline int by() { extern int late(int); int late(int); return late(3); }
+        \\int late(int x) { return x + 1; }
+        \\int main() {
+        \\  int g(const char *, char **);
+        \\  int f(int);
+        \\  { int f(int); if (f(2.5) != 3) return 1; }
+        \\  return g("", nullptr) != 5 || f(2.5) != 3 || ::f(2.5) != 5 || by() != 4;
+        \\}
+        \\int f(int x) { return x + 1; }
+        \\int g(const char *, char **) { return 5; }
+    , &.{});
+}

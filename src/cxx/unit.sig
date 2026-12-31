@@ -265,6 +265,8 @@ pub const Func = struct {
     pack_tokens: Range = .{},
     pack_from: u32 = none,
     packed_as: u32 = none,
+    /// `extern inline` as GNU C means it: this body is only for copies, and the function itself may follow.
+    borrowed: bool = false,
     /// The tree, once read.
     body: u32 = none,
     /// Member initializers: list in `extra`.

@@ -180,6 +180,57 @@ fn wayTo(p: *const Parser, class: u32, name: u32, w: *Path) bool {
     return false;
 }
 
+/// The same to the unnamed one whose class is `own`.
+fn wayToClass(p: *const Parser, class: u32, own: u32, w: *Path) bool {
+    const u = p.u;
+    if (w.len == max_path) return false;
+    for (u.fieldsOf(class), 0..) |f, i| {
+        if (!u.decl(f).flags.anonymous) continue;
+        const c = u.classType(u.decl(f).ty) orelse continue;
+        w.items[w.len] = @intCast(i);
+        w.len += 1;
+        if (c == own or wayToClass(p, c, own, w)) return true;
+        w.len -= 1;
+    }
+    return false;
+}
+
+/// The object `e` of `y`, or the unnamed one in it that has the class `own`: a class with a name can be
+/// a member without one in several others. Null when there is none.
+pub fn throughUnnamed(p: *Parser, e: u32, y: *unit.Tree, own: u32) Error!?u32 {
+    const u = p.u;
+    const t = &u.types;
+    const from = if (y.flags.arrow) t.pointee(u.tree(e).ty) else u.tree(e).ty;
+    var class = u.classType(from) orelse return null;
+    if (class == own) return e;
+    var w: Path = .{};
+    if (!wayToClass(p, class, own, &w)) return null;
+    var r = e;
+    for (w.items[0..w.len]) |i| {
+        const f = u.fieldsOf(class)[i];
+        const x = u.tree(r).*;
+        const c = if (y.flags.arrow) t.pointee(x.ty) else x.ty;
+        r = try p.make(.{ .op = .member, .a = r, .b = f, .ty = try t.withCv(u.decl(f).ty, c.is_const, c.is_volatile), .category = if (y.flags.arrow or x.category == .lvalue) .lvalue else .xvalue, .loc = y.loc, .flags = .{ .arrow = y.flags.arrow, .checked = true } });
+        y.flags.arrow = false;
+        class = u.classType(u.decl(f).ty).?;
+    }
+    return r;
+}
+/// How many bytes `throughUnnamed` goes.
+pub fn offsetUnnamed(p: *const Parser, class: u32, own: u32) ?u64 {
+    const u = p.u;
+    var w: Path = .{};
+    if (!wayToClass(p, class, own, &w)) return null;
+    var c = class;
+    var at: u64 = 0;
+    for (w.items[0..w.len]) |i| {
+        const f = u.fieldsOf(c)[i];
+        at += u.fieldOf(f).offset;
+        c = u.classType(u.decl(f).ty).?;
+    }
+    return at;
+}
+
 fn isMember(p: *const Parser, f: u32) bool {
     const x = p.u.decl(f);
     return x.name != none or x.flags.anonymous;
@@ -265,6 +316,13 @@ pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 
             continue;
         }
         const y = u.tree(v);
+        if (!is_array and t.kind(of) == .array and t.node(of).flags.unknown) {
+            if (y.op == .braced and u.list(y.b).len == 0) {
+                u.stack.items[slot] = none;
+                continue;
+            }
+            return p.failAt(y.loc, "values for an array member without a length are not supported", none);
+        }
         if (t.kind(of) == .array and y.op == .string) {
             _ = try convert.string(p, v, of, y.loc);
         } else if (t.kind(of) == .array and y.op != .braced) {
