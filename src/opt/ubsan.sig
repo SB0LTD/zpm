@@ -283,8 +283,9 @@ fn handle(l: anytype, x: Of(@TypeOf(l)).Operand) !V {
             try l.store(.i64, if (l.isBig()) r else q, x.x.pair[1], false);
             return l.addr(r);
         },
-        .x87, .quad, .mem => return l.addr(x.x.at),
         .none => return l.con(p, 0),
+        // Every other kind lies in memory.
+        else => return l.addr(x.x.at),
     }
 }
 
