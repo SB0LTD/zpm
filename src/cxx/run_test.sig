@@ -1984,6 +1984,10 @@ test "built-in functions" {
         \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
         \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
         \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(-2) == 2 && __builtin_ffsll(1LL << 40) == 41 && __builtin_parity(7) == 1);
+        \\  int bits = 40, none = 0;
+        \\  if (__builtin_ffs(bits) != 4 || __builtin_ffs(none) != 0 || __builtin_ffsll((long long)bits << 32) != 36 || __builtin_ffsl(none) != 0) return 6;
+        \\  if (__builtin_parity(bits) != 0 || __builtin_parityll(bits + 1) != 1) return 7;
         \\  if (__builtin_is_constant_evaluated()) return 4;
         \\  int n = 3;
         \\  return __builtin_expect(n == 3, 1) ? 0 : 5;

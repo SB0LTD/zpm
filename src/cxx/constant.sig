@@ -1745,6 +1745,8 @@ pub const Runner = struct {
                 return .{ .int = @ctz(x) };
             },
             .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll => return .{ .int = @popCount(x) },
+            .__builtin_parity, .__builtin_parityl, .__builtin_parityll => return .{ .int = @popCount(x) & 1 },
+            .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => return .{ .int = if (x == 0) 0 else @as(i128, @ctz(x)) + 1 },
             else => return r.fail(i, "this function is no constant"),
         }
     }

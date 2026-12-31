@@ -1099,7 +1099,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             if (ty == .i16) return .{ .v = try l.bin(.@"or", .i16, try l.binc(.shl, .i16, v, 8), try l.binc(.shr, .i16, v, 8)) };
             return .{ .v = try l.un(.bswap, ty, v) };
         },
-        .__builtin_clz, .__builtin_clzl, .__builtin_clzll, .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll, .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll => {
+        .__builtin_clz, .__builtin_clzl, .__builtin_clzll, .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll, .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll, .__builtin_parity, .__builtin_parityl, .__builtin_parityll, .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => {
             const v = (try l.expr(args[0])).v;
             const ty = l.f.typeOf(v);
             switch (b) {
@@ -1110,6 +1110,9 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             const r = switch (b) {
                 .__builtin_clz, .__builtin_clzl, .__builtin_clzll => try leadingZeros(l, ty, v),
                 .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll => try l.un(.ctz, ty, v),
+                // The place of the lowest bit from 1, and 0 when there is none.
+                .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => try l.sel(ty, try l.cmpc(.eq, ty, v, 0), v, try l.binc(.add, ty, try l.un(.ctz, ty, v), 1)),
+                .__builtin_parity, .__builtin_parityl, .__builtin_parityll => try l.binc(.@"and", ty, try bitCount(l, ty, v), 1),
                 else => try bitCount(l, ty, v),
             };
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
