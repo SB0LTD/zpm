@@ -953,8 +953,8 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                 };
                 s.ty = if (u.options.objc and p.at(.less)) try objc_decl.angled(p, t) else t;
                 s.aligned_type = alignedAlias(p, n.decl);
-                if (n.decl != none and u.decl(u.target_of(n.decl)).kind == .alias) {
-                    try kept.from(p, .alias, u.target_of(n.decl));
+                if (n.decl != none) {
+                    try kept.named(p, u.target_of(n.decl));
                     shape = p.written;
                 }
                 continue;
@@ -2083,7 +2083,7 @@ fn declareAlias(p: *Parser, name: Sym, t: Type, where: u32, access: unit.Access,
             return p.failAt(where, "'{s}' was declared as another type", name);
         }
         // typedef struct S S;
-        if ((x.kind == .class or x.kind == .enumeration) and x.ty == t) return;
+        if ((x.kind == .class or x.kind == .enumeration) and x.ty == t) return kept.sameName(p, d, where);
     }
     const own = try u.declare(.{ .kind = .alias, .name = name, .loc = where, .scope = p.scope, .ty = t, .alignment = own_alignment, .flags = .{ .access = access } });
     kept.declared(p, own, shape);

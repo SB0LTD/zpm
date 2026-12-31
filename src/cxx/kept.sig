@@ -80,6 +80,24 @@ pub fn from(p: *Parser, kind: Shape.Kind, a: u32) Error!void {
     if (!state(p).on) return;
     p.written = try state(p).shapes.add(.{ .kind = kind, .a = a });
 }
+/// It is what the name of declaration `d` means, without `struct` in front.
+pub fn named(p: *Parser, d: u32) Error!void {
+    p.written = none;
+    if (!state(p).on) return;
+    if (p.u.decl(d).kind == .alias) return from(p, .alias, d);
+    p.written = state(p).decls[d];
+}
+/// `typedef struct S S;` of the struct or enumeration `d`: the name means it already. For a reader
+/// there is a typedef all the same, which nobody finds; `decls` has its shape for `d`.
+pub fn sameName(p: *Parser, d: u32, where: u32) Error!void {
+    const u = p.u;
+    const k = state(p);
+    if (!k.on or k.decls[d] != none) return;
+    const x = u.decl(d).*;
+    const alias = try u.declareUnnamed(.{ .kind = .alias, .name = x.name, .loc = where, .scope = x.scope, .ty = x.ty });
+    k.decls[d] = try k.shapes.add(.{ .kind = .alias, .a = alias });
+    return item(p, .{ .kind = .alias, .a = alias, .loc = where, .scope = x.scope });
+}
 /// It becomes a function with these parameters; `result`: the shape of what it gives.
 pub fn function(p: *Parser, result: u32, params: []const u32) Error!void {
     const k = state(p);

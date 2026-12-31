@@ -72,6 +72,7 @@ test "the names of typedefs in types" {
         \\size (*fp)(num, int, ptr *), *(*back(num first))[2];
         \\size f(const num *x, int n, num y[sizeof(ptr)]) { num z = (num)n; return z; }
         \\struct S { num m; int k; size bits : 3; ptr *p; } s;
+        \\typedef struct S S; S *own; struct S *other;
         \\__typeof__(size) t1; __typeof__(a) t2; _Atomic(num) t3; _Atomic num t4;
     );
     try x.expect("a", "size");
@@ -89,6 +90,8 @@ test "the names of typedefs in types" {
     try x.expect("k", "?");
     try x.expect("bits", "size");
     try x.expect("p", "*ptr");
+    try x.expect("own", "*S");
+    try x.expect("other", "?");
     try x.expect("t1", "size");
     try x.expect("t2", "typeof");
     try x.expect("t3", "@num");
