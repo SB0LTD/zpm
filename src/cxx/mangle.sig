@@ -23,6 +23,7 @@ const constant_ = @import("constant.sig");
 const ms = @import("ms_mangle.sig");
 const objc = @import("objc.sig");
 const blocks = @import("blocks.sig");
+const processor = @import("special.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -848,6 +849,17 @@ pub const Mangler = struct {
                 try m.put(if (n.flags.unsigned) "DU" else "DB");
                 try m.expression(n.b);
                 return m.put("_");
+            },
+            .special => {
+                const x = processor.Special.of(n.b);
+                var buf: [40]u8 = undefined;
+                const s = x.mangled(&buf);
+                // Those of ARM64 are named by their place when they come again, the others are not.
+                if (x.family == .sve and try m.substituted(m.keyOf(t))) return;
+                if (s.vendor) try m.put("u");
+                try m.source(s.name);
+                if (x.family == .sve) try m.remember(m.keyOf(t));
+                return;
             },
             .trait => {
                 // A vendor's type with arguments.
@@ -2043,6 +2055,13 @@ test "types" {
     try b.expectType("11__Int8x16_t", try t.neonVector(.basic(.schar), 16, .vector));
     try b.expectType("PFv12__Poly16x4_tS_E", try t.pointer(try t.func(@"void", &.{ try t.neonVector(.basic(.ushort), 4, .polynomial), try t.neonVector(.basic(.ushort), 4, .polynomial) }, .{})));
     try b.expectType("Dh", .basic(.fp16));
+    const sve = try t.special(.{ .family = .sve, .element = .float32 });
+    const pred = try t.special(.{ .family = .sve, .element = .bool });
+    try b.expectType("PFu13__SVFloat32_tS_u10__SVBool_tS0_E", try t.pointer(try t.func(sve, &.{ sve, pred, pred }, .{})));
+    try b.expectType("10svint8x2_t", try t.special(.{ .family = .sve, .element = .int8, .count = 2 }));
+    const rvv = try t.special(.{ .family = .rvv, .element = .int8, .group = -3 });
+    try b.expectType("PFu15__rvv_int8mf8_tu15__rvv_int8mf8_tE", try t.pointer(try t.func(rvv, &.{rvv}, .{})));
+    try b.expectType("u13__vector_pair", try t.special(.{ .family = .power, .element = .uint8, .count = 2 }));
     b.u.target.arch = .x86_64;
     try b.expectType("DB7_", try t.bitInt(7, false));
     try b.expectType("PVKi", try t.pointer(try t.withCv(int, true, true)));

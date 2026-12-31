@@ -51,6 +51,7 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             const n = std.math.ceilPowerOfTwoAssert(u32, @intCast(e.size));
             return .{ .size = n, .alignment = if (n <= u.target.atomicAlign()) @max(e.alignment, n) else e.alignment };
         },
+        .special => return u.fail(loc, "this type has no size that is known before the program runs: that is not possible here, or not supported yet", none),
         .vector, .complex => return u.fail(loc, "a vector or complex number of this type is not supported", none),
         else => return u.fail(loc, "the size of this type is not known", none),
     }

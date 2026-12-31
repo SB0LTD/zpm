@@ -1591,6 +1591,7 @@ pub const Lower = struct {
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
         try l.convention(ty, with_this);
+        if (l.how == .vector_pcs or l.how == .sve_pcs) return l.fail("the code of a function that keeps more registers than others is not supported yet");
         if (l.how.isForeign()) l.foreign = ms_member.abiFor(l.abi, l.how);
         var s = l.newState(variadic);
         l.how = .usual;

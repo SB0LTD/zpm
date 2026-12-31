@@ -23,6 +23,7 @@ const base = @import("base.sig");
 const types = @import("types.sig");
 const blocks_ = @import("blocks.sig");
 const unit = @import("unit.sig");
+const Special = @import("special.sig").Special;
 const lambda = @import("lambda.sig");
 const layout = @import("layout.sig");
 const vtable = @import("vtable.sig");
@@ -991,6 +992,10 @@ pub fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.E
             try w.writeAll("_Atomic(");
             try writeType(u, w, n.a, depth + 1);
             try w.writeByte(')');
+        },
+        .special => {
+            var buf: [40]u8 = undefined;
+            try w.writeAll(Special.of(n.b).name(&buf));
         },
         .bitint => try w.print("{s}_BitInt({d})", .{ if (n.flags.unsigned) "unsigned " else "", n.b }),
         else => try w.writeAll(switch (n.kind) {

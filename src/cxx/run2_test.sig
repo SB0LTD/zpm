@@ -3,6 +3,7 @@
 const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
+const refusedOn = run_test.refusedOn;
 const runsAs = run_test.runsAs;
 const compiles = run_test.compiles;
 const runsOn = run_test.runsOn;
@@ -1431,6 +1432,20 @@ test "__fp16 and __bf16" {
     , &.{});
     try refused("__bf16 f(__bf16 a) { return a + a; } int main() { return 0; }", "");
     try refused("typedef __attribute__((neon_vector_type(3))) int v; int main() { return 0; }", "NEON");
+    // As glibc declares them.
+    try runsOn(
+        \\typedef __attribute__((__neon_vector_type__(4))) float __f32x4_t;
+        \\typedef __SVFloat32_t __sv_f32_t; typedef __SVFloat64_t __sv_f64_t; typedef __SVBool_t __sv_bool_t; typedef __clang_svint8x2_t two;
+        \\#define __vpcs __attribute__ ((__aarch64_vector_pcs__))
+        \\extern "C" { __vpcs __f32x4_t _ZGVnN4v_cosf(__f32x4_t); __sv_f32_t _ZGVsMxv_cosf(__sv_f32_t, __sv_bool_t); __sv_f64_t _ZGVsMxvv_pow(__sv_f64_t, __sv_f64_t, __sv_bool_t); }
+        \\template <class T, class U> constexpr bool same = false; template <class T> constexpr bool same<T, T> = true;
+        \\static_assert(same<decltype(_ZGVsMxv_cosf), __SVFloat32_t(__SVFloat32_t, __SVBool_t)> && !same<__sv_f32_t, __sv_f64_t>);
+        \\void f(__sv_f32_t *, two); __attribute__((aarch64_sve_pcs)) void g();
+        \\int main() { __sv_f32_t *p = nullptr; int (*q)(int) __attribute__((aarch64_vector_pcs)) = nullptr; return p || q; }
+    , &.{}, .aarch64);
+    try refusedOn(.aarch64, "int main() { return sizeof(__SVInt8_t); }", "no size that is known");
+    try refusedOn(.aarch64, "struct S { __SVBool_t x; }; int main() { return sizeof(S); }", "no size that is known");
+    try refusedOn(.aarch64, "__attribute__((aarch64_vector_pcs)) int f() { return 0; } int main() { return f(); }", "more registers than others");
 }
 
 test "arithmetic with 16-bit floats" {
