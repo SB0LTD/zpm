@@ -92,6 +92,7 @@ test {
     _ = @import("ms_gen.sig");
     _ = @import("ms_tables.sig");
     _ = @import("ms_intrinsics.sig");
+    _ = @import("ms_known.sig");
     _ = @import("ms_syntax.sig");
     _ = @import("site.sig");
     _ = @import("ms_eh.sig");

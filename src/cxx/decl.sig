@@ -630,10 +630,17 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
     const t = &p.u.types;
     var n = p.u.text(mode);
     if (n.len > 4 and std.mem.startsWith(u8, n, "__") and std.mem.endsWith(u8, n, "__")) n = n[2 .. n.len - 2];
-    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF };
+    const Machine = enum { QI, byte, HI, SI, DI, word, pointer, unwind_word, TI, SF, DF, XF, TF, KF, SC, DC, XC, TC, KC };
     const m = std.meta.stringToEnum(Machine, n) orelse return p.failAt(where, "the mode '{s}' is not supported", mode);
-    const real = m == .SF or m == .DF;
-    if (t.isDependent(ty) or !(if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
+    const complex = switch (m) {
+        .SC, .DC, .XC, .TC, .KC => true,
+        else => false,
+    };
+    const real = switch (m) {
+        .SF, .DF, .XF, .TF, .KF => true,
+        else => false,
+    };
+    if (t.isDependent(ty) or !(if (complex) t.kind(ty) == .complex and t.isFloat(t.node(ty).a) else if (real) t.isFloat(ty) else t.isInteger(ty))) return p.failAt(where, "the mode '{s}' does not fit this type", mode);
     const long = p.u.target.longSize() == 8;
     const k: types.Kind = switch (m) {
         .QI, .byte => .schar,
@@ -643,10 +650,12 @@ fn modeType(p: *Parser, mode: Sym, ty: Type, where: u32) Error!Type {
         // As wide as a pointer.
         .word, .pointer, .unwind_word => if (p.u.target.word() < 8) .int else if (long) .long else .llong,
         .TI => .int128,
-        .SF => .float,
-        .DF => .double,
+        .SF, .SC => .float,
+        .DF, .DC => .double,
+        .XF, .XC => if (p.u.target.longDoubleBits() == 80) .ldouble else return p.failAt(where, "there are no numbers of the mode '{s}' on this processor", mode),
+        .TF, .TC, .KF, .KC => if (p.u.target.longDoubleBits() == 128 and !(p.u.target.twoDoubles() and n[0] == 'K')) .ldouble else .float128,
     };
-    const r: Type = if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
+    const r: Type = if (complex) try t.complex(.basic(k)) else if (real or t.isSigned(ty)) .basic(k) else try t.makeUnsigned(.basic(k));
     return t.withCv(r, ty.is_const, ty.is_volatile);
 }
 

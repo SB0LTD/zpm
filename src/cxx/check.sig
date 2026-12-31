@@ -29,6 +29,7 @@ const arg_pack = @import("arg_pack.sig");
 const convert_ = @import("convert.sig");
 const variadic = @import("variadic.sig");
 const old_c = @import("old_c.sig");
+const ms_known = @import("ms_known.sig");
 const vla = @import("vla.sig");
 const vectors = @import("vectors.sig");
 const wide = @import("wide.sig");
@@ -1345,6 +1346,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
         // On an x86 with whole registers; what is not for it, elements.sig does.
         if (try x86_vectors.call(p, x, f.c, args)) |y| return y;
         if (try elements.call(p, x, f.c, args)) |y| return y;
+        if (try ms_known.declared(p, f.c, args.len, x.loc)) |known| return callFunction(p, known, args, x.loc);
         if (u.options.old == .c90) return callFunction(p, try old_c.undeclared(p, f.c, f.loc), args, x.loc);
         return p.failAt(f.loc, "'{s}' is not declared", f.c);
     }

@@ -323,7 +323,7 @@ pub fn choose(p: *Parser, x: *const Tree) Error!Tree {
     return y;
 }
 
-/// `v[i]`: a variable if `v` is one. The bits of a mask are only read.
+/// `v[i]`: a variable if `v` is one. The bits of a mask are only read: elements.sig assigns to them.
 pub fn index(p: *Parser, x: *const Tree) Error!Tree {
     const u = p.u;
     const t = &u.types;

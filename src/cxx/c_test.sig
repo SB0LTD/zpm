@@ -402,3 +402,62 @@ test "C: a function as the operand of inline assembly" {
         \\int main(void) { __asm__ volatile ("" :: "i" (one)); __asm__ volatile ("" :: "i" (&one), "r" (one)); return one(0); }
     , &.{});
 }
+
+test "C: elements of a vector of bool are assigned to" {
+    try runs(
+        \\typedef _Bool b4 __attribute__((ext_vector_type(4)));
+        \\typedef _Bool b128 __attribute__((ext_vector_type(128)));
+        \\int main(void) {
+        \\  b4 r = { 1, 0, 1, 1 }; b128 m = { 1 }; int i = 99;
+        \\  r[3] = r[1]; r[1] = 5;
+        \\  if ((r[0] = 0) || !r[1] || !r[2] || r[3]) return 1;
+        \\  m[++i] = 1; m[i + 1] = m[0]; m[0] ^= 1; m[7] |= 1;
+        \\  return i != 100 || !m[100] || !m[101] || m[102] || m[0] || !m[7] || m[8];
+        \\}
+    , &.{});
+    try refused("typedef _Bool b4 __attribute__((ext_vector_type(4))); int main(void) { const b4 r = { 1 }; r[0] = 0; return 0; }", "const");
+}
+
+test "C: types by the name of a mode" {
+    try runs(
+        \\typedef float _Complex big __attribute__((__mode__(__TC__)));
+        \\typedef float _Complex two __attribute__((mode(DC)));
+        \\typedef float quad __attribute__((mode(TF)));
+        \\_Static_assert(sizeof(big) == 32 && sizeof(two) == 16 && sizeof(quad) == 16, "");
+        \\int main(void) { two z = 3; return __real__ z != 3; }
+    , &.{});
+    try refused("typedef float bad __attribute__((mode(DC))); int main(void) { return 0; }", "does not fit");
+}
+
+test "C: sums that stop at the end, and shifts of two numbers" {
+    try runs(
+        \\typedef signed char c16 __attribute__((vector_size(16)));
+        \\#define add __builtin_elementwise_add_sat
+        \\#define sub __builtin_elementwise_sub_sat
+        \\int main(void) {
+        \\  int a = 0x7ffffff0; unsigned u = 5; signed char c = -100; unsigned short s = 0x8001, z = 0; long long q = -0x7fffffffffffffff;
+        \\  if (add(a, 100) != 0x7fffffff || add(a, 1) != 0x7ffffff1 || sub(-a, a) != -0x7fffffff - 1 || sub(a, -100) != 0x7fffffff || add(-a, -3) != -a - 3) return 1;
+        \\  if (sub(u, 7u) != 0 || sub(u, 3u) != 2 || add(u, 0xfffffffdu) != 0xffffffffu || add(u, 1u) != 6) return 2;
+        \\  if (add(c, c) != -128 || sub(c, (signed char)100) != -128 || sub((signed char)100, c) != 127 || add(q, q) != -0x7fffffffffffffff - 1) return 3;
+        \\  c16 v = { 100, -100, 3 }; v = add(v, v);
+        \\  if (v[0] != 127 || v[1] != -128 || v[2] != 6) return 4;
+        \\  if (__builtin_elementwise_fshl(s, z, (unsigned short)17) != 2 || __builtin_elementwise_fshl(z, s, (unsigned short)4) != 8 || __builtin_elementwise_fshr(s, z, (unsigned short)1) != 0x8000) return 5;
+        \\  if (__builtin_elementwise_fshl(1u, 2u, 0u) != 1 || __builtin_elementwise_fshr(1u, 2u, 32u) != 2) return 6;
+        \\  return __builtin_elementwise_clzg(s, z) != 0 || __builtin_elementwise_ctzg(z, s) != s || __builtin_elementwise_maxnum(1.5, 2.0) != 2;
+        \\}
+    , &.{});
+}
+
+test "C for macOS: before and after main, and what the system may not have" {
+    try t.runsOnApple(c17,
+        \\void note(int);
+        \\__attribute__((destructor)) static void last(void) { note(5); }
+        \\__attribute__((destructor(200))) static void later(void) { note(7); }
+        \\__attribute__((destructor(101))) static void latest(void) { note(8); }
+        \\__attribute__((constructor)) static void third(void) { note(3); }
+        \\__attribute__((constructor(200))) static void second(void) { note(2); }
+        \\__attribute__((constructor(101))) static void first(void) { note(1); }
+        \\int newer(void) __attribute__((availability(macos,introduced=10.15.4,deprecated=11)));
+        \\int main(void) { note(4); return 0; }
+    , &.{ 1, 2, 3, 4, 5, 7, 8 });
+}

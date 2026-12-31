@@ -33,6 +33,10 @@ fn of(l: *Lower, d: u32) lower.Error!?i64 {
     const u = l.u;
     const x = u.decl(d).*;
     if (x.kind != .variable or x.init == none or x.ty.is_volatile or x.flags.weak) return null;
+    // A number that is made a pointer is constant where nothing is asked of the language.
+    const folding = l.m.p.folding;
+    l.m.p.folding = true;
+    defer l.m.p.folding = folding;
     const n = switch (try l.m.tryValue(x.init) orelse return null) {
         .address => |a| if (a.isNull()) a.offset else return null,
         else => return null,

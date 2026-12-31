@@ -168,6 +168,8 @@ pub const What = enum(u8) {
     destroyer,
     /// Calls the initializers.
     start,
+    /// Has `decl` called when the program ends.
+    at_exit,
     /// The function a lambda without captures is as a pointer: calls `decl`.
     invoker,
     // Of thread_local variables.
@@ -460,6 +462,8 @@ pub const Module = struct {
     threads: base.List(u32),
     thread_start: u32 = none,
     thread_made: bool = false,
+    /// `registerEnds` was there.
+    ends_made: bool = false,
     text_mem: base.Arena,
     name_buf: []u8,
     number: u32 = 0,
@@ -1261,6 +1265,11 @@ pub const Module = struct {
                 _ = try m.queue.add(m.thread_start);
                 continue;
             }
+            if (m.format == .macho and !m.ends_made) {
+                m.ends_made = true;
+                try m.registerEnds();
+                continue;
+            }
             if (m.starting.len == 0 or m.start != none) break;
             const file = if (std.mem.lastIndexOfAny(u8, m.path, "/\\")) |k| m.path[k + 1 ..] else m.path;
             // In the order of the definitions, where nothing else is said.
@@ -1287,6 +1296,7 @@ pub const Module = struct {
         for (m.words.slice()) |*w| {
             try backend.object(m, &Object{ .g = null, .link = w.label, .size = size, .kind = .relro, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = w.link, .add = 0 }} });
         }
+        if (m.format == .macho) return m.machStarts(zero, backend);
         for (0..m.starts) |k| {
             const f = m.globals.at(m.start + @as(u32, @intCast(k)));
             try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = .init, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = @intCast(f.n) });
@@ -1303,6 +1313,53 @@ pub const Module = struct {
                 if (f.defined) try backend.object(m, &Object{ .g = null, .link = "", .size = size, .kind = if (which[0] == 'c') .init else .fini, .alignment = size, .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }}, .priority = order });
             }
         };
+    }
+
+    /// macOS runs nothing after `main` by itself: a function in front of it for each destructor asks for
+    /// that. The first one that asks is the last one to be called.
+    fn registerEnds(m: *Module) Error!void {
+        var i: u32 = 0;
+        while (i < m.u.linkages.len) : (i += 1) {
+            const k = m.u.linkages.at(i).*;
+            if (k.destructor == null or m.u.decl(k.decl).kind != .function) continue;
+            const at = m.known.get(keyOf(.function, k.decl, @backingInt(mangle.Variant.plain))) orelse continue;
+            if (!m.globals.at(at).defined) continue;
+            try m.need(try m.add(keyOf(.at_exit, k.decl, 0), .{ .link = try m.own("at_exit"), .name = "", .kind = .function, .what = .at_exit, .decl = k.decl, .defined = true }));
+        }
+    }
+    /// What runs in front of `main`, in the order of the priorities: the sections of macOS have none.
+    fn machStarts(m: *Module, zero: []const u8, backend: anytype) Error!void {
+        var from: u32 = 0;
+        while (true) {
+            var next: ?u32 = null;
+            for (0..m.starts) |k| {
+                const n: u32 = @intCast(m.globals.at(m.start + @as(u32, @intCast(k))).n);
+                if (n >= from) next = @min(next orelse n, n);
+            }
+            for (m.u.linkages.slice()) |k| for ([_]?u16{ k.destructor, k.constructor }) |order| if (order) |n| {
+                if (n >= from) next = @min(next orelse n, n);
+            };
+            const now = next orelse return;
+            for (0..m.starts) |k| {
+                const f = m.globals.at(m.start + @as(u32, @intCast(k)));
+                if (f.n == now) try m.machStart(f, zero, backend);
+            }
+            for (m.u.linkages.slice()) |k| {
+                if (m.u.decl(k.decl).kind != .function) {
+                    if (k.constructor == null and k.destructor == null) continue;
+                    return m.fail(m.u.decl(k.decl).loc, "only a function can run before or after 'main'", none);
+                }
+                if (k.destructor) |n| if (n == now) if (m.known.get(keyOf(.at_exit, k.decl, 0))) |g| try m.machStart(m.globals.at(g), zero, backend);
+                if (k.constructor) |n| if (n == now) if (m.known.get(keyOf(.function, k.decl, @backingInt(mangle.Variant.plain)))) |g| {
+                    const f = m.globals.at(g);
+                    if (f.defined) try m.machStart(f, zero, backend);
+                };
+            }
+            from = now + 1;
+        }
+    }
+    fn machStart(m: *Module, f: *const Global, zero: []const u8, backend: anytype) Error!void {
+        try backend.object(m, &Object{ .g = null, .link = "", .size = @intCast(zero.len), .kind = .init, .alignment = @intCast(zero.len), .bytes = zero, .relocs = &.{.{ .at = 0, .link = f.link, .add = 0 }} });
     }
 
     /// What has to be there though nobody here may use it.
@@ -1774,7 +1831,7 @@ pub const Module = struct {
             .coff => {
                 try m.print("\t.{s} {s}\n", .{ if (g.binding == .weak) "weak" else "globl", name });
                 // GNU's linker puts the underscore there itself.
-                const seen = if (m.isPrefixed() and g.link[0] == '_') g.link[1..] else g.link;
+                const seen = if (m.isPrefixed() and !m.u.target.msvc() and g.link[0] == '_') g.link[1..] else g.link;
                 if (g.dllexport) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ seen, if (g.kind == .variable) ",data" else "" });
             },
         }
@@ -1863,7 +1920,8 @@ pub const Module = struct {
                     if (plain) try m.print("\t.section .{s},\"aw\",{c}{s}\n", .{ name, m.sigil(), name }) else try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ name, x.priority, m.sigil(), name });
                 },
                 .macho => {
-                    if (!first) return m.fail(0, "a function to be run after 'main' is not supported for macOS yet", none);
+                    // `registerEnds` made those before this.
+                    if (!first) return error.Unsupported;
                     try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
                 },
                 .coff => if (m.u.target.msvc()) try m.startSection(x) else {

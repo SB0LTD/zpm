@@ -1387,6 +1387,16 @@ pub fn start(l: *Lower) Error!void {
     return l.returnValue(.none);
 }
 
+/// Has the function `d` called when the program ends.
+pub fn registerEnd(l: *Lower, d: u32) Error!void {
+    const m = l.m;
+    const f = try l.addr(try l.global(try m.functionOf(d, .plain)));
+    const link = m.u.text(try m.u.symbols.intern(try m.linkName("__dso_handle")));
+    const file = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try m.symNamed(link, false) });
+    _ = try l.callNamed("__cxa_atexit", i32_rep, &.{ .{ .v = f }, .{ .v = try l.con(l.ptr, 0) }, .{ .v = file } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
+    return l.returnValue(.none);
+}
+
 /// A static variable of a function begins when its declaration is reached for the first time.
 pub fn localStatic(l: *Lower, d: u32) Error!void {
     const u = l.u;
