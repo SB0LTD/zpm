@@ -1,0 +1,718 @@
+//! DWARF 4 and 5 as assembly text. `Sink` writes entries one after the other and keeps their shapes
+//! for `.debug_abbrev`; the C++ front end uses it for its own tree. `write` makes everything from a
+//! `model.Model`, as C has it.
+//!
+//! The line table is the assembler's, from `.loc`.
+
+const std = @import("std");
+const model = @import("model.sig");
+const none = model.none;
+
+pub const Error = error{NoSpace};
+
+// Numbers of DWARF.
+pub const Tag = enum(u8) {
+    array = 0x01,
+    enumeration = 0x04,
+    parameter = 0x05,
+    lexical_block = 0x0b,
+    member = 0x0d,
+    pointer = 0x0f,
+    reference = 0x10,
+    compile_unit = 0x11,
+    structure = 0x13,
+    subroutine = 0x15,
+    typedef = 0x16,
+    @"union" = 0x17,
+    unspecified_parameters = 0x18,
+    inheritance = 0x1c,
+    member_pointer = 0x1f,
+    subrange = 0x21,
+    base = 0x24,
+    constant = 0x26,
+    enumerator = 0x28,
+    subprogram = 0x2e,
+    variable = 0x34,
+    @"volatile" = 0x35,
+    namespace = 0x39,
+    unspecified = 0x3b,
+    rvalue_reference = 0x42,
+    atomic = 0x47,
+};
+pub const At = enum(u16) {
+    location = 0x02,
+    name = 0x03,
+    byte_size = 0x0b,
+    bit_size = 0x0d,
+    stmt_list = 0x10,
+    low_pc = 0x11,
+    high_pc = 0x12,
+    language = 0x13,
+    comp_dir = 0x1b,
+    const_value = 0x1c,
+    containing_type = 0x1d,
+    accessibility = 0x32,
+    producer = 0x25,
+    prototyped = 0x27,
+    artificial = 0x34,
+    count = 0x37,
+    data_member_location = 0x38,
+    decl_file = 0x3a,
+    decl_line = 0x3b,
+    declaration = 0x3c,
+    encoding = 0x3e,
+    external = 0x3f,
+    frame_base = 0x40,
+    specification = 0x47,
+    type = 0x49,
+    virtuality = 0x4c,
+    ranges = 0x55,
+    data_bit_offset = 0x6b,
+    enum_class = 0x6d,
+    linkage_name = 0x6e,
+    noreturn = 0x87,
+    export_symbols = 0x89,
+    vector = 0x2107,
+};
+pub const op_addr = 0x03;
+pub const op_deref = 0x06;
+pub const op_consts = 0x11;
+pub const op_dup = 0x12;
+pub const op_fbreg = 0x91;
+pub const op_stack_value = 0x9f;
+/// Followed by 0 and the number of a local.
+pub const op_wasm_location = 0xed;
+pub const op_plus = 0x22;
+pub const op_breg = 0x70;
+pub const op_call_frame_cfa = 0x9c;
+
+pub const Expression = struct {
+    bytes: [32]u8 = undefined,
+    len: u8 = 0,
+    /// The address of this follows.
+    link: ?[]const u8 = null,
+
+    pub fn byte(x: *Expression, b: u8) void {
+        x.bytes[x.len] = b;
+        x.len += 1;
+    }
+    pub fn signed(x: *Expression, value: i64) void {
+        var v = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            const last = (v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0);
+            x.byte(if (last) low else low | 0x80);
+            if (last) return;
+        }
+    }
+    /// No register that anything counts from has a number above 31.
+    pub fn at(from: anytype) Expression {
+        var x: Expression = .{};
+        x.byte(op_breg + @as(u8, @intCast(from.reg)));
+        x.signed(from.off);
+        return x;
+    }
+    /// What the variables of a function count from.
+    pub fn frameBase() Expression {
+        var x: Expression = .{};
+        x.byte(op_call_frame_cfa);
+        return x;
+    }
+    /// The same for WebAssembly: what local `n` holds.
+    pub fn wasmFrameBase(n: u32) Expression {
+        // Five groups of seven bits: the length does not depend on the number.
+        var x: Expression = .{};
+        x.byte(op_wasm_location);
+        x.byte(0);
+        var v = n;
+        for (0..4) |_| {
+            x.byte(@as(u8, @intCast(v & 0x7f)) | 0x80);
+            v >>= 7;
+        }
+        x.byte(@intCast(v));
+        x.byte(op_stack_value);
+        return x;
+    }
+    pub fn fromFrame(off: i64) Expression {
+        var x: Expression = .{};
+        x.byte(op_fbreg);
+        x.signed(off);
+        return x;
+    }
+};
+
+pub const Value = union(enum) {
+    flag,
+    byte: u8,
+    half: u16,
+    number: u64,
+    signed: i64,
+    text: []const u8,
+    /// Number of a type; declaration of a member.
+    type: u32,
+    member: u32,
+    /// What stands inside of a type of two entries.
+    inner: u32,
+    address: []const u8,
+    /// Bytes between two labels.
+    length: [2][]const u8,
+    offset: []const u8,
+    /// Number of a list of ranges.
+    ranges: u32,
+    expression: Expression,
+
+    fn form(v: Value) u32 {
+        return switch (v) {
+            .flag => 0x19,
+            .byte => 0x0b,
+            .half => 0x05,
+            .number => 0x0f,
+            .signed => 0x0d,
+            .text => 0x08,
+            .type, .member, .inner => 0x13,
+            .address => 0x01,
+            .length => 0x06,
+            .offset, .ranges => 0x17,
+            .expression => 0x18,
+        };
+    }
+};
+
+/// One entry before it is written.
+pub const Entry = struct {
+    tag: Tag,
+    children: bool = false,
+    n: u32 = 0,
+    at: [14]At = undefined,
+    values: [14]Value = undefined,
+
+    pub fn add(e: *Entry, a: At, v: Value) void {
+        e.at[e.n] = a;
+        e.values[e.n] = v;
+        e.n += 1;
+    }
+};
+
+/// Shapes of entries: how many words follow, tag * 2 + children, pairs (attribute, form).
+pub const Shapes = struct {
+    words: []u32,
+    len: u32 = 0,
+
+    /// The number of the shape of `e`.
+    fn number(s: *Shapes, e: *const Entry) Error!u32 {
+        var words: [1 + 2 * 14]u32 = undefined;
+        words[0] = (@as(u32, @backingInt(e.tag)) << 1) | @intFromBool(e.children);
+        for (0..e.n) |k| {
+            words[1 + 2 * k] = @backingInt(e.at[k]);
+            words[2 + 2 * k] = e.values[k].form();
+        }
+        const want = words[0 .. 1 + 2 * e.n];
+        var at: u32 = 0;
+        var code: u32 = 1;
+        while (at < s.len) : (code += 1) {
+            const n = s.words[at];
+            if (std.mem.eql(u32, s.words[at + 1 ..][0..n], want)) return code;
+            at += 1 + n;
+        }
+        if (s.words.len - s.len < want.len + 1) return error.NoSpace;
+        s.words[s.len] = @intCast(want.len);
+        @memcpy(s.words[s.len + 1 ..][0..want.len], want);
+        s.len += @intCast(want.len + 1);
+        return code;
+    }
+};
+
+pub const Format = enum { elf, coff, macho };
+
+pub const Sink = struct {
+    w: *std.Io.Writer,
+    format: Format,
+    /// Bytes of an address.
+    word: u8,
+    /// In front of the type of a section: `@`, or `%` on ARM.
+    sigil: u8 = '@',
+    /// 4 or 5.
+    version: u16 = 4,
+    shapes: *Shapes,
+
+    pub fn print(x: *const Sink, comptime fmt: []const u8, args: anytype) Error!void {
+        x.w.print(fmt, args) catch return error.NoSpace;
+    }
+    /// What the names of labels begin with that no linker sees.
+    pub fn local(x: *const Sink) []const u8 {
+        return if (x.format == .macho) "L" else ".L";
+    }
+    pub fn wordName(x: *const Sink) []const u8 {
+        return switch (x.word) {
+            8 => ".quad",
+            4 => ".long",
+            else => ".short",
+        };
+    }
+    pub fn section(x: *const Sink, name: []const u8) Error!void {
+        switch (x.format) {
+            .elf => try x.print("\t.section .{s},\"\",{c}progbits\n", .{ name, x.sigil }),
+            .coff => try x.print("\t.section .{s},\"dr\"\n", .{name}),
+            // A name has at most 16 letters there.
+            .macho => try x.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
+        }
+    }
+    /// The place of `label`, which counts from `start` of its section.
+    fn offsetFrom(x: *const Sink, label: []const u8, start: []const u8) Error!void {
+        const l = x.local();
+        switch (x.format) {
+            .elf => try x.print("\t.long {s}{s}\n", .{ l, label }),
+            .coff => try x.print("\t.secrel32 {s}{s}\n", .{ l, label }),
+            .macho => try x.print("\t.long {s}{s}-{s}{s}\n", .{ l, label, l, start }),
+        }
+    }
+    pub fn string(x: *const Sink, text: []const u8) Error!void {
+        try x.print("\t.asciz \"", .{});
+        for (text) |c| switch (c) {
+            '"', '\\' => try x.print("\\{c}", .{c}),
+            ' '...'!', '#'...'[', ']'...'~' => try x.print("{c}", .{c}),
+            else => try x.print("\\{o:0>3}", .{c}),
+        };
+        try x.print("\"\n", .{});
+    }
+    fn symbol(x: *const Sink, name: []const u8) Error!void {
+        for (name) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '.' => {},
+            else => return x.print("\"{s}\"", .{name}),
+        };
+        try x.print("{s}", .{name});
+    }
+
+    /// Begins all sections and the unit. `ranges`: the code of the file, function by function.
+    /// `unit`: what stands in its entry besides that.
+    pub fn begin(x: *const Sink, unit: *const Entry, ranges: anytype) Error!void {
+        const l = x.local();
+        try x.section("debug_line");
+        try x.print("{s}debug_line0:\n", .{l});
+        try x.section("debug_abbrev");
+        try x.print("{s}debug_abbrev0:\n", .{l});
+        if (x.version < 5) {
+            try x.section("debug_ranges");
+        } else {
+            try x.section("debug_rnglists");
+            // No table of offsets: the lists are named by their places.
+            try x.print("{s}debug_lists0:\n\t.long {s}debug_lists2-{s}debug_lists1\n{s}debug_lists1:\n\t.short 5\n\t.byte {d}, 0\n\t.long 0\n", .{ l, l, l, l, x.word });
+        }
+        try x.rangeList("debug_ranges0", ranges);
+        try x.section("debug_info");
+        try x.print("{s}debug_info0:\n\t.long {s}debug_info2-{s}debug_info1\n{s}debug_info1:\n\t.short {d}\n", .{ l, l, l, l, x.version });
+        if (x.version >= 5) try x.print("\t.byte 1, {d}\n", .{x.word});
+        try x.offsetFrom("debug_abbrev0", "debug_abbrev0");
+        if (x.version < 5) try x.print("\t.byte {d}\n", .{x.word});
+        var e = unit.*;
+        e.add(.stmt_list, .{ .offset = "debug_line0" });
+        e.add(.low_pc, .{ .address = "0" });
+        e.add(.ranges, .{ .ranges = 0 });
+        try x.put(&e);
+    }
+    /// Ranges of code under `name`, in the section that is open: anything with `start` and `end`. What
+    /// has no `start` is left out.
+    pub fn rangeList(x: *const Sink, name: []const u8, ranges: anytype) Error!void {
+        try x.print("{s}{s}:\n", .{ x.local(), name });
+        const word = x.wordName();
+        for (ranges) |*r| {
+            if (r.start.len == 0) continue;
+            if (x.version >= 5) try x.print("\t.byte 6\n", .{});
+            try x.print("\t{s} {s}, {s}\n", .{ word, r.start, r.end });
+        }
+        if (x.version >= 5) try x.print("\t.byte 0\n", .{}) else try x.print("\t{s} 0, 0\n", .{word});
+    }
+    /// One more list, while the entries are being written; `Value.ranges` names it by its number,
+    /// which is not 0.
+    pub fn moreRanges(x: *const Sink, number: u32, ranges: anytype) Error!void {
+        var buf: [32]u8 = undefined;
+        try x.toRanges();
+        try x.rangeList(std.fmt.bufPrint(&buf, "debug_ranges{d}", .{number}) catch unreachable, ranges);
+        try x.section("debug_info");
+    }
+    fn toRanges(x: *const Sink) Error!void {
+        try x.section(if (x.version < 5) "debug_ranges" else "debug_rnglists");
+    }
+    /// Ends the unit and writes the shapes.
+    pub fn end(x: *const Sink) Error!void {
+        const l = x.local();
+        try x.close();
+        try x.print("{s}debug_info2:\n", .{l});
+        if (x.version >= 5) {
+            try x.toRanges();
+            try x.print("{s}debug_lists2:\n", .{l});
+        }
+        try x.section("debug_abbrev");
+        var at: u32 = 0;
+        var code: u32 = 1;
+        while (at < x.shapes.len) : (code += 1) {
+            const words = x.shapes.words[at + 1 ..][0..x.shapes.words[at]];
+            at += 1 + @as(u32, @intCast(words.len));
+            try x.print("\t.uleb128 {d}, {d}\n\t.byte {d}\n", .{ code, words[0] >> 1, words[0] & 1 });
+            var k: usize = 1;
+            while (k < words.len) : (k += 2) try x.print("\t.uleb128 {d}, {d}\n", .{ words[k], words[k + 1] });
+            try x.print("\t.byte 0, 0\n", .{});
+        }
+        try x.print("\t.byte 0\n", .{});
+    }
+
+    pub fn put(x: *const Sink, e: *const Entry) Error!void {
+        const l = x.local();
+        try x.print("\t.uleb128 {d}\n", .{try x.shapes.number(e)});
+        for (e.values[0..e.n]) |v| switch (v) {
+            .flag => {},
+            .byte => |y| try x.print("\t.byte {d}\n", .{y}),
+            .half => |y| try x.print("\t.short {d}\n", .{y}),
+            .number => |y| try x.print("\t.uleb128 {d}\n", .{y}),
+            .signed => |y| try x.print("\t.sleb128 {d}\n", .{y}),
+            .text => |y| try x.string(y),
+            .type => |y| try x.print("\t.long {s}debug_type{d}-{s}debug_info0\n", .{ l, y, l }),
+            .member => |y| try x.print("\t.long {s}debug_member{d}-{s}debug_info0\n", .{ l, y, l }),
+            .inner => |y| try x.print("\t.long {s}debug_inner{d}-{s}debug_info0\n", .{ l, y, l }),
+            .address => |y| try x.print("\t{s} {s}\n", .{ x.wordName(), y }),
+            .length => |y| try x.print("\t.long {s}-{s}\n", .{ y[1], y[0] }),
+            .offset => |y| try x.offsetFrom(y, y),
+            .ranges => |y| {
+                var buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&buf, "debug_ranges{d}", .{y}) catch unreachable;
+                try x.offsetFrom(name, if (x.version < 5) "debug_ranges0" else "debug_lists0");
+            },
+            .expression => |*y| {
+                try x.print("\t.uleb128 {d}\n", .{@as(u32, y.len) + if (y.link != null) x.word else 0});
+                for (y.bytes[0..y.len]) |b| try x.print("\t.byte {d}\n", .{b});
+                if (y.link) |link| {
+                    try x.print("\t{s} ", .{x.wordName()});
+                    try x.symbol(link);
+                    try x.print("\n", .{});
+                }
+            },
+        };
+    }
+    /// The end of what is inside of an entry.
+    pub fn close(x: *const Sink) Error!void {
+        try x.print("\t.byte 0\n", .{});
+    }
+};
+
+pub const Options = struct {
+    w: *std.Io.Writer,
+    format: Format,
+    word: u8,
+    sigil: u8 = '@',
+    version: u16 = 4,
+    /// Registers are locals of WebAssembly.
+    wasm: bool = false,
+    /// Room for the shapes of entries: a few thousand words.
+    shapes: []u32,
+};
+
+/// Everything in `m`. Of the members of classes it knows what C has: fields and bits, besides bases
+/// that are not virtual.
+pub fn write(m: *const model.Model, o: Options) Error!void {
+    var shapes: Shapes = .{ .words = o.shapes };
+    const x: Sink = .{ .w = o.w, .format = o.format, .word = o.word, .sigil = o.sigil, .version = o.version, .shapes = &shapes };
+    var unit: Entry = .{ .tag = .compile_unit, .children = true };
+    if (m.producer.len != 0) unit.add(.producer, .{ .text = m.producer });
+    // C99, C++14; from version 5 on C11 and C++17 have numbers.
+    unit.add(.language, .{ .half = switch (m.language) {
+        .c => if (o.version < 5) 0x0c else 0x1d,
+        .cpp => if (o.version < 5) 0x21 else 0x2b,
+    } });
+    unit.add(.name, .{ .text = m.path });
+    if (m.directory.len != 0) unit.add(.comp_dir, .{ .text = m.directory });
+    try x.begin(&unit, m.functions);
+    var t: Tree = .{ .x = &x, .m = m, .wasm = o.wasm };
+    for (m.functions) |*f| try t.function(f);
+    for (m.globals) |*g| {
+        var e: Entry = .{ .tag = .variable };
+        e.add(.name, .{ .text = g.name });
+        source(&e, g);
+        typed(&e, g.type);
+        if (g.external) e.add(.external, .flag);
+        // Where the variables of a thread are the assembler cannot say.
+        if (!g.thread_local) e.add(.location, .{ .expression = address(g.link) });
+        try x.put(&e);
+    }
+    for (0..m.types.len) |i| try t.typeEntry(@intCast(i));
+    try x.end();
+}
+
+fn source(e: *Entry, y: anytype) void {
+    if (y.file == 0) return;
+    e.add(.decl_file, .{ .number = y.file });
+    e.add(.decl_line, .{ .number = y.line });
+}
+fn typed(e: *Entry, t: u32) void {
+    if (t != none) e.add(.type, .{ .type = t });
+}
+fn address(link: []const u8) Expression {
+    var p: Expression = .{ .link = link };
+    p.byte(op_addr);
+    return p;
+}
+
+const Tree = struct {
+    x: *const Sink,
+    m: *const model.Model,
+    wasm: bool,
+    lists: u32 = 0,
+
+    fn function(t: *Tree, f: *const model.Function) Error!void {
+        const x = t.x;
+        const m = t.m;
+        const ty: ?*const model.Type = if (f.type != none) &m.types[f.type] else null;
+        var e: Entry = .{ .tag = .subprogram, .children = true };
+        e.add(.name, .{ .text = f.name });
+        source(&e, f);
+        if (ty) |y| {
+            if (m.language == .c) e.add(.prototyped, .flag);
+            typed(&e, y.of);
+        }
+        if (f.external) e.add(.external, .flag);
+        if (f.artificial) e.add(.artificial, .flag);
+        if (f.no_return) e.add(.noreturn, .flag);
+        e.add(.low_pc, .{ .address = f.start });
+        e.add(.high_pc, .{ .length = .{ f.start, f.end } });
+        if (!t.wasm) e.add(.frame_base, .{ .expression = .frameBase() }) else if (f.frame) |r| e.add(.frame_base, .{ .expression = .wasmFrameBase(r.reg) });
+        try x.put(&e);
+        try t.block(f, 0, 0);
+        if (ty) |y| if (y.variadic) try x.put(&.{ .tag = .unspecified_parameters });
+        try x.close();
+    }
+    fn block(t: *Tree, f: *const model.Function, scope: u32, depth: u32) Error!void {
+        const x = t.x;
+        const m = t.m;
+        for (m.variables[f.first..][0..f.n]) |*y| {
+            if (y.scope != scope) continue;
+            var e: Entry = .{ .tag = if (y.parameter) .parameter else .variable };
+            e.add(.name, .{ .text = y.name });
+            source(&e, y);
+            typed(&e, y.type);
+            if (y.artificial) e.add(.artificial, .flag);
+            switch (y.place) {
+                .gone => {},
+                .memory, .behind => |at| {
+                    var p: Expression = if (t.wasm) .fromFrame(at.off) else .at(at);
+                    if (y.place == .behind) p.byte(op_deref);
+                    e.add(.location, .{ .expression = p });
+                },
+                .static => |link| e.add(.location, .{ .expression = address(link) }),
+            }
+            try x.put(&e);
+        }
+        const all = m.scopes[f.first_scope..][0..f.scopes];
+        for (all, 0..) |*s, i| {
+            if (s.parent != scope or i == scope) continue;
+            const inner: u32 = @intCast(i);
+            const shown = for (m.variables[f.first..][0..f.n]) |*y| {
+                if (y.scope == inner) break true;
+            } else false;
+            // Deeper than anybody looks.
+            if (depth == 200) continue;
+            // One without variables is not shown: what is in it stands in the one around.
+            if (!shown) {
+                try t.block(f, inner, depth + 1);
+                continue;
+            }
+            // Nothing is left of its code.
+            if (s.n == 0) continue;
+            var e: Entry = .{ .tag = .lexical_block, .children = true };
+            const ranges = m.ranges[s.first..][0..s.n];
+            if (ranges.len == 1) {
+                e.add(.low_pc, .{ .address = ranges[0].start });
+                e.add(.high_pc, .{ .length = .{ ranges[0].start, ranges[0].end } });
+            } else {
+                t.lists += 1;
+                try x.moreRanges(t.lists, ranges);
+                e.add(.ranges, .{ .ranges = t.lists });
+            }
+            try x.put(&e);
+            try t.block(f, inner, depth + 1);
+            try x.close();
+        }
+    }
+
+    fn typeEntry(t: *Tree, number: u32) Error!void {
+        const x = t.x;
+        const m = t.m;
+        const y = &m.types[number];
+        var e: Entry = .{ .tag = .unspecified };
+        const label = "{s}debug_type{d}:\n";
+        const args = .{ x.local(), number };
+        switch (y.kind) {
+            .base => {
+                const encoding: ?u8 = switch (y.encoding) {
+                    .boolean => 2,
+                    .complex => 3,
+                    .float => 4,
+                    .signed => 5,
+                    .char, .signed_char => 6,
+                    .unsigned => 7,
+                    .unsigned_char => 8,
+                    .utf => 0x10,
+                    .wide => 5,
+                    .nullptr, .unknown => null,
+                };
+                e.add(.name, .{ .text = y.name });
+                if (encoding) |z| {
+                    e.tag = .base;
+                    e.add(.byte_size, .{ .number = y.size });
+                    e.add(.encoding, .{ .byte = z });
+                }
+            },
+            .pointer, .reference, .rvalue_reference => {
+                e.tag = switch (y.kind) {
+                    .pointer => .pointer,
+                    .reference => .reference,
+                    else => .rvalue_reference,
+                };
+                e.add(.byte_size, .{ .byte = x.word });
+                typed(&e, y.of);
+            },
+            .member_pointer => {
+                e.tag = .member_pointer;
+                typed(&e, y.of);
+                if (y.class != none) e.add(.containing_type, .{ .type = y.class });
+            },
+            .qualified => {
+                if (y.is_const and y.is_volatile) {
+                    // Around another one that nobody else refers to.
+                    e.tag = .constant;
+                    try x.print("{s}debug_inner{d}:\n", .{ x.local(), number });
+                    var inner: Entry = .{ .tag = .@"volatile" };
+                    typed(&inner, y.of);
+                    try x.put(&inner);
+                    e.add(.type, .{ .inner = number });
+                } else {
+                    e.tag = if (y.is_const) .constant else .@"volatile";
+                    typed(&e, y.of);
+                }
+            },
+            .atomic => {
+                e.tag = .atomic;
+                typed(&e, y.of);
+            },
+            .typedef => {
+                e.tag = .typedef;
+                e.add(.name, .{ .text = y.name });
+                source(&e, y);
+                typed(&e, y.of);
+            },
+            .array, .vector => {
+                e.tag = .array;
+                e.children = true;
+                if (y.kind == .vector) e.add(.vector, .flag);
+                typed(&e, y.of);
+                try x.print(label, args);
+                try x.put(&e);
+                var z: Entry = .{ .tag = .subrange };
+                if (y.count) |n| z.add(.count, .{ .number = n });
+                try x.put(&z);
+                return x.close();
+            },
+            .function => {
+                e.tag = .subroutine;
+                e.children = true;
+                if (m.language == .c) e.add(.prototyped, .flag);
+                typed(&e, y.of);
+                try x.print(label, args);
+                try x.put(&e);
+                for (m.params[y.first..][0..y.n]) |p| {
+                    var z: Entry = .{ .tag = .parameter };
+                    typed(&z, p);
+                    try x.put(&z);
+                }
+                if (y.variadic) try x.put(&.{ .tag = .unspecified_parameters });
+                return x.close();
+            },
+            .enumeration, .structure, .class, .@"union" => return t.withMembers(number, y),
+        }
+        try x.print(label, args);
+        try x.put(&e);
+    }
+    fn withMembers(t: *Tree, number: u32, y: *const model.Type) Error!void {
+        const x = t.x;
+        var e: Entry = .{ .children = true, .tag = switch (y.kind) {
+            .enumeration => .enumeration,
+            .@"union" => .@"union",
+            else => .structure,
+        } };
+        if (y.name.len != 0) e.add(.name, .{ .text = y.name });
+        source(&e, y);
+        if (y.complete) e.add(.byte_size, .{ .number = y.size }) else e.add(.declaration, .flag);
+        if (y.kind == .enumeration) typed(&e, y.of);
+        try x.print("{s}debug_type{d}:\n", .{ x.local(), number });
+        try x.put(&e);
+        for (t.m.members[y.first..][0..y.n]) |*z| {
+            var f: Entry = .{ .tag = .member };
+            if (z.name.len != 0) f.add(.name, .{ .text = z.name });
+            switch (z.kind) {
+                .enumerator => {
+                    f.tag = .enumerator;
+                    f.add(.const_value, switch (z.value) {
+                        .u => |v| .{ .number = v },
+                        .i => |v| .{ .signed = v },
+                    });
+                },
+                .field => {
+                    source(&f, z);
+                    typed(&f, z.type);
+                    f.add(.data_member_location, .{ .number = z.offset });
+                },
+                .bits => {
+                    source(&f, z);
+                    typed(&f, z.type);
+                    f.add(.bit_size, .{ .number = z.bits });
+                    f.add(.data_bit_offset, .{ .number = z.bit });
+                },
+                .base => {
+                    f.tag = .inheritance;
+                    typed(&f, z.type);
+                    f.add(.data_member_location, .{ .number = z.offset });
+                },
+                .virtual_base, .static, .method, .table => continue,
+            }
+            try x.put(&f);
+        }
+        try x.close();
+    }
+};
+
+test write {
+    const types = [_]model.Type{
+        .{ .kind = .base, .name = "int", .size = 4, .encoding = .signed },
+        .{ .kind = .structure, .name = "Pair", .size = 8, .n = 2 },
+        .{ .kind = .pointer, .of = 1, .size = 8 },
+        .{ .kind = .qualified, .of = 0, .is_const = true, .is_volatile = true },
+    };
+    const members = [_]model.Member{
+        .{ .kind = .field, .name = "a", .type = 0 },
+        .{ .kind = .bits, .name = "b", .type = 0, .offset = 4, .bit = 32, .bits = 3 },
+    };
+    const m: model.Model = .{
+        .path = "a.c",
+        .types = &types,
+        .members = &members,
+        .functions = &.{.{ .name = "main", .link = "main", .external = true, .start = ".Lb", .end = ".Le", .scopes = 2, .n = 2 }},
+        .scopes = &.{ .{}, .{ .parent = 0, .first = 0, .n = 2 } },
+        .ranges = &.{ .{ .start = ".L1", .end = ".L2" }, .{ .start = ".L3", .end = ".Le" } },
+        .variables = &.{
+            .{ .name = "p", .type = 2, .parameter = true, .place = .{ .memory = .{ .reg = 6, .off = -24 } } },
+            .{ .name = "i", .type = 3, .scope = 1, .place = .gone },
+        },
+    };
+    for ([_]u16{ 4, 5 }) |version| {
+        var buf: [16 << 10]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var shapes: [500]u32 = undefined;
+        try write(&m, .{ .w = &w, .format = .elf, .word = 8, .version = version, .shapes = &shapes });
+        const text = w.buffered();
+        const list = if (version == 4) ".Ldebug_ranges1:\n\t.quad .L1, .L2\n\t.quad .L3, .Le\n\t.quad 0, 0\n" else ".Ldebug_ranges1:\n\t.byte 6\n\t.quad .L1, .L2\n\t.byte 6\n\t.quad .L3, .Le\n\t.byte 0\n";
+        for ([_][]const u8{ list, "\t.asciz \"Pair\"\n", "\t.long .Ldebug_type2-.Ldebug_info0\n", "\t.long .Ldebug_inner3-.Ldebug_info0\n", "\t.byte 118\n\t.byte 104\n", if (version == 4) "\t.short 4\n" else "\t.short 5\n\t.byte 1, 8\n" }) |part|
+            if (std.mem.indexOf(u8, text, part) == null) {
+                std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+                return error.TestUnexpectedResult;
+            };
+    }
+}

@@ -95,6 +95,7 @@ test {
     _ = gen_unwind;
     _ = landing;
     _ = debug;
+    _ = @import("debug_codeview.sig");
     _ = variadic;
     _ = atomics;
     _ = builtins;

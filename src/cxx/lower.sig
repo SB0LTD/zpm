@@ -100,6 +100,8 @@ pub const u64_rep: Rep = .{ .int = u64_int };
 pub const Local = struct {
     decl: u32,
     where: Where,
+    /// For debuggers: the block it is in, of `Module.blocks`.
+    block: u32 = 0,
 
     pub const Where = union(enum) {
         slot: u32,
@@ -109,6 +111,12 @@ pub const Local = struct {
         caller: i64,
     };
 };
+
+/// For debuggers: a statement with variables of its own. The first of a function is the function.
+pub const Block = struct { parent: u32 };
+/// Where an instruction comes from, when debuggers ask: `ir.Inst.loc` is one more than the number of
+/// one of these. Otherwise it is the position itself.
+pub const Spot = struct { loc: u32, block: u32 };
 
 /// An object to be destroyed, or something else to be done when control leaves.
 pub const Cleanup = struct {
@@ -323,6 +331,9 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
     m.filters.len = 0;
     m.actions.len = 0;
     m.chain.len = 0;
+    m.spots.len = 0;
+    m.blocks.len = 0;
+    _ = try m.blocks.add(.{ .parent = none });
     // The newest first: then the places of the older ones are as they were.
     while (m.local_list.len != 0) {
         m.local_list.len -= 1;
@@ -425,6 +436,7 @@ pub const Lower = struct {
     /// The statement being made, and which of its parts.
     scope: u32 = none,
     child: u32 = 0,
+    debug_block: u32 = 0,
     labels: [512]struct { decl: u32, block: B } = undefined,
     nlabels: u32 = 0,
     /// Where all computed gotos meet, and what they were given.
@@ -615,9 +627,24 @@ pub const Lower = struct {
 
     // ---- instructions ----
 
+    fn spot(l: *Lower) Error!u32 {
+        const m = l.m;
+        if (m.debug == null or l.loc == 0) return l.loc;
+        const n = m.spots.len;
+        if (n != 0) {
+            const last = m.spots.at(n - 1);
+            if (last.loc == l.loc and last.block == l.debug_block) return n;
+        }
+        return try m.spots.add(.{ .loc = l.loc, .block = l.debug_block }) + 1;
+    }
+    /// What follows belongs to a block of its own; the caller puts `debug_block` back.
+    pub fn openBlock(l: *Lower) Error!void {
+        if (l.m.debug == null) return;
+        l.debug_block = try l.m.blocks.add(.{ .parent = l.debug_block });
+    }
     pub fn add(l: *Lower, inst: ir.Inst) Error!V {
         var i = inst;
-        i.loc = l.loc;
+        i.loc = try l.spot();
         if (i.op == .param) {
             // All of them stand first.
             const v = try l.f.make(i);
@@ -1795,7 +1822,7 @@ pub const Lower = struct {
             m.local_list.at(i).where = where;
             return;
         }
-        try m.locals.put(d, try m.local_list.add(.{ .decl = d, .where = where }));
+        try m.locals.put(d, try m.local_list.add(.{ .decl = d, .where = where, .block = l.debug_block }));
     }
     /// Where variable `d` of this function is; null if it has none. A reference is what it refers to.
     pub fn localRef(l: *Lower, d: u32) Error!?Ref {
@@ -1978,7 +2005,7 @@ pub const Lower = struct {
     }
     fn early(l: *Lower, inst: ir.Inst) Error!V {
         var i = inst;
-        i.loc = l.loc;
+        i.loc = try l.spot();
         const v = try l.f.make(i);
         if (l.full.after == none) l.f.linkFirst(l.full.block, v) else l.f.linkAfter(l.full.after, v);
         l.full.after = v;

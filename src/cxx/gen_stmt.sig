@@ -40,11 +40,18 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
     const work = l.m.work.pos;
     const scope = l.scope;
     const child = l.child;
+    const block = l.debug_block;
     defer {
         l.m.work.pos = work;
         l.scope = scope;
         l.child = child;
+        l.debug_block = block;
     }
+    // The body of the function is no other block than the function.
+    if (i != l.body) switch (x.op) {
+        .compound, .@"if", .@"while", .@"for", .range_for, .@"switch" => try l.openBlock(),
+        else => {},
+    };
     switch (x.op) {
         .empty => {},
         .asm_stmt => {

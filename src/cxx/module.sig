@@ -360,6 +360,9 @@ pub const Module = struct {
     blobs: base.List(u8),
     locals: Table,
     local_list: base.List(lower.Local),
+    /// Only for debuggers.
+    spots: base.List(lower.Spot),
+    blocks: base.List(lower.Block),
     cleanups: base.List(lower.Cleanup),
     cases: base.List(lower.Case),
     /// Where the coroutine being made goes on after its first stop, its second ...
@@ -419,6 +422,8 @@ pub const Module = struct {
             .blobs = try .init(a, k.blobs),
             .locals = try .init(a, k.locals),
             .local_list = try .init(a, k.locals),
+            .spots = try .init(a, if (c.debug != null) k.syms else 0),
+            .blocks = try .init(a, if (c.debug != null) k.locals else 1),
             .cleanups = try .init(a, k.locals),
             .cases = try .init(a, k.locals),
             .resumes = try .init(a, k.locals / 4),
