@@ -2030,6 +2030,10 @@ pub const Words = struct {
     /// Where the code of another place in the source begins (`M.loc`); empty: nobody asks.
     lines: []Line = &.{},
     nl: usize = 0,
+    /// Room for the places of the numbers of four bytes in Thumb-1 code, which stand between its
+    /// instructions with the lowest byte first; empty: nobody asks. Those of `refs` are not here.
+    data: []u32 = &.{},
+    nd: usize = 0,
 
     pub const Jump = struct { at: u32, nr: u32, m: M };
     /// In Thumb-1 `at` is, for a `sym`, where the number stands. `near`: with `relative` and
@@ -2114,6 +2118,7 @@ pub const Words = struct {
         p.nr = 0;
         p.nu = 0;
         p.nl = 0;
+        p.nd = 0;
         p.pool = .{ .tries = p.pool.tries };
         p.lost_lr = false;
         @memset(p.labels, none);
