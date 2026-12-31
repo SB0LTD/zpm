@@ -119,6 +119,8 @@ pub const Options = struct {
     general_only: bool = false,
     /// So it is in the whole program: floats and vectors are arguments as integers.
     soft: bool = false,
+    /// The processor computes with floats and has no instruction for a square root: the C library does it.
+    no_fsqrt: bool = false,
     /// Registers for floats only where the program computes with floats.
     implicit_float: bool = true,
     /// RISC-V: the bytes of a register for floating point, 0 without any.

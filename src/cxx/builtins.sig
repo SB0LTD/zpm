@@ -571,10 +571,14 @@ fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {
     if (std.meta.stringToEnum(Short, f.name)) |s| switch (l.repOf(u.tree(args[0]).ty)) {
         .flt => |t| {
             const v = (try l.expr(args[0])).v;
-            if (s == .sqrt or s == .sqrtf) return .{ .v = try l.un(.fsqrt, t, v) };
+            if (s == .sqrt or s == .sqrtf) {
+                if (!l.m.o.no_fsqrt) return .{ .v = try l.un(.fsqrt, t, v) };
+                if (x.loc != 0) l.loc = x.loc;
+                return l.callNamed(if (t == .f32) "sqrtf" else "sqrt", l.repOf(x.ty), &.{.{ .v = v }}, &.{l.repOf(u.tree(args[0]).ty)});
+            }
             const size = try l.un(.fabs, t, v);
             if (args.len == 1) return .{ .v = size };
-            const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), if (t == .f32) 3 else 7), false);
+            const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), if (l.isBig()) 0 else if (t == .f32) 3 else 7), false);
             return .{ .v = try l.sel(t, try l.cmpc(.slt, .i8, sign, 0), try l.un(.fneg, t, size), size) };
         },
         .int => |n| {
