@@ -21,6 +21,7 @@ const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 const layout = @import("layout.sig");
@@ -529,7 +530,9 @@ fn markNull(l: *Lower, to: Ref, ty: Type) Error!void {
 
 /// Copies the bytes of a class. `part`: the object may be a base, with others in its padding.
 pub fn copyObject(l: *Lower, to: Ref, from: Ref, ty: Type, part: bool) Error!void {
-    return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from), try extent(l, ty, part));
+    const size = try extent(l, ty, part);
+    if (try x86_vectors.copy(l, ty, to, from, size, false)) return;
+    return l.copy(try l.objectAt(ty, to), try l.objectAt(ty, from), size);
 }
 
 /// The rest of a function that copies or moves an object, or gives a lambda as a pointer.

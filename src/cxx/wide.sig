@@ -109,6 +109,10 @@ pub fn make(r: *Runner, i: u32, t: *const Tree, to: Address) Error!void {
             }
             const b: features.Builtin = @fromBackingInt(@as(u8, @intCast(f.a)));
             if (b == .__builtin_shufflevector) return shuffle(r, i, t, to);
+            if (b == .general_function) {
+                _ = try elementwise(r, i, t, to);
+                return;
+            }
             return r.fail(i, "this function is no constant");
         },
         .statement_expr => {
@@ -426,6 +430,65 @@ fn shuffle(r: *Runner, i: u32, t: *const Tree, to: Address) Error!void {
         // -1: the program does not care.
         const j: u32 = if (n.int < 0) 0 else if (n.int < 2 * @as(i128, v.n)) @intCast(n.int) else return r.fail(i, not_constant);
         try setLane(r, i, &w, to, @intCast(k - 2), if (j < v.n) try lane(r, i, &v, a, j) else try lane(r, i, &v, b, j - v.n));
+    }
+}
+
+/// The simple ones of the `__builtin_elementwise_` functions of x86_vectors.sig: of numbers their
+/// value, of vectors in the new object at `to`.
+pub fn elementwise(r: *Runner, i: u32, t: *const Tree, to: ?Address) Error!Value {
+    const u = r.p.u;
+    const no = "this function is no constant";
+    const what = std.mem.cutPrefix(u8, u.text(u.tree(t.a).b), "__builtin_elementwise_") orelse return r.fail(i, no);
+    const n = u.list(t.b).len;
+    if (n == 0 or n > 2) return r.fail(i, no);
+    var x: [2]Value = undefined;
+    for (0..n) |k| x[k] = try r.eval(u.list(t.b)[k]);
+    const ty = u.types.unatomic(t.ty);
+    if (u.types.kind(ty) != .vector) return each(r, i, what, x[0..n], ty.bare());
+    const v = try lanesOf(r, i, ty);
+    const place = to orelse return r.fail(i, no);
+    for (0..v.n) |j| {
+        var e: [2]Value = undefined;
+        for (0..n) |k| e[k] = try lane(r, i, &v, try addressOf(r, i, x[k]), @intCast(j));
+        try setLane(r, i, &v, place, @intCast(j), try each(r, i, what, e[0..n], v.of));
+    }
+    return .nothing;
+}
+fn each(r: *Runner, i: u32, what: []const u8, x: []const Value, ty: Type) Error!Value {
+    const u = r.p.u;
+    const Which = enum { max, min, abs, add_sat, sub_sat, popcount };
+    const no = "this function is no constant";
+    const w = std.meta.stringToEnum(Which, what) orelse return r.fail(i, no);
+    if (x.len != @as(usize, if (w == .abs or w == .popcount) 1 else 2)) return r.fail(i, no);
+    for (x) |e| if (std.meta.activeTag(e) != std.meta.activeTag(x[0])) return r.fail(i, not_constant);
+    switch (x[0]) {
+        .real => |a| switch (w) {
+            .abs => return .{ .real = @abs(a) },
+            .max, .min => {
+                const b = x[1].real;
+                // One that is no number loses.
+                const first = std.math.isNan(b) or (if (w == .max) a > b else a < b);
+                return .{ .real = if (first) a else b };
+            },
+            else => return r.fail(i, no),
+        },
+        .int => |a| {
+            const bits = u.types.intBits(ty);
+            if (bits == 0 or bits > 64) return r.fail(i, no);
+            const signed = u.types.isSigned(ty);
+            const high = (@as(i128, 1) << @intCast(if (signed) bits - 1 else bits)) - 1;
+            const low: i128 = if (signed) -high - 1 else 0;
+            const y: i128 = switch (w) {
+                .abs => if (a < 0) -a else a,
+                .popcount => @popCount(@as(u128, @bitCast(a)) & ((@as(u128, 1) << @intCast(bits)) - 1)),
+                .max => @max(a, x[1].int),
+                .min => @min(a, x[1].int),
+                .add_sat => std.math.clamp(a + x[1].int, low, high),
+                .sub_sat => std.math.clamp(a - x[1].int, low, high),
+            };
+            return .{ .int = constant.wrap(r.p, ty, y) };
+        },
+        else => return r.fail(i, not_constant),
     }
 }
 

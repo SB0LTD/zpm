@@ -122,6 +122,19 @@ pub const Set = struct {
     }
 };
 
+/// Features as people write them, for errors: `sse4_1,avx512vl` is `sse4.1,avx512vl`.
+pub fn spelled(names: []const u8, buf: *[96]u8) []const u8 {
+    const n = @min(names.len, buf.len);
+    var word: usize = 0;
+    for (names[0..n], buf[0..n], 0..) |c, *o, i| {
+        if (c == ',' or c == '|') word = i + 1;
+        const from = names[word..];
+        const dot = std.mem.startsWith(u8, from, "sse4_") or std.mem.startsWith(u8, from, "avx10_");
+        o.* = if (c != '_') c else if (dot) '.' else '-';
+    }
+    return buf[0..n];
+}
+
 /// Whether a function with `s` may use what needs `needs`.
 pub fn allows(s: Set, needs: []const u8) bool {
     var ways = std.mem.splitScalar(u8, needs, '|');

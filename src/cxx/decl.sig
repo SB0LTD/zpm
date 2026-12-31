@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const x86_vectors = @import("x86_vectors.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -45,6 +46,8 @@ pub const Attributes = struct {
     alignment: u32 = 0,
     abi_tag: Sym = none,
     asm_name: Sym = none,
+    /// The text of `target("...")`, on an x86.
+    target: Sym = none,
     /// Of `vector_size` the bytes, of `ext_vector_type` the elements, or the tree that says how many
     /// there are. `vectorType` carries it out where `takes_vector` is set.
     vector: enum { none, bytes, elements, dependent } = .none,
@@ -65,6 +68,7 @@ pub const Attributes = struct {
         a.alignment = @max(a.alignment, b.alignment);
         if (b.abi_tag != none) a.abi_tag = b.abi_tag;
         if (b.asm_name != none) a.asm_name = b.asm_name;
+        if (b.target != none) a.target = b.target;
         if (b.visibility != .none) a.visibility = b.visibility;
         if (!b.links) return;
         a.links = true;
@@ -244,6 +248,10 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         a.mode = p.token().sym;
         p.next();
         return p.expect(.r_paren);
+    }
+    if (open and eql(u8, n, "target")) {
+        a.target = try x86_vectors.readTarget(p);
+        return;
     }
     if (open and eql(u8, n, "abi_tag")) {
         p.next();
@@ -1720,7 +1728,8 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
     f.used = a.used;
     f.deprecated = f.deprecated or a.deprecated;
     f.always_inline = a.always_inline;
-    f.no_inline = a.no_inline;
+    // Nobody puts it where its instructions are not allowed.
+    f.no_inline = a.no_inline or (a.target != none and !a.always_inline);
     f.c_linkage = p.c_linkage;
     f.internal = p.u.decl(p.u.scope(p.u.namespaceAround(p.scope)).decl).flags.internal;
     return f;
@@ -1996,6 +2005,10 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         if (s.attributes.asm_name != none) x.asm_name = s.attributes.asm_name;
         try setLinkage(p, old, &s.attributes);
         const o = u.funcOf(old);
+        if (s.attributes.target != none) {
+            o.target = s.attributes.target;
+            x.flags.no_inline = x.flags.no_inline or !x.flags.always_inline;
+        }
         if (o.reading or o.body != none or !o.body_tokens.empty()) {
             // The body names the parameters it was written with: a friend declaration in a class that is
             // completed in the middle of it, for one.
@@ -2050,6 +2063,7 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
         .virtual = s.virtual,
         .explicit = s.explicit,
         .excluded = s.attributes.excluded,
+        .target = s.attributes.target,
         .explicit_this = part.explicit_this,
         .deduce_result = check.hasAuto(p, u.types.node(ty).a),
         .noexcept_tokens = part.noexcept_tokens,

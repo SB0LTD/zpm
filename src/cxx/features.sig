@@ -3,6 +3,7 @@
 //! the libraries take another way when the answer is no.
 
 const std = @import("std");
+const x86 = @import("opt").x86_lower;
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -13,6 +14,8 @@ pub const Options = struct {
     thread_sanitizer: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// The processor is an x86: `__has_builtin` knows its functions.
+    x86: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -252,6 +255,10 @@ pub const Builtin = enum(u8) {
     __builtin_coro_noop,
     __builtin_coro_frame,
     __builtin_coro_size,
+    // x86_vectors.sig; the name stands in the tree of the callee.
+    /// One of `__builtin_ia32_`.
+    ia32_function,
+    general_function,
     // builtins.sig
     /// One of `libraryFunction`.
     library_function,
@@ -345,6 +352,37 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
         }
     }
     return null;
+}
+
+/// How many arguments the function `text`, `elementwise_` and what it does, has: x86_vectors.sig does
+/// it with whole vectors.
+pub fn elementwiseArguments(text: []const u8) ?usize {
+    const name = std.mem.cutPrefix(u8, text, "elementwise_") orelse return null;
+    const lists = [_][]const u8{
+        "abs popcount sqrt ceil floor trunc round roundeven rint nearbyint exp exp2 log log2 log10 sin cos tan",
+        "max min maxnum minnum add_sat sub_sat copysign pow fmod clzg ctzg",
+        "fma fshl fshr",
+    };
+    for (lists, 1..) |list, n| {
+        var words = std.mem.tokenizeScalar(u8, list, ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return n;
+    }
+    return null;
+}
+
+/// `target("...")` is carried out on an x86 only.
+pub fn hasTarget(o: *const Options, name: []const u8) bool {
+    return o.x86 and std.mem.eql(u8, plain(name), "target");
+}
+
+/// Functions of x86_vectors.sig, for `__has_builtin`.
+pub fn hasVectorBuiltin(o: *const Options, full: []const u8) bool {
+    const name = std.mem.cutPrefix(u8, full, "__builtin_") orelse return false;
+    if (isIn(name, &.{ "nondeterministic_value", "nontemporal_load", "nontemporal_store" })) return true;
+    if (!o.x86) return false;
+    if (isIn(name, &.{ "readcyclecounter", "cpu_init", "cpu_supports", "cpu_is" }) or elementwiseArguments(name) != null) return true;
+    const b = x86.find(std.mem.cutPrefix(u8, name, "ia32_") orelse return false) orelse return false;
+    return b.how.len != 0;
 }
 
 /// Keywords that `__has_builtin` knows as well.
@@ -452,6 +490,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "import_name",
         "malloc",
         "may_alias",
+        "min_vector_width",
         "no_sanitize",
         "noinline",
         "nonnull",

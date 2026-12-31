@@ -36,6 +36,8 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
 | `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
+| `x86_vector.sig` | the operation `x86`: one instruction with vectors, as a row of `x86_rows.sig` says: its operands, whether it is pure, its encoding for SSE, VEX and EVEX |
+| `x86_lower.sig` | for front ends: what `__builtin_ia32_` functions (`x86_builtins.sig`), the operators of vectors, shuffles and conversions are in such instructions, by the features (`x86_features.sig`) of the function |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
@@ -147,9 +149,11 @@ a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float regis
 `bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
 `wasm_testing.sig` does the same for WebAssembly, on the bytes, after the specification's check of the operand
 stack, and with random control-flow graphs of any shape.
+`x86_vector_test.sig` checks encodings and what front ends get for the x86's vector instructions.
 
 ## Not there yet
 
+- x86: vectors of 64 bytes, AMX, AVX10.2, AVX512-FP16, XOP.
 - LoongArch: vectors (LSX, LASX), 32 bits.
 - PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
 - z/Architecture: vectors, operands in memory, 128-bit floats in registers.

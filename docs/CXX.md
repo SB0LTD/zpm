@@ -92,6 +92,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `variadic.sig` | `va_list`, `va_start`, `va_arg`, `va_copy`: checks and code |
 | `atomics.sig` | `_Atomic(T)` and the built-in functions `__c11_atomic_`, `__atomic_`, `__sync_`: checks and code |
 | `vectors.sig` | vectors of GCC and Clang and `_Complex`: conversions, operators, built-in functions, and their code |
+| `x86_vectors.sig` | x86: vectors in registers, the `__builtin_ia32_` functions under `<immintrin.h>`, `target("...")`, and `__builtin_elementwise_`, `__builtin_cpu_supports` and others |
 | `inline_asm.sig` | `asm` in and outside of functions: constraints, registers, the text for `src/assembler` |
 
 Use: `pp.Preprocessor.run`, `unit.Unit.init` with its tokens, `parser.Parser.init`,
@@ -158,7 +159,10 @@ the bytes behind its value are zero. `++x` and `x += 1` of an `_Atomic` object a
 the variable: reading it again could give what somebody else wrote.
 
 **Vectors and `_Complex`** stay in memory between operations, and a vector is worked on element by element; joining them
-is left to the optimizer. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
+is left to the optimizer. On an x86 with `module.Config.x86` set, vectors of 16 bytes, and of 32 with AVX, are loaded,
+worked on and stored whole, so that `mem2reg` keeps them in registers. A function with `__attribute__((target("avx2")))`
+is compiled for such a processor, is not put in place in others, and clears the upper halves of the registers at its end;
+using a built-in function without its feature is an error. Integers in vectors wrap around. A vector of bool (`ext_vector_type`) has one bit for each
 element. The product of complex numbers is computed in place and by `__muldc3` only when both halves are no numbers;
 quotients come from `__divdc3`. Static variables of these types with a value get it when the program starts.
 
@@ -182,7 +186,8 @@ Errors that say "not supported": modules, an assignment or a conversion function
 template arguments found through an alias template that fixes some of the arguments of its class, constant variables as
 arguments for parameters that are references, objects with an unnamed union or with addresses of parts as template
 arguments, atomic arithmetic by built-in functions on more than 8 bytes, elements of vectors named `.x`, `vector_size`
-that depends on a template parameter, `__builtin_reduce_` of floats, the `__builtin_ia32_` functions, `asm goto`, operands
+that depends on a template parameter, `__builtin_reduce_` of floats, those of the `__builtin_ia32_` functions with vectors of 64 bytes or for AMX, AVX10.2,
+AVX512-FP16 and XOP, `#pragma GCC target`, `asm goto`, operands
 of `asm` on the x87 stack or in two registers, flags as outputs, default arguments in more than two declarations of a
 function template, compound literals of arrays, thunks of variadic functions, lists for classes with virtual bases,
 arithmetic on `_Float16`. In constants: `_Atomic` classes.
