@@ -247,8 +247,8 @@ fn construct(l: *Lower, f: u32, to: Ref, list: u32, v: mangle.Variant) Error!voi
     if (x.synthesized and x.trivial and u.decl(f).a == none) {
         // Copies bytes, or does nothing.
         if (!classes.isCopyLike(u, f)) return;
-        const from = try l.address(u.list(list)[0]);
-        return copyObject(l, to, .{ .p = from }, u.decl(u.memberOf(f).?).ty, v == .base);
+        const from = try gen_expr.addressed(l, u.list(list)[0]);
+        return copyObject(l, to, from, u.decl(u.memberOf(f).?).ty, v == .base);
     }
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;

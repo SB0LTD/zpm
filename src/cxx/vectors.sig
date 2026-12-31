@@ -731,7 +731,7 @@ pub fn elementAt(l: *Lower, x: *const Tree, r: Ref) lower.Error!LVal {
     const size = try l.sizeOf(x.ty);
     if (try number(l, x.b)) |n| return .{ .ref = at(r, @as(i64, @truncate(n)) *% @as(i64, @intCast(size))), .ty = x.ty };
     const n = try l.toInt(try l.expr(x.b), l.repOf(l.u.tree(x.b).ty), l.ptrDiff());
-    return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(r), try gen_expr.times(l, n, size)) }, .ty = x.ty };
+    return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(r), try gen_expr.times(l, n, size)), .loose = r.loose }, .ty = x.ty };
 }
 fn number(l: *Lower, e: u32) lower.Error!?i128 {
     const v = try l.m.tryValue(e) orelse return null;

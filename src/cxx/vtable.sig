@@ -269,7 +269,7 @@ fn resultClass(p: *Parser, f: u32) Error!?u32 {
 fn resultAdjust(p: *Parser, f: u32, g: u32) Error!?Adjust {
     const u = p.u;
     if (f == g or u.funcOf(f).role == .destructor) return null;
-    if (u.types.node(u.decl(f).ty).a == u.types.node(u.decl(g).ty).a) return null;
+    if (u.types.same(u.types.node(u.decl(f).ty).a, u.types.node(u.decl(g).ty).a)) return null;
     const other = "'{s}' returns something else than the function it overrides";
     const from = try resultClass(p, f) orelse return u.fail(u.decl(f).loc, other, u.decl(f).name);
     const to = try resultClass(p, g) orelse return u.fail(u.decl(f).loc, other, u.decl(f).name);

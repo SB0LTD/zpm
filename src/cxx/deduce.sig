@@ -42,8 +42,10 @@ const Deduced = struct {
     /// Packs may differ from what they were given explicitly only by getting longer.
     explicit_items: usize = 0,
 
-    fn put(d: *Deduced, index: u32, pack: bool, a: Arg) Error!bool {
+    fn put(d: *Deduced, index: u32, pack: bool, given: Arg) Error!bool {
         if (index >= template.max_params) return error.NoSpace;
+        var a = given;
+        a.ty = try d.p.u.types.plain(a.ty);
         if (pack) {
             if (!d.expanding) return false;
             if (d.nitems == d.items.len) return error.NoSpace;
@@ -151,8 +153,8 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
     const u = d.p.u;
     const t = &u.types;
     if (!t.node(pattern).dependent) {
-        if (pattern == given) return true;
-        return more and pattern.sameBare(given) and pattern.covers(given);
+        if (t.same(pattern, given)) return true;
+        return more and t.same(pattern.bare(), given.bare()) and pattern.covers(given);
     }
     const n = t.node(pattern).*;
     const gcv = t.cvOf(given);
@@ -942,7 +944,7 @@ pub fn deduceType(p: *Parser, t: u32, written: types.Args, ty: Type, where: u32)
     // Same parameters, and unless it is deduced the same result.
     const g = u.decl(f).ty;
     if (u.types.node(g).b != b.b) return null;
-    if (!open and u.types.node(g).a != b.a) return null;
+    if (!open and !u.types.same(u.types.node(g).a, b.a)) return null;
     return f;
 }
 

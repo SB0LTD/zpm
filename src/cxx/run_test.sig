@@ -140,6 +140,8 @@ const Machine = struct {
     selector: u32 = 0,
     /// Those that handlers have now.
     caught: base.List(u64),
+    /// Every access must be aligned.
+    strict: bool = false,
     /// Other names of functions and variables, and what they name.
     names: base.List([2][]const u8),
 
@@ -224,6 +226,13 @@ const Machine = struct {
     }
     fn store(m: *Machine, at: u64, ty: ir.Ty, v: Val) Failure!void {
         @memcpy(try m.bytes(at, ty.size()), std.mem.asBytes(&v)[0..ty.size()]);
+    }
+
+    /// What the program does itself, not the machine for it.
+    fn aligned(m: *const Machine, at: u64, ty: ir.Ty) Failure!void {
+        if (!m.strict or at % @min(8, ty.size()) == 0) return;
+        std.debug.print("an access of {d} bytes at 0x{x}\n", .{ ty.size(), at });
+        return error.BadAddress;
     }
 
     fn address(m: *Machine, link: []const u8) Failure!u64 {
@@ -774,7 +783,10 @@ const Machine = struct {
                     },
                     .fptosi => r[0] = kit.toInt(i.ty, kit.toF(i.from, a[0]), m.arm),
                     .fpext, .fptrunc => r[0] = kit.fromF(i.ty, kit.toF(i.from, a[0])),
-                    .load => r = try m.load(where, i.ty),
+                    .load => {
+                        try m.aligned(where, i.ty);
+                        r = try m.load(where, i.ty);
+                    },
                     .lea => r[0] = where,
                     .swap, .fetchadd, .cas => {
                         r = try m.load(a[0], i.ty);
@@ -785,6 +797,7 @@ const Machine = struct {
                         }
                     },
                     .store => {
+                        try m.aligned(where, i.ty);
                         try m.store(where, i.ty, c);
                         continue;
                     },
@@ -1147,10 +1160,11 @@ const Outcome = struct {
         try decls.translationUnit(&x.p);
         if (x.bench.log.errors != 0) return false;
         x.machine = try .init(&x.arena, s.t);
+        x.machine.strict = o.strict_align;
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
         const inlining = try x.arena.take(u128, (2 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true, .strict_align = o.strict_align }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
@@ -1189,6 +1203,13 @@ pub fn runsAs(version: u8, src: []const u8, notes: []const i32) !void {
 /// In another language: C, Objective-C.
 pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
     language = o;
+    defer language = .{};
+    return runs(src, notes);
+}
+/// On a processor where every access has to be aligned.
+pub fn runsStrict(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    language.strict_align = true;
     defer language = .{};
     return runs(src, notes);
 }

@@ -245,13 +245,77 @@ pub fn discard(l: *Lower, i: u32) Error!void {
 
 /// The address of what an lvalue names, or of the temporary a prvalue is made in.
 pub fn address(l: *Lower, i: u32) Error!V {
+    return l.addr(try addressed(l, i));
+}
+/// The same, with what is known about its alignment.
+pub fn addressed(l: *Lower, i: u32) Error!Ref {
     const p = try l.place(i);
     if (p.bits != null) return l.no(i, "a bit-field has no address");
     if (p.register != none) return l.no(i, "a register has no address");
-    return l.addr(p.ref);
+    return p.ref;
 }
 
+/// What the object that tree `i` names is a multiple of, if its members say less than its type; as
+/// `Ref.loose`, and looked for without making code.
+fn looseAt(l: *Lower, i: u32) Error!u32 {
+    if (!l.m.o.strict_align and !l.m.arch.isArm()) return 0;
+    const u = l.u;
+    const x = u.tree(i).*;
+    var r: Ref = .{ .p = none, .loose = x.ty.loose.bytes() };
+    switch (x.op) {
+        .paren => return looseAt(l, x.a),
+        .member => {
+            if (u.decl(x.b).kind != .field or u.types.isRef(u.decl(x.b).ty)) return r.loose;
+            const around = if (x.flags.arrow) try looseBehind(l, x.a) else try looseAt(l, x.a);
+            if (around != 0) r = l.placed(r, around);
+            const class = u.memberOf(x.b).?;
+            const c = u.classOf(class);
+            if (c.objc != none) return r.loose;
+            try layout.layOut(u, class);
+            r = inPacked(l, c.is_packed or c.pack != 0, c.full_align, r, u.fieldOf(x.b).offset);
+        },
+        .unary => if (x.sub == @backingInt(Kind.star)) {
+            const behind = try looseBehind(l, x.a);
+            if (behind != 0) r = l.placed(r, behind);
+        },
+        else => {},
+    }
+    return r.loose;
+}
+/// The same for what the pointer `i` points to: its type, or an array that became one.
+fn looseBehind(l: *Lower, i: u32) Error!u32 {
+    if (!l.m.o.strict_align and !l.m.arch.isArm()) return 0;
+    const u = l.u;
+    const t = &u.types;
+    const said = if (t.kind(u.tree(i).ty) == .pointer) t.pointee(u.tree(i).ty).loose.bytes() else 0;
+    var e = i;
+    while (true) {
+        const x = u.tree(e).*;
+        switch (x.op) {
+            .paren => e = x.a,
+            .cast => {
+                const from = u.tree(x.a).ty;
+                if (t.kind(from) != .array or t.kind(x.ty) != .pointer or !t.node(from).a.sameBare(t.pointee(x.ty))) return said;
+                const own = try looseAt(l, x.a);
+                return if (own == 0) said else l.placed(.{ .p = none, .loose = said }, own).loose;
+            },
+            .binary => {
+                if (x.sub != @backingInt(Kind.plus) and x.sub != @backingInt(Kind.minus)) return said;
+                e = if (t.kind(u.tree(x.a).ty) == .pointer) x.a else x.b;
+                if (t.kind(u.tree(e).ty) != .pointer) return said;
+            },
+            else => return said,
+        }
+    }
+}
+
+/// Where an lvalue is, or the temporary a prvalue is made in.
 pub fn place(l: *Lower, i: u32) Error!LVal {
+    var p = try placeOf(l, i);
+    if (p.ty.loose != .none and p.register == none) p.ref = l.placed(p.ref, p.ty.loose.bytes());
+    return p;
+}
+fn placeOf(l: *Lower, i: u32) Error!LVal {
     const u = l.u;
     const edge = l.edge;
     l.edge = false;
@@ -276,7 +340,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 try l.discard(x.a);
                 return named(l, i, x.b, x.ty);
             }
-            const o: Ref = if (x.flags.arrow) .{ .p = (try l.expr(x.a)).v } else (try l.place(x.a)).ref;
+            const o: Ref = if (x.flags.arrow) .{ .p = (try l.expr(x.a)).v, .loose = try looseBehind(l, x.a) } else (try l.place(x.a)).ref;
             if (!l.san.on.empty()) try ubsan.object(l, x.a, x.flags.arrow, .member_access, try l.addr(o));
             return through(l, try l.field(o, x.b), x.ty);
         },
@@ -285,7 +349,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 var e = x.a;
                 while (u.tree(e).op == .paren) e = u.tree(e).a;
                 l.used = !edge and u.tree(e).op == .binary and u.tree(e).category == .prvalue;
-                return .{ .ref = .{ .p = (try l.expr(x.a)).v }, .ty = x.ty };
+                return .{ .ref = .{ .p = (try l.expr(x.a)).v, .loose = try looseBehind(l, x.a) }, .ty = x.ty };
             },
             .plus_plus, .minus_minus => {
                 const p = try l.place(x.a);
@@ -355,7 +419,12 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 try l.enter(end);
             }
             l.full.conditional -= 1;
-            return .{ .ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) }, .ty = x.ty };
+            var r: Ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) };
+            for ([_]u32{ x.b, x.c }) |e| {
+                const loose = if (u.tree(e).op == .throw) 0 else try looseAt(l, e);
+                if (loose != 0) r = l.placed(r, loose);
+            }
+            return .{ .ref = r, .ty = x.ty };
         },
         .binary => switch (@as(Kind, @fromBackingInt(x.sub))) {
             .comma => {
@@ -1035,12 +1104,12 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
             try l.discard(c.a);
         } else {
             const plain = x.flags.alt and copiesPlainly(u, f);
-            const from = if (plain) try l.address(u.list(x.b)[0]) else null;
+            const from = if (plain) try addressed(l, u.list(x.b)[0]) else null;
             if (x.flags.alt and !plain) before = try arguments(l, u.decl(f).ty, x.b, 1);
             self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
             try ubsan.object(l, c.a, c.flags.arrow, .member_call, self.?);
             if (from) |r| {
-                try gen_object.copyObject(l, .{ .p = self.? }, .{ .p = r }, u.decl(u.memberOf(f).?).ty, true);
+                try gen_object.copyObject(l, .{ .p = self.?, .loose = if (c.flags.arrow) try looseBehind(l, c.a) else try looseAt(l, c.a) }, r, u.decl(u.memberOf(f).?).ty, true);
                 return .{ .v = self.? };
             }
         }
@@ -1176,8 +1245,8 @@ fn special(l: *Lower, f: u32, o: V, args: u32, qualified: bool) Error!?Value {
     }
     if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a))) };
     if (copiesPlainly(u, f)) {
-        const from = try l.address(u.list(args)[0]);
-        try gen_object.copyObject(l, .{ .p = o }, .{ .p = from }, u.decl(class).ty, true);
+        const from = try addressed(l, u.list(args)[0]);
+        try gen_object.copyObject(l, .{ .p = o }, from, u.decl(class).ty, true);
         return .{ .v = o };
     }
     return null;

@@ -154,7 +154,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
     const k = t.kind(a);
     const b = if (as.len > 1) as[1].ty else a;
     switch (trait) {
-        .__is_same => return a == b,
+        .__is_same => return t.same(a, b),
         .__is_void => return k == .void,
         .__is_array => return k == .array,
         .__is_bounded_array => return k == .array and !t.node(a).flags.unknown,

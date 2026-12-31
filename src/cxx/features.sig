@@ -14,6 +14,9 @@ pub const Options = struct {
     exceptions: bool = true,
     rtti: bool = true,
     char_unsigned: bool = false,
+    /// Every access has to be aligned (`module.Options.strict_align`), on a processor that does not
+    /// want that by itself.
+    strict_align: bool = false,
     thread_sanitizer: bool = false,
     /// -fno-access-control takes it away: `private` and `protected` mean nothing then.
     access_control: bool = true,
