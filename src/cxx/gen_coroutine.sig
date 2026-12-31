@@ -28,6 +28,7 @@ const coroutine = @import("coroutine.sig");
 const target_more = @import("target_more.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_eh = @import("ms_eh.sig");
 const ms_gen = @import("ms_gen.sig");
 
 const ir = opt.ir;
@@ -479,7 +480,7 @@ pub fn unhandled(l: *Lower, x: *const Tree) Error!void {
     try l.branch(try isSet(l, co.started), later, early, 2);
     // It has not begun: the exception is the caller's, and everything is destroyed on its way there.
     l.cur = early;
-    try gen_unwind.raise(l, "__cxa_rethrow", &.{});
+    try gen_unwind.raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     l.cur = later;
     // If the promise throws, the coroutine stands at its last stop and is whole.
     co.lost = true;

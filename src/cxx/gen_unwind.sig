@@ -28,6 +28,7 @@ const unit = @import("unit.sig");
 const mangle = @import("mangle.sig");
 const traits = @import("traits.sig");
 const tables = @import("tables.sig");
+const ms_eh = @import("ms_eh.sig");
 const lower = @import("lower.sig");
 const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
@@ -74,7 +75,7 @@ pub fn on(l: *const Lower) bool {
 pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
     for ([_][]const u8{ "??2@", "??_U@" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
-    for ([_][]const u8{ "_CxxThrowException", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
+    for ([_][]const u8{ "_CxxThrowException", "__sig_eh_rethrow", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
     for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
@@ -86,8 +87,8 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
-    // Of Visual C++ the functions around have to know this one's parts; nothing here writes that yet.
-    if (l.u.target.msvc()) return if (under(l, m.cleanups.len) == 0 and !l.quiet) null else l.fail("exceptions of Visual C++ are not supported yet; switch them off with -fno-exceptions");
+    // On 32-bit x86 a function puts itself into a list for them; nothing here writes that yet.
+    if (withoutTables(l)) return if (under(l, m.cleanups.len) == 0 and !l.quiet) null else l.fail(not_yet);
     const gaps = l.quiet and m.format != .coff and m.arch != .wasm32;
     const first = m.chain.len;
     if (l.unwinding) {
@@ -130,6 +131,12 @@ pub fn guard(l: *Lower) Error!?Guard {
     return .{ .action = action, .pad = try landing(l, try way(l, top), if (some) action else null) };
 }
 
+/// Visual C++ on 32-bit x86.
+fn withoutTables(l: *const Lower) bool {
+    return l.u.target.msvc() and l.ptr != .i64;
+}
+const not_yet = "exceptions of Visual C++ on 32-bit x86 are not supported yet; switch them off with -fno-exceptions";
+
 /// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
 fn under(l: *const Lower, n: u32) u32 {
     var k = n;
@@ -157,12 +164,12 @@ fn actionOf(l: *Lower, first: u32, cleanup: bool) Error!u32 {
     return m.actions.add(.{ .first = first, .n = @intCast(mine.len), .cleanup = cleanup });
 }
 
-/// The selector for a type; null: everything.
+/// The selector for a type; null: everything. For Visual C++ it is the type the handler declares.
 fn filterOf(l: *Lower, ty: ?Type) Error!u32 {
     const m = l.m;
     var link: []const u8 = "";
     if (ty) |t| {
-        const g = try tables.infoOf(m, t);
+        const g = if (l.u.target.msvc()) try ms_eh.wanted(m, t) else try tables.infoOf(m, t);
         try m.need(g);
         link = g.link;
     }
@@ -198,6 +205,17 @@ fn landing(l: *Lower, to: B, action: ?u32) Error!B {
         return b;
     }
     const regs = cpu_.landing(l.m.arch);
+    if (l.u.target.msvc()) {
+        // One register is what the unwinder gives for sure; the selector is what it leads to.
+        try ms_eh.need(l, ms_eh.personality);
+        for (regs) |n| l.touch(Loc.gp(n));
+        const e = (try l.rawCall(l.pad_symbol, none, &.{}, .{ .gp = @as(u32, 1) << @intCast(regs[1]), .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(regs[0]) }, .{} } }))[0];
+        try l.store(l.ptr, try l.slotRef(l.exception_slot), e, false);
+        try l.store(.i32, try l.slotRef(l.selector_slot), try l.load(.i32, .{ .p = e }, false), false);
+        try l.enter(to);
+        l.guards += 1;
+        return b;
+    }
     // Some of them belong to the caller of this function, which has to save them then.
     for (regs) |n| l.touch(Loc.gp(n));
     const r = try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{
@@ -283,8 +301,8 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
         },
         .range => try gen_object.destroyRange(l, c.p, try l.load(l.ptr, try l.slotRef(c.slot), false), c.ty),
         .memory => if (c.n == none) try gen_object.release(l, .{}, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes, c.alignment),
-        .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
-        .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
+        .guard => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_guard_abort"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
+        .exception => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_free_exception"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
         .try_, .dead => {},
     }
 }
@@ -301,7 +319,7 @@ fn resumeBlock(l: *Lower) Error!B {
         return l.resume_block;
     }
     // On ARM the personality function has noted which exception it is.
-    if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, "_Unwind_Resume", &.{try exception(l)});
+    if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, try ms_eh.nameOf(l, "_Unwind_Resume"), &.{try exception(l)});
     return l.resume_block;
 }
 /// Ends the program because of the exception.
@@ -311,8 +329,8 @@ fn stopBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.stop_block = try l.newBlock();
     l.cur = l.stop_block;
-    _ = try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
-    try last(l, "_ZSt9terminatev", &.{});
+    _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
+    try last(l, try ms_eh.nameOf(l, "_ZSt9terminatev"), &.{});
     return l.stop_block;
 }
 /// Calls a function of the library that does not come back; what it throws goes past this function.
@@ -385,15 +403,18 @@ pub fn forget(l: *Lower, ty: Type) void {
 
 pub fn throw(l: *Lower, x: *const Tree) Error!void {
     const m = l.m;
-    if (l.u.target.msvc()) return l.fail("'throw' for Visual C++ is not supported yet; switch exceptions off with -fno-exceptions");
-    if (x.a == none) return raise(l, "__cxa_rethrow", &.{});
+    if (withoutTables(l)) return l.fail(not_yet);
+    const ms = l.u.target.msvc();
+    if (x.a == none) return raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     const ty = l.u.tree(x.a).ty.bare();
     const z = try l.measure(ty);
-    const p = (try l.callNamed("__cxa_allocate_exception", l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
+    if (ms and z.alignment > 16) return l.fail("throwing an object with an alignment of more than 16 bytes is not supported for Visual C++");
+    const p = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_allocate_exception"), l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
     const mark = m.cleanups.len;
     try push(l, .{ .kind = .exception, .p = p });
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
     finish(l, mark);
+    if (ms) return raise(l, "_CxxThrowException", &.{ p, try l.addr(try l.global(try ms_eh.thrown(m, ty))) });
     const info = try gen_virtual.infoOf(l, ty);
     var undoer: V = none;
     if (lower.needsDestroying(l.u, ty)) {
@@ -424,7 +445,7 @@ pub const Open = struct { tree: u32, end: B, depth: u32, first: u32 };
 /// What follows, until `end`, is guarded by the `try` of tree `i`.
 pub fn begin(l: *Lower, i: u32) Error!Open {
     const u = l.u;
-    if (u.target.msvc()) return l.fail("'try' for Visual C++ is not supported yet; switch exceptions off with -fno-exceptions");
+    if (withoutTables(l)) return l.fail(not_yet);
     const m = l.m;
     const list = u.list(u.tree(i).b);
     const after = try l.newBlock();
@@ -432,7 +453,7 @@ pub fn begin(l: *Lower, i: u32) Error!Open {
     const first = m.catches.len;
     for (list) |h| {
         const d = u.tree(h).a;
-        const wants: ?Type = if (d == none) null else u.types.deref(u.decl(d).ty);
+        const wants: ?Type = if (d == none) null else if (u.target.msvc()) u.decl(d).ty else u.types.deref(u.decl(d).ty);
         _ = try m.catches.add(.{ .block = try l.newBlock(), .filter = try filterOf(l, wants), .all = d == none });
     }
     const n = try m.tries.add(.{ .first = first, .n = @intCast(list.len) });
@@ -461,6 +482,7 @@ pub fn end(l: *Lower, t: *const Open) Error!void {
 
 /// Bytes in front of a thrown object that belong to the unwinder.
 fn headerSize(l: *const Lower) i64 {
+    if (l.u.target.msvc()) return ms_eh.front;
     if (l.m.format == .coff) return 64;
     // ARM's has room for the unwinder's own notes.
     if (l.u.target.eabi()) return 88;
@@ -469,7 +491,7 @@ fn headerSize(l: *const Lower) i64 {
 }
 
 fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {
-    const p = (try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
+    const p = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
     try push(l, .{ .kind = .end_catch, .noisy = noisy, .scope = l.scope });
     return p;
 }
@@ -491,7 +513,7 @@ fn handler(l: *Lower, h: u32, again: bool) Error!void {
     defer l.in_handler = saved;
     if (again) l.in_handler = l.g.decl != none and u.funcOf(l.g.decl).role == .constructor;
     try l.stmt(x.b);
-    if (again) try raise(l, "__cxa_rethrow", &.{});
+    if (again) try raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     return l.leave(depth);
 }
 
@@ -524,7 +546,7 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         const f = try l.m.special(c, .copy_constructor, u.decl(d).loc);
         if (!u.funcOf(f).trivial) {
             // Copied before it counts as caught: what that throws ends the program.
-            const from = (try l.callNamed("__cxa_get_exception_ptr", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
+            const from = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_get_exception_ptr"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
             const saved = l.unwinding;
             l.unwinding = true;
             defer l.unwinding = saved;

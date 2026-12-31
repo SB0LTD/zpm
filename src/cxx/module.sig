@@ -149,6 +149,11 @@ pub const What = enum(u8) {
     hierarchy,
     base_array,
     base_descriptor,
+    // ms_eh.sig: what a handler wants of type `ty`; that type as it is thrown, and its `n`th way to be caught.
+    handler,
+    throw_info,
+    catchables,
+    catchable,
     /// ms_member.sig: calls the virtual function in place `n`, for pointers to members.
     virtual_call,
 };
@@ -1226,7 +1231,7 @@ pub const Module = struct {
         const u = m.u;
         switch (g.what) {
             .vtable, .vtt, .construction, .type_info, .type_name => return if (u.target.msvc()) ms_tables.write(m, g, backend) else tables.write(m, g, backend),
-            .vftable, .vbtable, .locator, .hierarchy, .base_array, .base_descriptor => return ms_tables.write(m, g, backend),
+            .vftable, .vbtable, .locator, .hierarchy, .base_array, .base_descriptor, .handler, .throw_info, .catchables, .catchable => return ms_tables.write(m, g, backend),
             .noop_frame => {
                 const f = try m.noopFunction();
                 try m.need(f);

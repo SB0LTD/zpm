@@ -39,6 +39,7 @@ const more_calls = @import("more_calls.sig");
 const wasm_calls = @import("wasm_calls.sig");
 const ms_member = @import("ms_member.sig");
 const ms_gen = @import("ms_gen.sig");
+const ms_eh = @import("ms_eh.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -2049,7 +2050,7 @@ pub const Lower = struct {
             .frame => return gen_coroutine.release(l, c),
             .end_catch => {
                 l.nothrow = !c.noisy;
-                _ = try l.call(.{ .sym = try l.m.library("__cxa_end_catch") }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+                _ = try l.call(.{ .sym = try l.m.library(try ms_eh.nameOf(l, "__cxa_end_catch")) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
                 return;
             },
             else => return,

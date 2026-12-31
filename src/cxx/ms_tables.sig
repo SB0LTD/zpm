@@ -17,6 +17,7 @@ const module = @import("module.sig");
 const ms_layout = @import("ms_layout.sig");
 const ms_vtable = @import("ms_vtable.sig");
 const ms_mangle = @import("ms_mangle.sig");
+const ms_eh = @import("ms_eh.sig");
 
 const none = base.none;
 const Error = module.Error;
@@ -175,6 +176,7 @@ pub fn write(m: *Module, g: *const Global, backend: anytype) Error!void {
         .hierarchy => try hierarchy(m, &a, g.decl),
         .base_array => try array(m, &a, g.decl),
         .base_descriptor => try oneBase(m, &a, g.decl, g.n),
+        .handler, .throw_info, .catchables, .catchable => try ms_eh.write(m, &a, g),
         else => return error.Unsupported,
     };
     var x = o.object(g);
@@ -254,7 +256,7 @@ fn locator(m: *Module, a: *base.Arena, g: *const Global) Error!Out {
 }
 
 /// A class in the list of a class and its bases.
-const Base = struct {
+pub const Base = struct {
     class: u32,
     /// How many of those behind it are its own.
     n: u32 = 0,
@@ -265,8 +267,8 @@ const Base = struct {
     flags: u32 = has_hierarchy,
     root: u32 = none,
 
-    const not_visible = 1;
-    const ambiguous = 2;
+    pub const not_visible = 1;
+    pub const ambiguous = 2;
     const private = 4;
     const private_in_whole = 8;
     const is_virtual = 16;
@@ -279,7 +281,7 @@ fn countBases(u: *const unit.Unit, d: u32) usize {
     return n;
 }
 /// Class `d` and all its bases, each in front of its own.
-fn basesOf(m: *Module, a: *base.Arena, d: u32) Error![]Base {
+pub fn basesOf(m: *Module, a: *base.Arena, d: u32) Error![]Base {
     const u = m.u;
     try layout.layOut(u, d);
     var list: base.List(Base) = try .init(a, countBases(u, d));
