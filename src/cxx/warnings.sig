@@ -209,7 +209,9 @@ const Walk = struct {
             .name => {
                 const d = u.decl(x.a);
                 if (d.kind != .variable or !(d.flags.constexpr or x.ty.is_const) or x.ty.is_volatile) return null;
-                return w.number(d.init);
+                // Not further: a variable can be named in its own initializer.
+                const e = w.bare(d.init);
+                return if (e != none and u.tree(e).op == .int) w.number(d.init) else null;
             },
             .unary => {
                 const v = w.number(x.a) orelse return null;
