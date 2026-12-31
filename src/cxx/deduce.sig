@@ -209,6 +209,7 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
         .func => {
             if (n.cv != g.cv or n.flags.ref != g.flags.ref or n.flags.variadic != g.flags.variadic) return false;
             if (n.flags.noexcept and !g.flags.noexcept) return false;
+            if (n.convention != g.convention) return false;
             if (!try unify(d, n.a, g.a, false)) return false;
             return unifyTypes(d, t.params_of(pattern), t.params_of(given));
         },

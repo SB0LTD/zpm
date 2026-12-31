@@ -117,6 +117,9 @@ pub const Linkage = struct {
     destructor: ?u16 = null,
     init_priority: u16 = 65535,
     dllexport: bool = false,
+    dllimport: bool = false,
+    /// `__declspec(uuid("..."))`, without quotes and braces.
+    uuid: Sym = none,
     /// WebAssembly: names outside of the module.
     import_module: Sym = none,
     import_name: Sym = none,
@@ -270,6 +273,9 @@ pub const Class = struct {
     is_packed: bool = false,
     lambda: bool = false,
     local: bool = false,
+    /// `__declspec(novtable)`, `__declspec(empty_bases)`.
+    novtable: bool = false,
+    empty_bases: bool = false,
     // Counted while the members are read.
     polymorphic: bool = false,
     abstract: bool = false,

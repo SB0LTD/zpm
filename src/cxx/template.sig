@@ -1635,6 +1635,7 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
         d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
     }
     try decls.attributes(p, &spec.attributes);
+    try decls.conventions(p, &spec.attributes, &d, false);
     d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);

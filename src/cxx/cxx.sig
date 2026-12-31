@@ -61,6 +61,8 @@ test {
     _ = features;
     _ = target;
     _ = @import("target_more.sig");
+    _ = @import("ms_target.sig");
+    _ = @import("ms_attr.sig");
     _ = @import("asm_more.sig");
     _ = @import("more_calls.sig");
     _ = @import("wasm_calls.sig");

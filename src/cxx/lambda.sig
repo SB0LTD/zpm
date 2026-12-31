@@ -652,6 +652,8 @@ fn pointerConversion(p: *Parser, c: u32) Error!void {
     const ty = u.decl(call).ty;
     var info = u.types.funcInfo(ty);
     info.cv = 0;
+    // What goes without saying for a function is not the same as for a member.
+    if (info.convention == .cdecl) info.convention = .usual;
     const plain = try u.types.func(u.types.node(ty).a, u.types.params_of(ty), info);
     const pointer = try u.types.pointer(plain);
     const scope = try u.newScope(.function, u.decl(c).inner, none);

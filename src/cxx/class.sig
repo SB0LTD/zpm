@@ -180,6 +180,8 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     c.being_defined = true;
     c.is_packed = a.is_packed;
     c.alignment = a.alignment;
+    c.novtable = a.novtable;
+    c.empty_bases = a.empty_bases;
     c.pack = p.packing;
     try decls.setLinkage(p, d, &a);
     const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda };
@@ -367,6 +369,7 @@ fn member(p: *Parser, m: *Members) Error!void {
             var d = try decls.declarator(p, ty, .named);
             var spec = s;
             try decls.attributes(p, &spec.attributes);
+            try decls.conventions(p, &spec.attributes, &d, s.typedef);
             d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
             if (s.typedef) {
                 _ = try u.declare(.{ .kind = .alias, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = d.ty, .flags = .{ .access = m.access } });

@@ -131,7 +131,7 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
     const t = &p.u.types;
     const a = t.node(from);
     const b = t.node(to);
-    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref;
+    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref and a.convention == b.convention;
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.

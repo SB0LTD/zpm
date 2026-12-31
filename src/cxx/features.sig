@@ -13,6 +13,12 @@ pub const Options = struct {
     thread_sanitizer: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// The target is Microsoft's (`Target.msvc`): what the preprocessor has to know.
+    msvc: bool = false,
+    /// Of Microsoft's ABI: the compiler's version the headers ask for (`_MSC_VER`), and whether the
+    /// C library is a DLL.
+    msc_version: u32 = 1944,
+    msvc_dll: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -410,7 +416,19 @@ pub fn hasExtension(o: *const Options, name: []const u8) bool {
 }
 
 /// Attributes whose meaning is carried out, or which may be ignored without changing the program.
-/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`).
+/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`),
+/// or with Microsoft's ABI "msvc", where the standard's `no_unique_address` is not carried out.
+pub fn hasAttributeFor(o: *const Options, scope: []const u8, name: []const u8) u32 {
+    if (o.msvc) {
+        if (isIn(scope, &.{"msvc"})) return @intFromBool(isIn(name, &.{ "no_unique_address", "forceinline", "noinline", "intrinsic", "constexpr" }));
+        if (plain(scope).len == 0 and isIn(name, &.{"no_unique_address"})) return 0;
+    }
+    return hasAttribute(scope, name);
+}
+/// `__has_declspec_attribute`.
+pub fn hasDeclspec(name: []const u8) bool {
+    return isIn(name, &.{ "align", "allocate", "allocator", "code_seg", "deprecated", "dllexport", "dllimport", "empty_bases", "noalias", "noinline", "noreturn", "nothrow", "novtable", "restrict", "safebuffers", "selectany", "thread", "uuid" });
+}
 pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
     const n = plain(name);
     const s = plain(scope);

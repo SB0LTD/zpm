@@ -87,6 +87,8 @@ const Special = enum(u8) {
     time,
     timestamp,
     pragma_operator,
+    /// `__pragma(tokens)`, of Visual C++.
+    pragma_tokens,
     // These take arguments.
     has_include,
     has_include_next,
@@ -112,6 +114,7 @@ const special_names = [_]struct { []const u8, Special }{
     .{ "__TIME__", .time },
     .{ "__TIMESTAMP__", .timestamp },
     .{ "_Pragma", .pragma_operator },
+    .{ "__pragma", .pragma_tokens },
     .{ "__has_include", .has_include },
     .{ "__has_include_next", .has_include_next },
     .{ "__has_builtin", .has_builtin },
@@ -255,6 +258,7 @@ pub const Preprocessor = struct {
             },
         };
         for (special_names) |s| {
+            if (s[1] == .pragma_tokens and !options.features.msvc) continue;
             const name = try symbols.intern(s[0]);
             symbols.list.at(name).macro = try p.macros.add(.{ .name = name, .special = s[1] });
         }
@@ -778,6 +782,21 @@ pub const Preprocessor = struct {
                 const text = try p.symbols.intern(std.mem.trim(u8, p.text_buf[0..len], " \t"));
                 return p.pragma(p.symbols.text(text), name);
             },
+            .pragma_tokens => {
+                var argv: [max_args]Arg = undefined;
+                const at = p.args.len;
+                defer p.args.len = at;
+                // Commas are a part of it.
+                if (try p.collect(name, 1, true, &argv) != 1) return p.log.fail(name.loc, "__pragma needs its text in parentheses", none);
+                try p.expandArg(&argv[0]);
+                var len: usize = 0;
+                for (p.args.items[argv[0].ex_start..argv[0].ex_end]) |x| {
+                    if (len != 0 and x.flags.space) try p.put(&len, " ");
+                    try p.put(&len, p.spelled(x));
+                }
+                const text = try p.symbols.intern(std.mem.trim(u8, p.text_buf[0..len], " \t"));
+                return p.pragma(p.symbols.text(text), name);
+            },
             .has_include, .has_include_next => return try p.hasInclude(s == .has_include_next, name),
             else => {
                 var argv: [max_args]Arg = undefined;
@@ -811,8 +830,8 @@ pub const Preprocessor = struct {
                     .has_feature => @intFromBool(features.hasFeature(o, w)),
                     .has_extension => @intFromBool(features.hasExtension(o, w)),
                     .has_attribute => features.hasAttribute("gnu", w),
-                    .has_cpp_attribute => features.hasAttribute(scope, w),
-                    .has_declspec_attribute => 0,
+                    .has_cpp_attribute => features.hasAttributeFor(o, scope, w),
+                    .has_declspec_attribute => @intFromBool(o.msvc and features.hasDeclspec(w)),
                     else => unreachable,
                 });
             },
@@ -1261,11 +1280,41 @@ pub const Preprocessor = struct {
             if (s.kind == .string_lit and s.end - s.start > 2) _ = try p.libs.add(try p.symbols.intern(text[s.start + 1 .. s.end - 1]));
             return null;
         }
-        for ([_][]const u8{ "pack", "weak", "redefine_extname", "section", "init_seg" }) |w| {
+        if (eql(u8, first, "pack")) return try p.pragmaToken(try p.packText(text), at);
+        // They put what follows elsewhere, or change the classes that follow.
+        if (p.options.features.msvc) for ([_][]const u8{ "data_seg", "bss_seg", "const_seg", "code_seg", "vtordisp", "pointers_to_members", "component" }) |w| {
+            if (eql(u8, first, w)) return try p.pragmaToken(text, at);
+        };
+        for ([_][]const u8{ "weak", "redefine_extname", "section", "init_seg" }) |w| {
             if (eql(u8, first, w)) return try p.pragmaToken(text, at);
         }
         // As the standard says, an unknown pragma does nothing.
         return null;
+    }
+
+    /// The numbers in `pack(push, N)` can be macros.
+    fn packText(p: *Preprocessor, text: []const u8) Error![]const u8 {
+        var l: lex.Lexer = .init(text);
+        var n: usize = 0;
+        var changed = false;
+        while (true) {
+            const r = l.next();
+            if (r.kind == .eof or r.kind == .newline) break;
+            var word = text[r.start..r.end];
+            // A macro can be another one; those that name each other end somewhere.
+            var steps: u32 = 0;
+            while (steps < 16 and word.len != 0 and lex.isIdentStart(word[0])) : (steps += 1) {
+                const e = p.symbols.list.at(try p.symbols.intern(word));
+                if (e.macro == none) break;
+                const m = p.macros.at(e.macro);
+                if (m.special != .no or m.func or m.body_len != 1) break;
+                word = p.spelled(p.bodies.items[m.body]);
+                changed = true;
+            }
+            if (n != 0) try p.put(&n, " ");
+            try p.put(&n, word);
+        }
+        return if (changed) p.symbols.text(try p.symbols.intern(p.text_buf[0..n])) else text;
     }
 
     fn wordOf(l: *lex.Lexer) []const u8 {
