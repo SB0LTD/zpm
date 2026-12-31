@@ -620,14 +620,14 @@ pub const Mangler = struct {
     fn neon(m: *Mangler, n: types.Node) Error!void {
         const u = m.u;
         const of = u.types.scalarSize(n.a).?.size;
-        const signed = u.types.isSigned(n.a);
+        const with_sign = u.types.isSigned(n.a);
         const float = switch (u.types.kind(n.a)) {
             .bf16, .fp16, .float16, .float, .double => true,
             else => false,
         };
         const poly = n.hi == @backingInt(types.Types.Neon.polynomial);
         const new = u.target.arch == .aarch64 and u.target.os != .macos;
-        const what: []const u8 = if (poly) "poly" else if (u.types.kind(n.a) == .bf16) "bfloat" else if (float) "float" else if (signed) "int" else "uint";
+        const what: []const u8 = if (poly) "poly" else if (u.types.kind(n.a) == .bf16) "bfloat" else if (float) "float" else if (with_sign) "int" else "uint";
         var buf: [40]u8 = undefined;
         const s = (if (new)
             std.fmt.bufPrint(&buf, "__{c}{s}{d}x{d}_t", .{ std.ascii.toUpper(what[0]), what[1..], 8 * of, n.b })

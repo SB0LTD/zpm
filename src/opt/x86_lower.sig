@@ -83,7 +83,7 @@ pub const Set = struct {
         while (it.next()) |x0| {
             const x = std.mem.trim(u8, x0, " \t");
             if (!std.mem.startsWith(u8, x, "arch=")) continue;
-            s.bits = for (features.cpus) |*c| {
+            s.bits = for (&features.cpus) |*c| {
                 if (std.mem.eql(u8, c.name, x[5..])) break c.set;
             } else {
                 wrong.* = x;
@@ -2082,13 +2082,13 @@ fn viaWhole(f: *ir.Func, a: Access, first: u32, bytes: u32, set: Set, long: bool
     var l: Before = .{ .f = f, .at = a.v, .ptr = f.ptr };
     var x: For(Before, ir.Error) = .{ .l = &l, .set = set, .long = long };
     const ty = whole(bytes).?;
-    const i0 = f.insts[a.v];
-    const base = i0.imm - (a.off - first);
-    const all = try l.add(.{ .op = .load, .ty = ty, .a = i0.a, .imm = base });
+    const low = f.insts[a.v];
+    const base = low.imm - (a.off - first);
+    const all = try l.add(.{ .op = .load, .ty = ty, .a = low.a, .imm = base });
     const at = a.off - first;
-    const e: Lane = .{ .size = @intCast(@min(8, a.size)), .kind = if (i0.ty.isFloat()) .flt else .int };
-    if (i0.op == .load) {
-        const r = if (a.size == 16) try x.as(try x.chunk(all, at / 16), i0.ty) else try x.extract(all, at / a.size, e);
+    const e: Lane = .{ .size = @intCast(@min(8, a.size)), .kind = if (low.ty.isFloat()) .flt else .int };
+    if (low.op == .load) {
+        const r = if (a.size == 16) try x.as(try x.chunk(all, at / 16), low.ty) else try x.extract(all, at / a.size, e);
         const i = &f.insts[a.v];
         i.op = .copy;
         i.a = r;
@@ -2096,7 +2096,7 @@ fn viaWhole(f: *ir.Func, a: Access, first: u32, bytes: u32, set: Set, long: bool
         i.flags = .{};
         return;
     }
-    const r = if (a.size == 16) try x.op2i("insertf128", all, i0.c, at / 16, 1) else try x.insert(all, i0.c, at / a.size, e);
+    const r = if (a.size == 16) try x.op2i("insertf128", all, low.c, at / 16, 1) else try x.insert(all, low.c, at / a.size, e);
     const i = &f.insts[a.v];
     i.ty = ty;
     i.c = r;

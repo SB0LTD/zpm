@@ -464,7 +464,7 @@ pub fn reduce(l: *Lower, what: []const u8, x: Ref, v: *const Vector) Error!?Valu
 // ---- built-in functions: checks ----
 
 /// The type that a signature of x86_builtins.sig speaks of.
-fn typeOf(p: *Parser, s: x86.Type, loc: u32) base.Error!Type {
+fn typeOf(p: *Parser, s: x86.Type) base.Error!Type {
     const t = &p.u.types;
     var ty: Type = switch (s.kind) {
         .void => .basic(.void),
@@ -494,11 +494,11 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) base.
         const b = x86.find(n) orelse return null;
         var out: [10]u32 = undefined;
         var sig: x86.Sig = .{ .text = b.sig };
-        const result = try typeOf(p, sig.next() orelse return null, x.loc);
+        const result = try typeOf(p, sig.next() orelse return null);
         var k: usize = 0;
         while (sig.next()) |s| : (k += 1) {
             if (k >= args.len or k == out.len) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
-            out[k] = try checks.convert(p, args[k], try typeOf(p, s, x.loc));
+            out[k] = try checks.convert(p, args[k], try typeOf(p, s));
             if (s.constant) _ = try constant.integer(p, out[k]);
         }
         if (k != args.len) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
@@ -694,7 +694,7 @@ pub fn generalCode(l: *Lower, i: u32, x: *const Tree) Error!Value {
     if (c != .int or c.int < 0 or c.int > 127) return error.Unsupported;
     const bit: u32 = @intCast(c.int);
     const more = !is and bit >= 32;
-    const off: i64 = if (is) 0 else if (more) 4 * (@as(i64, bit) / 32 - 1) else 12;
+    const off: i64 = if (is) 0 else if (more) 4 * (@as(i64, bit / 32) - 1) else 12;
     const link = try l.m.linkName(if (more) "__cpu_features2" else "__cpu_model");
     const sym = try l.m.symNamed(link, l.m.format == .elf and (l.m.o.pic or l.m.o.pie));
     const v = try l.load(.i32, .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }), .off = off }, false);
