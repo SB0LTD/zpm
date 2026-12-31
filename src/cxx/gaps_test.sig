@@ -254,8 +254,8 @@ test "a returned variable is made in the place of the result" {
     , &.{ 1, 6, -7, -4 });
     try runs(start ++
         \\A two(bool b) { if (b) { A a(1); return a; } { A c(2); if (c.n == 3) return c; } A d(3); return d; }
-        \\A not(bool b) { A a(4); A c(5); if (b) return a; return c; }
-        \\int main() { { A x = two(true); } { A y = two(false); } { A z = not(false); } return 0; }
+        \\A both(bool b) { A a(4); A c(5); if (b) return a; return c; }
+        \\int main() { { A x = two(true); } { A y = two(false); } { A z = both(false); } return 0; }
     , &.{ 1, -1, 2, -2, 3, -3, 4, 5, 205, -5, -4, -205 });
     try runs(start ++
         \\A last(int k) { A a(k); try { A b(k + 1); if (k) throw 1; return b; } catch (int) { note(50); } return a; }
