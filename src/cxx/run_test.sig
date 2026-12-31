@@ -820,12 +820,20 @@ const Machine = struct {
                             b = f.blocks[b].succ[1];
                             break :next;
                         };
-                        for (f.call(v).ret, [_]*Val{ &r, &tmp[v] }) |loc, p| if (loc != none) for (x) |h| {
-                            if (h.loc == loc) p.* = h.v;
-                        };
+                        for (x) |h| {
+                            if (f.call(v).ret[0] != none and h.loc == f.call(v).ret[0]) r = h.v;
+                        }
+                        // The other results stand right behind the call.
+                        var other = i.next;
+                        while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                            const loc = f.call(v).place(1 + @as(usize, @intCast(f.insts[other].imm)));
+                            for (x) |h| {
+                                if (h.loc == loc) tmp[other] = h.v;
+                            }
+                        }
                         if (i.ty == .void) continue;
                     },
-                    .callres => r = tmp[i.a],
+                    .callres => r = tmp[v],
                     .br, .invoke => {
                         b = f.blocks[b].succ[0];
                         break :next;
@@ -1339,7 +1347,7 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .first = first,
         .clobbers = .{ .gp = 0xffff, .sse = 0xffff },
         .stack_align = 16,
-        .vectors = abi == .elfv2 or abi == .elfv1,
+        .vectors = abi == .elfv2 or abi == .elfv1 or abi == .s390x,
         .has_base = false,
         .get_stack = "",
         .set_stack = "",

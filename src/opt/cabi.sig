@@ -518,6 +518,12 @@ pub fn vectorInRow(abi: Abi, t: Type) bool {
         .simd => abi != .s390x and (!abi.isX86() or t.size == 16),
     };
 }
+/// A function for Windows among those of System V, whose `vector` `t` is: there it is only a vector.
+fn plainVector(t: Type) Type {
+    var x = t;
+    x.vector = .none;
+    return x;
+}
 /// PowerPC of 64 bits: whether an argument begins at a word with an even number.
 pub fn evenPpc(abi: Abi, t: Type) bool {
     // A struct in ELFv1 is only words, unless it is one number.
@@ -656,6 +662,7 @@ pub const State = struct {
     /// part's location, and on x86-64 the callee gives that address back in rax.
     pub fn ret(s: *State, t0: Type) Pass {
         if (t0.size == 0) return .{ .kind = .ignore };
+        if (s.abi == .win64 and t0.vector != .none) return s.ret(plainVector(t0));
         if (t0.vector == .memory) {
             // As a struct that is large everywhere.
             const first_: [1]Leaf = .{.{ .off = 0, .size = 8, .kind = .int }};
@@ -810,6 +817,7 @@ pub const State = struct {
     /// `named`: a parameter of the prototype, not one behind `...`.
     pub fn arg(s: *State, t0: Type, named: bool) Pass {
         if (t0.size == 0) return .{ .kind = .ignore };
+        if (s.abi == .win64 and t0.vector != .none) return s.arg(plainVector(t0), named);
         var leaf: [1]Leaf = undefined;
         // On x86 of 32 bits only vectors would have registers, and what they are decides about the
         // place on the stack.
@@ -903,7 +911,7 @@ pub const State = struct {
         for (0..t.count) |i| {
             const off = @as(u32, @intCast(i)) * e.size;
             const q = s.arg(one, named);
-            for (q.parts[0..q.n]) |x| p.add(off + x.off, x.size, x.loc);
+            for (q.parts[0..q.n]) |x| if (p.n < max_parts) p.add(off + x.off, x.size, x.loc);
         }
         return p;
     }

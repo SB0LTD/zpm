@@ -366,6 +366,12 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
         for (0..2) |k| try l.write(of, at(both, @intCast(k * n)), try l.read(of, .{ .p = cur, .off = @intCast(8 * k + 8 - n) }));
         return .{ .at = both };
     }
+    if (kindOf(l.u.target) == .s390x and t.vector == .simd and t.element == t.lane) {
+        // Those behind `...` are on the stack, whatever registers there are.
+        const stack = try l.load(.i64, at(p, 16), false);
+        try l.store(.i64, at(p, 16), try l.binc(.add, .i64, stack, if (t.lane != 0) 8 else 16), false);
+        return own(l, ty, .{ .p = stack });
+    }
     if (!cabi.vectorInRow(l.m.abi, t)) return l.no(i, "va_arg for this vector is not supported on this processor");
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
