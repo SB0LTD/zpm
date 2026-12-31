@@ -32,6 +32,7 @@ pub const mips = @import("mips.sig");
 pub const arm32 = @import("arm32.sig");
 pub const x86_32 = @import("x86_32.sig");
 pub const bpf = @import("bpf.sig");
+pub const bpf_asm = @import("bpf_asm.sig");
 pub const avr = @import("avr.sig");
 pub const avr_asm = @import("avr_asm.sig");
 pub const m68k = @import("m68k.sig");

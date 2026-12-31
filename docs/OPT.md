@@ -61,7 +61,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
-| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF versions 0 to 3 and the Linux kernel's eBPF versions 1 to 4, `Config.sbpf` and `Config.ebpf`): selection for ten registers and two operands, output, encoding, decoding |
 | `wasm.sig`, `wasm_asm.sig` | WebAssembly with 32- and 64-bit addresses: values on the operand stack, locals shared by values that are not needed at the same time, blocks, loops and ifs from the control-flow graph (loops with several entries get one); encoding, and what each instruction takes and leaves |
 | `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
@@ -146,7 +146,7 @@ big-endian.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
-`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
+`bpf_testing.sig` does the same for all eight versions of BPF, on the bytes, after the checks of a loader.
 `wasm_testing.sig` does the same for WebAssembly, on the bytes, after the specification's check of the operand
 stack, and with random control-flow graphs of any shape.
 

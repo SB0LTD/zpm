@@ -2,7 +2,7 @@
 //! Apple's ARM64 and Windows on ARM64; the conventions of 32-bit x86, AAPCS for ARM of 32 bits,
 //! those of RISC-V and LoongArch, of MIPS (o32, n64), of PowerPC (System V for 32 bits, ELFv2), of
 //! z/Architecture, of SPARC (V9 and V8), of the 68000's family (System V, as Linux has it), of AVR
-//! (avr-gcc's) and of WebAssembly (the tool conventions' "BasicCABI").
+//! (avr-gcc's), of WebAssembly (the tool conventions' "BasicCABI") and of BPF (clang's).
 //!
 //! A front end describes a type by its size, its alignment and its scalar parts (`Type`),
 //! and gets back where the bytes go. No allocator, no dependency on a front end's types.
@@ -82,6 +82,11 @@ pub const Abi = enum {
     // count: `Loc.gp(k)` and, for floats, `Loc.sse(k)`. What stands for `...` is the front end's.
     wasm32,
     wasm64,
+    // BPF: words of 8 bytes in r1 to r5, then on the stack, where `Loc.stack` counts from the first
+    // one. A struct comes back in memory, one of more than two words is passed by its address.
+    // A processor whose stack cannot be seen by the callee needs a register for its address; that
+    // is the front end's.
+    bpf,
 
     /// ARM64.
     pub fn isArm(a: Abi) bool {
@@ -99,14 +104,14 @@ pub const Abi = enum {
     /// Bytes of a general register.
     pub fn word(a: Abi) u32 {
         return switch (a) {
-            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9, .wasm64 => 8,
+            .sysv, .win64, .aapcs64, .apple_arm64, .win_arm64, .lp64, .lp64f, .lp64d, .n64, .elfv2, .s390x, .sparcv9, .wasm64, .bpf => 8,
             .avr => 2,
             else => 4,
         };
     }
     /// What the stack pointer is a multiple of at a call.
     pub fn stackAlign(a: Abi) u32 {
-        return if (a == .avr) 1 else if (a == .m68k) 4 else if (a.isArm32() or a == .o32 or a == .s390x or a == .sparcv8) 8 else 16;
+        return if (a == .avr) 1 else if (a == .m68k) 4 else if (a.isArm32() or a == .o32 or a == .s390x or a == .sparcv8 or a == .bpf) 8 else 16;
     }
 
     pub const X86 = struct {
@@ -541,6 +546,17 @@ pub const State = struct {
                 const n = std.math.ceilPowerOfTwoAssert(u32, t.size);
                 return .one(.parts, t.size, Loc.gp(if (n <= 2) 24 else if (n == 4) 22 else 18));
             },
+            .bpf => {
+                if (t.aggregate or t.complex or t.size > 16) {
+                    // The first argument.
+                    s.gp = 1;
+                    return .one(.pointer, 8, Loc.gp(1));
+                }
+                var p: Pass = .{ .kind = .parts };
+                var off: u32 = 0;
+                while (off < t.size) : (off += 8) p.add(off, @min(8, t.size - off), Loc.gp(p.n));
+                return p;
+            },
             .aapcs64, .apple_arm64, .win_arm64 => {
                 // Results are never treated as those of variadic functions.
                 if (hfa(t)) |size| {
@@ -589,9 +605,30 @@ pub const State = struct {
             .sparcv8 => s.argSparc32(t),
             .m68k => s.onStack(t, 4, 4),
             .avr => s.argAvr(t),
+            .bpf => s.argBpf(t),
             .wasm32, .wasm64 => s.argWasm(t),
             else => s.argX86(t),
         };
+    }
+
+    fn argBpf(s: *State, t: Type) Pass {
+        if (t.size > 16) return .one(.pointer, 8, s.placeBpf());
+        var p: Pass = .{ .kind = .parts };
+        var off: u32 = 0;
+        while (off < t.size) : (off += 8) {
+            p.add(off, @min(8, t.size - off), s.placeBpf());
+            // The second word of a struct is what memory has there.
+            if (off != 0 and t.aggregate) p.parts[p.n - 1].image = true;
+        }
+        return p;
+    }
+    fn placeBpf(s: *State) u32 {
+        if (s.gp < 5) {
+            s.gp += 1;
+            return Loc.gp(s.gp);
+        }
+        s.stack += 8;
+        return Loc.stack(s.stack - 8);
     }
 
     // Vectors.
@@ -2017,4 +2054,34 @@ test "AVR" {
     try testing.expectEqual(Loc.gp(24), b.parts[1].loc);
     var v: State = .init(.avr, true);
     try testing.expectEqual(Loc.stack(0), v.arg(int(2), true).parts[0].loc);
+}
+
+test "BPF" {
+    // struct { long a; int b; } f(int, struct { long a; int b; }, struct { long a[3]; }, __int128, char)
+    const pair: Type = .{ .size = 16, .alignment = 8, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .int }, .{ .off = 8, .size = 4, .kind = .int } } };
+    const large: Type = .{ .size = 24, .alignment = 8, .aggregate = true, .leaves = pair.leaves };
+    var s: State = .init(.bpf, false);
+    const r = s.ret(pair);
+    try testing.expectEqual(Pass.Kind.pointer, r.kind);
+    try testing.expectEqual(Loc.gp(1), r.parts[0].loc);
+    try testing.expectEqual(Loc.gp(2), s.arg(int(4), true).parts[0].loc);
+    const a = s.arg(pair, true);
+    try testing.expectEqual(@as(u8, 2), a.n);
+    try testing.expectEqual(Loc.gp(3), a.parts[0].loc);
+    try testing.expectEqual(Loc.gp(4), a.parts[1].loc);
+    const b = s.arg(large, true);
+    try testing.expectEqual(Pass.Kind.pointer, b.kind);
+    try testing.expectEqual(Loc.gp(5), b.parts[0].loc);
+    const c = s.arg(int(16), true);
+    try testing.expectEqual(Loc.stack(0), c.parts[0].loc);
+    try testing.expectEqual(Loc.stack(8), c.parts[1].loc);
+    try testing.expectEqual(Loc.stack(16), s.arg(int(1), true).parts[0].loc);
+    try testing.expectEqual(@as(u32, 24), s.stack);
+    // Half in a register.
+    var q: State = .init(.bpf, false);
+    try testing.expectEqual(@as(u8, 2), q.ret(int(16)).n);
+    q.gp = 4;
+    const d = q.arg(int(16), true);
+    try testing.expectEqual(Loc.gp(5), d.parts[0].loc);
+    try testing.expectEqual(Loc.stack(0), d.parts[1].loc);
 }
