@@ -33,6 +33,8 @@ pub const Found = struct {
     ambiguous: bool = false,
     /// The class or namespace scope they are from.
     scope: u32 = none,
+    /// The class they were looked for in, bases included: access is judged from there (access.sig).
+    naming: u32 = none,
 
     pub fn items(f: Found, u: *const Unit) []u32 {
         return u.stack.from(f.mark);
@@ -177,7 +179,7 @@ fn declaring(u: *Unit, class: u32, name: Sym, filter: Filter, mark: u32, depth: 
 
 /// `object.name`, `Class::name`
 pub fn inClass(u: *Unit, class: u32, name: Sym, filter: Filter) Error!Found {
-    var f: Found = .{ .mark = u.stack.len };
+    var f: Found = .{ .mark = u.stack.len, .naming = class };
     // The common case first.
     if (try direct(u, u.decl(class).inner, name, no_limit, filter, f.mark)) {
         f.scope = u.decl(class).inner;

@@ -249,7 +249,13 @@ pub const Base = struct {
     virtual: bool = false,
     /// Of a base that is not virtual.
     offset: u64 = 0,
+    /// Where it stands in the list of bases, and whether its access is not written there.
+    loc: u32 = 0,
+    implicit: bool = false,
 };
+
+/// Somebody a class calls its friend: a function, a class or a template; the next one.
+pub const Friend = struct { decl: u32, next: u32 };
 
 pub const Field = struct {
     /// Bytes from the start of the class; for a bit-field, of the unit that `bit` counts from.
@@ -282,8 +288,11 @@ pub const Class = struct {
     abstract: bool = false,
     has_user_constructor: bool = false,
     has_default_init: bool = false,
-    /// Says `friend` somewhere.
-    has_friends: bool = false,
+    /// The newest of `Unit.friends`; whether there are some that are not known: then everybody is one.
+    friends: u32 = none,
+    open_friends: bool = false,
+    /// Declarations when the first `private:` and its like was read: members before it did not say it.
+    says: u32 = none,
     /// Has `operator<=> = default`.
     ordered: bool = false,
     aggregate: bool = false,
@@ -633,6 +642,7 @@ pub const Unit = struct {
     funcs: List(Func),
     classes: List(Class),
     bases: List(Base),
+    friends: List(Friend),
     fields: List(Field),
     templates: List(Template),
     template_params: List(TemplateParam),
@@ -721,6 +731,7 @@ pub const Unit = struct {
             .funcs = try .init(a, caps.funcs),
             .classes = try .init(a, caps.classes),
             .bases = try .init(a, caps.bases),
+            .friends = try .init(a, 20_000),
             .fields = try .init(a, caps.fields),
             .templates = try .init(a, caps.templates),
             .template_params = try .init(a, caps.template_params),

@@ -59,6 +59,7 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     const mark = u.stack.len;
     defer u.stack.len = mark;
     p.enterScope(u.decl(f).inner);
+    p.who = f;
     if (x.sees != none) p.limit = x.sees;
     p.depth += 1;
     p.function = f;

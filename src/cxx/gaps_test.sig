@@ -262,7 +262,7 @@ test "a requires looks at access" {
         \\template <class T> concept has_n = requires(T t) { t.n; }; template <class T> concept has_f = requires(T *t) { t->f(); };
         \\template <class T> auto sized(T t, int) -> decltype(t.n, 1) { return 1; } template <class T> int sized(T, long) { return 2; }
         \\struct N { int n; void f(); };
-        \\static_assert(!has_n<A> && !has_f<A> && has_n<N> && has_f<N> && has_n<F> && A::own<A> && D::up<D>);
+        \\static_assert(!has_n<A> && !has_f<A> && has_n<N> && has_f<N> && !has_n<F> && A::own<A> && D::up<D>);
         \\template <class T> concept has_p = requires(T t) { t.p; }; template <class T> concept others = requires(T t) { t.open; t.g(); T(); }; static_assert(!has_p<A> && others<A>);
         \\template <class T> concept from_int = requires { T(1); }; static_assert(!from_int<A> && from_int<int>);
         \\int main() { return sized(A(), 0) == 2 && sized(N(), 0) == 1 ? 0 : 1; }
@@ -299,4 +299,102 @@ test "a result is destroyed when the destructor of a variable throws" {
         \\template <class F> void run(F f) { try { A r = f(); note(10); } catch (int k) { note(k); } }
         \\int main() { bad = true; run(f); run(g); run(h); bad = false; run(g); return 0; }
     , &.{ 1, 2, -2, -1, 5, 3, 4, -4, -3, 5, 6, -6, 5, 3, 4, -4, 10, -3 });
+}
+
+test "access is judged as Clang does" {
+    const a = "namespace ns { class A { int n; static int s; struct In {}; enum E { e }; void f(); typedef int I; A(int); public: A(); protected: int p; void g(); static int t; }; }\n";
+    try refused(a ++ "int main() { ns::A a; return a.n; }", "'n' is a private member of 'ns::A'");
+    try refused(a ++ "int main() { ns::A a; return a.n; }", "implicitly declared private here");
+    try refused(a ++ "int main() { ns::A a; return a.p; }", "'p' is a protected member of 'ns::A'");
+    try refused(a ++ "int main() { ns::A a; return a.p; }", "declared protected here");
+    try refused(a ++ "int main() { ns::A a; a.f(); }", "'f' is a private member");
+    try refused(a ++ "int main() { return ns::A::s; }", "'s' is a private member");
+    try refused(a ++ "int main() { return ns::A::e; }", "'e' is a private member");
+    try refused(a ++ "int main() { ns::A::In x; }", "'In' is a private member");
+    try refused(a ++ "ns::A::I x; int main() {}", "'I' is a private member");
+    try refused(a ++ "int main() { return ns::A(1), 0; }", "calling a private constructor of class 'ns::A'");
+    try refused(a ++ "int main() { return &ns::A::f != nullptr; }", "'f' is a private member");
+    try refused(a ++ "struct D : ns::A { int f(ns::A &a, D &d) { return d.p + a.p; } }; int main() {}", "can only access this member on an object of type 'D'");
+    try refused(a ++ "struct D : ns::A { int f() { return n; } }; int main() {}", "'n' is a private member of 'ns::A'");
+    try refused(a ++ "struct D : ns::A { auto f() { return &A::g; } }; int main() {}", "'g' is a protected member");
+    const b = "struct B { int x; B(); protected: ~B(); }; class D : B { public: ~D(); }; class V { ~V(); public: V(); }; class K { K(); public: K(int); };\n";
+    try refused(b ++ "B *f(D *d) { return d; } int main() {}", "cannot cast 'D' to its private base class 'B'");
+    try refused(b ++ "B *f(D *d) { return d; } int main() {}", "constrained by implicitly private inheritance here");
+    try refused(b ++ "D *f(B *b) { return static_cast<D *>(b); } int main() {}", "cannot cast private base class 'B' to 'D'");
+    try refused(b ++ "int f(D *d) { return d->x; } int main() {}", "'x' is a private member of 'B'");
+    try refused(b ++ "int main() { V v; }", "variable of type 'V' has private destructor");
+    try refused(b ++ "void f(V *v) { delete v; } int main() {}", "calling a private destructor of class 'V'");
+    try refused(b ++ "struct E : K { E() {} }; int main() {}", "base class 'K' has private default constructor");
+    try refused(b ++ "struct E : V { E() {} }; int main() {}", "base class 'V' has private destructor");
+    try refused("template <class T> class A { T n; public: int get() { return n; } }; int main() { A<int> a; return a.get() + a.n; }", "'n' is a private member of 'A<int>'");
+    try refused("class A { int n; friend void f(A &); }; void f(A &a) { a.n = 1; } void g(A &a) { a.n = 1; } int main() {}", "'n' is a private member of 'A'");
+}
+
+test "what may name private and protected members" {
+    try runs(
+        \\class A; int peek(const A &); template <class T> struct Reads; namespace in { struct Also; }
+        \\class A {
+        \\  int n = 1; struct In { int k = 2; }; enum { five = 5 }; static int count; static In make(); In both(In); A(int k) : n(k) {}
+        \\  friend int peek(const A &); friend class Later; template <class T> friend struct Reads; friend struct in::Also; friend A twice(A a) { return A(a.n * 2); }
+        \\  template <class T> friend int through(T &t); struct Nested { int up(A &a) { return a.n + five; } };
+        \\public: A() {} int nested() { return Nested().up(*this); } auto lambda() { return [this] { return n + In().k; }; }
+        \\};
+        \\int A::count = five; A::In A::make() { return In(); } A::In A::both(In i) { i.k += five; return i; }
+        \\int peek(const A &a) { return a.n + A::five; } class Later { public: static int get(A a) { return a.both(A::make()).k; } };
+        \\template <class T> struct Reads { static int get(A &a) { return a.n + (int)sizeof(T); } }; struct in::Also : private A { int all() { A &a = *this; return a.n + n; } };
+        \\template <class T> int through(T &t) { return t.n; }
+        \\int main() {
+        \\  A a; if (peek(a) != 6 || Later::get(a) != 7 || Reads<int>::get(a) != 5 || in::Also().all() != 2 || peek(twice(a)) != 7) return 1;
+        \\  return through(a) == 1 && a.nested() == 6 && a.lambda()() == 3 ? 0 : 2;
+        \\}
+    , &.{});
+    try runs(
+        \\struct Base { protected: int n = 3; Base() {} Base(const Base &) = default; ~Base() {} void set(int k) { n = k; } struct Tag {}; static int s; int Base::*own() { return &Base::n; } };
+        \\int Base::s = 4;
+        \\struct Mid : protected Base { Mid(Tag = {}) {} int get() { set(n + s); return n; } int of(Mid &o) { return o.n; } int Mid::*at() { return &Mid::n; } };
+        \\struct Low : Mid, private Base::Tag { Base *up() { return this; } using Base::n; int sum() { return Base::n + this->Base::n; } };
+        \\class Hidden { public: int x = 9; int f() { return x; } }; class Shows : Hidden { public: using Hidden::x; using Hidden::f; };
+        \\int main() {
+        \\  Low l; if (l.get() != 7 || l.of(l) != 7 || l.n != 7 || l.sum() != 14 || l.up() == nullptr || l.*l.at() != 7) return 1;
+        \\  Shows s; Hidden *h = (Hidden *)&s; return s.x + s.f() + h->x == 27 ? 0 : 2;
+        \\}
+    , &.{});
+    // Whoever writes a specialization or instantiates something may name everything.
+    try runs(
+        \\template <class T> struct size_of { static const int value = 0; }; template <class T> int g(T) { return sizeof(T); }
+        \\class A { struct In { int a[3]; }; public: static In in() { return {}; } };
+        \\template <> struct size_of<A::In> { static const int value = 7; }; template struct size_of<A::In *>; template int g(A::In *);
+        \\int main() { return size_of<decltype(A::in())>::value == 7 && g(A::in()) == 12 ? 0 : 1; }
+    , &.{});
+}
+
+test "a special member that is not accessible deletes that of the class around" {
+    try runs(
+        \\class K { K(); public: K(int); }; class C { C(const C &); public: C(); }; class Z { ~Z(); public: Z(); friend struct Knows; }; struct Low { protected: Low(); ~Low(); };
+        \\struct HasK { K k; }; struct FromC : C {}; struct HasZ { Z z; }; struct FromLow : Low {}; struct HasLow { Low l; }; struct Knows { Z z; };
+        \\static_assert(!__is_constructible(HasK) && __is_constructible(FromC) && !__is_constructible(FromC, const FromC &) && !__is_constructible(HasZ) && !__is_destructible(HasZ));
+        \\static_assert(__is_constructible(FromLow) && __is_destructible(FromLow) && !__is_constructible(HasLow) && __is_constructible(Knows));
+        \\int main() { return 0; }
+    , &.{});
+}
+
+test "friends of many kinds" {
+    try runs(
+        \\template <class T> class Box; template <class T> int open(const Box<T> &); template <class T> bool operator==(const Box<T> &, const Box<T> &);
+        \\struct Tool { typedef int Kind; int use(const Box<int> &, Kind); template <class U> int any(const U &u) { return u.n; } };
+        \\template <class T> class Box {
+        \\  typedef T Inner; T n; friend int open<>(const Box &); friend bool operator==<>(const Box &, const Box &); template <class U> friend class Box; template <class U> friend class Unseen;
+        \\  friend int Tool::use(const Box<int> &, Kind); template <class U> friend int Tool::any(const U &); friend T;
+        \\public: Box(T n) : n(n) {} template <class U> Box(const Box<U> &o) : n((T)o.n) {}
+        \\};
+        \\template <class T> int open(const Box<T> &b) { typename Box<T>::Inner k = b.n; return k; } template <class T> bool operator==(const Box<T> &a, const Box<T> &b) { return a.n == b.n; }
+        \\int Tool::use(const Box<int> &b, Kind k) { return b.n + k; } template <class U> class Unseen { public: static int get(const Box<U> &b) { return b.n; } };
+        \\class Secret; template <class T> struct Outer { void f(); struct In { static int get(const Secret &); }; }; class Secret { int n = 8; template <class T> friend struct Outer<T>::In; template <class T> friend void Outer<T>::f(); public: Secret() {} };
+        \\template <class T> int Outer<T>::In::get(const Secret &s) { return s.n; }
+        \\namespace far { class X {}; namespace near { class Owner { int n = 6; friend class X; public: Owner() {} }; class X { public: static int get(Owner &o) { return o.n; } }; } }
+        \\int main() {
+        \\  Box<int> b(3); Box<char> c(b); far::near::Owner o; Tool t;
+        \\  return open(b) == 3 && b == b && t.use(b, 2) == 5 && t.any(b) == 3 && Unseen<char>::get(c) == 3 && Outer<int>::In::get(Secret()) == 8 && far::near::X::get(o) == 6 ? 0 : 1;
+        \\}
+    , &.{});
 }

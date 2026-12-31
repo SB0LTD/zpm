@@ -11,6 +11,7 @@ const features = @import("features.sig");
 const literal = @import("literal.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
+const access = @import("access.sig");
 const decls = @import("decl.sig");
 const template = @import("template.sig");
 const lambdas = @import("lambda.sig");
@@ -645,7 +646,7 @@ fn isFunction(p: *const Parser, d: u32) bool {
 
 fn memberTree(p: *Parser, object: u32, n: *const parser.Name, arrow: bool, where: u32) Error!u32 {
     const u = p.u;
-    var x: unit.Tree = .{ .op = .member, .a = object, .b = n.decl, .c = n.args, .flags = .{ .arrow = arrow, .qualified = n.qualified } };
+    var x: unit.Tree = .{ .op = .member, .a = object, .b = n.decl, .c = n.args, .value = access.keep(n.naming), .flags = .{ .arrow = arrow, .qualified = n.qualified } };
     if (n.decl == none or isFunction(p, n.decl)) {
         x.flags.set = true;
         x.b = if (n.decl == none) n.set else try u.makeList(&.{n.decl});
@@ -897,11 +898,13 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
         if (member and p.this_type != types.no_type and !address and (called or !anyStatic(p, l)) and reaches(p, u.memberOf(u.list(l)[0]).?)) {
             return memberTree(p, try thisTree(p, where), n, true, where);
         }
-        const e = try p.make(.{ .op = .overloads, .a = l, .b = n.args, .c = n.sym, .ty = .basic(.overloaded), .loc = where, .flags = .{ .qualified = n.qualified } });
+        const e = try p.make(.{ .op = .overloads, .a = l, .b = n.args, .c = n.sym, .value = access.keep(n.naming), .ty = .basic(.overloaded), .loc = where, .flags = .{ .qualified = n.qualified } });
         givenArgs(p, e, n.args);
         return e;
     }
     var d = n.decl;
+    // A field is asked about below, or by `check` with its object.
+    if (n.naming != none and u.decl(d).kind != .field) try access.ask(p, .{ .d = d, .naming = n.naming, .where = where });
     switch (u.decl(d).kind) {
         // Only `&C::m` is a pointer to a member: `&m` is where the member of this object is.
         .field => {
@@ -911,6 +914,8 @@ fn nameTree(p: *Parser, n: *const parser.Name, address: bool) Error!u32 {
                 return p.over(.member, where, &.{whole}, .{ .op = .member, .a = whole, .b = d });
             }
             if (!(address and n.qualified) and p.this_type != types.no_type) return memberTree(p, try thisTree(p, where), n, true, where);
+            // A pointer to a protected member has to be made through the class that asks.
+            if (n.naming != none) try access.ask(p, .{ .d = d, .naming = n.naming, .object = if (address) n.naming else none, .where = where });
         },
         .template => {
             // `pair(1, 2)`

@@ -3,7 +3,7 @@
 //! `sequence` says how an expression would become a type and how good that is, without changing
 //! anything; `apply` does it. `resolve` picks the function of a call and converts the arguments.
 //!
-//! Access is only looked at when somebody asks quietly (access.sig). Conversion function templates are not candidates.
+//! Access is asked about when the choice is made (access.sig): it has no part in it. Conversion function templates are not candidates.
 
 const std = @import("std");
 const access = @import("access.sig");
@@ -949,20 +949,21 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how:
         if (!direct) {
             const whole = try p.make(.{ .op = .braced, .b = try u.makeList(args), .loc = where, .ty = .basic(.braced) });
             const l = try arguments(p, f, u.decl(f).ty, &.{whole}, where);
-            return finish(p, f, ty, l, where, false);
+            return finish(p, f, ty, l, where, false, how.base);
         }
     };
     if (braces) for (args, 0..) |a, i| if (i < ps.len) try refuseNarrowing(p, a, u.types.params_of(u.decl(f).ty)[i]);
     if (how.explicit and args.len == 1 and ps.len != 0 and fromOther(p, f, ps[0], args[0])) {
         const other = try into(p, args[0], ps[0], .{ .explicit = true });
-        return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, &.{other}, where), where, false);
+        return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, &.{other}, where), where, false, how.base);
     }
     // [dcl.init.general]: zero first, unless the program wrote the constructor.
     const zeroed = args.len == 0 and (braces or how.value) and u.funcOf(f).synthesized and u.funcOf(f).defaulted;
-    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);
+    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed, how.base);
 }
-fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool) Error!u32 {
-    try access.check(p, f, none, where);
+fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool, is_base: bool) Error!u32 {
+    // Who makes a whole object of another class has to be let in by that class, not only by a base.
+    try access.ask(p, .{ .what = if (is_base) .base_constructor else .constructor, .d = f, .object = if (is_base) none else p.u.memberOf(f) orelse none, .where = where });
     check.want(p, f);
     return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = zeroed } });
 }
@@ -1142,7 +1143,7 @@ pub fn implicit(p: *Parser, e: u32, ty: Type) Error!u32 {
 fn isOneFunction(p: *const Parser, e: u32) bool {
     var x = p.u.tree(e);
     while (x.op == .paren) x = p.u.tree(x.a);
-    if (x.op != .overloads or x.value != 1) return false;
+    if (x.op != .overloads or x.value & 1 == 0) return false;
     const d = p.u.list(x.a)[0];
     return p.u.memberOf(d) == null or p.u.decl(d).flags.static;
 }
@@ -1250,6 +1251,11 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     if (t.kind(x.ty) == .overloaded) {
         if (t.kind(target) == .bool and isOneFunction(p, e)) return implicit(p, try rvalue(p, try check.single(p, e)), target.bare());
         const d = try pickByType(p, e, target) orelse return p.failAt(x.loc, "it is not clear which function is meant", none);
+        if (u.memberOf(d) != null) {
+            var o = &x;
+            while (o.op == .paren or o.op == .unary) o = u.tree(o.a);
+            try access.member(p, d, o.value, access.kept(o.value), x.loc);
+        }
         check.want(p, d);
         const n = try p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true } });
         const k = t.kind(target);
@@ -1259,6 +1265,7 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     if (readsAtomic(p, &x, target)) return apply(p, try rvalue(p, e), c, target);
     if (isAtomicClass(p, target)) return implicit(p, try into(p, e, t.node(target).a.bare(), .{}), target.bare());
     if (c.rank == .user) return userApply(p, e, c, target);
+    if (c.up != 0 and c.up != 255 and !c.temporary and t.kind(target) != .record) try access.conversion(p, x.ty, target, false, x.loc);
     if (t.isRef(target)) {
         const r = t.node(target).a;
         if (c.temporary) return temporary(p, try into(p, e, r.bare(), .{ .user = false }), target);

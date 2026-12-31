@@ -13,6 +13,7 @@ const lookup = @import("lookup.sig");
 const features = @import("features.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const parser = @import("parser.sig");
+const access = @import("access.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
@@ -79,6 +80,7 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
         u.stack.len = found.mark;
         if (d == none) return p.failAt(loc, "there is no member '{s}'", name);
         if (u.decl(d).kind != .field or u.fieldOf(d).is_bits or u.types.isRef(u.decl(d).ty)) return p.failAt(loc, "'{s}' has no offset", name);
+        try access.member(p, d, 0, class, loc);
         try layout.layOut(u, class);
         at +%= try offsetIn(p, class, d, loc);
         now = u.decl(d).ty.bare();

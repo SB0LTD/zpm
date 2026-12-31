@@ -59,7 +59,7 @@ finish first is libunwind (few templates, no concepts), then libcxxabi, libcxx/s
 | `types.sig` | types, each stored once, so equal types have equal numbers |
 | `unit.sig` | declarations, scopes, trees and the table of template instances |
 | `layout.sig` | sizes, offsets, bases, vtable pointers (Itanium ABI) |
-| `access.sig` | private and protected members where a `requires` or `decltype` can ask |
+| `access.sig` | who may name private and protected members, and friends |
 | `mangle.sig` | names in object files (Itanium ABI) |
 | `lookup.sig` | names in scopes, classes, by using-directives and by arguments |
 | `parser.sig` | place in the tokens, going back, names, template argument lists, packs |
@@ -213,11 +213,9 @@ on floating point too, where one that is no number loses; `__builtin_ordered_red
 
 Differences without an error at the place:
 
-- Access (`private`, `protected`) is only looked at by the traits (`__is_constructible`, `__is_assignable`,
-  `__is_convertible`, `__is_destructible` and those like them) and where a program can ask (`access.sig`): a `requires` or
-  `decltype` that names a data member of an object, calls a member function or makes an object. A class with friends is open
-  for everybody there, and so are members of bases, types, names after `::` and conversion functions. A program that names a
-  private member where it may not is compiled without a word.
+- Access (`private`, `protected`) is checked everywhere (`access.sig`), after the choice between overloads, and counts in SFINAE.
+  A friend that depends on parameters of its own template (`template <class T> friend class A<T>::B;`) opens the class to
+  everybody. Not asked about: the destructor of a temporary, and the `operator delete` that a `new` would call.
 - Names of constrained functions end in `Q` and a hash of the constraint's tokens, where other compilers write the
   expression: objects of this front end fit each other, but not those of Clang or GCC for these functions.
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.

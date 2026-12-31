@@ -12,6 +12,8 @@ pub const Options = struct {
     rtti: bool = true,
     char_unsigned: bool = false,
     thread_sanitizer: bool = false,
+    /// -fno-access-control takes it away: `private` and `protected` mean nothing then.
+    access_control: bool = true,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
     /// The -W flags.

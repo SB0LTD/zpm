@@ -394,7 +394,7 @@ fn overloads(p: *Parser, x: *const Tree) Error!Tree {
         d = try template.explicitFunction(p, d, x.b, x.loc) orelse return y;
     } else if (x.b != none) return p.failAt(x.loc, "'{s}' is no template", u.decl(d).name);
     // Who calls it may bring in more by the arguments: `call` looks at `a` of the original then.
-    y.value = 1;
+    y.value = x.value | 1;
     return y;
 }
 
@@ -404,10 +404,11 @@ pub fn single(p: *Parser, i: u32) Error!u32 {
     var e = i;
     while (u.tree(e).op == .paren) e = u.tree(e).a;
     const x = u.tree(e).*;
-    if (x.op != .overloads or x.value != 1) return i;
+    if (x.op != .overloads or x.value & 1 == 0) return i;
     var d = u.list(x.a)[0];
     if (u.decl(d).kind == .template) d = (try template.explicitFunction(p, d, x.b, x.loc)).?;
     if (u.funcOf(d).deleted) return p.failAt(x.loc, "'{s}' is deleted", u.decl(d).name);
+    if (u.memberOf(d) != null) try access.member(p, d, x.value, access.kept(x.value), x.loc);
     try needResult(p, d, x.loc);
     want(p, d);
     return p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true, .qualified = x.flags.qualified } });
@@ -437,10 +438,10 @@ fn member(p: *Parser, x: *const Tree) Error!Tree {
         y.ty = .basic(.bound_member);
         return y;
     }
+    try access.member(p, x.b, x.value, u.classType(if (x.flags.arrow) t.pointee(u.tree(x.a).ty) else u.tree(x.a).ty) orelse none, x.loc);
     if (p.unevaluated == 0) try decls.needInitializer(p, x.b);
     const d = u.decl(x.b);
     if (d.kind == .enumerator) return name(p, &.{ .op = .name, .a = x.b, .loc = x.loc });
-    try access.check(p, x.b, u.classType(if (x.flags.arrow) t.pointee(u.tree(x.a).ty) else u.tree(x.a).ty) orelse none, x.loc);
     y.ty = t.deref(d.ty);
     y.category = .lvalue;
     if (d.kind != .field) return y;
@@ -1139,14 +1140,16 @@ pub fn callFunction(p: *Parser, f: u32, args: []const u32, where: u32) Error!Tre
 
 /// A call of the member function `f` with a settled object.
 pub fn callMember(p: *Parser, object: u32, arrow: bool, f: u32, args: []const u32, where: u32) Error!u32 {
-    const e = try p.make(try memberCall(p, object, arrow, false, f, args, where));
+    const e = try p.make(try memberCall(p, object, arrow, false, 0, f, args, where));
     p.u.tree(e).flags.checked = true;
     return e;
 }
 
-fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, f: u32, args: []const u32, where: u32) Error!Tree {
+/// `named`: `value` of the tree that names the function, or 0 (access.sig).
+fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, named: u64, f: u32, args: []const u32, where: u32) Error!Tree {
     const u = p.u;
     const t = &u.types;
+    try access.member(p, f, named, u.classType(if (arrow) t.pointee(u.tree(object).ty) else u.tree(object).ty) orelse none, where);
     if (u.funcOf(f).explicit_this) {
         const mark = u.stack.len;
         defer u.stack.len = mark;
@@ -1154,13 +1157,15 @@ fn memberCall(p: *Parser, object: u32, arrow: bool, qualified: bool, f: u32, arg
         _ = try u.stack.addAll(args);
         return callFunction(p, f, u.stack.from(mark), where);
     }
-    try access.check(p, f, u.classType(if (arrow) t.pointee(u.tree(object).ty) else u.tree(object).ty) orelse none, where);
     try needResult(p, f, where);
     const l = try convert_.arguments(p, f, u.decl(f).ty, args, where);
     want(p, f);
     var o = object;
     if (!u.decl(f).flags.static) {
-        // Up to the base that has the function.
+        // Up to the base that has the function, which has been asked about.
+        const open = p.open_bases;
+        p.open_bases = true;
+        defer p.open_bases = open;
         const own = u.decl(u.memberOf(f).?).ty;
         if (arrow) {
             o = try rvalue(p, o);
@@ -1191,7 +1196,7 @@ fn call(p: *Parser, x: *const Tree) Error!Tree {
     if (f.op == .member and f.flags.set) {
         const set = u.list(f.b);
         const d = try convert_.resolve(p, .{ .candidates = set, .explicit_args = f.c, .args = args, .object = f.a, .arrow = f.flags.arrow, .where = x.loc }, u.decl(set[0]).name);
-        return memberCall(p, f.a, f.flags.arrow, f.flags.qualified, d, args, x.loc);
+        return memberCall(p, f.a, f.flags.arrow, f.flags.qualified, f.value, d, args, x.loc);
     }
     if (f.op == .pseudo_destroy) {
         if (args.len != 0) return p.failAt(x.loc, "a destructor has no arguments", none);
@@ -1205,7 +1210,7 @@ fn call(p: *Parser, x: *const Tree) Error!Tree {
         _ = try lookup.inClass(u, u.classType(f.ty).?, s, .any);
         if (u.stack.len != mark) {
             const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args, .object = c, .where = x.loc }, s);
-            return memberCall(p, c, false, false, d, args, x.loc);
+            return memberCall(p, c, false, false, 0, d, args, x.loc);
         }
         // A conversion to a pointer to a function.
         const v = try classTo(p, c, .pointer) orelse return p.failAt(x.loc, "this object cannot be called", none);
@@ -1265,6 +1270,7 @@ fn callByName(p: *Parser, x: *const Tree, f: *const Tree, args: []const u32, bar
     }
     const d = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .explicit_args = f.b, .args = args, .where = x.loc }, f.c);
     if (u.memberOf(d) != null and (!u.decl(d).flags.static or u.funcOf(d).explicit_this)) return p.failAt(x.loc, "'{s}' needs an object", f.c);
+    if (u.memberOf(d) != null) try access.member(p, d, f.value, none, f.loc);
     return callFunction(p, d, args, x.loc);
 }
 
@@ -1414,7 +1420,10 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
         .lanes => return vectors.convertLanes(p, x, e),
         .static => return try staticCast(p, &y, e, target) orelse p.failAt(x.loc, "static_cast cannot do this", none),
         .c_style, .functional => {
-            // [expr.cast]: the first of these that works.
+            // [expr.cast]: the first of these that works. Private bases do not stop it.
+            const open = p.open_bases;
+            p.open_bases = true;
+            defer p.open_bases = open;
             if (try constCast(p, e, target)) return finishCast(p, y, e, target);
             if (try staticCast(p, &y, e, target)) |r| return r;
             const plain = try withoutInnerCv(p, target);
@@ -1506,6 +1515,7 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
                 if (!to.covers(from)) return null;
                 const path = (try layout.findBase(u, u.classType(to).?, f.?)) orelse return null;
                 if (path.ambiguous or path.through != none) return p.failAt(x.loc, "the way down goes through a virtual or doubled base", none);
+                try access.conversion(p, if (pointers) try t.decay(x.ty) else x.ty, target, true, x.loc);
                 return try finishCast(p, y.*, e, target);
             }
         }
@@ -1519,6 +1529,7 @@ fn staticCast(p: *Parser, y: *const Tree, e: u32, target: Type) Error!?Tree {
                 if (lookup.derives(u, f.?, b.?)) {
                     const path = (try layout.findBase(u, f.?, b.?)) orelse return null;
                     if (path.ambiguous) return p.failAt(x.loc, "the class has this base more than once", none);
+                    try access.conversion(p, x.ty, target, false, x.loc);
                     return try finishCast(p, y.*, e, target);
                 }
             }
@@ -1641,6 +1652,9 @@ fn construct(p: *Parser, x: *const Tree) Error!Tree {
         const e = try convert(p, l, ty);
         return if (vectors.isWide(t, ty)) vectors.whole(e, ty, x.loc) else u.tree(e).*;
     }
+    const bases = p.open_bases;
+    p.open_bases = true;
+    defer p.open_bases = bases;
     return (try staticCast(p, &.{ .op = .cast, .sub = @backingInt(unit.CastKind.functional), .a = l, .ty = ty.bare(), .loc = x.loc }, l, ty)) orelse p.failAt(x.loc, "this conversion is not possible", none);
 }
 
@@ -1778,6 +1792,7 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
             k = 1;
         }
         const f = try convert_.resolve(p, .{ .candidates = u.stack.from(mark), .args = args[0 .. k + placed.len], .where = x.loc }, u.decl(u.stack.items[mark]).name);
+        if (class) |c| if (u.memberOf(f) != null) try access.member(p, f, access.keep(c), none, x.loc);
         // `b` becomes the call; the size of an array is put in by the lowering.
         const c = try p.make(try callFunction(p, f, args[0 .. k + placed.len], x.loc));
         u.tree(c).flags.checked = true;
@@ -1867,6 +1882,7 @@ fn delete(p: *Parser, x: *const Tree) Error!Tree {
         const form: dealloc.Form = if (x.flags.alt) .{} else try dealloc.usual(u, c, x.flags.braces, u.classOf(c).full_align, false) orelse return p.failAt(x.loc, "no operator delete of class '{s}' fits", u.decl(c).name);
         if (form.f != none) {
             if (u.funcOf(form.f).deleted) return p.failAt(x.loc, "the operator delete of class '{s}' is deleted", u.decl(c).name);
+            if (u.memberOf(form.f) != null) try access.member(p, form.f, access.keep(c), none, x.loc);
             y.b = form.f;
             want(p, y.b);
         }
@@ -1881,9 +1897,13 @@ fn delete(p: *Parser, x: *const Tree) Error!Tree {
 
 /// A class's destructor will be called.
 pub fn needDestructor(p: *Parser, c: u32, where: u32) Error!void {
+    return destroyed(p, c, .destructor, where);
+}
+fn destroyed(p: *Parser, c: u32, what: access.What, where: u32) Error!void {
     const d = try classes.special(p, c, .destructor);
     if (d == none) return;
     if (p.u.funcOf(d).deleted) return p.failAt(where, "the destructor of '{s}' is deleted", p.u.decl(c).name);
+    try access.ask(p, .{ .what = what, .d = d, .where = where });
     want(p, d);
 }
 
@@ -1896,7 +1916,7 @@ fn defaultPart(p: *Parser, ty: Type, is_base: bool, where: u32) Error!u32 {
     var of = ty;
     while (t.kind(of) == .array) of = t.node(of).a;
     const class = p.u.classType(of) orelse return none;
-    try needDestructor(p, class, where);
+    try destroyed(p, class, if (is_base) .base_destructor else .destructor, where);
     return convert_.construct(p, of, &.{}, .{ .explicit = true, .base = is_base }, where);
 }
 
@@ -2131,7 +2151,7 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
     const constexpr = u.decl(v).flags.constexpr;
     if (try convert_.needClass(p, t.cvOf(ty), where)) |c| {
         try template.complete(p, c, where);
-        if (!t.isRef(ty)) try needDestructor(p, c, where);
+        if (!t.isRef(ty)) try destroyed(p, c, .variable, where);
     }
     if (e == none) {
         if (t.isRef(ty)) return p.failAt(where, "the reference '{s}' needs an initializer", u.decl(v).name);

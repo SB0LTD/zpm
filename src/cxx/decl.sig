@@ -21,6 +21,7 @@ const constant = @import("constant.sig");
 const variadic = @import("variadic.sig");
 const guides = @import("guides.sig");
 const bindings = @import("bindings.sig");
+const access_ = @import("access.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1056,6 +1057,14 @@ fn parameterOpen(c: *ParamContext, p: *Parser, from: u32) Error!void {
 pub fn inside(p: *Parser, from: u32, scope: u32) Error!u32 {
     const u = p.u;
     const x = u.scope(from).*;
+    if (x.kind == .class) {
+        // A friend of a class: what its scope does not know is looked for in the class, [basic.lookup.unqual].
+        if (from == scope or u.scope(scope).decl == x.decl) return from;
+        if (u.scope(scope).kind == .class) return u.newScope(.class, from, u.scope(scope).decl);
+        const s = try u.newScope(.block, from, none);
+        try u.addLink(s, scope, false);
+        return s;
+    }
     if (x.kind != .template) return scope;
     const s = try u.newScope(.template, try inside(p, x.parent, scope), x.decl);
     var d = x.first;
@@ -1294,6 +1303,8 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
         }
     }
     const x = u.decl(d);
+    // Not declared here: `enum E e;`
+    if (d == n.decl and !defines) try access_.named(p, &n);
     if (under != types.no_type) {
         x.a = under.raw();
         x.flags.static = true;
@@ -1415,6 +1426,10 @@ fn recover(p: *Parser, start: u32) Error!void {
     p.limit = parser.no_limit;
     p.making = none;
     p.detached = none;
+    p.access = .now;
+    p.who = none;
+    p.pending.len = 0;
+    p.open_bases = false;
     // From its beginning: brackets are counted right only from there.
     p.pos = start;
     while (true) switch (p.kind()) {
@@ -1645,6 +1660,10 @@ fn usingItem(c: *UsingContext, p: *Parser) Error!void {
         }
     }
     if (!n.found()) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
+    // Types were asked about when the name was read; of functions every one is named.
+    const one = [1]u32{n.decl};
+    const all: []const u32 = if (n.decl != none) &one else u.list(n.set);
+    if (n.naming != none) for (all) |d| if (!u.isType(d)) try access_.ask(p, .{ .d = d, .naming = n.naming, .where = n.loc });
     if (n.decl != none) {
         _ = try u.declare(.{ .kind = .using_shadow, .name = n.sym, .loc = n.loc, .scope = p.scope, .a = n.decl, .flags = flags });
         return;
@@ -1736,11 +1755,15 @@ pub fn flagsOf(p: *const Parser, s: *const Spec) unit.DeclFlags {
 /// `one`: after `extern "C"` without braces: a variable is only declared.
 pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
     const u = p.u;
+    // In front of a member or friend stand names that only it may use.
+    const held = access_.hold(p, !inBlock(p));
+    defer access_.release(p, &held);
     var s = try specifiers(p, false);
     if (one) s.flags.@"extern" = true;
     if (p.at(.semi)) {
         // struct S { }; union { };
         p.next();
+        try access_.settle(p, &held, s.tag);
         if (s.tag == none and s.ty == types.no_type) return p.failAt(s.loc, "this declares nothing", none);
         if (s.tag != none and u.decl(s.tag).kind == .class and u.decl(s.tag).name == none and u.classOf(s.tag).key == .@"union" and u.classOf(s.tag).complete) {
             _ = try classes.anonymousUnion(p, s.tag, flagsOf(p, &s), s.loc);
@@ -1752,19 +1775,21 @@ pub fn simpleDeclaration(p: *Parser, one: bool) Error!void {
         if (!p.at(.ident) and !p.at(.colon_colon)) return p.fail("a declaration is expected here");
     }
     if ((p.at(.l_square) and u.types.kind(s.ty) == .auto) or (u.types.kind(s.ty) == .auto and (p.at(.amp) or p.at(.amp_amp)) and p.peek(1) == .l_square)) {
+        try access_.settle(p, &held, none);
         return structuredBinding(p, &s);
     }
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     while (true) {
         const d = try declarator(p, ty, .named);
-        if (try declareOne(p, &s, d)) return;
+        if (try declareOne(p, &s, d, &held)) return;
         if (!p.eat(.comma)) break;
+        access_.again(p, &held);
     }
     return p.expect(.semi);
 }
 
 /// One declarator with its initializer or body. True when the declaration ends with a body.
-fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
+fn declareOne(p: *Parser, s: *const Spec, from: Declarator, held: *const access_.Held) Error!bool {
     const u = p.u;
     var spec = s.*;
     var d = from;
@@ -1773,17 +1798,20 @@ fn declareOne(p: *Parser, s: *const Spec, from: Declarator) Error!bool {
     d.ty = try vectorType(p, &spec.attributes, d.ty, d.loc);
     if (s.typedef) {
         if (d.name.sym == none or d.name.qualified) return p.failAt(d.loc, "a name is expected here", none);
+        try access_.settle(p, held, none);
         try declareAlias(p, d.name.sym, d.ty, d.loc, .public);
         return false;
     }
     if (u.types.kind(d.ty) == .func) {
         const f = try declareFunction(p, &spec, d, .public);
+        try access_.settle(p, held, f);
         const has_body = try functionEnd(p, f);
         try classes.defaultedOutside(p, f, d.loc);
         return has_body;
     }
     if (s.ty == types.no_type) return p.failAt(d.loc, "'{s}' is declared without a type", d.name.sym);
     const v = try declareVariable(p, &spec, d);
+    try access_.settle(p, held, v);
     // The initializer of a static member sees the names of its class.
     const saved = p.scope;
     defer p.scope = saved;
@@ -1915,6 +1943,10 @@ pub fn declareFunction(p: *Parser, spec: *const Spec, d: Declarator, access: uni
     whole.attributes.join(&d.attributes);
     const s = &whole;
     const n = &d.name;
+    if (s.flags.friend and n.args != none and p.detached == none) {
+        // `friend void f<>(A<T>);`: what the template makes for these arguments.
+        return try template.functionOfTemplate(p, &d, d.ty) orelse p.failAt(d.loc, "no template '{s}' makes this function", n.sym);
+    }
     var name = n.sym;
     var role: unit.Role = switch (n.special) {
         .plain => .plain,
@@ -2137,6 +2169,7 @@ pub fn needInitializer(p: *Parser, v: u32) Error!void {
         u.log.quiet = quiet;
     }
     p.enterScope(u.decl(v).scope);
+    p.who = v;
     p.depth += 1;
     p.class = u.memberOf(v).?;
     p.this_type = types.no_type;

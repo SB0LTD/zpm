@@ -18,6 +18,7 @@ const pp = @import("pp.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const access = @import("access.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
@@ -54,6 +55,8 @@ pub const Name = struct {
     decl: u32 = none,
     set: u32 = none,
     ambiguous: bool = false,
+    /// The class it was looked up in, or none (access.sig).
+    naming: u32 = none,
     /// Written template arguments.
     args: types.Args = none,
     /// The type it names with its arguments, for class and alias templates and for dependent names after `typename`.
@@ -70,7 +73,7 @@ pub const Name = struct {
 pub const no_limit = lookup.no_limit;
 
 /// Where to come back to.
-pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool };
+pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending: u32 };
 
 /// Whether an argument stands for any number of them: `T...` of a pack that is not known.
 pub fn isExpansion(u: *const Unit, a: types.Arg) bool {
@@ -145,6 +148,13 @@ pub const Parser = struct {
     /// expression is read more than once, and what stands in its `<...>` would be read again for each.
     /// All of them are there from the beginning.
     names: base.List(Read),
+    /// access.sig: how `private` and `protected` are judged now; the declaration that asks besides those
+    /// around `scope`; questions that wait for the declarator behind them; whether a conversion to a
+    /// base that nobody may name is no error here.
+    access: access.Mode = .now,
+    who: u32 = none,
+    pending: base.List(access.Question),
+    open_bases: bool = false,
 
     const Read = struct {
         start: u32 = none,
@@ -190,7 +200,7 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .heap = try .init(a, 20_000), .convs = try .init(a, 100_000), .names = try .init(a, 64) };
+        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .heap = try .init(a, 20_000), .convs = try .init(a, 100_000), .pending = try .init(a, 2000), .names = try .init(a, 64) };
         for (p.names.items) |*x| x.* = .{};
         return p;
     }
@@ -256,13 +266,14 @@ pub const Parser = struct {
     }
 
     pub fn mark(p: *const Parser) Mark {
-        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes };
+        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes, .pending = p.pending.len };
     }
     pub fn back(p: *Parser, m: Mark) void {
         p.pos = m.pos;
         p.u.stack.len = m.stack;
         p.scope = m.scope;
         p.greater_closes = m.half;
+        p.pending.len = @min(p.pending.len, m.pending);
     }
 
     /// Steps over a bracket and everything up to the one that closes it.
@@ -394,6 +405,9 @@ pub const Parser = struct {
         p.limit = lookup.no_limit;
         p.pack = .{};
         p.greater_closes = false;
+        p.access = .now;
+        p.who = none;
+        p.open_bases = false;
         var s = scope;
         while (s != none) : (s = p.u.scope(s).parent) {
             const x = p.u.scope(s);
@@ -573,9 +587,10 @@ pub const Parser = struct {
         const unasked = u.unasked;
         const unsure = u.unsure;
         const refused = u.log.refused;
+        const waiting = p.pending.len;
         const n = try p.readName(how);
         // One token is read faster than it is found here.
-        if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused) return n;
+        if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused or p.pending.len != waiting) return n;
         p.names.items[i] = .{
             .start = start,
             .end = p.pos,
@@ -615,11 +630,14 @@ pub const Parser = struct {
                     const after = p.peek(1);
                     if (after == .colon_colon and p.pos + 1 != how.stop) {
                         try p.find(&n, how, .before_colons);
+                        try access.named(p, &n);
                         p.next();
                         try p.enter(&n);
                         continue;
                     }
                     try p.find(&n, how, how.filter);
+                    // A class declared here names nobody's member yet.
+                    if (!how.declaring) try access.named(p, &n);
                     p.next();
                     if (after == .less and (is_template or p.namesTemplate(&n))) {
                         try p.templateArguments(&n, how);
@@ -721,6 +739,7 @@ pub const Parser = struct {
         n.decl = none;
         n.set = none;
         n.ambiguous = false;
+        n.naming = none;
         n.args = none;
         n.as_type = types.no_type;
         if (n.dependent(u)) return;
@@ -747,6 +766,7 @@ pub const Parser = struct {
     fn take(p: *Parser, n: *Name, f: lookup.Found) Error!void {
         const xs = f.items(p.u);
         n.ambiguous = f.ambiguous;
+        n.naming = f.naming;
         if (xs.len == 1) n.decl = xs[0] else if (xs.len > 1) n.set = try p.u.makeList(xs);
         p.u.stack.len = f.mark;
     }

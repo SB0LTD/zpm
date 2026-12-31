@@ -29,6 +29,7 @@ const traits = @import("traits.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
 const trace = @import("trace.sig");
+const access_ = @import("access.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -238,19 +239,54 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         else => {},
     }
     if (p.at(.kw_friend) and (p.peek(1) == .kw_class or p.peek(1) == .kw_struct or p.peek(1) == .kw_union)) {
-        // Whom a class with friends keeps out is not checked (access.sig), so this says nothing more; a class first
-        // declared here cannot be used before it is declared again.
-        if (p.class != none) p.u.classOf(p.class).has_friends = true;
-        while (!p.at(.semi)) {
-            if (p.at(.eof)) return p.fail("';' is expected here");
-            p.next();
-        }
-        return p.next();
+        return friendClass(p, h, outer);
     }
     // `auto` parameters of a member are found when it is read for an instance of the class.
-    if (outsideName(p)) return outside(p, h, outer, start);
+    if (outsideName(p)) return if (p.at(.kw_friend)) openFriend(p) else outside(p, h, outer, start);
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
     return functionOrVariable(p, (try invent(p, h)).?, outer, access);
+}
+
+/// `template <class T> friend void A<T>::f();`, `template <class T> friend class A<T>::B;`: members of all
+/// instances. Which ones they are is not kept: the class is open to everybody then (access.sig).
+fn openFriend(p: *Parser) Error!void {
+    if (p.class == none) return p.fail("only a class has friends");
+    p.u.classOf(p.class).open_friends = true;
+    while (!p.at(.semi)) switch (p.kind()) {
+        .l_paren, .l_square => try p.skipBalanced(),
+        .eof, .l_brace, .r_brace => return p.fail("';' is expected here"),
+        else => p.next(),
+    };
+    p.next();
+}
+
+/// `template <class T> friend class X;`: every instance of X is a friend. One that is declared here for
+/// the first time belongs to the namespace around, where only a later declaration finds it.
+fn friendClass(p: *Parser, h: Header, outer: u32) Error!void {
+    const u = p.u;
+    if (outsideName(p)) return openFriend(p);
+    if (p.class == none) return p.fail("only a class has friends");
+    p.next();
+    p.next();
+    var a: decls.Attributes = .{};
+    try decls.attributes(p, &a);
+    const n = try p.name(.{ .filter = .types, .declaring = true });
+    if (!p.at(.semi)) return p.fail("';' is expected here");
+    var d = n.decl;
+    // The name of the instance that is being read is that of its template too.
+    if (d != none and u.decl(d).kind == .class and u.decl(d).from != none) d = u.decl(d).from;
+    if (d == none and !n.qualified) {
+        const space = u.namespaceAround(outer);
+        d = existing(p, space, n.sym);
+        if (d == none) {
+            d = try newTemplate(p, h, space, space, n.sym, n.loc, .public, .{ .decl = 0, .kind = .class });
+            u.decl(d).flags.hidden = true;
+        }
+    }
+    if (d == none or u.decl(d).kind != .template or u.templateOf(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class template", n.sym);
+    if (u.templateOf(d).nparams != h.count) return p.failAt(n.loc, "'{s}' was declared with other template parameters", n.sym);
+    try access_.befriend(u, p.class, d);
+    p.next();
 }
 
 // ---- `auto` parameters ----
@@ -678,6 +714,8 @@ fn class(p: *Parser, h: Header, outer: u32, access: unit.Access, name_at: u32) E
         if (u.templateOf(old).kind != .class) return p.failAt(where, "'{s}' was declared as something else", name);
         try merge(p, old, h, outer, lexical, tokens, defined, where);
         d = old;
+        // A friend declaration can have been the first.
+        u.decl(d).flags.hidden = false;
     } else {
         d = try newTemplate(p, h, scope, lexical, name, where, access, .{ .decl = 0, .kind = .class, .defined = defined, .tokens = tokens });
         u.decl(d).abi_tag = a.abi_tag;
@@ -710,7 +748,6 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const in_class = u.scope(outer).kind == .class;
     const s = try decls.specifiers(p, in_class);
     if (s.typedef) return p.fail("a typedef cannot be a template");
-    if (s.flags.friend and p.class != none) u.classOf(p.class).has_friends = true;
     const ty = if (s.ty == types.no_type) Type.basic(.void) else s.ty;
     const d = try decls.declarator(p, ty, .named);
     const scope = if (s.flags.friend and d.name.scope == none) u.namespaceAround(outer) else if (d.name.scope != none) d.name.scope else outer;
@@ -791,6 +828,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
             u.templateOf(x).pattern = f;
             u.templateOf(x).seen_until = u.decls.len;
         }
+        if (s.flags.friend) try access_.befriend(u, p.class, x);
         return;
     }
     if (d.name.qualified and !d.name.global) return p.failAt(d.loc, "the template '{s}' is not declared there with these parameters", name);
@@ -803,6 +841,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     if (s.flags.friend) {
         u.decl(t).flags.hidden = true;
         u.decl(t).b = p.class;
+        try access_.befriend(u, p.class, t);
     }
     try u.makeVisible(scope, name, t);
 }
@@ -1844,6 +1883,10 @@ pub fn finish(p: *Parser) Error!void {
 /// `template class A<int>;`, `template void f(int);`, with `extern` in front: made elsewhere.
 pub fn explicitInstantiation(p: *Parser, is_extern: bool) Error!void {
     const u = p.u;
+    // It may name what is private, and so may an explicit specialization, [temp.spec].
+    const access = p.access;
+    p.access = .off;
+    defer p.access = access;
     p.next();
     if (p.at(.kw_class) or p.at(.kw_struct) or p.at(.kw_union)) {
         p.next();
@@ -1901,7 +1944,7 @@ fn wantMembers(p: *Parser, c: u32) Error!void {
 }
 
 /// The function that one of the templates (or ordinary members) named by a declarator makes with type `ty`.
-fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u32 {
+pub fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u32 {
     const u = p.u;
     const mark = u.stack.len;
     defer u.stack.len = mark;
@@ -1932,6 +1975,9 @@ fn explicitSpecialization(p: *Parser) Error!void {
     // `template <> template <class U> void A<int>::f(U)`: every header counts for one class around.
     const outer = p.scope;
     defer p.scope = outer;
+    const access = p.access;
+    p.access = .off;
+    defer p.access = access;
     while (p.at(.kw_template)) {
         if (p.peek(1) != .less) return p.fail("'<' is expected here");
         p.scope = try u.newScope(.template, p.scope, none);
@@ -2005,6 +2051,7 @@ fn explicitSpecialization(p: *Parser) Error!void {
         const v = try decls.declareVariable(p, &s, d);
         u.decl(v).args = args;
         _ = try u.addInstance(t, args, v, d.loc, .explicit);
+        p.access = .now;
         try decls.initializer(p, v);
         return p.expect(.semi);
     }
