@@ -59,6 +59,7 @@ pub const m68k_long = @import("m68k_long.sig");
 pub const wasm = @import("wasm.sig");
 pub const softfloat = @import("softfloat.sig");
 pub const cabi = @import("cabi.sig");
+pub const overalign = @import("overalign.sig");
 pub const prefetch = @import("prefetch.sig");
 pub const print = @import("print.sig");
 pub const testing = @import("testing.sig");
@@ -180,6 +181,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
 /// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
     if (conf.regs.general and softfloat.hasFloats(f)) return error.Unsupported;
+    if (conf.dynamic) try overalign.run(f, conf.in_align);
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
     return emit.run(f, s, conf, &r, sink);
@@ -212,6 +214,7 @@ test {
     _ = tails;
     _ = passes;
     _ = prefetch;
+    _ = overalign;
     _ = split64;
     _ = softfloat32;
     _ = arm32;

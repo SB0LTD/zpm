@@ -541,6 +541,8 @@ pub const Slot = struct {
     /// What the front end put there: something that a program may run over the end of. `buffer`: one
     /// of characters that is large enough for the oldest kind of stack protector to care.
     holds: enum(u8) { value, array, buffer } = .value,
+    /// overalign.sig: it lies somewhere in this one, and the slot `at` has the address. none: it does not.
+    at: u32 = none,
     /// protect.sig: how close to the `top` ones it lies.
     near: u8 = 0,
 

@@ -266,6 +266,12 @@ pub const Debug = struct {
             if (n == 0) return .{ .decl = decl, .how = .gone };
             return .{ .decl = decl, .how = .moving, .pieces = .{ .first = first, .n = n, .size = x.size, .behind = how == .behind } };
         }
+        if (x.at != none) {
+            // Another slot has its address.
+            const y = &l.f.slots[x.at];
+            if (from.reg == none or !y.used or how == .behind) return .{ .decl = decl, .how = .gone };
+            return .{ .decl = decl, .how = .behind, .from = .{ .reg = from.reg, .off = from.off + y.off } };
+        }
         if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
         return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
     }

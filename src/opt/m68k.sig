@@ -26,6 +26,7 @@ const sel = @import("select.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
+const overalign = @import("overalign.sig");
 pub const as = @import("m68k_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -61,7 +62,7 @@ pub const Config = struct {
     /// A frame record even where nothing needs it.
     frame: bool = false,
     /// Text in the function moves the stack pointer: variables are found from the frame pointer.
-    /// Not with one that has to be at a multiple of more than `in_align`.
+    /// overalign.sig sees to those that have to be at a multiple of more than `in_align`.
     dynamic: bool = false,
     /// Nothing but the body: no frame, no return, every register as it comes.
     naked: bool = false,
@@ -89,6 +90,7 @@ const Conf = Config;
 /// frame(Unwind.Op).
 pub fn generate(f: *Func, s: *Scratch, conf0: Config, sink: anytype) !void {
     var conf = conf0;
+    if (conf.dynamic) try overalign.run(f, conf.in_align);
     try select(f, s, &conf);
     conf.prefer = try s.fill(f32, f.insts.len, 0);
     const r = try ra.For(Target).run(f, s, conf);

@@ -155,7 +155,7 @@ pub const Config = struct {
     in_align: u32,
     call_align: u32,
     /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
-    /// are found from the frame pointer. No slot may ask for more than `in_align`.
+    /// are found from the frame pointer. overalign.sig sees to those that ask for more than `in_align`.
     dynamic: bool = false,
     /// Bytes the sink reserves between the saved registers and the frame, a multiple of 16.
     extra: u32 = 0,
@@ -918,6 +918,10 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     variables.locate(ra.X86, f, s, r, placed);
     const mark = s.pos;
     defer s.pos = mark;
+    // Vectors that wait on the stack are read and written wherever they lie.
+    if (conf.dynamic) for (r.slot[0..f.n]) |x| if (x != none) {
+        f.slots[x].log2_align = @min(f.slots[x].log2_align, 4);
+    };
     const lay = try layout(f, r);
     const size = lay.size;
     const has_call = lay.has_call;
