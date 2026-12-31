@@ -33,6 +33,7 @@ const ubsan = @import("opt").ubsan;
 const objc = @import("objc.sig");
 const pragmas = @import("pragmas.sig");
 const vla = @import("vla.sig");
+const registers = @import("registers.sig");
 const objc_decl = @import("objc_decl.sig");
 
 const none = base.none;
@@ -115,7 +116,7 @@ pub const Attributes = struct {
         x.no_ubsan |= y.no_ubsan;
         x.nonnull |= y.nonnull;
         if (y.nonnull_loc != 0) x.nonnull_loc = y.nonnull_loc;
-        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
+        inline for (.{ "no_tsan", "no_coverage", "returns_nonnull", "returns_twice", "exact_math", "in_register", "naked" }) |f| @field(x, f) = @field(x, f) or @field(y, f);
         if (y.cleanup != none) x.cleanup = y.cleanup;
         x.ifunc = x.ifunc or y.ifunc;
         x.unprotected = x.unprotected or y.unprotected;
@@ -398,7 +399,7 @@ fn attribute(p: *Parser, a: *Attributes, outer: Sym) Error!void {
         return;
     }
     // Those that change what the program does, and are not carried out.
-    for ([_][]const u8{ "address_space", "naked", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
+    for ([_][]const u8{ "address_space", "overloadable", "enable_if", "scalar_storage_order", "symver", "interrupt", "interrupt_handler", "signal", "noinit", "persistent", "patchable_function_entry" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "the attribute '{s}' is not supported yet", word);
     }
     const arch = u.target.arch;
@@ -499,6 +500,11 @@ fn sanitizing(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32)
     if (eql(u8, n, "returns_twice")) {
         if (open) return false;
         x.returns_twice = true;
+    } else if (eql(u8, n, "naked")) {
+        if (open) return false;
+        x.naked = true;
+        // Whoever calls it knows nothing of what it does.
+        a.no_inline = true;
     } else if (eql(u8, n, "no_sanitize_thread")) {
         x.no_tsan = true;
     } else if (eql(u8, n, "no_sanitize_coverage")) {
@@ -2662,6 +2668,9 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         x.flags.weak = x.flags.weak or s.attributes.weak;
         x.flags.used = x.flags.used or s.attributes.used;
         try setLinkage(p, old, &s.attributes);
+        const is_register = registers.isRegister(u, old);
+        if (is_register != (s.register and s.attributes.asm_name != none)) return p.failAt(d.loc, "'{s}' is in a register in one declaration only", n.sym);
+        if (is_register) x.flags.@"extern" = true;
         return old;
     }
     if (old != none) return p.failAt(d.loc, "'{s}' is declared twice", n.sym);
@@ -2688,11 +2697,13 @@ pub fn declareVariable(p: *Parser, s: *const Spec, d: Declarator) Error!u32 {
         .asm_name = s.attributes.asm_name,
         .abi_tag = s.attributes.abi_tag,
     };
-    if (s.register and x.asm_name != none and (!local or flags.static)) return p.failAt(d.loc, "a variable in a register outside of functions is not supported yet", none);
+    const in_register = s.register and x.asm_name != none and !local;
+    if (s.register and x.asm_name != none and local and flags.static) return p.failAt(d.loc, "a static variable is in no register", none);
     if (local and flags.static) x.b = try localNumber(p, n.sym);
     x.from = detached;
     const v = if (detached != none) try u.declareUnnamed(x) else try u.declare(x);
     try setLinkage(p, v, &s.attributes);
+    if (in_register) try registers.declared(p, v);
     if (s.attributes.marks.byref or d.marks.byref) try blocks.declareByref(p, v, local);
     return v;
 }
@@ -2745,6 +2756,7 @@ pub fn initializer(p: *Parser, v: u32) Error!void {
     }
     const d = u.decl(v);
     if (form == .none and d.flags.@"extern") return;
+    if (registers.isRegister(u, v)) return p.failAt(where, "a register of the whole file is given no value here", none);
     if (u.options.c and !inBlock(p)) {
         // `int x;` defines it only when nothing else in the file does: `outside` says so.
         if (form == .none and d.flags.defined) return;

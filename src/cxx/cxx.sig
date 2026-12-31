@@ -114,6 +114,8 @@ test {
     _ = @import("pragmas.sig");
     _ = @import("vla.sig");
     _ = @import("vla_test.sig");
+    _ = @import("registers.sig");
+    _ = @import("registers_test.sig");
     _ = blocks;
     _ = objc;
     _ = encode;

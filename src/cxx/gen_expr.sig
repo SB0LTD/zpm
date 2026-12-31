@@ -40,6 +40,7 @@ const blocks = @import("blocks.sig");
 const bindings = @import("bindings.sig");
 const recipes = @import("recipes.sig");
 const ubsan = @import("ubsan.sig");
+const registers = @import("registers.sig");
 const cpu = @import("cpu.sig");
 
 const ir = opt.ir;
@@ -242,6 +243,7 @@ pub fn discard(l: *Lower, i: u32) Error!void {
 pub fn address(l: *Lower, i: u32) Error!V {
     const p = try l.place(i);
     if (p.bits != null) return l.no(i, "a bit-field has no address");
+    if (p.register != none) return l.no(i, "a register has no address");
     return l.addr(p.ref);
 }
 
@@ -396,6 +398,7 @@ fn named(l: *Lower, i: u32, d: u32, ty: Type) Error!LVal {
                 if (l.isObject(x.ty)) return .{ .ref = try l.global(try l.m.objectOf(try constant.object(l.p, d))), .ty = ty };
                 return .{ .ref = try l.inMemory(ty.bare(), try l.expr(x.init)), .ty = ty };
             }
+            if (registers.isRegister(u, d)) return .{ .ref = .{ .p = none }, .ty = ty, .register = d };
             return .{ .ref = try l.variable(d), .ty = ty };
         },
         .binding => {

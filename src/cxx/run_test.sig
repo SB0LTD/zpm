@@ -1172,6 +1172,24 @@ pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
 pub fn warned() usize {
     return outcome.bench.log.list.len;
 }
+/// It is compiled, without and with the optimizer, and `part` is in the text for the assembler.
+pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    var buf: [1 << 14]u8 = undefined;
+    for (settings[0..2]) |s| {
+        var w: std.Io.Writer = .fixed(&buf);
+        outcome_text = &w;
+        defer outcome_text = null;
+        if (!try outcome.compile(src, s)) {
+            outcome.print();
+            return error.TestUnexpectedResult;
+        }
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) continue;
+        std.debug.print("not found: {s}\nin: {s}\n", .{ part, w.buffered() });
+        return error.TestUnexpectedResult;
+    }
+}
 pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
     language = o;
     defer language = .{};

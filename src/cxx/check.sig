@@ -655,6 +655,7 @@ fn addressOf(p: *Parser, x: *const Tree) Error!Tree {
     if (t.kind(e.ty) == .bound_member) return p.failAt(x.loc, "a pointer to a member is written &Class::member", none);
     if (e.category != .lvalue) return p.failAt(x.loc, "this has no address", none);
     if (e.op == .member and u.decl(e.b).kind == .field and u.fieldOf(e.b).is_bits) return p.failAt(x.loc, "a bit-field has no address", none);
+    if (e.op == .name and @import("registers.sig").isRegister(u, e.a)) return p.failAt(x.loc, "a register has no address", none);
     y.ty = try t.pointer(e.ty);
     return y;
 }

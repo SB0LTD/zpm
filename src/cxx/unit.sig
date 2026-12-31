@@ -153,6 +153,10 @@ pub const Linkage = struct {
     at_end: u32 = none,
     /// `alias` is a function that says at the start of the program which function this one is.
     ifunc: bool = false,
+    /// registers.sig: a variable in the register that its `asm_name` says, in the whole file; a
+    /// function that is only its `asm`.
+    in_register: bool = false,
+    naked: bool = false,
 };
 
 pub const Decl = struct {

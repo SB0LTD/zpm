@@ -33,6 +33,7 @@ const gen_stmt = @import("gen_stmt.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const ubsan = @import("ubsan.sig");
+const registers = @import("registers.sig");
 const gen_block = @import("gen_block.sig");
 const gen_arc = @import("gen_arc.sig");
 const objc = @import("objc.sig");
@@ -97,6 +98,8 @@ pub const LVal = struct {
     ref: Ref,
     ty: Type,
     bits: ?Bits = null,
+    /// registers.sig: the variable, which is in no memory; `ref` says nothing then.
+    register: u32 = none,
 
     /// `unit`: the integer around the field at ref; .void: it needs single bytes.
     pub const Bits = struct { shift: u32, width: u32, unit: Ty };
@@ -325,6 +328,7 @@ pub fn baseOffset(u: *unit.Unit, from: u32, to: u32, loc: u32) Error!i64 {
 
 /// Makes the function `g` and gives it to the backend.
 pub fn compile(m: *Module, g: *Global, backend: anytype) Error!void {
+    if (g.what == .function and registers.isNaked(m.u, g.decl)) return registers.writeNaked(m, g);
     // First, since what a failed attempt has written is taken back.
     if (g.what == .function) try gen_coroutine.prepare(m, g, backend);
     const loc = if (g.decl != none) m.u.decl(g.decl).loc else 0;
@@ -1165,6 +1169,7 @@ pub const Lower = struct {
     }
 
     pub fn get(l: *Lower, x: LVal) Error!Value {
+        if (x.register != none) return registers.read(l, x);
         if (objc.isWeak(l.u, x.ty)) return gen_arc.loadWeak(l, x);
         if (l.u.types.kind(x.ty) == .atomic) return atomics.read(l, x.ref, x.ty, null);
         const rep = l.repOf(x.ty);
@@ -1196,6 +1201,10 @@ pub const Lower = struct {
 
     /// Stores; the result is the value the object has then.
     pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
+        if (x.register != none) {
+            try registers.write(l, x, v);
+            return v;
+        }
         if (l.u.types.kind(x.ty) == .atomic) {
             try atomics.write(l, x.ref, x.ty, v);
             return v;
