@@ -16,7 +16,7 @@ const most_spans = 1024;
 const least_span = 1024;
 /// Blocks of a product for each processor of a card: some wait for memory
 /// while others work.
-const blocks_each = 6;
+const blocks_each = 2;
 /// Bytes for what the spans of a product leave, and the fewest numbers of one.
 const parts_room = 64 << 20;
 const least_part = 256;
@@ -62,10 +62,10 @@ pub const Rounds = struct {
         return r.module != null;
     }
     fn start(r: *const Rounds, c: *Card, which: more.Team, a: Args) card.Error!void {
-        const blocks = switch (which) {
-            inline else => |w| @field(more.teams, @tagName(w)).blocks(a),
+        const blocks, const crew = switch (which) {
+            inline else => |w| .{ @field(more.teams, @tagName(w)).blocks(a), comptime more.crewOf(w) },
         };
-        try c.start(@tagName(which), r.team[@backingInt(which)], blocks, kernels.threads, 0, a);
+        try c.start(@tagName(which), r.team[@backingInt(which)], blocks, crew, 0, a);
     }
     fn tileFor(size: usize, kind: kernels.Kind) more.Team {
         @setEvalBranchQuota(100_000);
@@ -78,7 +78,7 @@ pub const Rounds = struct {
     }
 
     /// One of the matrices that the same rows are multiplied with.
-    pub const Job = struct { w: u64, line: usize, in: usize, out: usize, bias: u64, to: u64, to_line: usize };
+    pub const Job = struct { w: u64, line: usize, in: usize, out: usize, bias: u64, to: u64, to_line: usize, even: bool = false };
     /// The products of the `rows` rows at `x` (bf16, `x_line` numbers apart)
     /// with up to three matrices of one kind and inner size, in blocks that
     /// suit the number of rows.
@@ -94,6 +94,10 @@ pub const Rounds = struct {
             return;
         }
         const narrowed = r.parts + parts_room;
+        const even = for (jobs) |j| {
+            if (!j.even) break false;
+        } else true;
+        if (kind == .q4_k and even and in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, narrowed);
         const items = rows * in / 32;
         var n: Args = .{};
         n.p[0..2].* = .{ x, narrowed };
@@ -125,6 +129,45 @@ pub const Rounds = struct {
                     inline 0...3 => |s| @field(more.Team, std.fmt.comptimePrint("whole{d}_{s}", .{ more.tiles[s], @tagName(q) })),
                     else => unreachable,
                 },
+            }, a);
+            done += now;
+        }
+    }
+
+    /// The same for matrices that are all `even`.
+    fn evenProducts(r: *const Rounds, c: *Card, x: u64, x_line: usize, rows: usize, in: u32, jobs: []const Job, level: u64) card.Error!void {
+        var n: Args = .{};
+        n.p[0..2].* = .{ x, level };
+        n.n[0..3].* = .{ in, @intCast(x_line), @intCast(rows) };
+        try r.start(c, .level, n);
+        var done: usize = 0;
+        while (done < rows) {
+            const left = rows - done;
+            const now = if (left >= 128) left / 128 * 128 else left;
+            const side: usize = if (now > 64) 128 else if (now > 32) 64 else if (now > 16) 32 else 16;
+            var a: Args = .{};
+            a.p[0] = level + done * more.evenLine(in);
+            a.n[0..2].* = .{ in, @intCast(now) };
+            var places: usize = 0;
+            for (jobs, 0..) |j, i| {
+                a.p[1 + 3 * i ..][0..3].* = .{ j.w, j.bias, j.to + 4 * done * j.to_line };
+                a.n[2 + i] = @intCast(j.out);
+                a.n[5 + i] = @intCast(j.line);
+                a.n[8 + i] = @intCast(j.to_line);
+                places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
+            }
+            const each = 4 * more.even_columns * side;
+            const cut = if (places > more.most_places) 1 else @max(1, @min((r.busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
+            a.n[11] = @intCast(partOf(in, cut));
+            const below = a.p[0] - r.parts;
+            // (lines are whole 16 bytes, and 128 of them went before)
+            std.debug.assert(below % 256 == 0);
+            a.f[1] = @bitCast(@as(u32, @intCast(below / 256)));
+            try r.start(c, switch (side) {
+                16 => .even16,
+                32 => .even32,
+                64 => .even64,
+                else => .even128,
             }, a);
             done += now;
         }
@@ -233,7 +276,7 @@ test "attention of single tokens is cut to what there is room for" {
 const Tried = struct {
     card: Card = .{},
     rounds: Rounds = .{},
-    const bytes = 128 << 20;
+    const bytes = 200 << 20;
 
     fn open(t: *Tried) !void {
         const driver = card.Driver.load() orelse return error.SkipZigTest;
@@ -352,6 +395,73 @@ test "products in whole numbers are close to those in bf16" {
                 return error.TooFarApart;
             }
         }
+    }
+}
+test "products with one scale for 256 weights" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const in = 6656;
+    const out = 4224;
+    const line = in / 256 * 144;
+    const most = 512;
+    const S = struct {
+        var w: [out * line]u8 align(4) = undefined;
+        var x: [most * in]u16 = undefined;
+        var one: [most * out]f32 = undefined;
+        var other: [most * out]f32 = undefined;
+    };
+    Tried.random.random().bytes(&S.w);
+    for (0..out * in / 256) |i| {
+        const b = S.w[i * 144 ..][0..144];
+        b[0..2].* = @bitCast(@as(f16, 0.001));
+        b[2..4].* = @bitCast(@as(f16, 0.001));
+        // The scales as Q4_K packs them: 6 bits each, all alike.
+        const s: u8 = 20 + @as(u8, @intCast(i % 9));
+        const o: u8 = s * 2 - @as(u8, @intCast(i % 5));
+        @memset(b[4..8], s & 63);
+        @memset(b[8..12], o & 63);
+        @memset(b[12..16], (s & 15) | ((o & 15) << 4));
+        for (b[4..8], b[8..12]) |*p, *q| {
+            p.* |= (s >> 4) << 6;
+            q.* |= (o >> 4) << 6;
+        }
+    }
+    for (&S.x) |*to| to.* = @truncate(@as(u32, @bitCast(Tried.number())) >> 16);
+    const c = &tried.card;
+    const x = c.memory + (17 << 20);
+    const to = c.memory + (25 << 20);
+    tried.rounds.parts = c.memory + (44 << 20);
+    try c.put(c.memory, &S.w);
+    try c.put(x, std.mem.sliceAsBytes(&S.x));
+    for ([_]usize{ 1, 16, 17, 40, 64, 100, 128, 200, 512 }) |rows| {
+        var a: Args = .{};
+        a.p[0..4].* = .{ c.memory, x, 0, to };
+        a.n[0..6].* = .{ in, out - 60, @intCast(rows), line, in, out };
+        try c.team(.product_q4_k, a);
+        try c.get(std.mem.sliceAsBytes(&S.one), to);
+        const job: Rounds.Job = .{ .w = c.memory, .line = line, .in = in, .out = out - 60, .bias = 0, .to = to + (9 << 20), .to_line = out, .even = true };
+        var plain = job;
+        plain.even = false;
+        var took: [2]u64 = undefined;
+        for ([2]Rounds.Job{ plain, job }, &took) |j, *ns| {
+            try tried.rounds.products(c, .q4_k, x, in, rows, &.{ j, j });
+            try c.wait();
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            for (0..10) |_| try tried.rounds.products(c, .q4_k, x, in, rows, &.{ j, j, j });
+            try c.wait();
+            ns.* = @intCast(@divFloor(start.untilNow(std.testing.io, .awake).nanoseconds, 30));
+        }
+        try c.get(std.mem.sliceAsBytes(&S.other), job.to);
+        var sum: f64 = 0;
+        var apart: f64 = 0;
+        for (0..rows) |row| for (S.one[row * out ..][0 .. out - 60], S.other[row * out ..][0 .. out - 60]) |p, q| {
+            sum += p * p;
+            apart += (p - q) * (p - q);
+        };
+        const macs: f64 = @floatFromInt(rows * in * (out - 60));
+        std.debug.print("{d} rows: {d:.4} apart, {d:.1} and now {d:.1} T/s\n", .{ rows, @sqrt(apart / sum), macs / @as(f64, @floatFromInt(took[0])) / 1e3, macs / @as(f64, @floatFromInt(took[1])) / 1e3 });
+        try std.testing.expect(@sqrt(apart / sum) < 0.01);
     }
 }
 test "attention in spans gives what one query and head at a time give" {

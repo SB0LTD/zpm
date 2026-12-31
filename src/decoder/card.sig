@@ -205,11 +205,36 @@ const Held = struct {
     in: usize = 0,
     bias: u64 = 0,
     added: []const Pair = &.{},
+    /// Q4_K whose blocks of 256 each have one scale and one offset; looked for
+    /// only with `Plan.serve`.
+    even: bool = false,
 
     fn line(h: *const Held) usize {
         return kernels.lineBytes(h.kind, h.in);
     }
 };
+/// Whether the 8 scales of each Q4_K block are alike, and its 8 offsets.
+fn isEven(blocks: []const u8) bool {
+    var i: usize = 0;
+    while (i < blocks.len) : (i += 144) {
+        // 6 bits each: of 4 all, and the lower and upper ones of 4 more.
+        const b = blocks[i + 4 ..][0..12];
+        const scale = b[0] & 63;
+        const less = b[4] & 63;
+        const wanted = [3]u8{ scale | ((scale >> 4) << 6), less | ((less >> 4) << 6), (scale & 15) | ((less & 15) << 4) };
+        for (wanted, 0..) |x, n| if (!std.mem.eql(u8, b[n * 4 ..][0..4], &@as([4]u8, @splat(x)))) return false;
+    }
+    return true;
+}
+test isEven {
+    var b: [288]u8 = @splat(0);
+    try std.testing.expect(isEven(&b));
+    // 37 and 21.
+    for (0..2) |i| b[i * 144 + 4 ..][0..12].* = .{ 165, 165, 165, 165, 85, 85, 85, 85, 85, 85, 85, 85 };
+    try std.testing.expect(isEven(&b));
+    b[144 + 9] ^= 1;
+    try std.testing.expect(!isEven(&b));
+}
 /// The piece that a card has of every layer: heads with the keys and values
 /// they look at, and a run of the numbers between the matrices of the forward
 /// part; and its run of the scores. Matrices that make these are cut into
@@ -753,16 +778,18 @@ pub const Part = struct {
         var h: Held = .{ .at = p.hold(from.bytes()), .kind = kindOf(w.type), .out = from.out, .in = from.in, .bias = try p.vector(bias) };
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
+        var even: std.atomic.Value(bool) = .init(p.rounds.on() and h.kind == .q4_k and h.in % 256 == 0);
         var i: usize = 0;
         while (i < h.out) : (i += rows) {
             const some = @min(rows, h.out - i);
             // This part and the one after it, while this one is worked on.
             pages.soon(w.bytes[w.rowBytes() * (from.first + i) ..][0 .. w.rowBytes() * @min(2 * rows, h.out - i)]);
-            const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room };
+            const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room, .even = &even };
             pool.each((some + Lay.step - 1) / Lay.step, &lay);
             try p.card.put(h.at + i * line, room[0 .. some * line]);
             try progress.more(some * from.rowBytes());
         }
+        h.even = even.load(.monotonic);
         const first = p.pair_count;
         p.pair_count += w.added.len;
         h.added = p.pairs[first..p.pair_count];
@@ -783,9 +810,15 @@ pub const Part = struct {
         count: usize,
         line: usize,
         to: []u8,
+        /// Stays true when all blocks are so; see `Held`.
+        even: *std.atomic.Value(bool),
 
         pub fn run(l: *const Lay, part: usize) void {
-            for (part * step..@min(l.count, (part + 1) * step)) |i| layRow(l.kind, l.from.w.type, l.from.row(l.first + i), l.from.in, l.to[i * l.line ..][0..l.line]);
+            for (part * step..@min(l.count, (part + 1) * step)) |i| {
+                const line = l.to[i * l.line ..][0..l.line];
+                layRow(l.kind, l.from.w.type, l.from.row(l.first + i), l.from.in, line);
+                if (l.even.load(.monotonic) and !isEven(line[0 .. l.from.in / 256 * 144])) l.even.store(false, .monotonic);
+            }
         }
     };
 
@@ -1481,7 +1514,7 @@ pub const Part = struct {
                 var some: [3]Rounds.Job = undefined;
                 var count: usize = 0;
                 for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind) {
-                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line };
+                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even };
                     count += 1;
                     t.* = true;
                 };
