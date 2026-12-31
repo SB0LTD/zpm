@@ -425,6 +425,12 @@ fn variable(l: *Lower, d: u32) Error!void {
     try oneVariable(l, d);
     // References to the parts of a tuple.
     for (bindings.others(l.u, d)) |k| try oneVariable(l, k);
+    if (atEndOf(l, d)) |s| _ = try l.m.cleanups.add(.{ .kind = .run, .n = s, .noisy = l.u.options.exceptions, .scope = l.scope, .child = l.child });
+}
+/// What `__attribute__((cleanup))` does with the variable.
+fn atEndOf(l: *const Lower, d: u32) ?u32 {
+    const k = l.u.linkageOf(d) orelse return null;
+    return if (k.at_end == none) null else k.at_end;
 }
 fn oneVariable(l: *Lower, d: u32) Error!void {
     const u = l.u;
@@ -664,6 +670,11 @@ fn passes(l: *Lower, jump: u32, i: u32, depth: u32) Error!void {
 fn alive(l: *Lower, jump: u32, d: u32, depth: u32) Error!void {
     const u = l.u;
     const x = u.decl(d);
+    if (atEndOf(l, d)) |s| {
+        for (l.m.cleanups.items[0..depth]) |c| {
+            if (c.kind == .run and c.n == s) break;
+        } else return l.no(jump, jumps_past);
+    }
     if (x.kind != .variable or x.flags.static or x.flags.thread_local or u.types.isRef(x.ty) or !lower.needsDestroying(u, x.ty)) return;
     for (l.m.cleanups.items[0..depth]) |c| if (c.decl == d) return;
     return l.no(jump, jumps_past);

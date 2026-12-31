@@ -149,6 +149,18 @@ pub fn statementExpression(p: *Parser) Error!u32 {
     if (n != 0 and u.tree(l[n - 1]).op == .expr_stmt) {
         last = u.tree(l[n - 1]).a;
         n -= 1;
+    } else if (n != 0) {
+        // `out: x;` has the value of x.
+        var i = l[n - 1];
+        while (u.tree(i).op == .label) {
+            const next = u.tree(i).c;
+            if (u.tree(next).op == .expr_stmt) {
+                last = u.tree(next).a;
+                const nothing = try p.make(.{ .op = .empty, .loc = u.tree(next).loc });
+                u.tree(i).c = nothing;
+            }
+            i = u.tree(i).c;
+        }
     }
     const t: unit.Tree = .{ .op = .statement_expr, .a = last, .b = try u.makeList(l[0..n]), .loc = where };
     if (last == none) return p.over(.statement_expr, where, &.{}, t);
@@ -191,7 +203,12 @@ pub fn atDeclaration(p: *Parser) Error!bool {
     switch (p.kind()) {
         .kw_using, .kw_static_assert, .kw_namespace, .kw_typedef, .kw_template, .kw_extern => return true,
         .kw_static, .kw_constexpr, .kw_constinit, .kw_thread_local, .kw___thread, .kw_register, .kw_inline, .kw_const, .kw_volatile, .kw_class, .kw_struct, .kw_union, .kw_enum, .kw_friend, .kw_alignas => return true,
-        .kw___extension__ => return false,
+        .kw___extension__ => {
+            const m = p.mark();
+            defer p.back(m);
+            p.next();
+            return atDeclaration(p);
+        },
         .l_square, .kw___attribute__ => {
             // `[[maybe_unused]] int x;` but `[[fallthrough]];`
             const m = p.mark();
@@ -306,8 +323,26 @@ pub fn declarationStatement(p: *Parser) Error!u32 {
     var d = if (before == none) u.scope(scope).first else u.decl(before).sibling;
     while (d != none) : (d = u.decl(d).sibling) if (u.decl(d).kind == .variable) {
         if (!u.decl(d).flags.@"extern") _ = try u.stack.add(d);
+        if (u.linkageOf(d)) |k| if (k.cleanup != none and k.at_end == none) try callAtEnd(p, d);
     };
     return p.make(.{ .op = .decl_stmt, .b = try u.popList(mark), .loc = where });
+}
+
+/// The variable `d` with `__attribute__((cleanup(f)))`: `f(&d);` waits for the end of the block.
+fn callAtEnd(p: *Parser, d: u32) Error!void {
+    const u = p.u;
+    const x = u.decl(d).*;
+    if (x.flags.static or x.flags.thread_local) return p.failAt(x.loc, "'cleanup' is for variables of a block", none);
+    if (u.types.isDependent(x.ty) or u.types.isRef(x.ty)) return p.failAt(x.loc, "'cleanup' is not supported for a variable of this type", none);
+    const f = u.linkageOf(d).?.cleanup;
+    const name = try p.make(.{ .op = .name, .a = d, .ty = x.ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true } });
+    const at = try p.make(.{ .op = .unary, .sub = @backingInt(Kind.amp), .a = name, .ty = try u.types.pointer(x.ty), .loc = x.loc, .flags = .{ .checked = true } });
+    var y = try check.callFunction(p, f, &.{at}, x.loc);
+    y.flags.checked = true;
+    const s = try p.make(.{ .op = .expr_stmt, .a = try p.make(y), .loc = x.loc });
+    // It is used, whatever the rest says.
+    u.decl(d).flags.used = true;
+    u.linkageOf(d).?.at_end = s;
 }
 
 /// `x` or `T x = ...`: of if, while, switch. A declaration is wrapped in a tree `decl_stmt`.
@@ -459,11 +494,25 @@ pub fn statement(p: *Parser) Error!u32 {
             try p.expect(.semi);
             return coroutines.returning(p, e, where);
         },
-        .kw___label__ => return p.unsupported("__label__ is not supported"),
+        .kw___label__ => {
+            p.next();
+            while (true) {
+                if (!p.at(.ident)) return p.fail("the name of a label is expected here");
+                const own = try labelName(p, p.token().sym);
+                if (u.named(p.scope, own) != none) return p.fail("this label is declared twice");
+                // The function has it; this block knows its name.
+                const l = try u.declare(.{ .kind = .label, .name = none, .loc = p.loc(), .scope = u.decl(p.function).inner });
+                try u.makeVisible(p.scope, own, l);
+                p.next();
+                if (!p.eat(.comma)) break;
+            }
+            try p.expect(.semi);
+            return p.make(.{ .op = .empty, .loc = where });
+        },
         .pragma => {
             // Only advice reaches a function: loop hints and the like.
             const text = u.text(p.token().sym);
-            if (std.mem.startsWith(u8, text, "omp") or std.mem.startsWith(u8, text, "STDC")) return p.unsupported("this pragma is not supported yet");
+            if (decls.changesCode(text)) return p.unsupported("this pragma is not supported yet");
             p.next();
             return p.make(.{ .op = .empty, .loc = where });
         },
@@ -509,15 +558,22 @@ fn caseValue(p: *Parser) Error!u32 {
     return exprs.integer(p, p.u.tree(e).loc, @as(u128, @bitCast(n)) & exprs.maskOf(p.u.types.intBits(check.valueType(p, p.switch_type))), p.switch_type);
 }
 
+fn labelName(p: *Parser, name: Sym) Error!Sym {
+    var buf: [512]u8 = undefined;
+    return p.u.symbols.intern(std.fmt.bufPrint(&buf, ":{s}", .{p.u.text(name)}) catch return error.NoSpace);
+}
 /// Labels have names of their own, `:x`.
 pub fn label(p: *Parser, name: Sym) Error!u32 {
     const u = p.u;
-    var buf: [512]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, ":{s}", .{u.text(name)}) catch return error.NoSpace;
-    const own = try u.symbols.intern(s);
+    const own = try labelName(p, name);
     const scope = u.decl(p.function).inner;
-    const d = u.named(scope, own);
-    if (d != none) return d;
+    // One of `__label__` in a block around.
+    var s = p.scope;
+    while (s != none) : (s = u.scope(s).parent) {
+        const d = u.named(s, own);
+        if (d != none) return d;
+        if (s == scope) break;
+    }
     return u.declare(.{ .kind = .label, .name = own, .loc = p.loc(), .scope = scope });
 }
 

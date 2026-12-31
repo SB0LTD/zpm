@@ -83,6 +83,81 @@ fn skipArgument(p: *Parser) Error!void {
     };
 }
 
+// ---- alignments ----
+
+/// `__alignof__(e)`.
+pub fn alignmentOf(p: *Parser, e: u32) Error!u64 {
+    const u = p.u;
+    var x = u.tree(e).*;
+    while (x.op == .paren) x = u.tree(x.a).*;
+    const d: u32 = switch (x.op) {
+        .name => x.a,
+        .member => if (x.flags.set) none else x.b,
+        else => none,
+    };
+    if (u.types.kind(x.ty) == .func) return 1;
+    var ty = u.types.deref(x.ty);
+    while (u.types.kind(ty) == .array) ty = u.types.node(ty).a;
+    const own = (try layout.sizeOf(u, ty, x.loc)).alignment;
+    if (d == none) return own;
+    if (u.decl(d).kind == .field and (u.fieldOf(d).is_bits)) return p.failAt(x.loc, "a bit-field has no alignment", none);
+    const natural = if (u.decl(d).kind == .field and u.fieldOf(d).type_align != 0) u.fieldOf(d).type_align else own;
+    return @max(natural, u.decl(d).alignment);
+}
+
+/// The alignment of the typedef `word`, when it has its own.
+pub fn aliasAlignment(p: *Parser, word: base.Sym) Error!?u64 {
+    const u = p.u;
+    var s = p.scope;
+    while (s != none) : (s = u.scope(s).parent) {
+        const d = u.named(s, word);
+        if (d == none) continue;
+        const x = u.decl(u.target_of(d));
+        return if (x.kind == .alias and x.alignment != 0) x.alignment else null;
+    }
+    return null;
+}
+
+// ---- transparent unions ----
+
+pub fn checkTransparent(p: *Parser, class: u32, where: u32) Error!void {
+    const u = p.u;
+    if (u.classOf(class).key != .@"union") return p.failAt(where, "'transparent_union' is for unions", none);
+    // There a union travels in another way than its members.
+    switch (u.target.arch) {
+        .powerpc, .sparc, .wasm32 => return p.failAt(where, "'transparent_union' is not supported for this processor", none),
+        else => {},
+    }
+}
+
+/// The member of the transparent union `to` that takes `e`; none: another type, or none does.
+pub fn memberFor(p: *Parser, e: u32, to: Type) Error!u32 {
+    const u = p.u;
+    const class = u.classType(to) orelse return none;
+    if (!u.classOf(class).transparent) return none;
+    if (u.classType(u.tree(e).ty)) |own| if (own == class) return none;
+    var with_warning: u32 = none;
+    for (0..u.fieldsOf(class).len) |i| {
+        const f = u.fieldsOf(class)[i];
+        const c = try convert_.sequence(p, e, u.decl(f).ty.bare(), .{ .user = false });
+        if (!c.good()) continue;
+        if (c.loose == null) return f;
+        if (with_warning == none) with_warning = f;
+    }
+    return with_warning;
+}
+/// `e` as member `f` of the union `to`.
+pub fn asUnion(p: *Parser, e: u32, to: Type, f: u32) Error!u32 {
+    const u = p.u;
+    const mark = u.stack.len;
+    const class = u.classType(to).?;
+    for (0..u.fieldsOf(class).len) |i| {
+        const k = u.fieldsOf(class)[i];
+        _ = try u.stack.add(if (k == f) try convert_.into(p, e, u.decl(f).ty.bare(), .{}) else none);
+    }
+    return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = to.bare(), .loc = u.tree(e).loc, .flags = .{ .braces = true, .checked = true } });
+}
+
 // ---- checks ----
 
 fn count(p: *Parser, x: *const Tree, args: []const u32, n: usize) Error!void {

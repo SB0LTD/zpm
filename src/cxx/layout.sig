@@ -180,6 +180,8 @@ fn placeField(s: *State, f: u32) Error!void {
         z = try sizeOf(u, u.types.node(d.ty).a, d.loc);
         z.size = 0;
     } else z = try sizeOf(u, d.ty, d.loc);
+    if (x.type_align != 0) z.alignment = x.type_align;
+    // It takes that of the type away, not one that the member itself has.
     if (s.c.is_packed) z.alignment = 1;
     z.alignment = @max(z.alignment, d.alignment);
     if (s.c.pack != 0) z.alignment = @min(z.alignment, s.c.pack);
@@ -218,7 +220,7 @@ fn placeBits(s: *State, d: *unit.Decl, x: *unit.Field, is_union: bool) Error!voi
     const z = try sizeOf(u, d.ty, d.loc);
     const tbits: u32 = @intCast(z.size * 8);
     if (x.bits > tbits) return u.fail(d.loc, "a bit-field wider than its type is not supported", none);
-    var a = z.alignment;
+    var a = if (x.type_align != 0) x.type_align else z.alignment;
     if (s.c.is_packed) a = 1;
     a = @max(a, d.alignment);
     if (s.c.pack != 0) a = @min(a, s.c.pack);

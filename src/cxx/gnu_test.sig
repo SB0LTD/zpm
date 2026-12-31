@@ -53,6 +53,71 @@ test "GNU C: functions of the library with any arguments" {
     try t.refusedIn(c_test.c17, "int main(void) { return __builtin_puts(1, 2); }", "");
 }
 
+test "GNU C: cleanup, labels of a block, weakref" {
+    try t.runsIn(c_test.c17,
+        \\int order;
+        \\static void out(int *p) { order = order * 10 + *p; }
+        \\static void given(void *p) { *(int *)p = 0; }
+        \\#define tagged(x) __attribute__((cleanup(out))) int x
+        \\static int early(int n) {
+        \\  tagged(a) = 1, b = 2;
+        \\  if (n) return a + b;
+        \\  { tagged(c) = 3; }
+        \\  for (int i = 0; i < 2; i++) { tagged(d) = 4 + i; if (i == 0) continue; }
+        \\  return a;
+        \\}
+        \\static int kept(void) { __attribute__((__cleanup__(given))) int x = 5; return x; }
+        \\#define first(n) ({ __label__ done; int r = 0; for (int i = 0; i < 9; i++) if (i * i > (n)) { r = i; goto done; } done: r; })
+        \\static int missing(void) __attribute__((weakref("nowhere_to_be_found")));
+        \\int main(void) {
+        \\  __extension__ int three = first(5) + 0;
+        \\  if (early(1) != 3 || order != 21) return 1;
+        \\  order = 0;
+        \\  if (early(0) != 1 || order != 34521) return 2;
+        \\  return kept() != 5 || three != 3 || first(10) != 4;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "void f(int *p); int main(void) { goto on; { __attribute__((cleanup(f))) int a = 1; on: a = 2; } return 0; }", "");
+}
+
+test "GNU C: transparent unions, alignments of typedefs" {
+    try t.runsIn(c_test.c17,
+        \\struct A { int a; }; struct B { long b; };
+        \\typedef union { struct A *a; struct B *b; } either __attribute__((__transparent_union__));
+        \\static int one(either e, int n) { return e.a->a + n; }
+        \\typedef int wide __attribute__((aligned(16)));
+        \\typedef long long narrow __attribute__((aligned(4)));
+        \\struct S { char c; wide w; }; struct T { char c; narrow n; }; struct P { char c; wide w; } __attribute__((packed));
+        \\_Static_assert(sizeof(struct S) == 32 && _Alignof(wide) == 16 && sizeof(wide) == 4 && _Alignof(int) == 4, "");
+        \\_Static_assert(sizeof(struct T) == 12 && _Alignof(struct T) == 4 && sizeof(struct P) == 5, "");
+        \\int main(void) {
+        \\  struct A a = { 3 }; struct B b = { 4 }; either e = { &a }; wide x; wide *p = &x; _Alignas(16) char c; struct S s;
+        \\  _Static_assert(__alignof__(x) == 16 && __alignof__(p) == 8 && __alignof__(c) == 16 && __alignof__(s.w) == 16, "");
+        \\  return one(&a, 1) != 4 || one(e, 2) != 5 || one(&b, 0) != 4 || (unsigned long)p % 16;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "typedef union { int *a; } U __attribute__((transparent_union)); int f(U u); int main(void) { struct { int x; } s; return f(s); }", "");
+    try t.refusedIn(c_test.c17, "__attribute__((interrupt)) void f(void) {} int main(void) { return 0; }", "not supported");
+}
+
+test "pragmas of others" {
+    try t.runsIn(c_test.c17,
+        \\#pragma once_upon a time
+        \\#pragma STDC FP_CONTRACT OFF
+        \\#pragma pack(push, outer, 1)
+        \\#pragma pack(push, 2)
+        \\struct A { char c; int n; };
+        \\#pragma pack(pop, outer)
+        \\struct B { char c; int n; };
+        \\int main(void) {
+        \\#pragma omp parallel for
+        \\  for (int i = 0; i < 2; i++) ;
+        \\  return sizeof(struct A) != 6 || sizeof(struct B) != 8;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "\n#pragma STDC FENV_ACCESS ON\nint main(void) { return 0; }", "pragma");
+}
+
 const small =
     \\_Static_assert(__builtin_clrsb(0) == 31 && __builtin_clrsb(-1) == 31 && __builtin_clrsbll(-256) == 55, "");
     \\_Static_assert(__builtin_bitreverse8(1) == 128 && __builtin_bitreverse32(6) == 0x60000000, "");

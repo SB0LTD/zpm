@@ -1931,7 +1931,7 @@ pub const Module = struct {
                 const target = m.links.get(try m.u.symbols.intern(try m.kept(if (m.u.target.msvc()) try m.linkName(to) else to)));
                 if (target == null or !m.globals.at(target.?).defined) return m.fail(loc, "the alias '{s}' names nothing that is defined here", m.u.decl(g.decl).name);
                 try m.linkage(g, name);
-                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) "function" else if (m.isTls(g)) "tls_object" else "object" });
+                if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.kind == .function) (if (m.u.linkageOf(g.decl).?.ifunc) "gnu_indirect_function" else "function") else if (m.isTls(g)) "tls_object" else "object" });
                 if (g.kind == .function) try wasm_calls.declare(m, g, true);
                 try m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(m.globals.at(target.?).link) });
             } else if (!g.defined) {

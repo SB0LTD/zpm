@@ -24,6 +24,7 @@ const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
 const rules = @import("rules.sig");
+const gnu = @import("gnu.sig");
 const objc = @import("objc.sig");
 
 const none = base.none;
@@ -264,6 +265,7 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         return c;
     }
     if (t.kind(to) == .record) {
+        if (u.options.c and try gnu.memberFor(p, e, to) != none) return .{ .rank = .conversion, .to = to };
         if (try baseSteps(p, x.ty, to, x.loc)) |n| return .{ .rank = if (n == 0) .exact else .conversion, .up = n, .to = to };
         return if (how.user) userDefined(p, e, to, how) else .{};
     }
@@ -1218,6 +1220,10 @@ pub fn into(p: *Parser, e: u32, target: Type, how: How) Error!u32 {
     const x = u.tree(e).*;
     // A class made from a list or by its constructors says better what is wrong.
     if (x.op == .braced) return listTo(p, e, target);
+    if (u.options.c) {
+        const f = try gnu.memberFor(p, e, target);
+        if (f != none) return gnu.asUnion(p, e, target, f);
+    }
     const c = try sequence(p, e, target, how);
     if (!c.good()) {
         const name = if (u.types.declOf(u.types.deref(target))) |d| u.decl(d).name else none;

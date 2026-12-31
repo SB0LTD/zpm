@@ -123,6 +123,7 @@ pub const Parser = struct {
     /// #pragma pack: the alignment now, and those pushed.
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,
+    packing_names: [32]Sym = undefined,
     packing_depth: u32 = 0,
     /// #pragma clang attribute, on an x86: x86_vectors.sig.
     regions: [256]Region = undefined,
