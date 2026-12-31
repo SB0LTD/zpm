@@ -46,7 +46,7 @@ pub fn numbers(m: *Module, e: u32, size: u64, loc: u32) Error!?Whole {
     while (w <= @min(n, 4)) : (w *= 2) {
         if (!std.mem.eql(u8, one[0 .. n - w], one[w..n])) continue;
         var v: u64 = 0;
-        for (0..w) |k| v = (v << 8) | one[if (m.arch.isBig()) k else w - 1 - k];
+        for (0..w) |k| v = (v << 8) | one[if (m.u.target.isBig()) k else w - 1 - k];
         return .{ .bytes = bytes, .width = @intCast(w), .fill = v };
     }
     return null;
@@ -81,7 +81,7 @@ fn part(m: *Module, bytes: []u8, relocs: *Relocs, e: u32, whole: Type, at: u64, 
                     const to = bytes[@intCast(at)..][0..@intCast(n)];
                     @memcpy(to, from);
                     // The units of a string are kept with the low byte first.
-                    if (size > 1 and m.arch.isBig()) {
+                    if (size > 1 and m.u.target.isBig()) {
                         var k: usize = 0;
                         while (k + size <= n) : (k += @intCast(size)) std.mem.reverse(u8, to[k..][0..@intCast(size)]);
                     }

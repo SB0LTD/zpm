@@ -532,14 +532,14 @@ const Expander = struct {
                     'w' => if (n < 32) return x.fail("the modifier 'w' needs a register for floats", .{}) else try x.print("$w{d}", .{n - 32}),
                     // The parts of a number in two registers.
                     'D' => try x.print("${d}", .{n + 1}),
-                    'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.arch.isBig())}),
-                    'M' => try x.print("${d}", .{n + @intFromBool(!x.o.target.arch.isBig())}),
+                    'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.isBig())}),
+                    'M' => try x.print("${d}", .{n + @intFromBool(!x.o.target.isBig())}),
                     else => return x.fail("a register has no modifier '{c}'", .{m}),
                 }
             },
             .mem => |mem| {
                 if (mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
-                const big = x.o.target.arch.isBig();
+                const big = x.o.target.isBig();
                 const more: i64 = switch (m) {
                     0 => 0,
                     'D' => 4,

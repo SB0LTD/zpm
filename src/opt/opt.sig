@@ -219,6 +219,7 @@ test {
     _ = softfloat32;
     _ = arm32;
     _ = arm32.as;
+    _ = arm32.thumb1;
     _ = arm32.vector;
     _ = @import("arm32_vector_test.sig");
     _ = select;

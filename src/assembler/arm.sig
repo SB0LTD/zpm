@@ -841,7 +841,7 @@ pub const Inst = struct {
         if (i.size == .narrow) return i.a.fail("this '{s}' has no short form", .{i.name});
         // In one piece, for the fixups.
         var b: [4]u8 = undefined;
-        putT32(&b, w);
+        putT32(&b, i.a.codeOrder(), w);
         try i.a.bytes(&b);
     }
     fn either(i: *Inst, w: u32, t: u32) Error!void {
@@ -2269,7 +2269,7 @@ pub fn measure(a: *Asm, f: *Frag) Error!u64 {
     f.flag = true;
     return 4;
 }
-pub fn putJump(b: []u8, f: *const Frag) void {
+pub fn putJump(b: []u8, f: *const Frag, order: std.lang.Endian) void {
     const r: u32 = @intCast(f.value & 15);
     const cc: u32 = f.cc;
     if (!f.flag) {
@@ -2278,9 +2278,9 @@ pub fn putJump(b: []u8, f: *const Frag) void {
             1 => 0x4800 | (r << 8),
             else => 0xa000 | (r << 8),
         };
-        return std.mem.writeInt(u16, b[0..2], @intCast(w), .little);
+        return std.mem.writeInt(u16, b[0..2], @intCast(w), order);
     }
-    putT32(b[0..4], switch (relaxedKind(f)) {
+    putT32(b[0..4], order, switch (relaxedKind(f)) {
         0 => if (cc == 14) 0xf000_b800 else 0xf000_8000 | (cc << 22),
         1 => 0xf85f_0000 | (r << 12),
         else => 0xf20f_0000 | (r << 8),
@@ -2367,12 +2367,12 @@ pub fn dataReloc(a: *Asm, kind: Fix, mod: Mod) Error!u32 {
 
 // -------------------------------------------------------------------- numbers in instructions
 
-fn getT32(b: *const [4]u8) u32 {
-    return (@as(u32, std.mem.readInt(u16, b[0..2], .little)) << 16) | std.mem.readInt(u16, b[2..4], .little);
+fn getT32(b: *const [4]u8, order: std.lang.Endian) u32 {
+    return (@as(u32, std.mem.readInt(u16, b[0..2], order)) << 16) | std.mem.readInt(u16, b[2..4], order);
 }
-fn putT32(b: *[4]u8, w: u32) void {
-    std.mem.writeInt(u16, b[0..2], @intCast(w >> 16), .little);
-    std.mem.writeInt(u16, b[2..4], @truncate(w), .little);
+fn putT32(b: *[4]u8, order: std.lang.Endian, w: u32) void {
+    std.mem.writeInt(u16, b[0..2], @intCast(w >> 16), order);
+    std.mem.writeInt(u16, b[2..4], @truncate(w), order);
 }
 /// The 25 bits of bl, blx and b.w.
 fn longJump(w: u32, x: i64) ?u32 {
@@ -2393,6 +2393,7 @@ fn conditionalJump(w: u32, x: i64) ?u32 {
 pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x0: i64, mod: Mod) Error!void {
     const far = "the label is too far away for this instruction";
     var x = x0;
+    const order = a.codeOrder();
     // These count from a multiple of 4 in Thumb.
     const place = a.frags.at(f.frag).addr + f.at;
     switch (f.kind) {
@@ -2413,33 +2414,33 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x0: i64, mod: Mod) Error!void {
             .t_ldr8, .t_adr8 => if (x < 0 or x > 1020 or x & 3 != 0) return a.fail(far, .{}) else v >> 2,
             else => return a.fail("the value cannot be put here", .{}),
         };
-        return std.mem.writeInt(u16, b[0..2], @intCast(std.mem.readInt(u16, b[0..2], .little) | add), .little);
+        return std.mem.writeInt(u16, b[0..2], @intCast(std.mem.readInt(u16, b[0..2], order) | add), order);
     }
-    const w = std.mem.readInt(u32, b[0..4], .little);
-    const t = getT32(b[0..4]);
+    const w = std.mem.readInt(u32, b[0..4], order);
+    const t = getT32(b[0..4], order);
     switch (f.kind) {
         .m_b24 => {
             if (x < -(1 << 25) or x >= (1 << 25)) return a.fail(far, .{});
             if (x & (if (f.aux == 2) @as(i64, 1) else 3) != 0) return a.fail("the target of this jump is not at a multiple of 4", .{});
             const h = if (f.aux == 2) ((v >> 1) & 1) << 24 else 0;
-            std.mem.writeInt(u32, b[0..4], w | h | ((v >> 2) & 0xff_ffff), .little);
+            std.mem.writeInt(u32, b[0..4], w | h | ((v >> 2) & 0xff_ffff), order);
         },
         .m_ldr12 => {
             if (size > 0xfff) return a.fail(far, .{});
-            std.mem.writeInt(u32, b[0..4], w | plus | size, .little);
+            std.mem.writeInt(u32, b[0..4], w | plus | size, order);
         },
         .m_ldr8 => {
             if (size > 0xff) return a.fail(far, .{});
-            std.mem.writeInt(u32, b[0..4], w | plus | ((size >> 4) << 8) | (size & 15), .little);
+            std.mem.writeInt(u32, b[0..4], w | plus | ((size >> 4) << 8) | (size & 15), order);
         },
         .m_vldr => {
             if (size > 1020 or size & 3 != 0) return a.fail(far, .{});
-            std.mem.writeInt(u32, b[0..4], w | plus | (size >> 2), .little);
+            std.mem.writeInt(u32, b[0..4], w | plus | (size >> 2), order);
         },
         .m_adr => {
             // add or sub with pc
             const e = turned(size) orelse return a.fail("the distance {d} is not possible for adr", .{x});
-            std.mem.writeInt(u32, b[0..4], w | (if (x >= 0) @as(u32, 0x0080_0000) else 0x0040_0000) | e, .little);
+            std.mem.writeInt(u32, b[0..4], w | (if (x >= 0) @as(u32, 0x0080_0000) else 0x0040_0000) | e, order);
         },
         .m_movw, .m_movt, .t_movw, .t_movt, .m_movw_rel, .m_movt_rel, .t_movw_rel, .t_movt_rel => {
             const n = switch (mod) {
@@ -2448,39 +2449,39 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x0: i64, mod: Mod) Error!void {
                 else => if (x < 0 or x > 0xffff) return a.fail("{d} is not between 0 and 65535", .{x}) else v,
             };
             switch (f.kind) {
-                .m_movw, .m_movt, .m_movw_rel, .m_movt_rel => std.mem.writeInt(u32, b[0..4], w | sixteen(n, false), .little),
-                else => putT32(b[0..4], t | sixteen(n, true)),
+                .m_movw, .m_movt, .m_movw_rel, .m_movt_rel => std.mem.writeInt(u32, b[0..4], w | sixteen(n, false), order),
+                else => putT32(b[0..4], order, t | sixteen(n, true)),
             }
         },
         .m_prel31 => {
             if (x < -0x4000_0000 or x >= 0x4000_0000) return a.fail(far, .{});
-            std.mem.writeInt(u32, b[0..4], (w & 0x8000_0000) | (v & 0x7fff_ffff), .little);
+            std.mem.writeInt(u32, b[0..4], (w & 0x8000_0000) | (v & 0x7fff_ffff), order);
         },
         .t_b24 => {
             if (f.aux == 2 and x & 3 != 0) return a.fail("the target of blx is not at a multiple of 4", .{});
-            putT32(b[0..4], longJump(t, x) orelse return a.fail(far, .{}));
+            putT32(b[0..4], order, longJump(t, x) orelse return a.fail(far, .{}));
         },
-        .t_b20 => putT32(b[0..4], conditionalJump(t, x) orelse return a.fail(far, .{})),
-        .t_loop => putT32(b[0..4], t | (more_.loop(x, f.aux != 0) orelse return a.fail(far, .{}))),
+        .t_b20 => putT32(b[0..4], order, conditionalJump(t, x) orelse return a.fail(far, .{})),
+        .t_loop => putT32(b[0..4], order, t | (more_.loop(x, f.aux != 0) orelse return a.fail(far, .{}))),
         .t_ldr12 => {
             if (size > 0xfff) return a.fail(far, .{});
-            putT32(b[0..4], t | plus | size);
+            putT32(b[0..4], order, t | plus | size);
         },
         .t_ldrd8 => {
             if (size > 1020 or size & 3 != 0) return a.fail(far, .{});
-            putT32(b[0..4], t | plus | (size >> 2));
+            putT32(b[0..4], order, t | plus | (size >> 2));
         },
         .t_adr12 => {
             // addw or subw with pc
             if (size > 0xfff) return a.fail(far, .{});
-            putT32(b[0..4], t | (if (x < 0) @as(u32, 0x00a0_0000) else 0) | spread(size));
+            putT32(b[0..4], order, t | (if (x < 0) @as(u32, 0x00a0_0000) else 0) | spread(size));
         },
         else => return a.fail("the value cannot be put here", .{}),
     }
 }
 
 /// ELF for ARM has the addends in the bytes: puts one there. `b` begins at the relocation.
-pub fn putAddend(kind: u32, b: []u8, x: i64) Error!void {
+pub fn putAddend(kind: u32, b: []u8, x: i64, order: std.lang.Endian) Error!void {
     const v = bits(x);
     const size: usize = switch (kind) {
         0, 40 => return if (x == 0) {} else error.Unsupported,
@@ -2495,7 +2496,7 @@ pub fn putAddend(kind: u32, b: []u8, x: i64) Error!void {
         return;
     }
     if (size == 2) {
-        const w = std.mem.readInt(u16, b[0..2], .little);
+        const w = std.mem.readInt(u16, b[0..2], order);
         const min: i64, const max: i64, const mask: u16 = switch (kind) {
             5 => .{ -0x8000, 0xffff, 0xffff },
             102 => .{ -2048, 2047, 0x7ff },
@@ -2503,41 +2504,43 @@ pub fn putAddend(kind: u32, b: []u8, x: i64) Error!void {
         };
         if (x < min or x > max or (kind != 5 and x & 1 != 0)) return error.Unsupported;
         const n: u16 = @truncate(if (kind == 5) v else v >> 1);
-        return std.mem.writeInt(u16, b[0..2], (w & ~mask) | (n & mask), .little);
+        return std.mem.writeInt(u16, b[0..2], (w & ~mask) | (n & mask), order);
     }
-    const w = std.mem.readInt(u32, b[0..4], .little);
-    const t = getT32(b[0..4]);
+    const w = std.mem.readInt(u32, b[0..4], order);
+    const t = getT32(b[0..4], order);
     switch (kind) {
         2, 3, 9, 24, 25, 26, 38, 41, 90, 96, 104, 105, 106, 107, 108 => {
             if (x < -0x8000_0000 or x > 0xffff_ffff) return error.Unsupported;
-            std.mem.writeInt(u32, b[0..4], v, .little);
+            std.mem.writeInt(u32, b[0..4], v, order);
         },
         42 => {
             if (x < -0x4000_0000 or x >= 0x4000_0000) return error.Unsupported;
-            std.mem.writeInt(u32, b[0..4], (w & 0x8000_0000) | (v & 0x7fff_ffff), .little);
+            std.mem.writeInt(u32, b[0..4], (w & 0x8000_0000) | (v & 0x7fff_ffff), order);
         },
         1, 27, 28, 29, 91 => {
             if (x < -(1 << 25) or x >= (1 << 25) or x & 3 != 0) return error.Unsupported;
-            std.mem.writeInt(u32, b[0..4], (w & 0xff00_0000) | ((v >> 2) & 0xff_ffff), .little);
+            std.mem.writeInt(u32, b[0..4], (w & 0xff00_0000) | ((v >> 2) & 0xff_ffff), order);
         },
-        10, 30, 93 => putT32(b[0..4], longJump(t, x) orelse return error.Unsupported),
-        51 => putT32(b[0..4], conditionalJump(t, x) orelse return error.Unsupported),
+        10, 30, 93 => putT32(b[0..4], order, longJump(t, x) orelse return error.Unsupported),
+        51 => putT32(b[0..4], order, conditionalJump(t, x) orelse return error.Unsupported),
         // The same sixteen bits for both halves.
         43, 44, 45, 46 => {
             if (x < -0x8000 or x > 0x7fff) return error.Unsupported;
-            std.mem.writeInt(u32, b[0..4], (w & 0xfff0_f000) | sixteen(v & 0xffff, false), .little);
+            std.mem.writeInt(u32, b[0..4], (w & 0xfff0_f000) | sixteen(v & 0xffff, false), order);
         },
         47, 48, 49, 50 => {
             if (x < -0x8000 or x > 0x7fff) return error.Unsupported;
-            putT32(b[0..4], (t & 0xfbf0_8f00) | sixteen(v & 0xffff, true));
+            putT32(b[0..4], order, (t & 0xfbf0_8f00) | sixteen(v & 0xffff, true));
         },
         else => return error.Unsupported,
     }
 }
 
-pub fn nops(b: []u8, thumb: bool) void {
+pub fn nops(b: []u8, thumb: bool, order: std.lang.Endian) void {
     // mov r8, r8 and mov r0, r0: every processor has them.
-    const one = if (thumb) &[_]u8{ 0xc0, 0x46 } else &[_]u8{ 0x00, 0x00, 0xa0, 0xe1 };
+    const one: []const u8 = if (order == .big)
+        (if (thumb) &.{ 0x46, 0xc0 } else &.{ 0xe1, 0xa0, 0x00, 0x00 })
+    else if (thumb) &.{ 0xc0, 0x46 } else &.{ 0x00, 0x00, 0xa0, 0xe1 };
     const lead = b.len % one.len;
     @memset(b[0..lead], 0);
     for (b[lead..], 0..) |*p, k| p.* = one[k % one.len];
@@ -2572,7 +2575,7 @@ fn writeAttributes(a: *Asm) Error!void {
     if (!v.any or a.loose or !a.elf()) return;
     const texts = v.raw_name.len + v.cpu_name.len + v.conformance.len;
     const b = try a.arena.alloc(u8, 1024 + texts);
-    const all = v.write(b) catch return error.NoSpace;
+    const all = v.writeIn(b, a.codeOrder()) catch return error.NoSpace;
     const cur = a.cur;
     try a.enterSection(try a.findSection(.{ .name = attributes.name, .kind = attributes.kind, .flags = 0 }, 0), 0);
     try a.bytes(all);
@@ -2660,7 +2663,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!bool {
                 if ((!is_long and x >= 0xe800) or (narrow and is_long) or (long and !is_long)) return a.fail("0x{x} is no instruction of this size", .{x});
                 if (is_long) {
                     var b: [4]u8 = undefined;
-                    putT32(&b, x);
+                    putT32(&b, a.codeOrder(), x);
                     try a.bytes(&b);
                 } else try a.int(x, 2);
             }
@@ -3239,16 +3242,34 @@ test "addends in the bytes" {
         var b: [4]u8 = undefined;
         @memcpy(b[0..x[1].len], x[1]);
         if (x[3].len == 0) {
-            try testing.expectError(error.Unsupported, putAddend(x[0], b[0..x[1].len], x[2]));
+            try testing.expectError(error.Unsupported, putAddend(x[0], b[0..x[1].len], x[2], .little));
             continue;
         }
-        try putAddend(x[0], b[0..x[1].len], x[2]);
+        try putAddend(x[0], b[0..x[1].len], x[2], .little);
         try testing.expectEqualSlices(u8, x[3], b[0..x[3].len]);
     }
     const out = try assembled("nop; bl f", t32_elf);
     const file = try object.write(&out, t32_elf, &Room.file);
     try testing.expect(std.mem.startsWith(u8, file, "\x7fELF\x01\x01\x01"));
     try testing.expect(std.mem.indexOf(u8, file, "\x00\xbf\xff\xf7\xfe\xff") != null);
+}
+
+test "the most significant byte first" {
+    var a32 = a32_elf;
+    a32.big = true;
+    var t32 = t32_elf;
+    t32.big = true;
+    // Instructions turn with the data: a linker turns them back.
+    const all = [_]struct { []const u8, []const u8, types.Target }{
+        .{ "bx lr; b 1f; .word 0x01020304; 1: .hword 0x0506", "\xe1\x2f\xff\x1e\xea\x00\x00\x00\x01\x02\x03\x04\x05\x06", a32 },
+        .{ "bx lr; b.w 1f; .hword 0x0102; 1:", "\x47\x70\xf0\x00\xb8\x01\x01\x02", t32 },
+        .{ "bl f", "\xeb\x00\x00\x00", a32 },
+    };
+    for (all) |x| try testing.expectEqualSlices(u8, x[1], (try assembled(x[0], x[2])).sections[0].bytes);
+    const out = try assembled("nop; bl f", t32);
+    const file = try object.write(&out, t32, &Room.file);
+    try testing.expect(std.mem.startsWith(u8, file, "\x7fELF\x01\x02\x01"));
+    try testing.expect(std.mem.indexOf(u8, file, "\xbf\x00\xf7\xff\xff\xfe") != null);
 }
 
 test "kinds of bytes" {

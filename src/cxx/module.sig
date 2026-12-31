@@ -1783,7 +1783,7 @@ pub const Module = struct {
             32 => @as(u32, @bitCast(@as(f32, @floatCast(v)))),
             64 => @as(u64, @bitCast(@as(f64, @floatCast(v)))),
             80 => @as(u80, @bitCast(@as(f80, @floatCast(v)))),
-            else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) twin.bitsOf(v, m.arch.isBig()) else @bitCast(v),
+            else => if (bits == 128 and m.u.types.kind(ty) == .ldouble and m.u.target.twoDoubles()) twin.bitsOf(v, m.u.target.isBig()) else @bitCast(v),
         };
         if (m.oldNans() and std.math.isNan(v) and bits >= 32) {
             const quiet: u7 = switch (bits) {
@@ -1805,7 +1805,7 @@ pub const Module = struct {
     }
     /// Turns the bytes of a floating point number, the lowest one first, into those of memory.
     pub fn ordered(m: *const Module, b: []u8) void {
-        if (!m.arch.isBig()) return;
+        if (!m.u.target.isBig()) return;
         // The 68881's number of 80 bits: the exponent, a gap of 16 bits, the fraction.
         if (b.len == 12) {
             const x = b[0..12].*;
@@ -1820,7 +1820,7 @@ pub const Module = struct {
         const ty = u.types.unatomic(c.ty);
         switch (c.value) {
             .nothing => {},
-            .int => |v| writeBits(m.arch.isBig(), bytes, c.at, c.bits, @bitCast(v)),
+            .int => |v| writeBits(m.u.target.isBig(), bytes, c.at, c.bits, @bitCast(v)),
             .real => |v| m.realInMemory(bytes[first..][0..@min(16, c.bits / 8)], ty, v),
             .address => |a| {
                 const to = bytes[first..];
@@ -1846,7 +1846,7 @@ pub const Module = struct {
     /// The low bytes of `x`.
     pub fn writeWord(m: *const Module, to: []u8, x: i64) void {
         var b: [8]u8 = undefined;
-        if (m.arch.isBig()) {
+        if (m.u.target.isBig()) {
             std.mem.writeInt(i64, &b, x, .big);
             @memcpy(to, b[8 - to.len ..]);
         } else {
@@ -1977,7 +1977,7 @@ pub const Module = struct {
         @memcpy(s[0..x.b], u.strings.items[x.a..][0..x.b]);
         @memset(s[x.b..], 0);
         // The front end keeps characters with the lowest byte first.
-        if (m.arch.isBig() and size > 1) {
+        if (m.u.target.isBig() and size > 1) {
             var k: usize = 0;
             while (k + size <= s.len) : (k += size) std.mem.reverse(u8, s[k..][0..size]);
         }
@@ -2265,7 +2265,7 @@ pub const Module = struct {
                 try m.print("\t.zero {d}\n", .{z - i});
                 i = z;
             } else if (bytes.len - i >= 8) {
-                try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], if (m.arch.isBig()) .big else .little)});
+                try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], if (m.u.target.isBig()) .big else .little)});
                 i += 8;
             } else {
                 try m.print("\t.byte 0x{x}\n", .{bytes[i]});

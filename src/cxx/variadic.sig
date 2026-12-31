@@ -435,18 +435,21 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     l.cur = regs;
     const top = try l.load(.i64, at(p, if (sse) 16 else 8), false);
     const here = try l.bin(.add, .i64, top, try l.conv(.sext, .i64, .i32, off));
+    // Highest byte first, what is smaller is at the end of its register, and of its word on the stack.
+    const inset: i64 = if (l.isBig() and !by_ref) cabi.State.inset(l.abi, t) else 0;
+    const back: i64 = if (l.isBig() and sse) 16 - @as(i64, pass.parts[0].size) else 0;
     if (sse and pass.n > 1) {
         // Each in a register of its own.
         for (pass.slice(), 0..) |part, k| {
             const w: Ty = if (part.size == 16) .v2i64 else .int(part.size);
-            try l.store(w, at(try l.slotRef(joined), part.off), try l.load(w, .{ .p = here, .off = 16 * @as(i64, @intCast(k)) }, false), false);
+            try l.store(w, at(try l.slotRef(joined), part.off), try l.load(w, .{ .p = here, .off = 16 * @as(i64, @intCast(k)) + back }, false), false);
         }
         try l.store(.i64, try l.slotRef(found), (try l.slotRef(joined)).p, false);
-    } else try l.store(.i64, try l.slotRef(found), here, false);
+    } else try l.store(.i64, try l.slotRef(found), try l.binc(.add, .i64, here, if (sse) back else inset), false);
     try l.enter(end);
     l.cur = mem;
     const stack = try onStack(l, p, if (by_ref) 8 else t.size, if (by_ref) 8 else t.alignment);
-    try l.store(.i64, try l.slotRef(found), stack, false);
+    try l.store(.i64, try l.slotRef(found), try l.binc(.add, .i64, stack, inset), false);
     try l.enter(end);
     var from = try l.load(.i64, try l.slotRef(found), false);
     if (by_ref) from = try l.load(.i64, .{ .p = from }, false);

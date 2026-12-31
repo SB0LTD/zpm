@@ -350,7 +350,7 @@ fn share(m: *Module, w: *Writer, g: *const Global, k: *const whole.Kept) Error!v
     f.ne = @intCast(b.extra.len);
     f.ns = @intCast(b.slots.len);
     f.ptr = .int(m.wordSize());
-    f.big = m.arch.isBig();
+    f.big = m.u.target.isBig();
     f.strict = m.o.strict_align;
     f.has_call = true;
     var host: Host = .{ .m = m };

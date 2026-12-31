@@ -1930,7 +1930,7 @@ pub const Asm = struct {
     }
     pub fn int(a: *Asm, v: u64, size: u32) Error!void {
         var b: [8]u8 = undefined;
-        if (a.arch().isBig()) {
+        if (a.target.isBig()) {
             std.mem.writeInt(u64, &b, v, .big);
             return a.bytes(b[8 - size ..]);
         }
@@ -1939,7 +1939,17 @@ pub const Asm = struct {
     }
     /// A 32-bit instruction.
     pub fn word32(a: *Asm, v: u32) Error!void {
-        try a.int(v, 4);
+        try a.code(v, 4);
+    }
+    /// An instruction, or a part of one, of `size` bytes.
+    pub fn code(a: *Asm, v: u32, size: u32) Error!void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, if (a.codeOrder() == .big) v << @intCast(8 * (4 - size)) else v, a.codeOrder());
+        try a.bytes(b[0..size]);
+    }
+    /// The first byte of an instruction. ARM64 and RISC-V have one order for all.
+    pub fn codeOrder(a: *const Asm) std.lang.Endian {
+        return if (a.target.isBig() and a.target.arch != .aarch64 and !a.target.arch.isRiscv()) .big else .little;
     }
     /// A fixup for bytes that begin `back` before the end of what is written.
     pub fn fixup(a: *Asm, kind: Fix, back: u32, e: u32, adj: i32, aux: u8) Error!void {
@@ -2368,8 +2378,8 @@ pub const Asm = struct {
                         .s390x => s390x.nops(b),
                         .mips, .mipsel, .mips64, .mips64el => @memset(b, 0),
                         .loongarch64 => loongarch.nops(b),
-                        .arm, .thumb => arm.nops(b, f.cc != 0),
-                        .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.arch().isBig()),
+                        .arm, .thumb => arm.nops(b, f.cc != 0, a.codeOrder()),
+                        .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.target.isBig()),
                         .sparc64, .sparc => sparc64.nops(b),
                         .avr => @memset(b, 0),
                         .m68k => m68k.nops(b),
@@ -2377,10 +2387,10 @@ pub const Asm = struct {
                         .wasm32, .wasm64 => @memset(b, 1),
                     } else {
                         const v: u64 = if (f.expr == none) 0 else @bitCast(a.constOf(f.expr) orelse 0);
-                        repeat(b, v, f.width, a.arch().isBig());
+                        repeat(b, v, f.width, a.target.isBig());
                     },
-                    .fill, .org => repeat(b, f.value, f.width, a.arch().isBig()),
-                    .jump => if (a.arch().isArm32()) arm.putJump(b, f) else if (a.arch() == .m68k) m68k.putJump(b, f) else x86.putJump(b, f.cc, f.flag),
+                    .fill, .org => repeat(b, f.value, f.width, a.target.isBig()),
+                    .jump => if (a.arch().isArm32()) arm.putJump(b, f, a.codeOrder()) else if (a.arch() == .m68k) m68k.putJump(b, f) else x86.putJump(b, f.cc, f.flag),
                     .uleb, .sleb => {
                         const v = (try a.eval(f.expr)).off;
                         var u: u64 = @bitCast(v);
@@ -2688,7 +2698,7 @@ pub const Asm = struct {
     /// Puts a number into the bytes of a fixup.
     fn patch(a: *Asm, f: *const Fixup, b: []u8, number_: i64, mod: Mod) Error!void {
         const x = if (a.arch() == .avr) avr.piece(mod, number_) else number_;
-        const order: std.lang.Endian = if (a.arch().isBig()) .big else .little;
+        const order: std.lang.Endian = if (a.target.isBig()) .big else .little;
         if (a.arch() == .m68k) try m68k.check(a, f, x);
         switch (f.kind) {
             .d8, .p8, .x_abs8 => {

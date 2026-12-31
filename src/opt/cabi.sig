@@ -447,6 +447,8 @@ pub const State = struct {
     /// Floats and vectors travel in general registers, as the integers of their bytes: no other
     /// ones may be used. The conventions without float registers (`lp64`, `aapcs`) are so anyway.
     soft: bool = false,
+    /// The highest byte comes first. Only ARM of 32 bits asks: two floats of four bytes are no double then.
+    big: bool = false,
     /// PowerPC of 64 bits: vector registers that are used, from v2 on.
     vr: u32 = 0,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
@@ -488,7 +490,7 @@ pub const State = struct {
         const w = abi.word();
         if (t.size == 0 or t.size >= w) return 0;
         return switch (abi) {
-            .o32, .sparcv9 => if (t.aggregate) 0 else w - t.size,
+            .o32, .sparcv9, .aapcs64, .aapcs, .aapcs_vfp => if (t.aggregate) 0 else w - t.size,
             // Floats begin their word.
             .n64 => if (t.aggregate or (t.leaves[0].kind == .float and t.size >= 4)) 0 else w - t.size,
             else => w - t.size,
@@ -635,7 +637,10 @@ pub const State = struct {
                 if (t.size > 16) return .one(.pointer, 8, Loc.gp(8));
                 var p: Pass = .{ .kind = .parts };
                 var off: u32 = 0;
-                while (off < t.size) : (off += 8) p.add(off, @min(8, t.size - off), Loc.gp(p.n));
+                while (off < t.size) : (off += 8) {
+                    p.add(off, @min(8, t.size - off), Loc.gp(p.n));
+                    p.parts[p.n - 1].image = t.aggregate;
+                }
                 return p;
             },
             else => return s.retX86(t),
@@ -783,7 +788,7 @@ pub const State = struct {
             // As a struct of them: see `retArm32`.
             var off: u32 = 0;
             while (off < n * e.size) {
-                const part: u32 = if (n > 2 and n * e.size - off >= 8) 8 else e.size;
+                const part: u32 = if (n > 2 and n * e.size - off >= 8 and !s.big) 8 else e.size;
                 p.add(off, part, armFloat(off / 4, part));
                 off += part;
             }
@@ -975,6 +980,7 @@ pub const State = struct {
             var p: Pass = .{ .kind = .parts };
             for (0..n) |_| {
                 p.add(8 * p.n, @min(8, t.size - 8 * p.n), Loc.gp(s.gp));
+                p.parts[p.n - 1].image = t.aggregate;
                 s.gp += 1;
             }
             return p;
@@ -1105,6 +1111,8 @@ pub const State = struct {
             s.gp += 1;
         }
         if (off < t.size) p.add(off, t.size - off, Loc.stack(s.take(t.size - off, 4, 4)));
+        // As a load of the whole word would have it.
+        for (p.parts[0..p.n]) |*x| x.image = t.aggregate;
         return p;
     }
     /// `size` bytes from single float register `k` on, 8 in each part.
@@ -1119,7 +1127,7 @@ pub const State = struct {
         if (s.abi == .aapcs_vfp and !s.variadic) if (armFloats(t)) |size| {
             var p: Pass = .{ .kind = .parts };
             // Three or four single ones are two double registers, as far as they are whole.
-            const join = size == 4 and t.size > 8;
+            const join = size == 4 and t.size > 8 and !s.big;
             var off: u32 = 0;
             while (off < t.size) {
                 const part: u32 = if (join and t.size - off >= 8) 8 else size;
@@ -1128,7 +1136,11 @@ pub const State = struct {
             }
             return p;
         };
-        if (t.size <= 4) return .one(.parts, t.size, Loc.gp(0));
+        if (t.size <= 4) {
+            var p: Pass = .one(.parts, t.size, Loc.gp(0));
+            p.parts[0].image = t.aggregate;
+            return p;
+        }
         if (t.size <= 8 and !t.aggregate) return .one(.parts, t.size, Loc.gp(0));
         s.gp = 1;
         return .one(.pointer, 4, Loc.gp(0));
@@ -1884,6 +1896,25 @@ test "ARM64" {
 
 const i64_4: Type = .{ .size = 8, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 8, .kind = .int }} };
 const f32_: Type = .{ .size = 4, .alignment = 4, .leaves = &.{.{ .off = 0, .size = 4, .kind = .float }} };
+
+test "ARM with the highest byte first" {
+    const small: Type = .{ .size = 3, .alignment = 1, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 1, .kind = .int }, .{ .off = 1, .size = 1, .kind = .int }, .{ .off = 2, .size = 1, .kind = .int } } };
+    for ([_]Abi{ .aapcs64, .aapcs, .aapcs_vfp }) |abi| {
+        var s: State = .init(abi, false);
+        s.big = true;
+        // A struct is in a register as a load of the word has it, a number is a number.
+        try testing.expect(s.ret(small).parts[0].image);
+        try testing.expect(s.arg(small, true).parts[0].image);
+        try testing.expect(!s.arg(int(4), true).parts[0].image);
+        try testing.expectEqual(@as(u32, 0), State.inset(abi, small));
+        try testing.expectEqual(abi.word() - 2, State.inset(abi, int(2)));
+    }
+    // Three floats come back in s0 to s2 one by one.
+    var v: State = .init(.aapcs_vfp, false);
+    try testing.expectEqual(@as(u8, 2), v.ret(three).n);
+    v.big = true;
+    try testing.expectEqual(@as(u8, 3), v.ret(three).n);
+}
 
 test "ARM64: vectors larger than a register" {
     var s: State = .init(.aapcs64, false);

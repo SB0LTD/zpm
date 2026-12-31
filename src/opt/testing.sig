@@ -202,7 +202,7 @@ pub fn toInt(ty: Ty, x: f64, arm: bool) u64 {
 
 pub const Mem = struct {
     b: [mem_size]u8 = @splat(0),
-    /// Of a processor whose most significant byte comes first (no vectors then).
+    /// Of a processor whose most significant byte comes first. A vector is one number there.
     big: bool = false,
 
     pub fn at(m: *Mem, a: i64, n: u32) Failure![]u8 {
@@ -213,12 +213,16 @@ pub const Mem = struct {
     pub fn load(m: *Mem, a: i64, ty: Ty) Failure!Val {
         var r = zero;
         @memcpy(std.mem.asBytes(&r)[0..ty.size()], try m.at(a, ty.size()));
-        if (m.big) r[0] = @byteSwap(r[0]) >> @intCast(64 - ty.bits());
-        return r;
+        return if (m.big) turned(r, ty) else r;
     }
     pub fn store(m: *Mem, a: i64, ty: Ty, v: Val) Failure!void {
-        const x: Val = if (m.big) .{ @byteSwap(v[0]) >> @intCast(64 - ty.bits()), 0, 0, 0 } else v;
+        const x: Val = if (m.big) turned(v, ty) else v;
         @memcpy(try m.at(a, ty.size()), std.mem.asBytes(&x)[0..ty.size()]);
+    }
+    /// The bytes in the other order.
+    fn turned(v: Val, ty: Ty) Val {
+        if (ty.size() == 16) return .{ @byteSwap(v[1]), @byteSwap(v[0]), 0, 0 };
+        return .{ @byteSwap(v[0]) >> @intCast(64 - ty.bits()), 0, 0, 0 };
     }
 };
 
@@ -1542,12 +1546,17 @@ pub const Stats = struct { ran: u32 = 0, vectors: u32 = 0, skipped: u32 = 0, uns
 
 /// One seed; false when it says nothing (ran too long, or trapped as written).
 pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Writer, arm: bool) !void {
+    return checkOrder(mem, seed, stats, verbose, arm, false);
+}
+/// `most`: the most significant byte comes first, and there are no vectors to compute with.
+fn checkOrder(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Writer, arm: bool, most: bool) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
     const r = prng.random();
     var s: ir.Scratch = .{ .mem = mem };
     var f: ir.Func = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
     const avx = !arm and r.boolean();
-    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .masks = true, .cmp64 = avx or arm, .wide = avx, .fused = true };
+    f.big = most;
+    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .masks = !most, .cmp64 = avx or (arm and !most), .wide = avx, .fused = true, .scalar = most };
     try g.run();
     try opt.cfg.analyze(&f, &s);
     if (verbose) |w| {
@@ -1588,7 +1597,7 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.Wr
             }
         }
     };
-    try opt.optimizeWith(&f, &s, .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm, .unaligned = true, .widen = true, .dot = !arm }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
+    try opt.optimizeWith(&f, &s, if (most) .{ .bytes = 0, .tables = seed % 4 != 0, .unaligned = true, .widen = true } else .{ .bytes = if (avx) 32 else 16, .mul32 = true, .small = avx, .tables = seed % 4 != 0, .masks = true, .cmp64 = avx or arm, .unaligned = true, .widen = true, .dot = !arm }, Watch{ .f = &f, .s = &s, .in = &in, .want = &want, .w = verbose, .stats = stats, .arm = arm });
     stats.pass = "code generation";
     for (f.insts[0..f.n]) |*i| if (i.op == .load and i.ty.isVec() and i.b != none and i.block != none) {
         stats.vectors += 1;
@@ -1645,6 +1654,8 @@ pub const Program64 = struct {
     words: opt.arm64.Words,
     points: []u32 = &.{},
     log: ?*Log = null,
+    /// The most significant byte comes first in memory.
+    big: bool = false,
 
     pub fn point(p: *Program64, k: u32, _: bool) ir.Error!void {
         p.points[k] = @intCast(p.n);
@@ -1739,6 +1750,7 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
     defer s.pos = mark;
     const c = &(try s.take(Cpu64, 1))[0];
     c.* = .{};
+    c.m.big = p.big;
     for (&c.r, 0..) |*x, i| x.* = @splat(0xdead_0000_beef_0001 *% (i + 3));
     for (c.m.b[0..globals], 0..) |*x, i| x.* = @truncate(i *% 37 +% 11);
     @memset(c.m.b[globals..], 0x55);
@@ -2114,6 +2126,7 @@ pub fn checkArm(f: *ir.Func, s: *ir.Scratch, in: []const Inputs, want: []const O
             .refs = try s.take(opt.arm64.Words.Ref, 8000),
             .sym_words = 2,
         },
+        .big = f.big,
     };
     opt.arm64.select(f, s) catch |e| {
         if (e == error.Unsupported) stats.unsupported += 1;
@@ -2157,6 +2170,14 @@ test "random functions do the same after every stage" {
 }
 test "random functions do the same on ARM64" {
     try many(true);
+}
+test "random functions do the same on ARM64 with the most significant byte first" {
+    var st: Stats = .{};
+    for (0..200) |seed| checkOrder(&test_mem, seed, &st, null, true, true) catch |e| {
+        std.debug.print("seed {d}: {s} after {s}\n", .{ seed, @errorName(e), st.pass });
+        return e;
+    };
+    try std.testing.expect(st.ran > 120);
 }
 fn many(arm: bool) !void {
     var st: Stats = .{};

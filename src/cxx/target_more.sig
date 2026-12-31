@@ -47,8 +47,10 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
             if (t.os != .windows) try w.writeAll("#define __code_model_small__ 1\n");
         },
         .arm, .thumb => {
-            try ones(w, &.{ "__arm__", "__arm", "__ARMEL__", "__ARM_32BIT_STATE", "__APCS_32__", "__VFP_FP__", "__ARM_EABI__", "__ARM_PCS", "__ARM_FP16_ARGS", "__ARM_FP16_FORMAT_IEEE", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
+            try ones(w, &.{ "__arm__", "__arm", "__ARM_32BIT_STATE", "__APCS_32__", "__VFP_FP__", "__ARM_EABI__", "__ARM_PCS", "__ARM_FP16_ARGS", "__ARM_FP16_FORMAT_IEEE", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
             if (t.arch == .thumb) try ones(w, &.{ "__thumb__", "__thumb2__" });
+            try ones(w, if (t.big) &.{ "__ARMEB__", "__ARM_BIG_ENDIAN" } else &.{"__ARMEL__"});
+            if (t.big and t.arch == .thumb) try ones(w, &.{"__THUMBEB__"});
             try w.writeAll("#define __ARM_ACLE 200\n#define __ARM_SIZEOF_MINIMAL_ENUM 4\n#define __ARM_SIZEOF_WCHAR_T 4\n");
         },
         .riscv64, .riscv32 => {
@@ -120,6 +122,15 @@ test "macros of all processors" {
             const again = try std.fmt.bufPrint(&name_buf, "#define {s} ", .{name});
             try std.testing.expect(std.mem.indexOfPos(u8, s, @min(at, s.len), again) == null);
         }
+    }
+    for ([_]Target{ .{ .arch = .aarch64, .big = true }, .{ .arch = .arm, .big = true }, .{ .arch = .riscv32, .big = true } }) |t| {
+        var w: W = .fixed(&buf);
+        try target.predefined(t, .{}, &w);
+        const s = w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, s, "#define __BYTE_ORDER__ __ORDER_BIG_ENDIAN__\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s, "__ARM_NEON") == null and std.mem.indexOf(u8, s, "ARMEL__") == null);
+        try std.testing.expectEqual(t.arch == .aarch64, std.mem.indexOf(u8, s, "#define __AARCH64EB__ 1\n") != null);
+        try std.testing.expectEqual(t.arch == .arm, std.mem.indexOf(u8, s, "#define __ARMEB__ 1\n") != null);
     }
     const thirty_two: Target = .{ .arch = .x86 };
     try std.testing.expectEqual(@as(u32, 12), thirty_two.longDoubleSize().size);

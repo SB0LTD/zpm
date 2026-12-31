@@ -1783,8 +1783,8 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (conf.naked and (i.op == .frame or i.op == .param or i.op == .ret)) return error.Unsupported;
         }
     }
-    // Also for a call in assembly text.
-    if (conf.elfv1 and record) f.out_args = @max(f.out_args, header + 64);
+    // Also for a call in assembly text; a naked function makes its frame itself.
+    if (conf.elfv1 and record and !conf.naked) f.out_args = @max(f.out_args, header + 64);
     const lay = try emit.layout(f, r);
     var buf: [37]u8 = undefined;
     var n: usize = 0;

@@ -894,6 +894,17 @@ const p64: Target = .{ .arch = .powerpc64, .format = .elf };
 const p64le: Target = .{ .arch = .powerpc64le, .format = .elf };
 const p32: Target = .{ .arch = .powerpc, .format = .elf };
 
+test "ARM64 with the most significant byte first" {
+    var big = arm_elf;
+    big.big = true;
+    // Only the data turns.
+    try expectBytes("\xc0\x03\x5f\xd6\x02\x00\x00\x14\x01\x02\x03\x04\x1f\x20\x03\xd5", "ret; b 1f; .long 0x01020304; 1: .inst 0xd503201f", big);
+    try expectBytes("\x01\x02\x03\x04\x05\x06\x07\x08", ".quad 0x0102030405060708", big);
+    const out = try run("bl f; .quad f", big);
+    const file = try root.object.write(&out, big, &Room.file);
+    try testing.expect(std.mem.startsWith(u8, file, "\x7fELF\x02\x02\x01"));
+}
+
 test "PowerPC" {
     const all = [_]struct { []const u8, u32 }{
         .{ "mflr 0", 0x7c08_02a6 },             .{ "std 0,16(1)", 0xf801_0010 },         .{ "stdu %r1,-32(%r1)", 0xf821_ffe1 },

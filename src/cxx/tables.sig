@@ -216,7 +216,7 @@ const Out = struct {
     fn halves(o: *Out, x: u32, y: ?u32) void {
         if (o.m.wordSize() == 8) {
             const z: u64 = y orelse 0;
-            return o.word(@bitCast(if (o.m.arch.isBig()) (@as(u64, x) << 32) | z else x | (z << 32)));
+            return o.word(@bitCast(if (o.m.u.target.isBig()) (@as(u64, x) << 32) | z else x | (z << 32)));
         }
         o.word(x);
         if (y) |z| o.word(z);

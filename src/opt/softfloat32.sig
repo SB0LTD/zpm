@@ -108,7 +108,7 @@ const Soft = struct {
         f.call(v).* = .{
             .gp_clobber = p.lib.gp_clobber,
             .sse_clobber = p.lib.sse_clobber,
-            .ret = .{ Loc.gp(0), if (ty == .i64) Loc.gp(1) else none },
+            .ret = .{ Loc.gp(0), if (ty == .i64 and !f.big) Loc.gp(1) else none },
             .stack_size = 0,
             .noreturn_ = 0,
             .nargs = n,
