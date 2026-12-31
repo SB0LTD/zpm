@@ -2548,6 +2548,46 @@ test "a slot read whole and in halves becomes values" {
     try opt.optimize(&f, &s, .{});
     try onlyStores(&f, 1);
 }
+test "a loop writes to an address that was computed twice" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 60, .extra = 2000, .slots = 40 });
+    var prng: std.Random.DefaultPrng = .init(1);
+    var g: Gen = .{ .f = &f, .r = prng.random(), .big = false };
+    g.b = try f.newBlock();
+    const start = try g.add(.{ .op = .param, .ty = .i64, .aux = params[0].loc });
+    const pair = try f.newSlot(16, 3);
+    const i = try f.newSlot(8, 3);
+    try g.set(i, .i64, try g.con(.i64, 0));
+    const first = try g.add(.{ .op = .slot, .ty = .i64, .aux = pair });
+    _ = try g.add(.{ .op = .store, .ty = .i64, .a = first, .c = start });
+    _ = try g.add(.{ .op = .store, .ty = .i64, .a = first, .imm = 8, .c = start });
+    // The same address again: it is replaced when the loop has not been visited yet.
+    const again = try g.add(.{ .op = .slot, .ty = .i64, .aux = pair });
+    const head = try f.newBlock();
+    const in = try f.newBlock();
+    const end = try f.newBlock();
+    try g.goto(head);
+    g.b = head;
+    try g.branch(try g.add(.{ .op = .icmp, .ty = .i64, .cc = .ult, .a = try g.get(i, .i64), .b = try g.con(.i64, 10) }), in, end);
+    g.b = in;
+    const x = try g.add(.{ .op = .load, .ty = .i64, .a = again, .imm = 8 });
+    _ = try g.add(.{ .op = .store, .ty = .i64, .a = again, .imm = 8, .c = try g.add(.{ .op = .add, .ty = .i64, .a = x, .b = try g.con(.i64, 3) }) });
+    // Keeps the slot in memory.
+    _ = try g.add(.{ .op = .store, .ty = .i8, .a = again, .imm = 11, .c = try g.con(.i8, 1) });
+    try g.set(i, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = try g.get(i, .i64), .b = try g.con(.i64, 1) }));
+    try g.goto(head);
+    g.b = end;
+    const sum = try g.add(.{ .op = .add, .ty = .i64, .a = try g.add(.{ .op = .load, .ty = .i64, .a = first }), .b = try g.add(.{ .op = .load, .ty = .i64, .a = first, .imm = 8 }) });
+    const n = try f.newExtra(3);
+    f.extra[n..][0..3].* = .{ 1, sum, ir.Loc.gp(0) };
+    _ = try g.add(.{ .op = .ret, .aux = n });
+    try opt.cfg.analyze(&f, &s);
+    var values: Inputs = @splat(0);
+    values[0] = 1000;
+    const want = try interpret(&f, &s, values, 1000, false);
+    try opt.optimize(&f, &s, .{});
+    try std.testing.expectEqual(want, try interpret(&f, &s, values, 1000, false));
+}
 test "a product of the counter becomes a counter" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 60, .extra = 2000, .slots = 40 });

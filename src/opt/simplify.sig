@@ -65,19 +65,24 @@ const Pass = struct {
         for (f.rpo[f.blocks[b].order..f.nr]) |x| {
             if (!cfg.inLoop(f, b, x)) continue;
             var v = f.blocks[x].first;
-            while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
-                .store, .memcpy, .memmove, .memset => {
-                    if (m.n == max_writes) return .{};
-                    p.writes[m.first + m.n] = v;
-                    m.n += 1;
-                },
-                // Only a slot nobody else knows survives those.
-                else => |op| if (op == .call or op.isAtomic()) {
-                    if (m.n == max_writes) return .{};
-                    p.writes[m.first + m.n] = v;
-                    m.n += 1;
-                },
-            };
+            while (v != none) : (v = f.insts[v].next) {
+                // What was replaced in front of the loop: `clobbers` has to see the address itself.
+                var k: u32 = 0;
+                while (f.operand(v, k)) |y| : (k += 1) y.* = p.find(y.*);
+                switch (f.insts[v].op) {
+                    .store, .memcpy, .memmove, .memset => {
+                        if (m.n == max_writes) return .{};
+                        p.writes[m.first + m.n] = v;
+                        m.n += 1;
+                    },
+                    // Only a slot nobody else knows survives those.
+                    else => |op| if (op == .call or op.isAtomic()) {
+                        if (m.n == max_writes) return .{};
+                        p.writes[m.first + m.n] = v;
+                        m.n += 1;
+                    },
+                }
+            }
         }
         p.nw += m.n;
         return m;
@@ -321,6 +326,8 @@ pub fn alias(f: *const Func, escaped: []const bool, x: Range, y: Range) Alias {
     }
     if (bx.op == .slot and by.op == .slot) return if (bx.aux == by.aux) .may else .no;
     if (bx.op == .sym and by.op == .sym) return if (bx.aux == by.aux) .may else .no;
+    // Replaced by another value, which may be any address, before what uses it was visited.
+    if (bx.op == .nop or by.op == .nop) return .may;
     if ((bx.op == .slot and by.op == .sym) or (bx.op == .sym and by.op == .slot)) return .no;
     if (bx.op == .slot and !escaped[bx.aux]) return .no;
     if (by.op == .slot and !escaped[by.aux]) return .no;
