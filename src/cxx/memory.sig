@@ -238,8 +238,11 @@ pub fn isLibrary(u: *const Unit, f: u32) ?bool {
 /// A void* to `a` becomes a pointer to `to`: memory without a type is an array of them from now on.
 pub fn typed(r: *Runner, i: u32, a: Address, to: Type) Error!void {
     if (a.base != .heap) return;
-    const u = r.p.u;
-    const m = try at(r, i, a);
+    const p = r.p;
+    const u = p.u;
+    // A pointer may be asked about, and given on, after the memory.
+    if (a.x >= p.heap.len or p.heap.at(a.x).serial != a.serial) return;
+    const m = p.heap.at(a.x);
     if (m.ty != types.no_type or u.types.kind(to) == .void or u.types.kind(to) == .func) return;
     if (u.classType(u.types.cvOf(to))) |c| try template.complete(r.p, c, u.tree(i).loc);
     const size = (try layout.sizeOf(u, to, u.tree(i).loc)).size;
