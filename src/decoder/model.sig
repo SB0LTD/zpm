@@ -315,7 +315,7 @@ pub const Model = struct {
         if (m.family.norms_after and m.window > 0) return m.no("some of its layers see only a window, which is not known here for {s}", .{m.family.name});
         if (m.own("rope.dimension_sections") != null) return m.no("it gives its tokens places in a picture, which is not known here", .{});
         m.attention_cap = if (m.family.capped) @floatCast(m.real("attn_logit_softcapping") orelse 50) else 0;
-        m.out_cap = if (m.family.capped or m.family.out_capped) @floatCast(m.real("final_logit_softcapping") orelse if (m.family.capped) 30 else 0) else 0;
+        m.out_cap = if (m.family.capped or m.family.out_capped) @floatCast(m.real("final_logit_softcapping") orelse if (m.family.capped) @as(f64, 30) else 0) else 0;
         // The largest Gemma 2 and Gemma 3 are the ones that differ in this.
         const scaled = if (m.family.long_words and m.family.wide_every != 0 and layers == @as(usize, if (m.family.wide_every == 2) 46 else 62)) m.width / m.heads else m.head;
         m.score_scale = 1 / @sqrt(@as(f32, @floatFromInt(scaled)));
