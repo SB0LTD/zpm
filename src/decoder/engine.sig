@@ -68,6 +68,10 @@ pub const Options = struct {
     hearing: ?Hearing = null,
     /// How a diffusion model writes; null: such a model is refused.
     blocks: ?blocks.Way = null,
+    /// Made for many answers at once: see `Plan.serve`.
+    serve: bool = false,
+    /// Passes between two reports of how long each kernel takes; 0: none.
+    times: usize = 0,
     /// For tests: also guesses that do not pay.
     guess_always: bool = false,
 
@@ -258,8 +262,10 @@ pub const Engine = struct {
             .block = block,
             .slots = slots,
             .kind = options.kind,
-            .batch = @max(1, options.batch / block) * block,
+            // Beside a token of every answer there is room for prompts.
+            .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, 2 * most_slots) else 0) / block) * block,
             .experts_here = options.experts_here,
+            .serve = options.serve,
             // No more rows at once than for the most answers.
             .ahead = if (guesses) @min(@min(options.ahead, guess.most), most_slots / slots - 1) else 0,
         };
@@ -314,6 +320,11 @@ pub const Engine = struct {
             else => err,
         };
         errdefer e.card.close();
+        if (options.times > 0 and e.card.m != null and big == null) {
+            const times = &@import("card_times.sig").all;
+            times.every = options.times;
+            e.card.parts[0].card.times = times;
+        }
         e.body = try page_region.reserve(Decoder.bytesFor(m, &e.card, plan, e.workers.helpers + 1));
         e.rooms = .init(e.body.bytes);
         try e.decoder.open(m, &e.card, e.workers, plan, &e.rooms);

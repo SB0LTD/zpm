@@ -971,6 +971,146 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
             return self.ids[chosen];
         }
 
+        /// The likeliest words of a row of scores, in any order, and of all
+        /// others the highest score and the sum of exp((score - the highest
+        /// of all) / temperature).
+        pub const Few = struct { ids: []const u32, values: []const f32, left: f32, mass: f32 };
+        pub const most_few = 160;
+        pub const Found = union(enum) {
+            token: u32,
+            /// These words do not decide it: `pick` is to be asked, with all.
+            all,
+            /// It is one of the others, so far into the sum of their shares
+            /// (from 0 to 1): `pickLeft` finds it.
+            rest: f32,
+        };
+        /// `pick` from the likeliest words alone, whenever they decide it. The
+        /// random numbers are used up alike, but the words stand in another
+        /// order, so that a seed gives another answer than with `pick`, always
+        /// the same one. With penalties top_k counts the words after them, and
+        /// the shares are of these.
+        pub fn pickFew(self: *Self, few: Few) error{InvalidLogits}!Found {
+            const settings = self.settings;
+            const n = few.ids.len;
+            // Penalties that raise a score could raise that of a word which is
+            // not here.
+            if (n == 0 or n > most_few or settings.repeat_penalty < 1 or settings.presence_penalty < 0) return .all;
+            var ids: [most_few]u32 = undefined;
+            var values: [most_few]f32 = undefined;
+            var highest: f32 = -std.math.inf(f32);
+            for (few.ids, few.values, 0..) |id, given, i| {
+                if (!std.math.isFinite(given)) return error.InvalidLogits;
+                highest = @max(highest, given);
+                const value = self.penalized(id, given);
+                // The likeliest first, and of equals the first word.
+                var spot = i;
+                while (spot > 0 and (values[spot - 1] < value or (values[spot - 1] == value and ids[spot - 1] > id))) : (spot -= 1) {
+                    values[spot] = values[spot - 1];
+                    ids[spot] = ids[spot - 1];
+                }
+                values[spot] = value;
+                ids[spot] = id;
+            }
+            // Those that are above every word that is not here.
+            const sure = for (values[0..n], 0..) |value, i| {
+                if (!(value > few.left)) break i;
+            } else n;
+            if (sure == 0) return .all;
+            if (settings.temperature == 0) return .{ .token = ids[0] };
+            const wanted: usize = settings.top_k;
+            if (wanted > sure) return .all;
+
+            const by = 1 / settings.temperature;
+            var shares: [most_few]f64 = undefined;
+            var some: f64 = 0;
+            for (shares[0..n], values[0..n]) |*to, value| {
+                to.* = @exp((value - values[0]) * by);
+                some += to.*;
+            }
+            const rest: f64 = few.mass * @exp((highest - values[0]) * by);
+            var count = if (wanted > 0) wanted else sure;
+            // No word that is not here can be meant.
+            var decided = wanted > 0;
+            if (settings.min_p > 0) {
+                if (@exp((few.left - values[0]) * by) < settings.min_p) decided = true;
+                if (!decided) return .all;
+                for (shares[0..count], 0..) |x, i| if (x < settings.min_p) {
+                    count = i;
+                    break;
+                };
+            }
+            if (settings.top_p > 0 and settings.top_p < 1) {
+                var all: f64 = if (decided) 0 else some + rest;
+                if (decided) for (shares[0..count]) |x| {
+                    all += x;
+                };
+                var sum: f64 = 0;
+                for (shares[0..count], 1..) |x, i| {
+                    sum += x;
+                    if (sum >= settings.top_p * all) {
+                        count = i;
+                        decided = true;
+                        break;
+                    }
+                }
+                if (!decided) return .all;
+            }
+            if (!decided) {
+                const at = self.random.float() * (some + rest);
+                var sum: f64 = 0;
+                for (shares[0..n], ids[0..n]) |x, id| {
+                    sum += x;
+                    if (sum > at) return .{ .token = id };
+                }
+                return .{ .rest = if (rest > 0) @floatCast(std.math.clamp((at - some) / rest, 0, 1)) else 0 };
+            }
+            var all: f64 = 0;
+            for (shares[0..count]) |x| all += x;
+            const at = self.random.float() * all;
+            var sum: f64 = 0;
+            for (shares[0..count], ids[0..count]) |x, id| {
+                sum += x;
+                if (sum > at) return .{ .token = id };
+            }
+            return .{ .token = ids[count - 1] };
+        }
+        /// The word that `pickFew` said lies among those which are not in
+        /// `ids`: `rest` as it gave it.
+        pub fn pickLeft(self: *Self, logits: []const f32, ids: []const u32, rest: f32) error{InvalidLogits}!u32 {
+            const n = @min(logits.len, max_vocabulary);
+            const values = self.values[0..n];
+            var highest: f32 = -std.math.inf(f32);
+            for (values, logits[0..n], 0..) |*to, given, id| {
+                if (!std.math.isFinite(given)) return error.InvalidLogits;
+                to.* = self.penalized(@intCast(id), given);
+            }
+            for (ids) |id| values[id] = -std.math.inf(f32);
+            for (values) |x| highest = @max(highest, x);
+            const by = 1 / self.settings.temperature;
+            var all: f64 = 0;
+            for (values) |*x| {
+                x.* = @exp((x.* - highest) * by);
+                all += x.*;
+            }
+            var sum: f64 = 0;
+            var last: ?u32 = null;
+            for (values, 0..) |x, id| if (x > 0) {
+                sum += x;
+                last = @intCast(id);
+                if (sum > rest * all) break;
+            };
+            return last orelse error.InvalidLogits;
+        }
+        /// The score of a word after the penalties, as `pick` counts them.
+        fn penalized(self: *const Self, id: u32, given: f32) f32 {
+            const settings = self.settings;
+            if (id >= max_vocabulary or !self.has(id)) return given;
+            var value = given;
+            if (settings.repeat_penalty != 1) value = if (value > 0) value / settings.repeat_penalty else value * settings.repeat_penalty;
+            if ((self.written.masks[id / @bitSizeOf(Word)] >> @intCast(id % @bitSizeOf(Word))) & 1 != 0) value -= settings.presence_penalty;
+            return value;
+        }
+
         fn rise(values: []f32, ids: []u32, value: f32, id: u32) void {
             var at = values.len - 1;
             while (at > 0) {

@@ -361,6 +361,17 @@ pub const Cards = struct {
         if (c.each_layer) return Part.readTogether(c.parts[0..c.count], c.direct, c.piece, x, turns, table_line, ask, strengths, taps, stop, to);
         for (c.parts[0..c.count]) |*p| try p.read(x, turns, table_line, ask, strengths, host, taps, stop, to);
     }
+    /// Of a pass that was asked for with `Ask.few`; see there.
+    pub fn takeFew(c: *Cards, to: []@import("card_rounds.sig").Few) card.Error!void {
+        try c.parts[c.count - 1].takeFew(to);
+    }
+    pub fn takeScores(c: *Cards, row: usize, to: []f32) card.Error!void {
+        try c.parts[c.count - 1].takeScores(row, to);
+    }
+    /// See `Part.copy`.
+    pub fn copy(c: *Cards, from: usize, to: usize, first: usize, end: usize) card.Error!void {
+        for (c.parts[0..c.count]) |*p| try p.copy(from, to, first, end);
+    }
     /// See `Part.wordsOf`.
     pub fn wordsOf(c: *Cards, n: usize, x: []const f32, to: []f32) card.Error!void {
         if (!c.each_layer) return c.parts[c.count - 1].wordsOf(n, x, to);

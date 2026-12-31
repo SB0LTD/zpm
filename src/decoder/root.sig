@@ -26,6 +26,9 @@ pub const Strengths = decoder.Strengths;
 pub const Row = decoder.Row;
 pub const engine = @import("engine.sig");
 pub const decide = @import("decide.sig");
+pub const shares = @import("shares.sig");
+pub const rounds = @import("card_rounds.sig");
+pub const times = @import("card_times.sig");
 
 test {
     _ = text;
@@ -39,6 +42,9 @@ test {
     _ = blocks;
     _ = ears;
     _ = decide;
+    _ = shares;
+    _ = rounds;
+    _ = @import("card_serve.sig");
     _ = cards;
     _ = experts;
     _ = inputs;

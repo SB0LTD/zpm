@@ -4,6 +4,9 @@
 //! between them every answer that is being written gets a token, all in one
 //! pass. A request's answer does not depend on what else is going on.
 //!
+//! With --serve passes have pieces of several prompts and all answers at once,
+//! and rounding may differ with the others: see decoder_rounds.sig.
+//!
 //! The server is static; what a slot needs lies in memory of its own.
 const std = @import("std");
 const protocol = @import("engine_protocol");
@@ -19,6 +22,7 @@ const form = decoder.form;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
 const ears = decoder.ears;
+const rounds = @import("decoder_rounds.sig");
 const Look = decoder.look.Look;
 const looking = decoder.look;
 const Sink = chat.TokenSink(engine.Codec, Own);
@@ -44,7 +48,7 @@ const share = .{ .card = 128, .processor = 32 };
 const max_text = (chat.max_token_bytes + 4) * 3 + 64;
 const max_shown = Calls.roomFor(max_text);
 
-const Slot = struct {
+pub const Slot = struct {
     state: enum { free, reading, writing } = .free,
     id: u64 = 0,
     /// All tokens of the conversation. The model has read the first `read`.
@@ -65,6 +69,12 @@ const Slot = struct {
     reused: usize = 0,
     strengths: decoder.Strengths = @splat(0),
     heard: [protocol.max_sounds]Heard = @splat(.{}),
+    /// Whose memory this is, and whose the request; the same once it is
+    /// prepared.
+    account: rounds.Account = .{},
+    asked: rounds.Account = .{},
+    /// With --serve: its last word is not text yet.
+    late: rounds.Late = .{},
 
     /// What the next tokens may be, and how many the small model has read.
     /// Of those found only `guess_count` are read with the next token.
@@ -74,7 +84,7 @@ const Slot = struct {
     found: usize = 0,
     guess_count: usize = 0,
     /// The small model was asked, and what that took, in passes.
-    asked: bool = false,
+    asked_small: bool = false,
     spent: f32 = 0,
     drafted: usize = 0,
     trust: guess.Trust = .{},
@@ -107,7 +117,7 @@ const Slot = struct {
     write_start: ?u64 = null,
     reported: u64 = 0,
 
-    fn written(s: *const Slot) usize {
+    pub fn written(s: *const Slot) usize {
         return s.len - s.prompt;
     }
     fn hears(s: *const Slot) bool {
@@ -115,7 +125,7 @@ const Slot = struct {
             if (h.at > 0) break true;
         } else false;
     }
-    fn thinking(s: *const Slot) bool {
+    pub fn thinking(s: *const Slot) bool {
         return s.splitter.state == .reasoning;
     }
 };
@@ -139,6 +149,7 @@ pub const Server = struct {
     closing_len: usize,
     turn: u64,
     ended: bool,
+    rounds: rounds.Rounds,
     cost: guess.Cost,
     /// Of the last answer that the small model guessed for.
     known: guess.Trust,
@@ -164,7 +175,8 @@ pub const Server = struct {
     pub fn bytesFor(slots: usize, context: usize, texts: []const []const u8) usize {
         return slots * (@sizeOf(Slot) + @sizeOf(Sampler) + @sizeOf(form.Form) + 8 * context + 64) + form.Table.bytesFor(texts) + 4096;
     }
-    pub fn init(s: *Server, e: *engine.Engine, codec: *engine.Codec, host: *stdio.Host, space: anytype) !void {
+    /// `gap`: see `Rounds.init`.
+    pub fn init(s: *Server, e: *engine.Engine, codec: *engine.Codec, host: *stdio.Host, gap: usize, space: anytype) !void {
         s.e = e;
         s.codec = codec;
         s.host = host;
@@ -201,6 +213,7 @@ pub const Server = struct {
         s.closing_len = sink.count;
         s.known = .{};
         s.cost = .{ .always = e.guess_always };
+        try s.rounds.init(s, gap);
         if (e.decoder.plan.ahead > 0) try s.measure();
     }
     /// How long passes with more and more tokens take. No conversation is
@@ -245,6 +258,7 @@ pub const Server = struct {
         }
     }
     fn time(s: *Server, e: *engine.Engine, rows: usize) !f32 {
+        if (s.rounds.on and e == s.e) return s.rounds.time(s, rows, null);
         var pass: Rows = .{};
         for (0..rows) |i| pass.add(0, i, 0);
         const start = s.host.nowNs();
@@ -467,7 +481,10 @@ pub const Server = struct {
         const tokens = s.tokens[0..n];
         if (ears.isSound(tokens[n - 1])) return s.fail(id, code.bad_request, "this model's chat template ends with a recording, which it can not answer to");
 
-        const slot = s.place(tokens, &strengths);
+        const account: rounds.Account = .of(request.account);
+        const slot = s.place(tokens, &strengths, &account);
+        slot.asked = account;
+        slot.late = .{};
         s.turn += 1;
         const room = context - n;
         const limit = if (request.max_tokens == 0) room else @min(request.max_tokens, room);
@@ -505,7 +522,7 @@ pub const Server = struct {
         slot.guessed = 0;
         slot.right = 0;
         slot.found = 0;
-        slot.asked = false;
+        slot.asked_small = false;
         slot.block = .{};
         slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0, &s.known);
         @memcpy(slot.next[0..n], tokens);
@@ -517,20 +534,20 @@ pub const Server = struct {
         return (count catch |err| return err == error.TokenCapacity) >= kept;
     }
     var wanted: [engine.most_slots]decoder.Strengths = undefined;
-    fn askedOf(s: *Server, slot: *const Slot) *decoder.Strengths {
+    pub fn askedOf(s: *Server, slot: *const Slot) *decoder.Strengths {
         return &wanted[s.numberOf(slot)];
     }
-    fn numberOf(s: *const Server, slot: *const Slot) usize {
+    pub fn numberOf(s: *const Server, slot: *const Slot) usize {
         return (@intFromPtr(slot) - @intFromPtr(s.slots.ptr)) / @sizeOf(Slot);
     }
 
     /// The free slot that suits best, with how much of it can stay.
-    fn place(s: *Server, tokens: []const u32, strengths: *const decoder.Strengths) *Slot {
+    fn place(s: *Server, tokens: []const u32, strengths: *const decoder.Strengths, account: *const rounds.Account) *Slot {
         var best: ?*Slot = null;
         var best_goes_on = false;
         for (s.slots) |*slot| if (slot.state == .free) {
             const most = @min(slot.read, tokens.len - 1);
-            slot.common = if (std.mem.eql(f32, &slot.strengths, strengths)) std.mem.findDiff(u32, slot.tokens[0..most], tokens[0..most]) orelse most else 0;
+            slot.common = if (std.mem.eql(f32, &slot.strengths, strengths) and slot.account.same(account)) std.mem.findDiff(u32, slot.tokens[0..most], tokens[0..most]) orelse most else 0;
             // The same conversation, or only the same beginning.
             const goes_on = slot.common > 0 and 2 * slot.common >= slot.read;
             const better = if (best) |b| if (goes_on != best_goes_on) goes_on else if (goes_on) slot.common > b.common else if ((slot.read == 0) != (b.read == 0)) slot.read == 0 else slot.turn < b.turn else true;
@@ -546,6 +563,7 @@ pub const Server = struct {
 
     /// A part of a prompt, and a token for every answer.
     fn step(s: *Server) !void {
+        if (s.rounds.on) return s.rounds.step(s);
         for (s.slots) |*slot| if (slot.cancelled and slot.state != .free) {
             slot.cancelled = false;
             try s.done(slot, .cancelled);
@@ -565,17 +583,18 @@ pub const Server = struct {
 
     /// Brings the slot to where the new conversation parts from the old, or
     /// to what the disk has of it.
-    fn prepare(s: *Server, slot: *Slot) void {
+    pub fn prepare(s: *Server, slot: *Slot) void {
         const e = s.e;
         const next = slot.next[0..slot.prompt];
         const number = s.numberOf(slot);
         if (2 * slot.common < slot.read) s.keep(slot);
         slot.strengths = s.askedOf(slot).*;
+        slot.account = slot.asked;
         e.decoder.strengths[number] = slot.strengths;
         slot.read = s.blocksOf(slot.common);
         slot.drafted = @min(slot.drafted, slot.common);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
-            if (shelf.find(e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
+            if (shelf.find(s.printOf(slot), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
                 if (shelf.load(&e.decoder, number, &found)) slot.read = s.blocksOf(found.common) else |err| {
                     std.log.warn("a kept conversation can not be read: {s}", .{@errorName(err)});
                     slot.read = 0;
@@ -587,10 +606,15 @@ pub const Server = struct {
         slot.reused = slot.read;
         slot.prepared = true;
     }
+    /// That of the slot's memory; accounts do not find each other's.
+    fn printOf(s: *const Server, slot: *const Slot) u64 {
+        const print = s.e.printOf(&slot.strengths);
+        return if (slot.account.len == 0) print else std.hash.Wyhash.hash(print, slot.account.name());
+    }
     /// Puts what the slot has read on the disk.
     fn keep(s: *Server, slot: *Slot) void {
         const shelf = if (s.e.shelf) |*x| x else return;
-        shelf.save(&s.e.decoder, s.numberOf(slot), s.e.printOf(&slot.strengths), slot.tokens[0..slot.read]) catch |err|
+        shelf.save(&s.e.decoder, s.numberOf(slot), s.printOf(slot), slot.tokens[0..slot.read]) catch |err|
             std.log.warn("a conversation can not be kept on the disk: {s}", .{@errorName(err)});
     }
 
@@ -605,7 +629,7 @@ pub const Server = struct {
     }
     /// How much of its prompt a slot reads before it writes: all but the last
     /// token, which goes with the answers' tokens, or all full blocks.
-    fn toRead(s: *const Server, slot: *const Slot) usize {
+    pub fn toRead(s: *const Server, slot: *const Slot) usize {
         return if (s.e.blocks != null) s.blocksOf(slot.prompt) else slot.prompt - 1;
     }
     fn readSome(s: *Server, slot: *Slot, shared: bool) !void {
@@ -721,8 +745,8 @@ pub const Server = struct {
             if (told and slot.state == .writing) for (right + 1..made + 1) |r| try s.tell(slot, at, r, start_read, pass.n, false);
             slot.drafted = @min(slot.drafted, slot.read);
             slot.found = 0;
-            if (slot.asked) {
-                slot.asked = false;
+            if (slot.asked_small) {
+                slot.asked_small = false;
                 slot.trust.asked(@as(f32, @floatFromInt(right)) * worth - slot.spent - s.cost.more(pass.n - made, made));
                 s.known = slot.trust;
             }
@@ -732,7 +756,7 @@ pub const Server = struct {
     // ── What happens in the model ───────────────────────────────────────
 
     pub fn shows(s: *const Server) bool {
-        return s.e.blocks == null and s.e.model.layers.len <= looking.most_layers;
+        return !s.rounds.on and s.e.blocks == null and s.e.model.layers.len <= looking.most_layers;
     }
     var clock: *stdio.Host = undefined;
     fn nanos() u64 {
@@ -982,7 +1006,7 @@ pub const Server = struct {
 
     // ── Guesses ─────────────────────────────────────────────────────────
 
-    fn guessAll(s: *Server) !void {
+    pub fn guessAll(s: *Server) !void {
         var wants: [engine.most_slots]usize = undefined;
         var answers: usize = 0;
         for (s.slots) |*slot| answers += @intFromBool(slot.state == .writing);
@@ -1032,7 +1056,7 @@ pub const Server = struct {
             const n = h.guess(i, slot.tokens[0..slot.len], tokens[0..want], shares[0..want]);
             const took: f32 = @floatFromInt(s.host.nowNs() -| start);
             if (n > 0) s.cost.sawSmall(took / @as(f32, @floatFromInt(n)));
-            slot.asked = true;
+            slot.asked_small = true;
             slot.spent = took / s.cost.unit;
             var all: f32 = 1;
             for (tokens[0..n], shares[0..n]) |token, one| {
@@ -1075,7 +1099,7 @@ pub const Server = struct {
             slot.drafted = slot.len;
             at.* = pass.n - 1;
             all.* = 1;
-            slot.asked = true;
+            slot.asked_small = true;
             slot.spent = 0;
         };
         while (pass.n > 0) {
@@ -1137,7 +1161,7 @@ pub const Server = struct {
         return @intCast(std.mem.findMax(f32, scores));
     }
     /// The likeliest token, or one by chance, among those that fit.
-    fn choose(s: *Server, slot: *Slot, scores: []f32) !u32 {
+    pub fn choose(s: *Server, slot: *Slot, scores: []f32) !u32 {
         const held = &slot.held;
         if (held.mode == .none) return pick(slot, scores);
         const end = s.e.text.ends[0];
@@ -1168,9 +1192,18 @@ pub const Server = struct {
     }
     /// True when a stop string ends the answer.
     fn add(s: *Server, slot: *Slot, token: u32) !bool {
+        s.append(slot, token);
+        return s.utter(slot, token, slot.written() == 1);
+    }
+    /// The token is the next of the answer.
+    pub fn append(_: *Server, slot: *Slot, token: u32) void {
         slot.tokens[slot.len] = token;
         slot.len += 1;
         if (!slot.settings.greedy()) slot.sampler.saw(token);
+    }
+    /// What it says goes out; `first`: the answer begins with it. True when a
+    /// stop string ends the answer.
+    pub fn utter(s: *Server, slot: *Slot, token: u32, first: bool) !bool {
         var bytes: [chat.max_token_bytes]u8 = undefined;
         var joined: [max_text]u8 = undefined;
         var split: [max_text + 64]u8 = undefined;
@@ -1184,7 +1217,7 @@ pub const Server = struct {
             if (was == .form and held.mode != .form) slot.calls.on = true;
             slot.form_ns += s.host.nowNs() -| start;
         }
-        var parts = try slot.splitter.push(try slot.joiner.push(try s.codec.decode(token, slot.written() == 1, &bytes), &joined), &split);
+        var parts = try slot.splitter.push(try slot.joiner.push(try s.codec.decode(token, first, &bytes), &joined), &split);
         // What came in one token with the end of the thinking.
         if (before and held.mode != .none) parts.text = held.prefix(parts.text);
         return s.show(slot, parts);
@@ -1202,7 +1235,7 @@ pub const Server = struct {
         return found.stopped;
     }
     /// Shows what was held back, now that nothing follows.
-    fn finish(s: *Server, slot: *Slot, reason: protocol.Reason) !void {
+    pub fn finish(s: *Server, slot: *Slot, reason: protocol.Reason) !void {
         var joined: [12]u8 = undefined;
         var split: [128]u8 = undefined;
         var rest: [64]u8 = undefined;
@@ -1219,7 +1252,7 @@ pub const Server = struct {
     fn delta(s: *Server, slot: *const Slot, channel: protocol.Channel, text: []const u8) !void {
         if (text.len > 0) try s.emit(.{ .delta = .{ .id = slot.id, .channel = channel, .text = text } });
     }
-    fn report(s: *Server, slot: *Slot) !void {
+    pub fn report(s: *Server, slot: *Slot) !void {
         const now = s.host.nowNs();
         const all = slot.read >= s.toRead(slot);
         if (slot.reported != 0 and !all and now -| slot.reported < 50 * std.time.ns_per_ms) return;
@@ -1227,7 +1260,7 @@ pub const Server = struct {
         try s.emit(.{ .prefill = .{ .id = slot.id, .done = @intCast(if (all) slot.prompt else slot.read), .total = @intCast(slot.prompt), .reused = @intCast(slot.reused), .dropped = @intCast(slot.dropped) } });
     }
     /// The slot is free from here on.
-    fn done(s: *Server, slot: *Slot, reason: protocol.Reason) !void {
+    pub fn done(s: *Server, slot: *Slot, reason: protocol.Reason) !void {
         slot.state = .free;
         // One that never had its turn leaves the memory as it was.
         if (!slot.prepared) slot.len = slot.read;

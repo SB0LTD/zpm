@@ -533,3 +533,17 @@ test "a form goes along and is checked" {
     const said = try p.writeEvent(&line_buffer, .{ .ready = .{ .model = "m", .context = 1, .load_ms = 1, .features = .{ .forms = true } } });
     try t.expect((try p.decodeEvent(said[0 .. said.len - 1], &text)).ready.features.forms);
 }
+
+test "an account goes with a request, and a long one is refused" {
+    var out: [4096]u8 = undefined;
+    const line = try p.writeRequest(&out, .{ .generate = .{ .id = 5, .messages = &.{.{ .role = .user, .content = "x" }}, .account = "team \"a\"" } });
+    const back = try p.decodeRequest(line[0 .. line.len - 1], &store);
+    try t.expectEqualStrings("team \"a\"", back.generate.account);
+    const none = try p.writeRequest(&out, .{ .generate = .{ .id = 5, .messages = &.{.{ .role = .user, .content = "x" }} } });
+    try t.expect(std.mem.find(u8, none, "account") == null);
+    try t.expectEqualStrings("", (try p.decodeRequest(none[0 .. none.len - 1], &store)).generate.account);
+    const long: [p.max_account + 1]u8 = @splat('a');
+    try t.expectError(error.BadText, p.writeRequest(&out, .{ .generate = .{ .id = 5, .messages = &.{}, .account = &long } }));
+    try t.expectError(error.BadField, p.decodeRequest("{\"op\":\"generate\",\"id\":5,\"messages\":[],\"account\":\"" ++ long ++ "\"}", &store));
+    try t.expectError(error.BadField, p.decodeRequest("{\"op\":\"generate\",\"id\":5,\"messages\":[],\"account\":7}", &store));
+}

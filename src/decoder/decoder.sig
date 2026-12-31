@@ -12,6 +12,7 @@ const Cards = @import("cards.sig").Cards;
 const kept = @import("kept.sig");
 const adapter = @import("adapter.sig");
 const Look = @import("look.sig").Look;
+const Line = @import("card_rounds.sig").Few;
 const Model = model.Model;
 const Storage = exported.Storage;
 
@@ -37,6 +38,10 @@ pub const Plan = struct {
     /// Tokens of a block, a power of two up to `blocks.most`: a token sees all
     /// of its block and what is before it. 1: it sees none after itself.
     block: usize = 1,
+    /// Rows of several conversations go through the card together, in the ways
+    /// that are fastest for many at once: what one gives may then differ in
+    /// its last bits with the others. See `Decoder.launch`.
+    serve: bool = false,
 };
 /// Whether a layer that may be on the card has its experts here.
 pub fn expertsHere(m: *const Model, plan: Plan, layer: usize) bool {
@@ -69,6 +74,21 @@ pub const Ask = struct {
     choices: ?*const Choices = null,
     /// Told what happens meanwhile; it was begun with these rows.
     look: ?*Look = null,
+
+    // Only for `Decoder.launch`.
+    /// Which rows belong together, in their order, all of them.
+    pieces: []const Piece = &.{},
+    /// Every row goes through the products of a prompt.
+    wide: bool = false,
+    few: ?Few = null,
+
+    /// Rows of a prompt that follow each other in one conversation, or tokens
+    /// that are each of any.
+    pub const Piece = struct { from: usize, count: usize, prompt: bool };
+    /// The likeliest words are wanted of the rows from `from` on, of the first
+    /// `words` words, those of `ends` apart. `heat`: what the scores of each
+    /// of these rows are multiplied with before they become shares.
+    pub const Few = struct { from: usize, words: usize, ends: []const u32, heat: []const f32 };
 };
 
 pub const Decoder = struct {
@@ -208,10 +228,7 @@ pub const Decoder = struct {
         // Whole blocks: what they see is all there.
         std.debug.assert(n % d.plan.block == 0 and ask.rows[0].place % d.plan.block == 0);
         if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
-        for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
-            const a = @as(f64, @floatFromInt(row.place)) * speed;
-            to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };
-        };
+        d.turnRows(0, ask.rows);
         const scored = ask.to orelse d.logits;
         var from: usize = 0;
         while (from < n) : (from += batch) {
@@ -239,12 +256,86 @@ pub const Decoder = struct {
             .last => 1,
             .each => n,
         };
-        if (m.out_gain != 1) for (scored[0 .. lines * m.vocabulary]) |*x| {
+        d.gained(scored[0 .. lines * m.vocabulary]);
+    }
+    /// The model's own factor and limit of the scores.
+    pub fn gained(d: *const Decoder, scores: []f32) void {
+        const m = d.m;
+        if (m.out_gain != 1) for (scores) |*x| {
             x.* *= m.out_gain;
         };
-        if (m.out_cap != 0) for (scored[0 .. lines * m.vocabulary]) |*x| {
+        if (m.out_cap != 0) for (scores) |*x| {
             x.* = rows.capped(x.*, m.out_cap);
         };
+    }
+    /// How far the tokens from row `from` on turn, by their places.
+    fn turnRows(d: *Decoder, from: usize, places: []const Row) void {
+        const m = d.m;
+        const half = m.turns[0].len;
+        const line = @max(d.batch, linesOf(d.plan));
+        for (m.turns, 0..) |speeds, which| for (places, from..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
+            const a = @as(f64, @floatFromInt(row.place)) * speed;
+            to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };
+        };
+    }
+
+    // Many conversations at once. A pass is laid out and launched, and while
+    // the card works on it the rows of the next can be laid out and the words
+    // of the last be written: only then `takeFew` waits for it.
+
+    /// Whether `launch` can be used: all of the model is on cards that have
+    /// whole layers.
+    pub fn serves(d: *const Decoder) bool {
+        return d.plan.serve and d.card.m != null and d.own == 0 and d.plan.experts_here == 0 and !d.card.each_layer and d.ahead == null and d.plan.block == 1;
+    }
+    /// Rows of one pass, at most, all kinds together.
+    pub fn mostRows(d: *const Decoder) usize {
+        return @max(d.batch, linesOf(d.plan));
+    }
+    /// Puts the words of some rows, and how far they turn, where `launch`
+    /// takes them from.
+    pub fn lay(d: *Decoder, from: usize, tokens: []const u32, places: []const Row) void {
+        std.debug.assert(tokens.len == places.len and from + tokens.len <= d.mostRows());
+        d.words(tokens, d.x[from * d.m.width ..]);
+        d.turnRows(from, places);
+    }
+    /// Starts a pass over rows that were laid out, and does not wait for it.
+    /// The one before must be over. The places before those of a row must have
+    /// been read, or stand in the same pass.
+    pub fn launch(d: *Decoder, ask: Ask) card.Error!void {
+        const n = ask.rows.len;
+        std.debug.assert(d.serves() and n > 0 and n <= d.mostRows() and ask.pieces.len > 0 and ask.few != null);
+        d.card.read(d.x[0 .. n * d.m.width], d.turns, d.mostRows(), ask, d.strengths, Host{ .d = d, .ask = ask }, null, Always{}, &.{}) catch |err| switch (err) {
+            error.Cancelled => unreachable,
+            else => |e| return e,
+        };
+    }
+    const Always = struct {
+        pub fn now(_: Always) bool {
+            return false;
+        }
+    };
+    /// Waits for the pass: the likeliest words of its rows, with the model's
+    /// factor and limit.
+    pub fn takeFew(d: *Decoder, to: []Line) card.Error!void {
+        try d.card.takeFew(to);
+        for (to) |*x| {
+            d.gained(x.values[0..@min(x.count, x.values.len)]);
+            d.gained(&x.ends);
+            d.gained((&x.most)[0..1]);
+            d.gained((&x.left)[0..1]);
+        }
+    }
+    /// All scores of one of these rows, before the next pass is launched.
+    pub fn takeScores(d: *Decoder, row: usize, to: []f32) card.Error!void {
+        try d.card.takeScores(row, to);
+        d.gained(to);
+    }
+    /// The places from `first` to `end` of one conversation become those of
+    /// another as well.
+    pub fn copy(d: *Decoder, from: usize, to: usize, first: usize, end: usize) card.Error!void {
+        std.debug.assert(d.own == 0 and from != to);
+        try d.card.copy(from, to, first, end);
     }
     /// The scores of all words for a few rows that went through a norm
     /// already: the last matrix and what the header says of it.

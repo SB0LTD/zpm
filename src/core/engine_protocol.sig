@@ -26,6 +26,8 @@ pub const max_adapters = 8;
 /// Things an engine may have to say about how a load went.
 pub const max_notes = 16;
 pub const max_cards = 8;
+/// Bytes of `Generate.account`.
+pub const max_account = 64;
 const max_depth = 64;
 
 // ── Requests ────────────────────────────────────────────────────────────────
@@ -141,6 +143,12 @@ pub const Generate = struct {
     look: bool = false,
     /// With `look`: the layer that is reported in detail as well.
     look_layer: ?u32 = null,
+    /// Whose request it is, in any words, up to `max_account` bytes; empty:
+    /// nobody's in particular. What was read for one account is never used for
+    /// another, so that nobody can tell from the time an answer takes what
+    /// others have asked. An engine that serves many shares its time among
+    /// the accounts that wait.
+    account: []const u8 = "",
 };
 
 /// While an answer is written: begin or end the reports, or choose another
@@ -250,7 +258,7 @@ fn readLook(reader: *json.Reader, name: []const u8, value: json.Token, out: *Loo
 }
 
 fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value: json.Token, out: *Generate, has_messages: *bool) RequestError!void {
-    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, direct, stop, tools, adapters, shorten, guess, form, tool_forms, look, look_layer };
+    const Field = enum { messages, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, seed, thinking, thinking_budget, direct, stop, tools, adapters, shorten, guess, form, tool_forms, look, look_layer, account };
     switch (std.meta.stringToEnum(Field, name) orelse return) {
         .messages => {
             out.messages = try readMessages(store, reader, value);
@@ -271,6 +279,12 @@ fn readField(store: *RequestStore, reader: *json.Reader, name: []const u8, value
         .tool_forms => out.tool_forms = try yes(value),
         .look => out.look = try yes(value),
         .look_layer => out.look_layer = if (value.kind == .null_) null else try integer(u32, reader, value),
+        .account => {
+            if (value.kind == .null_) return;
+            const text = try store.string(reader, value);
+            if (text.len > max_account) return error.BadField;
+            out.account = text;
+        },
         .form => {
             if (value.kind == .null_) return;
             if (value.kind != .begin_object) return error.BadField;
@@ -539,6 +553,10 @@ pub fn writeRequest(out: []u8, request: Request) WriteError![]const u8 {
             if (g.tool_forms) {
                 w.key("tool_forms");
                 w.boolean(true);
+            }
+            if (g.account.len != 0) {
+                if (g.account.len > max_account) return error.BadText;
+                try putText(&w, "account", g.account);
             }
             if (g.look) {
                 w.key("look");

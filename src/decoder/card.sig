@@ -12,6 +12,8 @@ const adapter = @import("adapter.sig");
 const decoder = @import("decoder.sig");
 const watching = @import("card_look.sig");
 const form = @import("look_form.sig");
+const Rounds = @import("card_rounds.sig").Rounds;
+const Times = @import("card_times.sig").Times;
 const Look = @import("look.sig").Look;
 const Op = @import("look.sig").Op;
 const Storage = exported.Storage;
@@ -33,6 +35,8 @@ pub const Card = struct {
     module: ?*anyopaque = null,
     functions: [kernel_count + team_count]?*anyopaque = undefined,
     memory: u64 = 0,
+    /// Told of every kernel, when somebody wants to know how long they take.
+    times: ?*Times = null,
     /// The last call that failed, and what it said.
     call: []const u8 = "",
     code: c_int = 0,
@@ -68,7 +72,7 @@ pub const Card = struct {
         return std.mem.sliceTo(&c.name_room, 0);
     }
     /// What this thread asks for next is for this card.
-    fn here(c: *Card) Error!void {
+    pub fn here(c: *Card) Error!void {
         try c.check("cuCtxSetCurrent", c.driver.cuCtxSetCurrent(c.context));
     }
     /// The kernels.
@@ -104,7 +108,7 @@ pub const Card = struct {
         const log = if (std.mem.eql(u8, c.call, "cuModuleLoadDataEx")) std.mem.sliceTo(&c.log, 0) else "";
         return std.fmt.bufPrint(&c.words, "{s} gave {d} {s}", .{ c.call, c.code, log }) catch c.call;
     }
-    fn check(c: *Card, call: []const u8, code: c_int) Error!void {
+    pub fn check(c: *Card, call: []const u8, code: c_int) Error!void {
         if (code == 0) return;
         c.call = call;
         c.code = code;
@@ -121,14 +125,16 @@ pub const Card = struct {
         try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, bytes));
     }
     /// The bytes may change afterwards.
-    fn put(c: *Card, to: u64, bytes: []const u8) Error!void {
+    pub fn put(c: *Card, to: u64, bytes: []const u8) Error!void {
         try c.check("cuMemcpyHtoD", c.driver.cuMemcpyHtoD_v2(to, bytes.ptr, bytes.len));
     }
     /// After all that was started before.
-    fn get(c: *Card, bytes: []u8, from: u64) Error!void {
+    pub fn get(c: *Card, bytes: []u8, from: u64) Error!void {
+        if (c.times) |t| t.mark(c, Times.copy);
+        defer if (c.times) |t| t.mark(c, Times.idle);
         try c.check("cuMemcpyDtoH", c.driver.cuMemcpyDtoH_v2(bytes.ptr, from, bytes.len));
     }
-    fn wait(c: *Card) Error!void {
+    pub fn wait(c: *Card) Error!void {
         try c.check("cuCtxSynchronize", c.driver.cuCtxSynchronize());
     }
     /// Whether what stands on `other` can be copied here without a way
@@ -153,13 +159,14 @@ pub const Card = struct {
     fn each(c: *Card, kernel: kernels.Kernel, items: usize, args: Args) Error!void {
         try c.start(@tagName(kernel), c.functions[@backingInt(kernel)], (items + kernels.block - 1) / kernels.block, kernels.block, items, args);
     }
-    fn team(c: *Card, which: kernels.Team, args: Args) Error!void {
+    pub fn team(c: *Card, which: kernels.Team, args: Args) Error!void {
         const blocks = switch (which) {
             inline else => |w| @field(kernels.teams, @tagName(w)).blocks(args),
         };
         try c.start(@tagName(which), c.functions[kernel_count + @as(usize, @backingInt(which))], blocks, kernels.threads, 0, args);
     }
-    fn start(c: *Card, name: []const u8, function: ?*anyopaque, blocks: usize, threads: u32, items: usize, args: Args) Error!void {
+    pub fn start(c: *Card, name: []const u8, function: ?*anyopaque, blocks: usize, threads: u32, items: usize, args: Args) Error!void {
+        if (c.times) |t| t.mark(c, name);
         var a = args;
         var n: u32 = @intCast(items);
         var list: [a.p.len + a.n.len + a.f.len + 1]?*const anyopaque = undefined;
@@ -466,6 +473,8 @@ pub const Part = struct {
     order: u64 = 0,
     answers: u64 = 0,
     lists: []u32 = &.{},
+    /// What it has beside when it serves many at once.
+    rounds: Rounds = .{},
     /// What another card gave for the same rows, when the cards add up what
     /// they gave among themselves.
     theirs: u64 = 0,
@@ -578,7 +587,11 @@ pub const Part = struct {
         const inner = @max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner));
         const n = p.batch;
         const loose = if (p.plan.kind == .f16) 0 else 2 * n * p.cut.groups * p.shape.size;
+        const beside = Rounds.sizes(p.plan, p.lines, p.last);
         const list = .{
+            .{ &p.rounds.few, beside.few },
+            .{ &p.rounds.heat, beside.heat },
+            .{ &p.rounds.spans, beside.spans },
             .{ &p.x, 4 * n * width },
             .{ &p.fresh, 4 * n * width },
             .{ &p.theirs, if (p.cut.count > 1) 4 * n * width else 0 },
@@ -644,6 +657,7 @@ pub const Part = struct {
         const m = p.m.?;
         try p.card.here();
         p.work = p.buffers(m);
+        if (p.plan.serve) try p.rounds.open(&p.card);
         try p.card.zero(p.card.memory, p.used);
         const ones: [batch]f32 = @splat(1);
         try p.card.put(p.shares + 4 * p.batch * adapter.most, std.mem.sliceAsBytes(ones[0..@min(batch, p.batch)]));
@@ -799,6 +813,14 @@ pub const Part = struct {
             try p.fetch(x, p.x);
             return p.endLook();
         }
+        if (ask.few) |*few| {
+            // Pieces of prompts alone leave nothing to say.
+            if (few.from == s.n) return p.endLook();
+            const count = try p.score(&s, few.from);
+            std.debug.assert(few.from + count == s.n);
+            try p.rounds.likeliest(c, p.scores, p.cut.words, count, few, m.out_gain, m.out_cap);
+            return p.endLook();
+        }
         const from = firstScore(&s);
         var i = from;
         p.mark(m.layers.len, .word);
@@ -808,6 +830,27 @@ pub const Part = struct {
         }
         try p.endLook();
         if (stop.now()) return error.Cancelled;
+    }
+    /// What `Ask.few` asked for, once the pass is done, a line for each row.
+    pub fn takeFew(p: *Part, to: []@import("card_rounds.sig").Few) Error!void {
+        try p.card.here();
+        if (to.len == 0) return p.card.wait();
+        try p.card.get(std.mem.sliceAsBytes(to), p.rounds.few);
+    }
+    /// All scores of one of these rows. Before the next pass begins.
+    pub fn takeScores(p: *Part, row: usize, to: []f32) Error!void {
+        try p.card.here();
+        try p.card.get(std.mem.sliceAsBytes(to), p.scores + 4 * row * p.cut.words);
+    }
+    /// The places from `first` to `end` of one conversation become those of
+    /// another as well.
+    pub fn copy(p: *Part, from: usize, to: usize, first: usize, end: usize) Error!void {
+        const c = &p.card;
+        try c.here();
+        for (p.first..p.first + p.layers.len) |layer| for (0..2 * p.cut.groups) |group| for (p.shape.parts(first), p.shape.parts(end)) |before, all| if (all.len > before.len) {
+            const at = all.at + before.len;
+            try c.check("cuMemcpyDtoD", c.driver.cuMemcpyDtoD_v2(p.placed(layer, to, group) + at, p.placed(layer, from, group) + at, all.len - before.len));
+        };
     }
     /// The same when each of `parts` has a piece of every layer: what they
     /// gave is added twice in a layer. `room` is as long as `x`. All cards
@@ -1010,11 +1053,16 @@ pub const Part = struct {
         const n = ask.rows.len;
         const turned = m.turns[0].len;
         try c.here();
+        if (c.times) |t| try t.turn(c, n);
+        // All that goes over does so before the first kernel: a copy to the
+        // card waits for those that were started.
+        if (ask.few) |few| if (p.last and few.heat.len > 0) try c.put(p.rounds.heat, std.mem.sliceAsBytes(few.heat));
         try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
         for (0..tables) |i| try c.put(p.turns + 8 * i * p.batch * turned, std.mem.sliceAsBytes(turns[i * table_line * turned ..][0 .. n * turned]));
-        var work: Work = .{ .n = n, .prompt = ask.prompt };
+        const tensors = ask.prompt or ask.wide;
+        var work: Work = .{ .n = n, .prompt = tensors };
         if (p.pairs.len > 0) for (&work.wanted, 0..) |*wanted, i| {
             var shares: [batch]f32 = undefined;
             for (ask.rows, shares[0..n]) |row, *share| {
@@ -1027,8 +1075,8 @@ pub const Part = struct {
             .work = work,
             .ask = ask,
             .n = n,
-            .kind = @backingInt(@as(kernels.Store, if (ask.prompt) .bf16 else .f32)),
-            .how = @intFromBool(ask.prompt),
+            .kind = @backingInt(@as(kernels.Store, if (tensors) .bf16 else .f32)),
+            .how = @intFromBool(tensors),
             .tables = tables,
         };
     }
@@ -1071,7 +1119,7 @@ pub const Part = struct {
         // Of all heads, when all had to be made, its own.
         const q = p.q + 4 * m.head * if (q_size > heads * m.head) p.cut.first_head else 0;
         const k = p.k + 4 * m.head * if (k_size > groups * m.head) p.cut.first_group else 0;
-        try c.each(.turn, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
+        if (ask.pieces.len == 0) try c.each(.turn, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
         if (p.plan.kind == .f16) {
             try c.each(.turn, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, p.plan.context, both, size, turning }, 0));
         } else {
@@ -1082,10 +1130,47 @@ pub const Part = struct {
         if (ask.prompt) a.p[4] = 0;
         a.p[5] = p.plan.block - 1;
         a.f[1] = m.attention_cap;
-        try c.team(switch (p.plan.kind) {
+        if (ask.pieces.len > 0) try p.attendPieces(ask, a, q, q_line, table, turning, together) else try c.team(switch (p.plan.kind) {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
         try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
+    }
+    /// Attention for rows of several conversations: each piece of a prompt by
+    /// itself, on the tensor cores, and the tokens of answers together. `a` is
+    /// what it would be for all rows at once, whose keys are kept already.
+    fn attendPieces(p: *Part, ask: *const decoder.Ask, a: Args, q: u64, q_line: usize, table: u64, turning: usize, together: u32) Error!void {
+        const c = &p.card;
+        const m = p.m.?;
+        const heads: usize = a.n[3];
+        const size: usize = a.n[2];
+        const bytes: usize = if (a.n[8] == @backingInt(kernels.Store.f32)) 4 else 2;
+        for (ask.pieces) |piece| {
+            const at = p.heads + 2 * piece.from * heads * size;
+            try c.each(.turn, piece.count * m.head / 2 * heads, argsOf(.{ q + 4 * piece.from * q_line, at, table + 8 * piece.from * turning }, .{ m.head, heads, q_line, together, piece.count, 0, size, turning }, 0));
+            const rows = ask.rows[piece.from..][0..piece.count];
+            var b = a;
+            b.p[0] = at;
+            b.p[3] += bytes * piece.from * a.n[5];
+            b.n[0] = @intCast(piece.count);
+            if (piece.prompt) {
+                b.p[4] = 0;
+                b.n[1] = rows[0].place;
+                b.n[11] = rows[0].slot;
+                try c.team(switch (p.plan.kind) {
+                    inline else => |kind| @field(kernels.Team, "attend_" ++ @tagName(kind)),
+                }, b);
+                continue;
+            }
+            b.p[4] = p.rows + 8 * piece.from;
+            var longest: usize = 0;
+            for (rows) |row| longest = @max(longest, @min(row.place + 1, a.n[9]));
+            const done = p.rounds.on() and switch (p.plan.kind) {
+                inline else => |kind| try p.rounds.look(c, @field(kernels.Kept, @tagName(kind)), b, longest),
+            };
+            if (!done) try c.team(switch (p.plan.kind) {
+                inline else => |kind| @field(kernels.Team, "look_" ++ @tagName(kind)),
+            }, b);
+        }
     }
     /// The norm of what a part of a layer gave, in the families that have it.
     fn after(p: *Part, s: *const Pass, gain: u64) Error!void {
@@ -1118,9 +1203,10 @@ pub const Part = struct {
     fn score(p: *Part, s: *const Pass, i: usize) Error!usize {
         const width = kernels.lineOf(p.m.?.width);
         const now = @min(p.lines, s.n - i);
-        try p.join(p.x + 4 * i * width, s.given + 4 * i * width, p.norm, p.normed[0], now, 0);
-        const last: Work = .{ .n = now, .prompt = false };
-        try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
+        const how = @intFromBool(s.ask.wide);
+        try p.join(p.x + 4 * i * width, s.given + 4 * i * width, p.norm, p.normed[how], now, @backingInt(@as(kernels.Store, if (s.ask.wide) .bf16 else .f32)));
+        const last: Work = .{ .n = now, .prompt = s.ask.wide };
+        try p.times(&last, p.normed[how], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
         return now;
     }
     /// The scores of rows that went through a norm already, of the words that
@@ -1269,7 +1355,8 @@ pub const Part = struct {
         if (w.prompt) {
             for (jobs) |j| {
                 const h = j.h;
-                try p.card.team(teamOf("product_", h.kind), argsOf(.{ h.at, x, h.bias, j.to }, .{ h.in, h.out, w.n, h.line(), x_line, j.line }, 0));
+                const a = argsOf(.{ h.at, x, h.bias, j.to }, .{ h.in, h.out, w.n, h.line(), x_line, j.line }, 0);
+                if (p.rounds.on()) try p.rounds.product(&p.card, h.kind, a) else try p.card.team(teamOf("product_", h.kind), a);
             }
             return;
         }
@@ -1300,7 +1387,11 @@ pub const Part = struct {
         };
     }
     pub fn close(p: *Part) void {
-        if (p.card.context != null and p.card.driver.cuCtxSetCurrent(p.card.context) == 0) p.watch.close(&p.card.driver);
+        if (p.card.context != null and p.card.driver.cuCtxSetCurrent(p.card.context) == 0) {
+            p.watch.close(&p.card.driver);
+            p.rounds.close(&p.card.driver);
+            if (p.card.times) |t| t.close(&p.card);
+        }
         p.card.close();
         p.m = null;
     }

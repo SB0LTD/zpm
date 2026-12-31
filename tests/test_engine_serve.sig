@@ -589,3 +589,99 @@ test "an engine without eyes says so" {
     try t.expectEqualStrings(p.code.no_vision, (try turn(1)).failed.?.code);
     try t.expect(std.mem.indexOf(u8, host.out[0..host.len], "\"vision\"") == null);
 }
+
+/// The likeliest `n` of the scores, as the graphics card gives them.
+fn fewOf(logits: []const f32, n: usize, temperature: f32, ids: []u32, values: []f32) Sampler.Few {
+    var taken: [500]bool = @splat(false);
+    var most: f32 = 0;
+    for (0..n) |i| {
+        var best: usize = logits.len;
+        for (logits, 0..) |x, id| if (!taken[id] and (best == logits.len or x > logits[best])) {
+            best = id;
+        };
+        taken[best] = true;
+        // In no order.
+        const spot = (i * 7) % n;
+        ids[spot] = @intCast(best);
+        values[spot] = logits[best];
+        if (i == 0) most = logits[best];
+    }
+    var few: Sampler.Few = .{ .ids = ids[0..n], .values = values[0..n], .left = -3e38, .mass = 0 };
+    for (logits, taken[0..logits.len]) |x, is| if (!is) {
+        few.left = @max(few.left, x);
+        few.mass += @exp((x - most) / temperature);
+    };
+    return few;
+}
+
+test "the likeliest words decide as all of them would" {
+    var random: sampling.Rng = .init(5);
+    var logits: [500]f32 = undefined;
+    for (&logits) |*value| value.* = random.float() * 12 - 4;
+    var ids: [40]u32 = undefined;
+    var values: [40]f32 = undefined;
+    const rounds = 40_000;
+    for ([_]p.Sampling{
+        .{ .temperature = 0.9, .top_k = 12, .top_p = 0.9, .min_p = 0.02 },
+        .{ .temperature = 0.7, .top_p = 0.6 },
+        .{ .temperature = 0.8, .min_p = 0.4 },
+        // Nothing is filtered: now and then one of the others is meant.
+        .{ .temperature = 1 },
+        // More words than are here.
+        .{ .temperature = 1, .top_k = 60 },
+    }) |settings| {
+        const few = fewOf(&logits, ids.len, settings.temperature, &ids, &values);
+        var counts: [2][500]u32 = @splat(@splat(0));
+        var lefts: usize = 0;
+        var alls: usize = 0;
+        sampler.begin(settings, &.{});
+        for (0..rounds) |_| counts[0][try sampler.pick(&logits)] += 1;
+        sampler.begin(settings, &.{});
+        for (0..rounds) |_| counts[1][switch (try sampler.pickFew(few)) {
+            .token => |token| token,
+            .rest => |rest| blk: {
+                lefts += 1;
+                break :blk try sampler.pickLeft(&logits, few.ids, rest);
+            },
+            .all => blk: {
+                alls += 1;
+                break :blk try sampler.pick(&logits);
+            },
+        }] += 1;
+        try t.expectEqual(settings.top_k == 60, alls > 0);
+        try t.expectEqual(settings.top_k == 0 and settings.top_p == 1 and settings.min_p == 0, lefts > 0);
+        for (counts[0], counts[1]) |a, b| try t.expect(@abs(@as(f64, @floatFromInt(a)) - @as(f64, @floatFromInt(b))) < 0.015 * rounds);
+        // The same seed says the same again.
+        sampler.begin(settings, &.{});
+        const one = try sampler.pickFew(few);
+        sampler.begin(settings, &.{});
+        try t.expectEqual(one, try sampler.pickFew(few));
+    }
+}
+
+test "penalties count among the likeliest words, or all are asked for" {
+    const logits = [_]f32{ 1, 5, 4.5, 4, 0, -1 };
+    var ids: [3]u32 = undefined;
+    var values: [3]f32 = undefined;
+    const few = fewOf(&logits, 3, 1, &ids, &values);
+    var settings: p.Sampling = .{ .presence_penalty = 1 };
+    sampler.begin(settings, &.{});
+    try t.expectEqual(1, (try sampler.pickFew(few)).token);
+    sampler.saw(1);
+    try t.expectEqual(2, (try sampler.pickFew(few)).token);
+    try t.expectEqual(2, try sampler.pick(&logits));
+    // They fell below what is not here.
+    settings.presence_penalty = 2;
+    settings.repeat_penalty = 10;
+    sampler.begin(settings, &.{});
+    for (1..4) |token| sampler.saw(@intCast(token));
+    try t.expectEqual(.all, std.meta.activeTag(try sampler.pickFew(few)));
+    // Raised scores may be those of any word.
+    settings = .{ .presence_penalty = -1 };
+    sampler.begin(settings, &.{});
+    try t.expectEqual(.all, std.meta.activeTag(try sampler.pickFew(few)));
+    values[0] = std.math.nan(f32);
+    settings = .{ .temperature = 1 };
+    sampler.begin(settings, &.{});
+    try t.expectError(error.InvalidLogits, sampler.pickFew(few));
+}

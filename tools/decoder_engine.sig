@@ -68,6 +68,27 @@
 //!   --guesses N          tokens guessed at once (8, up to 16); only as many
 //!                        are read as pay by the measured times
 //!   --guess-always       for tests: all of them are
+//!   --serve              made for many answers at once, on cards that hold all
+//!                        layers: a pass has the next token of every answer
+//!                        and pieces of up to 16 prompts, shared alike among
+//!                        the accounts that wait (`account` of a request), and
+//!                        the likeliest words are found on the card. What is
+//!                        faster for so many rows is measured at the start.
+//!                        The way of rounding then depends on how many rows a
+//!                        pass has, so that an answer may differ in rare
+//!                        words with what else is going on, and a seed gives
+//!                        other words than without. What a conversation of the
+//!                        same account has read of the same beginning is
+//!                        copied. Not for diffusion models, recordings, heads
+//!                        that guess (EAGLE-3, DSpark) or --each-layer: the
+//!                        note serve_not_used says so. There is no view of
+//!                        what happens in the model
+//!   --gap MS             with --serve: how long a pass may take while answers
+//!                        are written; it sets how much of the prompts goes
+//!                        into one (40)
+//!   --times N            says after every N passes on standard error how many
+//!                        milliseconds each kind of kernel took on the first
+//!                        card, for a pass. It costs some time itself
 //!
 //! Diffusion models (SDAR) fill in blocks of tokens over several rounds; the
 //! answers come as `block` events while they are made. For them only:
@@ -156,6 +177,7 @@ pub fn main(init: std.process.Init) !u8 {
     var template: []const u8 = "";
     var only_check = false;
     var only_show = false;
+    var gap: usize = 40;
     var adapters: usize = 0;
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var way: decoder.blocks.Way = .{};
@@ -163,11 +185,15 @@ pub fn main(init: std.process.Init) !u8 {
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact, serve, gap, times };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
             options.exact = true;
+            continue;
+        }
+        if (option == .serve) {
+            options.serve = true;
             continue;
         }
         if (option == .@"guess-always") {
@@ -227,6 +253,11 @@ pub fn main(init: std.process.Init) !u8 {
             .draft => draft.path = Given.keep(value),
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
+            .gap => {
+                gap = Given.number(value, "--gap");
+                if (gap == 0) wrong("--gap is at least 1");
+            },
+            .times => options.times = Given.number(value, "--times"),
             .guesses => options.ahead = Given.number(value, "--guesses"),
             .block => {
                 way.length = Given.number(value, "--block");
@@ -240,7 +271,7 @@ pub fn main(init: std.process.Init) !u8 {
                 way.sure = std.fmt.parseFloat(f32, value) catch wrong("--block-sure takes a number");
                 if (!(way.sure >= 0 and way.sure <= 1)) wrong("--block-sure is from 0 to 1");
             },
-            .exact, .@"look-up", .@"guess-always", .@"each-layer", .@"meet-in-memory" => unreachable,
+            .exact, .serve, .@"look-up", .@"guess-always", .@"each-layer", .@"meet-in-memory" => unreachable,
         }
     }
     options.blocks = way;
@@ -278,7 +309,7 @@ pub fn main(init: std.process.Init) !u8 {
     const plan = &it.decoder.plan;
     var region = decoder.reserve(Server.bytesFor(plan.slots, plan.context, it.text.texts)) catch return failed("there is not enough memory for that many answers at once");
     var space: decoder.Storage = .init(region.bytes);
-    server.init(&it, &codec, &host, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
+    server.init(&it, &codec, &host, gap, &space) catch |err| return failed(if (@as(anyerror, err) == error.CardFailed) "the graphics card failed" else "the model can not be run");
     var facts = ready(&options);
     facts.load_ms = (host.nowNs() -| start) / std.time.ns_per_ms;
     try server.emit(.{ .ready = facts });
@@ -335,6 +366,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
 
     if (options.cards.each_layer and !card.each_layer) _ = out.notes.add(.{ .code = "layers_not_split", .value = .{ .number = card.count }, .reason = if (card.undivided.len > 0) card.undivided else "nothing runs on a graphics card" });
 
+    if (options.serve and !server.rounds.on) _ = out.notes.add(.{ .code = "serve_not_used", .value = .{ .number = card.layers() }, .reason = "it needs a model that writes one token after the other, with all layers on cards that hold whole ones, without hearing and without a head that guesses" });
     const on = @min(options.card_layers, m.layers.len);
     if (options.card > 0 and card.layers() < on) _ = out.notes.add(.{ .code = "layers_on_processor", .value = .{ .number = m.layers.len - card.layers() }, .reason = card.why });
     if (options.experts_here > 0) {
