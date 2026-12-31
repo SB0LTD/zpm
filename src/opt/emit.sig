@@ -148,6 +148,35 @@ pub const Frame = struct {
     saved_gp: u32,
 };
 
+/// Something of the caller's stack is found from the frame pointer, or the program asks for it.
+pub fn namesFrame(f: *const Func) bool {
+    for (f.blocks[0..f.nb]) |*b| {
+        var v = b.first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            switch (i.op) {
+                .frame => return true,
+                .param => if (@as(ir.Loc, @bitCast(i.aux)).kind == .stack) return true,
+                .ret => {
+                    const to = f.rets(v);
+                    var k: usize = 1;
+                    while (k < to.len) : (k += 2) if (@as(ir.Loc, @bitCast(to[k])).kind == .stack) return true;
+                },
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+/// The stack pointer has to be right for something that is called.
+pub fn hasCall(f: *const Func) bool {
+    for (f.insts[0..f.n]) |*i| switch (i.op) {
+        .call, .memcpy, .memmove, .memset => return true,
+        else => {},
+    };
+    return false;
+}
+
 pub const Config = struct {
     regs: ra.Config,
     feat: select.Features,
