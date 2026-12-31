@@ -59,7 +59,7 @@ pub fn write(d: *Debug, m: *Module, mem: []align(16) u8) Error!void {
         _ = try b.types.add(try b.typeOf(d.wanted.at(i).*));
     }
     const all: model.Model = .{
-        .language = .cpp,
+        .language = if (m.u.options.c) .c else .cpp,
         .producer = d.c.producer,
         .version = d.c.producer_version,
         .path = m.path,

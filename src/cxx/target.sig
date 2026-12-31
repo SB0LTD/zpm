@@ -17,6 +17,8 @@ pub const Target = struct {
     long_double: u8 = 0,
     /// -fshort-wchar: wchar_t is an unsigned short.
     short_wchar: bool = false,
+    /// SPARC V8: nothing changes memory at once that several threads share. The library has locks.
+    locks: bool = false,
 
     pub const Arch = enum {
         x86_64,
@@ -320,7 +322,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try define(w, "__cplusplus", standardValue(o));
     if (o.c) try w.writeAll("#undef __cplusplus\n#undef __GNUG__\n#undef __DEPRECATED\n#undef __GXX_WEAK__\n#undef __GNUC_GNU_INLINE__\n#define __GNUC_STDC_INLINE__ 1\n#undef __STDCPP_THREADS__\n");
     for ([_][]const u8{ "BOOL", "CHAR", "CHAR8_T", "CHAR16_T", "CHAR32_T", "WCHAR_T", "SHORT", "INT", "LONG", "LLONG", "POINTER" }) |n| {
-        const free: u32 = if (std.mem.eql(u8, n, "LLONG") and !more.wideAtomics(t)) 1 else 2;
+        const free: u32 = if (t.locks or (std.mem.eql(u8, n, "LLONG") and !more.wideAtomics(t))) 1 else 2;
         try w.print("#define __GCC_ATOMIC_{s}_LOCK_FREE {d}\n#define __CLANG_ATOMIC_{s}_LOCK_FREE {d}\n", .{ n, free, n, free });
     }
     try w.writeAll(if (t.isBig()) "#define __BYTE_ORDER__ __ORDER_BIG_ENDIAN__\n#define __BIG_ENDIAN__ 1\n" else "#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__\n#define __LITTLE_ENDIAN__ 1\n");

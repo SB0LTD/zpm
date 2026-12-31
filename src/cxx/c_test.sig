@@ -70,6 +70,23 @@ test "C: small enumerations, attributes for systems" {
     try refused("__attribute__((signal)) void f(void) { } int main(void) { return 0; }", "not supported on this processor");
 }
 
+test "C: small copies need no function" {
+    try runs(
+        \\void *memcpy(void *, const void *, unsigned long); void *memmove(void *, const void *, unsigned long);
+        \\void *memset(void *, int, unsigned long);
+        \\struct S { int a; char b[23]; long c; };
+        \\int main(void) {
+        \\  struct S x = { 1, "two", 3 }, y; char t[40] = "0123456789abcdefghijklmno"; double d; long bits = 0x4000000000000000;
+        \\  int n = 0;
+        \\  if (memcpy(&y, (n++, &x), sizeof x) != &y || n != 1 || y.a != 1 || y.b[2] != 'o' || y.c != 3) return 1;
+        \\  memmove(t + 3, t, 17); if (t[2] != '2' || t[3] != '0' || t[19] != 'g' || t[20] != 'k') return 2;
+        \\  memset(&x, 0, sizeof x); if (x.a || x.b[0] || x.c) return 3;
+        \\  __builtin_memset(t, 7, 5); if (t[4] != 7 || t[5] != '2') return 4;
+        \\  __builtin_memcpy(&d, &bits, sizeof d); return d != 2.0;
+        \\}
+    , &.{});
+}
+
 test "C: names of members are apart" {
     try runs(
         \\typedef int T; typedef struct S S;

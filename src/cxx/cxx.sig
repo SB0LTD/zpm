@@ -70,6 +70,7 @@ pub const memory = @import("memory.sig");
 pub const coroutine = @import("coroutine.sig");
 pub const gen_coroutine = @import("gen_coroutine.sig");
 pub const ubsan = @import("ubsan.sig");
+pub const mem_calls = @import("mem_calls.sig");
 
 test {
     _ = base;
@@ -158,6 +159,7 @@ test {
     _ = @import("spell.sig");
     _ = @import("trace.sig");
     _ = attr_more;
+    _ = mem_calls;
     _ = interrupts;
     _ = diagnostic;
     _ = @import("warnings.sig");

@@ -1722,7 +1722,7 @@ pub const Runner = struct {
                 // Those that take instructions alone; atomics.sig.
                 const n = try r.eval(args[0]);
                 if (n != .int) return r.fail(i, "this is no constant");
-                return .{ .int = @intFromBool(n.int == 1 or n.int == 2 or n.int == 4 or n.int == 8) };
+                return .{ .int = @intFromBool(!r.p.u.target.locks and (n.int == 1 or n.int == 2 or n.int == 4 or n.int == 8)) };
             },
             .__builtin_strlen => {
                 const v = try r.eval(args[0]);

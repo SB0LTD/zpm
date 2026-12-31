@@ -1467,7 +1467,11 @@ pub const Module = struct {
             .object => from = .{ .object = g.n },
             else => {},
         }
-        if (from == .zero or from == .dynamic) return backend.object(m, &x);
+        if (from == .zero or from == .dynamic) {
+            // Where the program says the section, and in the kernel, what is only read stands with the others.
+            if (from == .zero and (g.section != null or m.inKernel()) and m.isFixed(g)) x.kind = .rodata;
+            return backend.object(m, &x);
+        }
         var s: base.Arena = .{ .mem = m.mem };
         const bytes = try s.fill(u8, @intCast(x.size), 0);
         var relocs: base.List(Reloc) = undefined;
@@ -1491,10 +1495,18 @@ pub const Module = struct {
         std.mem.sort(Reloc, relocs.slice(), {}, Reloc.before);
         x.bytes = bytes;
         x.relocs = relocs.slice();
-        const cv = u.types.cvOf(g.ty);
-        const fixed = g.what == .object or u.types.isRef(g.ty) or (cv.is_const and (!cv.is_volatile or (if (m.cpu) |c| c.kernel else false)) and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
-        x.kind = if (!fixed) .data else if (x.relocs.len != 0) .relro else .rodata;
+        x.kind = if (!m.isFixed(g)) .data else if (x.relocs.len != 0) .relro else .rodata;
         return backend.object(m, &x);
+    }
+
+    fn inKernel(m: *const Module) bool {
+        return if (m.cpu) |c| c.kernel else false;
+    }
+    /// Whether nothing changes the variable once the program runs.
+    fn isFixed(m: *const Module, g: *const Global) bool {
+        const u = m.u;
+        const cv = u.types.cvOf(g.ty);
+        return g.what == .object or u.types.isRef(g.ty) or (cv.is_const and (!cv.is_volatile or m.inKernel()) and !m.hasMutable(cv) and !lower.hasDestructor(u, g.ty));
     }
 
     /// Has the function that starts variable `g` called on its own: before `main` or by every thread.
@@ -1860,7 +1872,8 @@ pub const Module = struct {
             .data, .init, .fini => .data,
             .rodata => .rodata,
             .relro => .relro,
-            .bss => .bss,
+            // Of the sections that a program names only some take no room in the file.
+            .bss => if (m.format == .elf and x.g != null and !takesNothing(x.g.?.section orelse ".bss")) .data else .bss,
         }, m.o.data_sections and x.g != null, x.link);
         // z/Architecture finds an address by its distance in halves: nothing may begin between two.
         try m.alignTo(if (m.arch == .s390x) @max(2, x.alignment) else x.alignment);
@@ -1876,6 +1889,10 @@ pub const Module = struct {
         // Two names must not share an address, and Mach-O cuts sections at symbols.
         if (x.size == 0) return m.print("\t.zero 1\n", .{});
         try m.writeData(x);
+    }
+    fn takesNothing(name: []const u8) bool {
+        for ([_][]const u8{ ".bss", ".sbss", ".tbss", ".lbss", ".dynbss", ".noinit" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
+        return false;
     }
     /// Whether the linker makes `x`, once for all files that have it: a variable of C without a value.
     fn isCommon(m: *const Module, x: *const Object, g: *const Global) bool {

@@ -323,8 +323,7 @@ pub const Debug = struct {
             return debug_codeview.write(d, m, if (rest.len > m.mem.len) @alignCast(rest) else m.mem);
         }
         var top: Entry = .{ .tag = .compile_unit, .children = true };
-        // Later versions of C++ have no number in DWARF 4.
-        top.add(.language, .{ .half = if (d.c.version < 5) 0x21 else 0x2b });
+        top.add(.language, .{ .half = languageOf(&m.u.options, d.c.version) });
         top.add(.name, .{ .text = m.path });
         if (d.c.directory.len != 0) top.add(.comp_dir, .{ .text = d.c.directory });
         const out = try d.sink(m);
@@ -809,6 +808,16 @@ pub const Debug = struct {
         try d.leave(m, depth);
     }
 };
+
+/// The number of the language. DWARF 4 has none for the later versions of C and C++, and DWARF 5
+/// none for those behind C17 and C++20.
+fn languageOf(o: *const @import("features.sig").Options, version: u32) u16 {
+    if (o.objc) return if (o.c) 0x10 else 0x11;
+    if (!o.c) return if (version < 5) 0x21 else 0x2b;
+    if (o.old == .c90) return 0x01;
+    if (o.old == .c99 or version < 5) return 0x0c;
+    return if (o.standard < 17) 0x1d else 0x2c;
+}
 
 // ---- names ----
 

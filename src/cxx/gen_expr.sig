@@ -65,6 +65,7 @@ const Arg = lower.Arg;
 const at = lower.at;
 const i32_rep = lower.i32_rep;
 const bpf_calls = @import("bpf_calls.sig");
+const mem_calls = @import("mem_calls.sig");
 
 fn enterTree(l: *Lower, i: u32) Error!Tree {
     const x = l.u.tree(i).*;
@@ -1067,6 +1068,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return asDeclared(l, v, u.types.node(fty).a);
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
         if (as_said) if (try x86_vectors.library(l, i, x, f)) |v| return v;
+        if (as_said and self == null) if (try mem_calls.call(l, i, f, u.list(x.b))) |v| return v;
         try x86_vectors.checkCall(l, x.loc, f);
         if (u.memberOf(f) == null and returnsTwice(u, f)) {
             if (u.target.msvc()) return l.no(i, "setjmp is not supported yet");
@@ -1295,7 +1297,10 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             return .{ .v = (try l.blob(text orelse return l.no(i, "__builtin_thread_pointer is not supported on this target"), &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0] };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
-        .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),
+        .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => {
+            const name = @tagName(b)["__builtin_".len..];
+            return try mem_calls.code(l, i, name, args) orelse library(l, x, name, args);
+        },
         .__builtin_operator_new => return library(l, x, gen_object.newName(l, false), args),
         .__builtin_operator_delete => return library(l, x, if (u.target.msvc()) ms_gen.memoryName(l, .delete, false, false) else "_ZdlPv", args),
         .__builtin_bswap16, .__builtin_bswap32, .__builtin_bswap64 => {

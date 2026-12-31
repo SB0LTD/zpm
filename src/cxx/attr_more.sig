@@ -66,8 +66,12 @@ const Word = enum {
 
 /// The attribute `n`, which has been read, with its arguments. False when it is none of these.
 pub fn word(p: *Parser, a: *Attributes, n: []const u8, open: bool, where: u32) Error!bool {
-    const which = std.meta.stringToEnum(Word, n) orelse return false;
     const t = p.u.target;
+    // What the loader or the kernel would look for: without it the program would read other places
+    // than it means.
+    if (t.arch.isBpf()) for ([_][]const u8{ "preserve_access_index", "preserve_static_offset", "btf_type_tag", "btf_decl_tag" }) |tag|
+        if (eql(u8, n, tag)) return p.failAt(where, "the attribute '{s}' of programs for BPF is not supported", try p.u.symbols.intern(n));
+    const which = std.meta.stringToEnum(Word, n) orelse return false;
     const x = &a.linkage;
     const elf = t.os == .linux and !t.arch.isWasm();
     switch (which) {
