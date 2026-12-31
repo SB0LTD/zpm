@@ -10,7 +10,7 @@ const ir = opt.ir;
 const V = ir.V;
 const P = opt.arm64.vector;
 
-const Operand = union(enum) {
+pub const Operand = union(enum) {
     /// 4, 8 and 16 bytes in vector registers.
     s: u32,
     d: u64,
@@ -23,7 +23,7 @@ const Operand = union(enum) {
     /// An address: so many bytes behind the start of the memory, whose byte `i` is `i * 37 + 11`.
     p: i64,
 };
-const Want = union(enum) {
+pub const Want = union(enum) {
     /// The lowest bits of a result.
     bits: struct { u32, u128 },
     /// Bytes in memory, in hexadecimal digits.

@@ -10,7 +10,8 @@
 //!
 //! Instructions stand behind each other with `;` between them, their operands behind their name:
 //!
-//!   0 to 9    an argument. A struct of vectors counts as its vectors, one after the other.
+//!   0 to 9    an argument, A to Z the ones behind them. A struct of vectors counts as its vectors,
+//!             one after the other.
 //!   a to z    the value of the first, second, ... instruction that gave one
 //!   #12       a number. An argument in the place of a number has to be a constant.
 //!
@@ -24,6 +25,8 @@
 //!   full x         8 bytes or fewer as 16, of which the upper ones are anything
 //!   k.d H          8 bytes, and 16, in hexadecimal digits: the lower half first
 //!   k.q L H
+//!
+//! A processor's table may know more names that stand for several instructions (`special`).
 //!
 //! Between the kinds of registers operands go by themselves.
 
@@ -74,10 +77,14 @@ pub fn recipeOf(label: []const u8) ?[]const u8 {
 }
 
 pub const max_results = 4;
+/// As many arguments a front end has to have room for.
+pub const max_args = 20;
 const max_values = 26;
 
 /// `P`: the processor: `find(name) ?i64`, `describe(index)` with `result`, `args`, `numbers` (how
 /// many it carries), and `number(index, [2]i64, sizes of the operands) ?u8`, which is `Inst.scale`.
+/// `join_halves`: the index of 16 bytes out of two times 8. Perhaps `special(build, ctx, name,
+/// operands) !?V`, asked before the table: null when the name is not its own.
 /// `ctx`: `add(ir.Inst) !V` puts an operation behind the others.
 pub fn For(comptime P: type) type {
     return struct {
@@ -118,19 +125,26 @@ pub fn For(comptime P: type) type {
             return 1;
         }
 
-        fn value(e: *Self, w: []const u8) error{Unsupported}!V {
+        /// The argument that a digit or a capital letter stands for.
+        fn argument(e: *const Self, c: u8) ?*const Arg {
+            const k: usize = switch (c) {
+                '0'...'9' => c - '0',
+                'A'...'Z' => c - 'A' + 10,
+                else => return null,
+            };
+            return if (k < e.args.len) &e.args[k] else null;
+        }
+        pub fn value(e: *Self, w: []const u8) error{Unsupported}!V {
             if (w.len != 1) return error.Unsupported;
-            const k: usize = w[0] -% '0';
-            if (k < 10) return if (k < e.args.len) e.args[k].v else error.Unsupported;
+            if (w[0] < 'a') return if (e.argument(w[0])) |x| x.v else error.Unsupported;
             const j: usize = w[0] -% 'a';
             return if (j < e.n) e.values[j] else error.Unsupported;
         }
-        fn number(e: *Self, w: []const u8) error{Unsupported}!i64 {
+        pub fn number(e: *Self, w: []const u8) error{Unsupported}!i64 {
             if (w.len > 1 and w[0] == '#') return std.fmt.parseInt(i64, w[1..], 10) catch error.Unsupported;
             if (w.len != 1) return error.Unsupported;
-            const k: usize = w[0] -% '0';
-            if (k >= 10 or k >= e.args.len) return error.Unsupported;
-            return e.args[k].imm orelse {
+            const x = e.argument(w[0]) orelse return error.Unsupported;
+            return x.imm orelse {
                 e.problem = "a number here that is no constant";
                 return error.Unsupported;
             };
@@ -177,6 +191,7 @@ pub fn For(comptime P: type) type {
                 _ = try ctx.add(.{ .op = .store, .ty = ty, .a = p, .c = x, .imm = off });
                 return null;
             }
+            if (@hasDecl(P, "special")) if (try P.special(e, ctx, name, it)) |v| return v;
             const i = P.find(name) orelse return error.Unsupported;
             const x = P.describe(i);
             var regs: [3]V = @splat(ir.none);

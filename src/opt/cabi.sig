@@ -251,6 +251,13 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
             t.aggregate = !v.result or float or v.size > 16;
             return t;
         },
+        // One parameter, if the engine has vectors.
+        .wasm32, .wasm64 => {
+            if (!v.registers or v.size != 16) return error.Unsupported;
+            leaf[0].kind = .vector;
+            t.vector = .simd;
+            return t;
+        },
         .elfv2 => {
             if (v.size == 16) return error.Unsupported;
             if (v.size > 16) t.vector = .indirect;
@@ -669,6 +676,10 @@ pub const State = struct {
         return p;
     }
     fn argSimd(s: *State, t: Type) Pass {
+        if (s.abi == .wasm32 or s.abi == .wasm64) {
+            s.gp += 1;
+            return .one(.parts, t.size, Loc.sse(s.gp - 1));
+        }
         var p: Pass = .{ .kind = .parts };
         var off: u32 = 0;
         if (s.abi.isArm32()) {
@@ -701,6 +712,7 @@ pub const State = struct {
         return p;
     }
     fn retSimd(s: *State, t: Type) Pass {
+        if (s.abi == .wasm32 or s.abi == .wasm64) return .one(.parts, t.size, Loc.sse(0));
         var p: Pass = .{ .kind = .parts };
         var off: u32 = 0;
         if (s.abi.isArm32()) {
@@ -1928,6 +1940,14 @@ test "WebAssembly" {
     try testing.expectEqual(Pass.Kind.pointer, p.kind);
     try testing.expectEqual(Loc.gp(6), p.parts[0].loc);
     try testing.expectEqual(@as(u32, 7), s.gp);
+    var leaf: [1]Leaf = undefined;
+    var v: Vector = .{ .size = 16, .alignment = 16, .count = 4, .element = 4, .float = false, .result = false, .registers = true };
+    const simd = s.arg(try vector(.wasm32, v, &leaf), true);
+    try testing.expectEqual(@as(u8, 1), simd.n);
+    try testing.expectEqual(Loc.sse(7), simd.parts[0].loc);
+    try testing.expectEqual(@as(u32, 16), simd.parts[0].size);
+    v.registers = false;
+    try testing.expectError(error.Unsupported, vector(.wasm32, v, &leaf));
     var q: State = .init(.wasm64, false);
     try testing.expectEqual(Loc.sse(0), q.ret(one).parts[0].loc);
     try testing.expectEqual(Pass.Kind.pointer, q.ret(int(16)).kind);

@@ -19,7 +19,6 @@ const Value = lower.Value;
 const at = lower.at;
 const V = opt.ir.V;
 const machine = opt.machine;
-const Recipe = machine.For(opt.arm64.vector);
 
 /// The recipe of the function `d`, if it has one.
 pub fn of(u: *const unit.Unit, d: u32) ?[]const u8 {
@@ -27,11 +26,16 @@ pub fn of(u: *const unit.Unit, d: u32) ?[]const u8 {
     return if (name == none) null else machine.recipeOf(u.text(name));
 }
 
+/// Whether there are registers, and instructions of a table here, for vectors.
+fn hasVectors(l: *const Lower) bool {
+    return l.m.arch == .aarch64 or (l.m.arch == .wasm32 and l.m.cpu.?.vectors);
+}
+
 /// How the vectors in a `ty` are copied where they have registers: a vector as one, a class whose
 /// only member is an array of them (`int8x16x3_t`) one after the other. The optimizer keeps a variable
 /// in registers only if all of its accesses are alike.
 pub fn wordOf(l: *Lower, ty: Type) Error!?opt.ir.Ty {
-    if (l.m.arch != .aarch64) return null;
+    if (!hasVectors(l)) return null;
     const u = l.u;
     var x = ty;
     if (u.types.kind(ty) == .record) {
@@ -66,15 +70,21 @@ pub fn copy(l: *Lower, ty: Type, to: Ref, from: Ref) Error!bool {
 
 /// The call `i` of the function `f` with the recipe `recipe`. `into`: where an object goes.
 pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref) Error!Value {
+    return switch (l.m.arch) {
+        .aarch64 => callOf(opt.arm64.vector, l, i, f, recipe, list, into),
+        .wasm32 => if (l.m.cpu.?.vectors) callOf(opt.wasm.vector, l, i, f, recipe, list, into) else l.no(i, "a function that is vector instructions needs the feature simd128"),
+        else => l.no(i, "a function that is machine instructions is not supported yet on this processor"),
+    };
+}
+fn callOf(comptime P: type, l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref) Error!Value {
     const u = l.u;
-    if (l.m.arch != .aarch64) return l.no(i, "a function that is machine instructions is not supported yet on this processor");
     const fty = u.decl(f).ty;
     const params = u.types.params_of(fty);
     const xs = u.list(list);
     if (xs.len != params.len) return error.Unsupported;
-    var args: [10]machine.Arg = undefined;
+    var args: [machine.max_args]machine.Arg = undefined;
     var n: usize = 0;
-    var e: Recipe = .{ .f = l.f, .args = &.{} };
+    var e: machine.For(P) = .{ .f = l.f, .args = &.{} };
     for (xs, params) |x, ty| {
         const v: Value = if (l.isObject(ty)) blk: {
             const r = try l.tempFor(ty);
@@ -97,7 +107,7 @@ pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref
                 if (n == args.len) return error.Unsupported;
                 const lo = try e.coerce(l, p[0], .d);
                 const hi = try e.coerce(l, p[1], .d);
-                args[n] = .{ .v = try l.add(.{ .op = .machine, .ty = .v16i8, .a = lo, .b = hi, .imm = opt.arm64.vector.join_halves }) };
+                args[n] = .{ .v = try l.add(.{ .op = .machine, .ty = .v16i8, .a = lo, .b = hi, .imm = P.join_halves }) };
                 n += 1;
             },
             .at => |r| {
@@ -150,7 +160,8 @@ pub fn call(l: *Lower, i: u32, f: u32, recipe: []const u8, list: u32, into: ?Ref
 /// An operator on two whole vectors in one or two instructions; null: element by element.
 /// `lanes` of `rep` each, `size` bytes in all.
 pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: Ref, y: Ref) Error!?Value {
-    if (l.m.arch != .aarch64 or l.m.o.strict_align or lanes < 2 or (size != 8 and size != 16)) return null;
+    const wasm = l.m.arch == .wasm32;
+    if (!hasVectors(l) or l.m.o.strict_align or lanes < 2 or (size != 16 and (size != 8 or wasm))) return null;
     const float = rep == .flt;
     var signed = true;
     switch (rep) {
@@ -160,6 +171,26 @@ pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: 
         },
         .flt => {},
         else => return null,
+    }
+    var buf: [48]u8 = undefined;
+    if (wasm) {
+        const op: []const u8 = switch (k) {
+            .plus => "add",
+            .minus => "sub",
+            .star => "mul",
+            .slash => "div",
+            .amp => "and",
+            .pipe => "or",
+            .caret => "xor",
+            .equal_equal => "eq",
+            .bang_equal => "ne",
+            .less => "lt",
+            .greater => "gt",
+            .less_equal => "le",
+            .greater_equal => "ge",
+            else => return null,
+        };
+        return try run(l, ofWasm(&buf, op, float, signed, size / lanes) orelse return null, .v16i8, x, y);
     }
     var turned = false;
     var not = false;
@@ -191,7 +222,6 @@ pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: 
     const bits = k == .amp or k == .pipe or k == .caret;
     if (bits and float) return null;
     const w: opt.ir.Ty = if (size == 8) .f64 else .v16i8;
-    var buf: [48]u8 = undefined;
     const recipe = std.fmt.bufPrint(&buf, "{s}.{d}{s} {s}{s}", .{
         name,
         if (bits) size else lanes,
@@ -204,11 +234,35 @@ pub fn binary(l: *Lower, k: lex.Kind, rep: lower.Rep, lanes: u32, size: u64, x: 
         if (turned) "1 0" else "0 1",
         if (!not) "" else if (size == 8) ";not.8b a" else ";not.16b a",
     }) catch return null;
+    return try run(l, recipe, w, x, y);
+}
+/// `recipe` with the vectors at `x` and `y`.
+fn run(l: *Lower, recipe: []const u8, w: opt.ir.Ty, x: Ref, y: Ref) Error!Value {
     const args = [2]machine.Arg{ .{ .v = try l.load(w, x, false) }, .{ .v = try l.load(w, y, false) } };
-    var e: Recipe = .{ .f = l.f, .args = &args };
+    return switch (l.m.arch) {
+        .aarch64 => try twoOf(opt.arm64.vector, l, recipe, &args, w),
+        else => try twoOf(opt.wasm.vector, l, recipe, &args, w),
+    };
+}
+fn twoOf(comptime P: type, l: *Lower, recipe: []const u8, args: []const machine.Arg, w: opt.ir.Ty) Error!Value {
+    var e: machine.For(P) = .{ .f = l.f, .args = args };
     var out: [machine.max_results]V = undefined;
     if (try e.build(l, recipe, &out) != 1) return error.Unsupported;
-    const t = try l.temp(size, 16);
+    const t = try l.temp(w.size(), 16);
     try l.store(w, t, out[0], false);
     return .{ .at = t };
+}
+
+/// The instruction of WebAssembly for an operator on lanes of `size` bytes, which gives all bits set or
+/// none where two are compared.
+fn ofWasm(buf: []u8, op: []const u8, float: bool, signed: bool, size: u64) ?[]const u8 {
+    const eql = std.mem.eql;
+    for ([_][]const u8{ "and", "or", "xor" }) |x| if (eql(u8, op, x)) return if (float) null else std.fmt.bufPrint(buf, "v128.{s} 0 1", .{op}) catch null;
+    const compares = for ([_][]const u8{ "lt", "gt", "le", "ge" }) |x| {
+        if (eql(u8, op, x)) break true;
+    } else false;
+    if (!float and (eql(u8, op, "div") or (eql(u8, op, "mul") and size == 1) or (compares and size == 8 and !signed))) return null;
+    return std.fmt.bufPrint(buf, "{s}{d}x{d}.{s}{s} 0 1", .{
+        if (float) "f" else "i", 8 * size, 16 / size, op, if (float or !compares) "" else if (signed) "_s" else "_u",
+    }) catch null;
 }
