@@ -169,3 +169,29 @@ test "MIPS: MSA, DSP, release 6 and the rest of the table" {
         try refused(try std.fmt.bufPrint(&text, ".set mips64r6; {s}", .{x}), big);
     }
 }
+
+test "32-bit ARM: MVE, ARMv8.1-M and what came after the first ARMv8" {
+    const t32: Target = .{ .arch = .thumb, .format = .elf };
+    const a32: Target = .{ .arch = .arm, .format = .elf };
+    const known = @import("vectors_arm.sig");
+    try check(known.thumb, t32, "");
+    try check(known.a32, a32, "");
+    try check(
+        \\00bf0ff003c8 1: nop; le lr, 1b
+        \\41f001c800bf00bf wls lr, r1, 1f; nop; 1: nop
+        \\71fe4d0f22ef4408 vpst; vaddt.i32 q0, q1, q2
+        \\71fe4d4f22ef440822ef440822ef4408 vpstee; vaddt.i32 q0, q1, q2; vadde.i32 q0, q1, q2; vadde.i32 q0, q1, q2
+        \\71ee829f31fe830e31fe831e vpte.f32 lt, q0, q1; vmovnbt.i16 q0, q1; vmovnte.i16 q0, q1
+        \\01fecf5f22ef520103fe051fb0ec011e vpttt.s8 lt, q0, zr; vmovt q0, q1; vcmpt.s8 gt, q1, q2; vldrbt.u8 q0, [r0], #1
+        \\71fe4d0f80ef5100 vpst; vmovt.i32 q0, #1
+        \\91ed001e vldrb.u8 q0, [r1]
+        \\08bfb2ee600a it eq; vcvtbeq.f32.f16 s0, s1
+        \\9fe80f90 clrm {r0-r3, r12, apsr}
+    , t32, "");
+    try check("600ab20e vcvtbeq.f32.f16 s0, s1", a32, "");
+    for ([_][]const u8{
+        "vpst; vadd.i32 q0, q1, q2", "vaddt.i32 q0, q1, q2",   "vmullb.s32 q0, q0, q1", "vldrw.u32 q0, [r0, #2]", "vldrb.u16 q0, [r8]",
+        "lsll r1, r2, #3",           "lsll r0, r1, #33",       "vcmp.s8 hi, q0, q1",    "vidup.u8 q0, r1, #1",    "vidup.u8 q0, r0, #3",
+        "vld20.8 {q0, q2}, [r1]",    "csel r0, r1, r2, al",    "vmaxv.s8 r0, r1",       "vmov r0, r1, q0[2], q1[0]", "1: nop; wls lr, r1, 1b",
+    }) |x| try refused(x, t32);
+}

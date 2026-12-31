@@ -411,6 +411,8 @@ pub const Fix = enum(u8) {
     t_b11,
     t_b8,
     t_cbz,
+    // the loops of ARMv8.1-M; aux 1: back
+    t_loop,
     t_ldr12,
     t_ldr8,
     t_ldrd8,
@@ -463,7 +465,7 @@ pub const Fix = enum(u8) {
             .m_pc16, .m_pc19, .m_pc21, .m_pc26 => true,
             .l_b16, .l_b21, .l_b26, .l_call36 => true,
             .m_b24, .m_ldr12, .m_ldr8, .m_vldr, .m_adr, .m_movw_rel, .m_movt_rel, .m_prel31 => true,
-            .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
+            .t_b24, .t_b20, .t_b11, .t_b8, .t_cbz, .t_loop, .t_ldr12, .t_ldr8, .t_ldrd8, .t_adr12, .t_adr8, .t_movw_rel, .t_movt_rel => true,
             .p_b24, .p_b14, .p_r16, .p_r34 => true,
             .v_pc => true,
             .b_7, .b_13 => true,
