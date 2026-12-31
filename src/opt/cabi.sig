@@ -412,7 +412,8 @@ pub fn vector(abi: Abi, v: Vector, leaf: *[1]Leaf) error{Unsupported}!Type {
         .o32 => {
             // Integers come back in registers, 16 bytes of them in four.
             if (v.result and !float and v.size == 16) {
-                if (!even) return error.Unsupported;
+                // Of 12 bytes the last register has nothing.
+                if (!even and v.count * v.element != 12) return error.Unsupported;
                 t.vector = .split;
                 t.count = 4;
                 leaf[0].size = 4;
