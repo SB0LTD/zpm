@@ -394,6 +394,8 @@ pub const State = struct {
     returned: u32 = 0,
     /// Windows, x86 of 32 bits: vectors that had registers.
     vectors: u32 = 0,
+    /// x86-64: the function has AVX, and vectors of 32 bytes have registers.
+    avx: bool = false,
     /// RISC-V and LoongArch: the first register for words and for floats; `loongarch`
     /// changes them, the conventions are the same.
     word0: u32 = 10,
@@ -445,6 +447,8 @@ pub const State = struct {
             .split => return s.retSplit(t),
             .simd => return s.retSimd(t),
         }
+        // Windows does so for the vector itself, not for a struct around it.
+        if (s.avx and isWide(t) and (s.abi == .sysv or (s.abi == .win64 and !t.aggregate))) return .one(.parts, 32, Loc.sse(0));
         switch (s.abi) {
             .sysv => {
                 if (isX87(t)) return .{ .kind = .x87, .n = if (t.complex) 2 else 1 };
@@ -570,7 +574,10 @@ pub const State = struct {
             .simd => return s.argSimd(t),
         }
         return switch (s.abi) {
-            .sysv => s.argSysV(t),
+            .sysv => if (s.avx and named and s.sse < 8 and isWide(t)) blk: {
+                s.sse += 1;
+                break :blk .one(.parts, 32, Loc.sse(s.sse - 1));
+            } else s.argSysV(t),
             .win64 => s.argWin64(t),
             .aapcs64, .apple_arm64, .win_arm64 => s.argArm(t, named),
             .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => s.argRisc(t, named),
@@ -1408,6 +1415,13 @@ fn eightbytes(t: Type, class: *const [2]Class, gps: []const u8, g: *u32, x: *u32
     return p;
 }
 
+/// One vector of 32 bytes and nothing else.
+fn isWide(t: Type) bool {
+    if (t.size != 32 or t.unaligned or t.leaves.len == 0) return false;
+    for (t.leaves) |l| if (l.kind != .vector or l.size != 32 or l.off != 0) return false;
+    return true;
+}
+
 /// Windows x64 passes 1, 2, 4 and 8 bytes as they are.
 fn winDirect(t: Type) bool {
     if (!t.aggregate and t.leaves[0].kind == .x87) return false;
@@ -1965,4 +1979,22 @@ test "AVR" {
     try testing.expectEqual(Loc.gp(24), b.parts[1].loc);
     var v: State = .init(.avr, true);
     try testing.expectEqual(Loc.stack(0), v.arg(int(2), true).parts[0].loc);
+}
+
+test "vectors of 32 bytes have registers with AVX" {
+    const leaf = [_]Leaf{.{ .off = 0, .size = 32, .kind = .vector }};
+    const t: Type = .{ .size = 32, .alignment = 32, .leaves = &leaf };
+    var s: State = .init(.sysv, false);
+    try std.testing.expectEqual(Pass.Kind.stack, s.arg(t, true).kind);
+    s = .init(.sysv, false);
+    s.avx = true;
+    try std.testing.expectEqual(Loc.sse(0), s.arg(t, true).parts[0].loc);
+    try std.testing.expectEqual(@as(u32, 32), s.arg(t, true).parts[0].size);
+    // Behind `...` they are in memory.
+    try std.testing.expectEqual(Pass.Kind.stack, s.arg(t, false).kind);
+    try std.testing.expectEqual(Loc.sse(0), s.ret(t).parts[0].loc);
+    s = .init(.win64, false);
+    s.avx = true;
+    try std.testing.expectEqual(Pass.Kind.pointer, s.arg(t, true).kind);
+    try std.testing.expectEqual(Loc.sse(0), s.ret(t).parts[0].loc);
 }
