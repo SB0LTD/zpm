@@ -1227,6 +1227,26 @@ fn E(comptime Sink: type) type {
                     try e.copy(ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .bsl, .ty = ty, .d = d, .a = b, .b = c });
                 },
+                .bits => {
+                    var a = try e.reg(i.a);
+                    if (i.imm != 0) {
+                        try e.out(.{ .op = .shrn4, .ty = .v8i16, .d = v0, .a = a });
+                        return e.out(.{ .op = .umov, .ty = .v2i64, .d = d, .a = v0 });
+                    }
+                    // As bytes, each with a bit of its own, whose sums are the two bytes wanted.
+                    var t = i.from;
+                    while (t.elem().size() > 1) {
+                        const e2: Ty = Ty.int(t.elem().size() / 2);
+                        try e.out(.{ .op = .xtn, .ty = Ty.vec(Ty.int(t.elem().size()), 16), .d = v0, .a = a });
+                        a = v0;
+                        t = Ty.vec(e2, 16);
+                    }
+                    try e.movImm(d, .i64, @bitCast(@as(u64, 0x8040_2010_0804_0201)));
+                    try e.out(.{ .op = .dup, .ty = .v2i64, .d = v1, .a = d });
+                    try e.out(.{ .op = .vand, .ty = .v16i8, .d = v0, .a = a, .b = v1 });
+                    for (0..3) |_| try e.out(.{ .op = .vaddp, .ty = .v16i8, .d = v0, .a = v0, .b = v0 });
+                    try e.out(.{ .op = .umov, .ty = .v8i16, .d = d, .a = v0 });
+                },
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
@@ -1407,7 +1427,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
             const i = &f.insts[v];
-            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else 1;
+            count += if (i.op == .call or i.op == .ret) 24 else if (i.op == .table) 2 * f.entries(v).len + 8 else if (i.op == .bits) 12 else 1;
             if (i.op == .frame or (i.op == .param and @as(ir.Loc, @bitCast(i.aux)).kind == .stack)) record = true;
             if (i.op == .ret and i.imm != 0) {
                 // An indirect target passes through the link register.
