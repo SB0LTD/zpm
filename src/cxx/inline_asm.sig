@@ -304,7 +304,9 @@ pub fn locOf(l: *const Lower, name: []const u8) ?u32 {
 /// pointers, and not those the code generator uses between instructions.
 fn general(l: *const Lower) u32 {
     if (!hasOwn(l)) return more.general(l.m.arch);
-    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)) else 0x1ff8_ffff;
+    // Without vector registers there are two of x86-64 that it uses.
+    const second: u32 = if (l.m.o.general_only or !l.m.o.implicit_float) 1 << 11 else 0;
+    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10) | second) else 0x1ff8_ffff;
 }
 fn vectors(l: *const Lower) u32 {
     if (!hasOwn(l)) return more.vectors(l.m.arch);

@@ -117,6 +117,8 @@ pub const Options = struct {
     general_only: bool = false,
     /// So it is in the whole program: floats and vectors are arguments as integers.
     soft: bool = false,
+    /// Registers for floats only where the program computes with floats.
+    implicit_float: bool = true,
     /// RISC-V: the bytes of a register for floating point, 0 without any.
     float_registers: u32 = 0,
     /// ARM: one that keeps the registers of a function itself when an interrupt comes.
