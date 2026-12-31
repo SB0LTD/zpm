@@ -78,7 +78,90 @@ pub const Conv = struct {
     wide: ?struct { arg: u32, ret: u32 } = null,
     /// What a comparison gives back; its place is `ret` if this has none.
     order: struct { ty: Ty = .i32, ret: u32 = none } = .{},
+    /// All arguments are on the stack, in words of 32 bits (x86).
+    stack: bool = false,
+    /// Where registers have 32 bits: those for arguments, of which a number of 64 bits takes two.
+    pairs: ?[6]u32 = null,
+    /// Such a number begins at an even one.
+    even: bool = false,
+
+    /// Where the arguments go; gives back their bytes on the stack.
+    fn places(c: *const Conv, f: *Func, v: V) u32 {
+        const ar = f.args(v);
+        var at: u32 = 0;
+        for (0..ar.len / 2) |k| {
+            const long = f.typeOf(ar[2 * k]).size() == 8;
+            const words: u32 = if (long) 2 else 1;
+            if (c.stack) {
+                ar[2 * k + 1] = ir.Loc.stack(4 * at);
+                at += words;
+            } else if (c.pairs) |regs| {
+                if (c.even and long) at = std.mem.alignForward(u32, at, 2);
+                // Three numbers of 64 bits are the most.
+                ar[2 * k + 1] = regs[at];
+                at += words;
+            } else ar[2 * k + 1] = if (c.wide != null and long) c.wide.?.arg else c.args[k];
+        }
+        return if (c.stack) 4 * at else 0;
+    }
 };
+
+/// Whether a value of `f` is a float or a vector: something for a register that only those have.
+pub fn hasFloats(f: *const Func) bool {
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            if (i.op == .nop) continue;
+            if (i.ty.isSse() or i.from.isSse()) return true;
+            const pairs = switch (i.op) {
+                .param => if (isVector(i.aux)) return true else continue,
+                .call => c: {
+                    const c = f.call(v);
+                    if (isVector(c.ret[0]) or isVector(c.ret[1])) return true;
+                    break :c f.args(v);
+                },
+                .ret => f.rets(v),
+                else => continue,
+            };
+            var k: usize = 1;
+            while (k < pairs.len) : (k += 2) if (isVector(pairs[k])) return true;
+        }
+    }
+    return false;
+}
+fn isVector(loc: u32) bool {
+    return loc != none and @as(ir.Loc, @bitCast(loc)).kind == .sse;
+}
+
+/// `popcnt` with additions, for a processor that only counts bits in vector registers.
+pub fn countBits(f: *Func) Error!void {
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = f.insts[v];
+            if (i.op != .popcnt) continue;
+            if (i.ty != .i32 and i.ty != .i64) return error.Unsupported;
+            const T = struct {
+                fn op(g: *Func, at: V, o: ir.Op, x: V, y: V, imm: i64) Error!V {
+                    const ty = g.insts[at].ty;
+                    return g.before(at, .{ .op = o, .ty = ty, .a = x, .b = y, .imm = ir.signExtend(imm, ty.bits()) });
+                }
+            };
+            // Sums of 2, 4 and 8 bits next to each other, then all bytes at once.
+            const twos = try T.op(f, v, .@"and", try T.op(f, v, .shr, i.a, none, 1), none, 0x5555_5555_5555_5555);
+            const pairs = try T.op(f, v, .sub, i.a, twos, 0);
+            const high = try T.op(f, v, .@"and", try T.op(f, v, .shr, pairs, none, 2), none, 0x3333_3333_3333_3333);
+            const fours = try T.op(f, v, .add, try T.op(f, v, .@"and", pairs, none, 0x3333_3333_3333_3333), high, 0);
+            const eights = try T.op(f, v, .add, fours, try T.op(f, v, .shr, fours, none, 4), 0);
+            const all = try T.op(f, v, .mul, try T.op(f, v, .@"and", eights, none, 0x0f0f_0f0f_0f0f_0f0f), none, 0x0101_0101_0101_0101);
+            const j = &f.insts[v];
+            j.op = .shr;
+            j.a = all;
+            j.imm = i.ty.bits() - 8;
+        }
+    }
+}
 
 /// `libs.symbol(Lib)` gives the number of the function's symbol, or an error.
 pub fn run(f: *Func, conv: Conv, libs: anytype) !void {
@@ -99,6 +182,7 @@ pub fn run(f: *Func, conv: Conv, libs: anytype) !void {
             if (i.op == .iconst and i.ty == .f32) i.imm = ir.signExtend(i.imm, 32);
             i.ty = bitsOf(i.ty);
             i.from = bitsOf(i.from);
+            if (i.op == .bitcast and i.ty == i.from) i.op = .copy;
         }
     }
 }
@@ -118,10 +202,8 @@ fn call(f: *Func, v: V, conv: Conv, sym: u32, ty: Ty, args: []const V) Error!voi
     f.insts[v] = .{ .op = .call, .ty = ty, .aux = sym, .info = at, .loc = old.loc, .block = old.block, .prev = old.prev, .next = old.next };
     const ret = if (ty == .i64 and conv.wide != null) conv.wide.?.ret else conv.ret;
     f.call(v).* = .{ .gp_clobber = conv.gp_clobber, .sse_clobber = 0, .ret = .{ ret, none }, .stack_size = 0, .noreturn_ = 0, .nargs = n };
-    for (args, 0..) |x, k| {
-        f.args(v)[2 * k] = x;
-        f.args(v)[2 * k + 1] = if (conv.wide != null and f.typeOf(x) == .i64) conv.wide.?.arg else conv.args[k];
-    }
+    for (args, 0..) |x, k| f.args(v)[2 * k] = x;
+    f.call(v).stack_size = conv.places(f, v);
     f.has_call = true;
 }
 /// The second operand, which may be a constant of the instruction.

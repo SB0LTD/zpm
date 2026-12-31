@@ -11,6 +11,7 @@ const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const variables = @import("variables.sig");
 const placement = @import("placement.sig");
+const softfloat = @import("softfloat.sig");
 pub const as = @import("arm64_asm.sig");
 pub const vector = @import("arm64_vector.sig");
 const Func = ir.Func;
@@ -62,10 +63,16 @@ pub const Config = struct {
     sign: enum { none, stored, all } = .none,
     /// With the second key instead of the first.
     key_b: bool = false,
+    /// Only general registers may be used.
+    general: bool = false,
 };
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(M).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
+    if (conf.general) {
+        if (softfloat.hasFloats(f)) return error.Unsupported;
+        try softfloat.countBits(f);
+    }
     try select(f, s);
     const r = try ra.For(Target).run(f, s, conf);
     try run(f, s, conf, &r, sink);
@@ -912,7 +919,7 @@ fn E(comptime Sink: type) type {
                             try e.access(.{ .op = .str, .ty = m.ty, .d = if (x == 0) zr else t1 }, d.base, d.disp, t1);
                         },
                         .mem => |x| {
-                            const ty: Ty = if (m.ty.isVec()) m.ty else if (m.ty.size() == 8) .f64 else if (m.ty.size() == 4) .f32 else m.ty;
+                            const ty: Ty = if (e.conf.general or m.ty.isVec()) m.ty else if (m.ty.size() == 8) .f64 else if (m.ty.size() == 4) .f32 else m.ty;
                             if (ty.isInt()) {
                                 if (!near) return error.Unsupported;
                                 try e.access(.{ .op = .ldr, .ty = ty, .d = t1 }, x.base, x.disp, t1);

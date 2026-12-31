@@ -280,6 +280,11 @@ fn E(comptime Sink: type) type {
                             try e.out(.{ .op = .movzx, .ty = .i32, .from = m.ty, .d = ra.scratch_gp, .b = .{ .mem = x } });
                             return e.out(.{ .op = .store, .ty = m.ty, .a = ra.scratch_gp, .b = .{ .mem = d } });
                         }
+                        if (e.conf.regs.general) {
+                            const it = w32(m.ty);
+                            try e.out(.{ .op = .mov, .ty = it, .d = ra.scratch_two, .b = .{ .mem = x } });
+                            return e.out(.{ .op = .store, .ty = it, .a = ra.scratch_two, .b = .{ .mem = d } });
+                        }
                         const ty: Ty = if (m.ty.isVec()) m.ty else if (m.ty.size() == 8) .f64 else .f32;
                         try e.out(.{ .op = .fload, .ty = ty, .d = ra.scratch_mem, .b = .{ .mem = x } });
                         try e.out(.{ .op = .fstore, .ty = ty, .a = ra.scratch_mem, .b = .{ .mem = d } });
@@ -300,6 +305,21 @@ fn E(comptime Sink: type) type {
         }
         fn exchange(e: *Self, x: u8, y: u8) !bool {
             try e.out(.{ .op = .xchg, .ty = .i64, .d = x, .a = y });
+            return true;
+        }
+        /// Exchanges two places of which one or both are in memory, where no vector register may help.
+        pub fn swap(e: *Self, x: Place, y: Place, ty: Ty) !bool {
+            if (!e.conf.regs.general or ty.size() < 4) return false;
+            const it = w32(ty);
+            if (x == .mem and y == .mem) {
+                try e.out(.{ .op = .mov, .ty = it, .d = ra.scratch_two, .b = .{ .mem = x.mem } });
+                try e.out(.{ .op = .xchg_mem, .ty = it, .d = ra.scratch_two, .b = .{ .mem = y.mem } });
+                try e.out(.{ .op = .store, .ty = it, .a = ra.scratch_two, .b = .{ .mem = x.mem } });
+                return true;
+            }
+            const g = if (x == .reg) x.reg else if (y == .reg) y.reg else return false;
+            const m = if (x == .mem) x.mem else if (y == .mem) y.mem else return false;
+            try e.out(.{ .op = .xchg_mem, .ty = it, .d = g, .b = .{ .mem = m } });
             return true;
         }
         fn place(e: *Self, v: V) ?Place {
@@ -738,7 +758,13 @@ pub fn parallel(e: anytype, comptime vec: u8) !void {
         // Cycles only.
         for (list) |*m| {
             if (m.done) continue;
-            if (m.d == .reg and m.s == .reg and m.d.reg < vec and try e.exchange(m.d.reg, m.s.reg)) {
+            const swapped = if (m.d == .reg and m.s == .reg)
+                m.d.reg < vec and try e.exchange(m.d.reg, m.s.reg)
+            else if (comptime @hasDecl(@TypeOf(e.*), "swap"))
+                try e.swap(m.d, m.s, m.ty)
+            else
+                false;
+            if (swapped) {
                 // After the exchange, whoever read m.d finds it in m.s.
                 const d = m.d;
                 const s = m.s;

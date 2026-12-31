@@ -14,6 +14,7 @@ const sel = @import("select.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
+const softfloat = @import("softfloat.sig");
 pub const as = @import("x86_32_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -63,6 +64,8 @@ pub const Config = struct {
     /// (`twice`) begin with `endbr`.
     landing: bool = false,
     twice: bool = false,
+    /// Only general registers may be used.
+    general: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
     /// Receives the operation there is no code for when the function is refused because of one.
@@ -88,6 +91,7 @@ pub const Frame = struct {
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(as.M).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !Frame {
+    if (conf.general and softfloat.hasFloats(f)) return error.Unsupported;
     try select(f, s, &conf);
     const r = try ra.For(Target).run(f, s, conf);
     return run(f, s, conf, &r, sink);
@@ -222,7 +226,7 @@ fn isBoth(i: *const ir.Inst) bool {
 
 pub fn select(f: *Func, s: *Scratch, conf: *const Config) Error!void {
     if (f.ptr != .i32) return error.Unsupported;
-    try atomics(f);
+    try atomics(f, conf.general);
     try split64.run(f, s);
     const mark = s.pos;
     defer s.pos = mark;
@@ -318,13 +322,23 @@ fn readsFlags(f: *const Func, v0: V) bool {
 
 /// 8-byte atomics, before 64-bit integers are split. A vector register reads or writes 8 bytes
 /// at once; the others are cmpxchg8b, whose operands wait in slots: b holds what is expected
-/// and receives what was there, c the operand.
-fn atomics(f: *Func) Error!void {
+/// and receives what was there, c the operand. If only general registers may be used, that reads
+/// and writes too: a comparison with 0 that would write 0, and an exchange.
+fn atomics(f: *Func, general: bool) Error!void {
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            const i = f.insts[v];
+            var i = f.insts[v];
             if (i.ty != .i64) continue;
+            if (general and i.flags.ordered and (i.op == .load or i.op == .store)) {
+                if (i.b != none or i.imm != 0) i.a = try f.before(v, .{ .op = .lea, .ty = .i32, .a = i.a, .b = i.b, .scale = i.scale, .imm = i.imm });
+                i.b = none;
+                if (i.op == .load) {
+                    i.op = .cas;
+                    i.b = try f.iconst(v, .i64, 0);
+                    i.c = i.b;
+                } else i.op = .swap;
+            }
             switch (i.op) {
                 // Where the second half comes back; the front end may name only the first.
                 .call => {
@@ -845,6 +859,11 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .store, .ty = m.ty, .a = s, .b = mem(d) }),
                     .imm => |x| try e.out(.{ .op = .store, .ty = m.ty, .b = mem(d), .imm = x }),
                     .mem => |x| {
+                        if (m.ty.size() == 4 and e.conf.general) {
+                            // The first counts from the stack pointer as it was, the second as it is again.
+                            try e.out(.{ .op = .push, .b = mem(x) });
+                            return e.out(.{ .op = .pop, .b = mem(d) });
+                        }
                         if (m.ty.size() >= 4) {
                             const ty = shape(m.ty);
                             try e.out(.{ .op = .fload, .ty = ty, .d = x7, .b = mem(x) });
@@ -879,6 +898,30 @@ fn E(comptime Sink: type) type {
             if (x >= vec or y >= vec) return false;
             try e.out(.{ .op = .xchg, .d = x, .a = y });
             return true;
+        }
+        /// Exchanges two places of which one or both are in memory, where no vector register may help.
+        pub fn swap(e: *Self, x: Place, y: Place, ty: Ty) !bool {
+            if (!e.conf.general or ty.size() != 4) return false;
+            if (x == .mem and y == .mem) {
+                try e.out(.{ .op = .push, .b = mem(x.mem) });
+                try e.out(.{ .op = .push, .b = mem(deeper(y.mem)) });
+                try e.out(.{ .op = .pop, .b = mem(deeper(x.mem)) });
+                try e.out(.{ .op = .pop, .b = mem(y.mem) });
+                return true;
+            }
+            const g = if (x == .reg) x.reg else if (y == .reg) y.reg else return false;
+            const m = if (x == .mem) x.mem else if (y == .mem) y.mem else return false;
+            if (g >= vec) return false;
+            try e.out(.{ .op = .push, .b = .{ .reg = g } });
+            try e.out(.{ .op = .mov, .d = g, .b = mem(deeper(m)) });
+            try e.out(.{ .op = .pop, .b = mem(m) });
+            return true;
+        }
+        /// `m` while there are 4 more bytes on the stack.
+        fn deeper(m0: emit.Mem) emit.Mem {
+            var m = m0;
+            if (m.base == as.esp) m.disp += 4;
+            return m;
         }
         fn place(e: *Self, v: V) ?Place {
             if (e.r.reg[v] != ra.no_reg) return .{ .reg = e.r.reg[v] };

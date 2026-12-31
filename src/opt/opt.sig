@@ -179,6 +179,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
 
 /// The x86-64 part (the other processors have their own `generate`). `sink` has begin(Frame), label(block) and inst(emit.M).
 pub fn generate(f: *Func, s: *Scratch, conf: emit.Config, sink: anytype) !emit.Frame {
+    if (conf.regs.general and softfloat.hasFloats(f)) return error.Unsupported;
     try select.run(f, s, conf.feat);
     const r = try regalloc.run(f, s, conf.regs);
     return emit.run(f, s, conf, &r, sink);
@@ -252,6 +253,7 @@ test {
     _ = bpf;
     _ = bpf.as;
     _ = softfloat;
+    _ = @import("softfloat_test.sig");
     _ = @import("bpf_testing.sig");
     _ = avr;
     _ = avr.as;
