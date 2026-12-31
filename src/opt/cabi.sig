@@ -1687,9 +1687,10 @@ pub const State = struct {
     fn argX86(s: *State, t: Type) Pass {
         const x = s.abi.x86().?;
         var wide = false;
-        for (t.leaves) |l| {
+        // A structure is not aligned because of what is in it: so Clang has it, unlike GCC.
+        if (!t.aggregate or x.system == .msvc) for (t.leaves) |l| {
             if (l.size == 16 and (l.kind == .vector or l.kind == .float)) wide = true;
-        }
+        };
         if (s.regparm != 0 and t.size != 0 and !t.complex and !(t.leaves.len != 0 and t.leaves[0].size == t.size and t.leaves[0].kind != .int) and (t.aggregate or t.leaves[0].kind == .int)) {
             const n = (t.size + 3) / 4;
             if (n > s.regparm) {
