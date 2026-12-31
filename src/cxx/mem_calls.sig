@@ -81,7 +81,12 @@ pub fn code(l: *Lower, i: u32, name: []const u8, args: []const u32) Error!?Value
     const d = (try l.expr(args[0])).v;
     const s = (try l.expr(args[1])).v;
     try ubsan.libraryArguments(l, name, &.{ .{ .v = d }, .{ .v = s }, .{ .v = try l.con(l.ptr, n) } });
-    try l.copy(.{ .p = d, .loose = to_loose }, .{ .p = s, .loose = from_loose }, @intCast(n));
+    const to: Ref = .{ .p = d, .loose = to_loose };
+    const from: Ref = .{ .p = s, .loose = from_loose };
+    // The kernel's processor has few registers, and a small stack for what is in none.
+    if (kernel and which == .memcpy and n > 4 * least) {
+        try copyParts(l, to, from, @intCast(n), @intCast(least));
+    } else try l.copy(to, from, @intCast(n));
     return .{ .v = d };
 }
 

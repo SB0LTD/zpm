@@ -809,6 +809,10 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
         const p = if (u.tree(x.a).category == .prvalue) try l.expr(x.a) else try readAt(l, x.a);
         return .{ .v = try gen_virtual.relatedPointer(l, p.v, c[0], c[1], true) };
     };
+    // `x / 3`: the number is known, and exact as a float.
+    if (u.tree(x.a).op == .int and (t.kind(x.ty) == .float or t.kind(x.ty) == .double) and exprs.integerOf(u.tree(x.a)) <= 1 << 24) {
+        if (try l.m.tryValue(i)) |v| if (try known(l, v, x.ty)) |n| return n;
+    }
     if (u.tree(x.a).category != .prvalue) {
         if (try constantRead(l, x.a)) |v| return convertTo(l, i, v, from, x.ty, kind);
         var v = try readAt(l, x.a);

@@ -86,9 +86,13 @@ pub fn assembly(p: *const Preprocessor, w: *W) W.Error!void {
     for (p.out.slice(), 0..) |t, i| {
         if (t.kind == .eof) break;
         if (t.kind == .pragma) continue;
+        // The end of the line before counts as space for macros, but not here.
+        var space = t.flags.space;
         if (t.flags.bol and i != 0) {
             const f: ?*const pp_.File = p.fileAt(t.loc);
-            const n = p.where(t.loc).line;
+            const at = p.where(t.loc);
+            const n = at.line;
+            space = at.column > 1;
             // In one file messages of the assembler keep their lines, but for long holes.
             if (f == file and n > line and n - line < 100) {
                 for (line..n) |_| try w.writeByte('\n');
@@ -99,7 +103,7 @@ pub fn assembly(p: *const Preprocessor, w: *W) W.Error!void {
             file = p.fileAt(t.loc);
             line = p.where(t.loc).line;
         }
-        if (t.flags.space) try w.writeByte(' ');
+        if (space) try w.writeByte(' ');
         try w.writeAll(if (t.sym == none) t.kind.punct() else p.symbols.text(t.sym));
     }
     try w.writeByte('\n');
@@ -229,6 +233,13 @@ test "macros as text" {
     w = .fixed(&buf);
     try testText(.events, "#define A 1\n#undef A\nint x;", .{ .events = true }, &w);
     try std.testing.expectEqualStrings("\n#define A\n#undef A\n", w.buffered());
+}
+
+test "comments in front of directives and at the end" {
+    var buf: [100]u8 = undefined;
+    var w: W = .fixed(&buf);
+    try testText(.assembly, "/* one */\n#define A 1 // two\nint a; // says\n", .{ .assembly = true, .comments = true, .features = .{ .c = true } }, &w);
+    try std.testing.expectEqualStrings(" /* one */\n\nint a;\n // says\n", w.buffered());
 }
 
 test "assembly through the preprocessor" {
