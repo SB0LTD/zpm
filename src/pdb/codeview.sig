@@ -191,9 +191,9 @@ const Writer = struct {
         try x.print(".Lcv_e{d}:\n\t.p2align 2\n", .{n});
     }
     /// One symbol record. `fixes`: what only the assembler or the linker knows, in order.
-    fn symbol(x: *Writer, comptime make: anytype, args: anytype, fixes: []const Fix) Error!void {
+    fn symbol(x: *Writer, comptime record: anytype, args: anytype, fixes: []const Fix) Error!void {
         var o: cv.Out = .init(x.record);
-        try @call(.auto, make, .{&o} ++ args);
+        try @call(.auto, record, .{&o} ++ args);
         const b = o.written();
         var at: usize = 0;
         for (fixes) |f| {
@@ -219,9 +219,9 @@ const Writer = struct {
         for (b, 0..) |c, i| try x.print("{s}{d}{s}", .{ if (i % 24 == 0) "\t.byte " else ",", c, if (i % 24 == 23 or i + 1 == b.len) "\n" else "" });
     }
     /// The index of a type or id record.
-    fn add(x: *Writer, comptime make: anytype, args: anytype) Error!u32 {
+    fn add(x: *Writer, comptime record: anytype, args: anytype) Error!u32 {
         var o: cv.Out = .init(x.record);
-        try @call(.auto, make, .{&o} ++ args);
+        try @call(.auto, record, .{&o} ++ args);
         return x.table.add(o.written());
     }
 
@@ -331,8 +331,8 @@ const Writer = struct {
         const m = x.m;
         var begun = false;
         for (m.pieces[v.first..][0..v.n]) |*p| {
-            const whole = p.off == 0 and p.size >= v.size;
-            if (p.start >= p.end or p.off > 0xfff or (v.behind and !whole)) continue;
+            const entire = p.off == 0 and p.size >= v.size;
+            if (p.start >= p.end or p.off > 0xfff or (v.behind and !entire)) continue;
             const from: struct { u16, ?i32 } = switch (p.at) {
                 .register => |r| .{ x.o.cpu.part(r, p.size) orelse continue, null },
                 .memory => |at| .{ x.o.cpu.register(at.reg) orelse continue, std.math.cast(i32, at.off) orelse continue },
@@ -346,9 +346,9 @@ const Writer = struct {
             try x.print("\t.cv_def_range {s} {s}, ", .{ m.points[p.start].label, m.points[p.end].label });
             if (from[1]) |off| {
                 // The flags of a part: that it is one, and where it begins.
-                const flags: u32 = if (whole) 0 else p.off << 4 | 1;
+                const flags: u32 = if (entire) 0 else (p.off << 4) | 1;
                 try x.print("reg_rel, {d}, {d}, {d}\n", .{ from[0], flags, off });
-            } else if (whole) try x.print("reg, {d}\n", .{from[0]}) else try x.print("subfield_reg, {d}, {d}\n", .{ from[0], p.off });
+            } else if (entire) try x.print("reg, {d}\n", .{from[0]}) else try x.print("subfield_reg, {d}, {d}\n", .{ from[0], p.off });
         }
         return begun;
     }

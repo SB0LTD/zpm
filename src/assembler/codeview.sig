@@ -574,9 +574,9 @@ test "CodeView lines, inlined calls and places" {
     try std.testing.expectEqual(@as(u32, 4), word(b, 20)); // bytes of code
     try std.testing.expectEqual(@as(u32, 0), word(b, 24)); // the first file
     try std.testing.expectEqual(@as(u32, 3), word(b, 28));
-    try std.testing.expectEqual(@as(u32, 4 | 1 << 31), word(b, 40));
+    try std.testing.expectEqual(@as(u32, 4 | (1 << 31)), word(b, 40));
     try std.testing.expectEqual(@as(u32, 1), word(b, 44));
-    try std.testing.expectEqual(@as(u32, 5 | 1 << 31), word(b, 48));
+    try std.testing.expectEqual(@as(u32, 5 | (1 << 31)), word(b, 48));
     try std.testing.expectEqual(@as(u32, 3), word(b, 52));
     const site = 12 + 60;
     // One line down and one byte ahead in one step; two bytes long.

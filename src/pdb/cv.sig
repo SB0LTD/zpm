@@ -486,7 +486,7 @@ pub fn defrangeRegisterRel(o: *Out, reg: u16, offset: i32, range: Range) Error!v
 pub fn defrangeRegisterRelPart(o: *Out, reg: u16, offset_in_variable: u12, offset: i32, range: Range) Error!void {
     const r = try begin(o, S.defrange_register_rel);
     try o.u16_(reg);
-    try o.u16_(@as(u16, offset_in_variable) << 4 | 1);
+    try o.u16_((@as(u16, offset_in_variable) << 4) | 1);
     try o.int(i32, offset);
     try range.write(o);
     try endSymbol(o, r);
