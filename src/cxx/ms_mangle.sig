@@ -933,9 +933,7 @@ pub const Mangler = struct {
                 if (x.kind != .template) return m.refuse("this template argument has no name in object files");
                 switch (u.templateOf(a.x).kind) {
                     .class => {
-                        const p = u.templateOf(a.x).pattern;
-                        const key = if (p != none and u.decl(p).kind == .class) u.classOf(p).key else .class;
-                        try m.put(switch (key) {
+                        try m.put(switch (u.templateKey(a.x)) {
                             .@"union" => "T",
                             .@"struct" => "U",
                             .class => "V",
