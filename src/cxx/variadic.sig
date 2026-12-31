@@ -120,8 +120,8 @@ pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
     const u = p.u;
     const t = &u.types;
     const wrong = "a va_list is expected here";
+    if (isMs(u, e)) return e;
     if (u.va_list == types.no_type) return p.failAt(where, wrong, none);
-    if (u.target.arch == .x86_64 and isMs(u, e)) return e;
     if (isArray(kindOf(u.target))) {
         const v = try convert_.rvalue(p, e);
         const ty = u.tree(v).ty;

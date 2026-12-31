@@ -184,7 +184,7 @@ fn statements(l: *Lower, i: u32) Error!void {
     switch (x.op) {
         .empty => {},
         .compound => for (u.list(x.b)) |s| try statements(l, s),
-        .asm_stmt => try l.m.print("{s}\n", .{try inline_asm.naked(l, i)}),
+        .asm_stmt => try l.m.print("\t{s}\n", .{try inline_asm.naked(l, i)}),
         .@"return" => if (x.a != none) return l.no(i, only_asm),
         else => return l.no(i, only_asm),
     }

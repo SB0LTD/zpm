@@ -1187,6 +1187,11 @@ pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
             return error.TestUnexpectedResult;
         }
         if (std.mem.indexOf(u8, w.buffered(), part) != null) continue;
+        // The code of functions goes to the machine; only what is text in it can be looked at.
+        const found = for (outcome.machine.syms) |y| {
+            if (y.kind == .blob and std.mem.indexOf(u8, y.text, part) != null) break true;
+        } else false;
+        if (found) continue;
         std.debug.print("not found: {s}\nin: {s}\n", .{ part, w.buffered() });
         return error.TestUnexpectedResult;
     }

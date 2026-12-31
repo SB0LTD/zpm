@@ -1714,7 +1714,8 @@ pub fn translationUnit(p: *Parser) Error!void {
         };
     }
     try template.finish(p);
-    return pragmas.finish(p);
+    // Its message is in the log, as those of the declarations.
+    pragmas.finish(p) catch |e| if (e == error.NoSpace) return e;
 }
 
 /// After an error: goes to where the next declaration can start.

@@ -191,7 +191,12 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
     const word = std.mem.cutPrefix(u8, u.text(name), "__builtin_") orelse return null;
     const int = Type.basic(.int);
     if (std.mem.startsWith(u8, word, "__")) if (std.mem.cutSuffix(u8, word[2..], "_chk")) |plain| if (try checked(p, x, plain, args)) |y| return y;
-    if (names.library(word)) |f| return try checks.callFunction(p, try declared(p, name, f.name, f.signature), args, x.loc);
+    if (names.library(word)) |f| {
+        // Every call of `X_chk` is looked at on its own: the next one may not find the function by its name.
+        var buf: [40]u8 = undefined;
+        const key = if (std.mem.endsWith(u8, word, "_chk")) try u.symbols.intern(std.fmt.bufPrint(&buf, "{s} ", .{word}) catch return error.NoSpace) else name;
+        return try checks.callFunction(p, try declared(p, key, f.name, f.signature), args, x.loc);
+    }
     if (names.overflow(word)) |w| {
         try count(p, x, args, 3);
         // `s` or `u`, what is done, and the width.
