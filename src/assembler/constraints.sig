@@ -86,6 +86,8 @@ pub const Alternative = struct {
     immediate: ?Immediate = null,
     /// A constant address.
     symbol: bool = false,
+    /// PowerPC: one of the 32 registers for vectors of 16 bytes.
+    wide: bool = false,
     /// `?` and `!`: better not.
     cost: u8 = 0,
 };
@@ -365,6 +367,18 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'f' => a.registers.vector |= 0xffff_ffff,
         'A' => a.memory = true,
+        // An even register and the next one.
+        'R' => a.registers.general |= 0xffff_ffe2,
+        'c' => {
+            // Those that the short instructions know.
+            if (t.len < 2) return 0;
+            switch (t[1]) {
+                'r', 'R' => a.registers.general |= 0xff00,
+                'f' => a.registers.vector |= 0xff00,
+                else => return 0,
+            }
+            return 2;
+        },
         'S' => a.symbol = true,
         'I' => a.immediate = range(-2048, 2047),
         'J' => a.immediate = range(0, 0),
@@ -499,8 +513,17 @@ fn ppcLetter(a: *Alternative, t: []const u8) usize {
         // As a base register 0 means nothing.
         'b' => a.registers.general |= 0xffff_dff8,
         'f', 'd' => a.registers.vector |= 0xffff_ffff,
-        'Q' => a.memory = true,
+        'v' => a.wide = true,
+        'w' => {
+            // Any register of VSX: those for floats are the first half of them.
+            if (t.len < 2 or std.mem.indexOfScalar(u8, "adfsw", t[1]) == null) return 0;
+            a.wide = true;
+            a.registers.vector |= 0xffff_ffff;
+            return 2;
+        },
+        'Q', 'Y' => a.memory = true,
         'Z' => a.memory = true,
+        'L' => a.immediate = null,
         'I' => a.immediate = range(-0x8000, 0x7fff),
         'K' => a.immediate = range(0, 0xffff),
         'M' => a.immediate = range(32, 63),

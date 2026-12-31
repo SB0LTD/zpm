@@ -51,7 +51,7 @@ pub fn declared(p: *parser.Parser, v: u32) base.Error!void {
 }
 
 /// Registers that no value is ever in.
-fn kept(a: Arch) []const u8 {
+pub fn kept(a: Arch) []const u8 {
     return switch (a) {
         .x86_64, .x86 => &.{ 4, 5 },
         .aarch64 => &.{ 18, 29, 31 },
