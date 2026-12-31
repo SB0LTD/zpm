@@ -1085,7 +1085,8 @@ pub const Runner = struct {
                 const mark = p.locals.len;
                 try r.statements(i, &t);
                 const v: Value = if (t.a == none) .nothing else try r.eval(t.a);
-                try r.end(i, mark);
+                // A vector is somewhere among them, until the whole expression ends.
+                if (!vectors.isWide(&u.types, t.ty)) try r.end(i, mark);
                 return v;
             },
             else => return r.fail(i, "this is no constant"),

@@ -62,7 +62,7 @@ pub const Rep = union(enum) {
     x87,
     /// IEEE binary128
     quad,
-    /// _Float16: only moved around.
+    /// _Float16, in 16 bits of a general register: see half.sig.
     half,
     mem,
 
@@ -114,6 +114,8 @@ pub const Local = struct {
 pub const Cleanup = struct {
     kind: Kind = .object,
     slot: u32 = none,
+    /// The slot holds its address: a variable in the place of the result (result.sig).
+    behind: bool = false,
     ty: Type = .basic(.void),
     /// A slot that says whether it was made; none: it was.
     flag: u32 = none,
@@ -375,7 +377,19 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         _ = try l.add(.{ .op = .trap });
     }
     try l.closeBlocks();
-    if (l.dynamic) if (m.cpu) |c| if (c.has_base) try l.endStacks(c.end_stack);
+    var last: u32 = none;
+    if (l.dynamic) if (m.cpu) |c| if (c.has_base) {
+        last = try l.endStacks(c.end_stack);
+    };
+    var canary: ir.Canary = undefined;
+    if (m.protect) |*x| if (g.what != .function or !(if (m.u.linkageOf(g.decl)) |k| k.unprotected else false)) {
+        canary = try x.canary(m);
+        canary.dynamic = l.dynamic;
+        canary.last = last;
+        // An exception that finds nobody in this function leaves it without a return.
+        canary.noreturn_ = gen_unwind.on(&l);
+        f.canary = &canary;
+    };
     if (g.what == .coroutine) try gen_coroutine.move(&l, &s);
     if (full) {
         try opt.optimize(&f, &s, .{
@@ -389,6 +403,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) Err
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
         if (m.o.optimize or !m.o.debug_lines) try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
+        if (f.canary) |c| _ = try opt.protect.run(&f, &s, c);
     }
     try backend.function(&l, &s);
 }
@@ -479,7 +494,6 @@ pub const Lower = struct {
     pub const toWide = numbers.toWide;
     pub const floatToU64 = numbers.floatToU64;
     pub const u64ToFloat = numbers.u64ToFloat;
-    pub const halfToFloat = numbers.halfToFloat;
     pub const convert = numbers.convert;
     pub const x87 = numbers.x87;
     pub const x87ToInt = numbers.x87ToInt;
@@ -563,7 +577,7 @@ pub const Lower = struct {
     }
 
     /// `alloca` moved the stack pointer: every return puts it back first.
-    fn endStacks(l: *Lower, text: []const u8) Error!void {
+    fn endStacks(l: *Lower, text: []const u8) Error!u32 {
         const sym = try l.m.blob(text);
         for (0..l.f.nb) |b| {
             const t = l.f.blocks[b].last;
@@ -572,6 +586,7 @@ pub const Lower = struct {
             l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, 0 };
             _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
         }
+        return sym;
     }
 
     // ---- addresses ----
@@ -702,6 +717,32 @@ pub const Lower = struct {
         const most = if (l.m.cpu) |c| c.stack_align else 16;
         return l.f.newSlot(n, std.math.log2_int(u32, if (alignment <= 16) @min(alignment, most) else @min(alignment, 128)));
     }
+    /// For the stack protector: what of this type a program may run over the end of.
+    pub fn marked(l: *Lower, slot: u32, ty: Type) Error!u32 {
+        if (l.m.protect) |*x| l.f.slots[slot].holds = try l.holds(x, ty);
+        return slot;
+    }
+    fn holds(l: *Lower, x: *const opt.protect.Source, ty: Type) Error!opt.protect.Holds {
+        const u = l.u;
+        switch (u.types.kind(ty)) {
+            .array => {
+                // The last member may have as many as there is memory.
+                const size = if (u.types.node(ty).flags.unknown) 0 else (try l.measure(ty)).size;
+                return x.array(size, switch (u.types.kind(u.types.node(ty).a)) {
+                    .char, .schar, .uchar, .char8 => true,
+                    else => false,
+                });
+            },
+            .record => {
+                const class = u.classType(ty) orelse return .value;
+                var all: opt.protect.Holds = .value;
+                for (u.basesOf(class)) |b| all = opt.protect.worse(all, try l.holds(x, b.ty));
+                for (u.fieldsOf(class)) |d| all = opt.protect.worse(all, try l.holds(x, u.decl(d).ty));
+                return all;
+            },
+            else => return .value,
+        }
+    }
     pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
         std.debug.assert(slot != none);
         return .{ .p = try l.add(.{ .op = .slot, .ty = l.ptr, .aux = slot }) };
@@ -711,7 +752,7 @@ pub const Lower = struct {
     }
     pub fn tempFor(l: *Lower, ty: Type) Error!Ref {
         const z = try l.measure(ty);
-        return l.temp(z.size, z.alignment);
+        return l.slotRef(try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty));
     }
     pub fn addr(l: *Lower, r: Ref) Error!V {
         if (r.off == 0) return r.p;
@@ -1157,16 +1198,16 @@ pub const Lower = struct {
         for (list.slice()) |y| if (y.off == x.off and y.size == x.size and y.kind == x.kind) return;
         _ = list.add(x) catch return error.Unsupported;
     }
-    /// The 68881 has the same numbers, but no text for them is here yet.
+    /// The 68881 has the same numbers, but not the same text: see opt/m68k_long.sig.
     pub fn needX87(l: *Lower) Error!void {
         if (l.m.arch == .x86_64 or l.m.arch == .x86) return;
         return l.fail("long double of 80 bits as an argument or result, or arithmetic with it, is not supported yet on this processor");
     }
     pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
         if (rep == .quad and l.m.arch.isPpc()) return l.fail("long double of 128 bits as an argument or result, or arithmetic with it, is not supported yet on PowerPC");
-        if (rep == .x87) try l.needX87();
+        if (rep == .x87 and l.m.arch != .m68k) try l.needX87();
         if (rep == .half) switch (l.m.arch) {
-            .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result, or arithmetic with it, is not supported on this processor"),
+            .s390x, .sparc, .sparc64, .m68k, .wasm32 => return l.fail("_Float16 as an argument or result is not supported on this processor"),
             else => {},
         };
         const leaf = try l.m.work.take(cabi.Leaf, 1);
@@ -1298,6 +1339,7 @@ pub const Lower = struct {
             },
             .parts => blk: {
                 const slot = try l.newSlot(@max(16, t.size + 7), @max(8, t.alignment));
+                if (!by_address) _ = try l.marked(slot, ty);
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
                     const word_ = l.word();
@@ -1383,7 +1425,7 @@ pub const Lower = struct {
                     }
                 }
             },
-            .x87 => {
+            .x87 => if (l.m.arch == .m68k) try opt.m68k_long.give(l, x.at) else {
                 const r = try l.addr(x.at);
                 _ = try l.blob(if (l.ret.n == 2) "\tfldt 16(%rcx)\n\tfldt (%rcx)\n" else "\tfldt (%rcx)\n", &.{.{ r, Loc.gp(1) }}, .{});
             },
@@ -1617,7 +1659,7 @@ pub const Lower = struct {
                             _ = try list.add(.{ x[@intFromBool(big)], Loc.stack(off) });
                             _ = try list.add(.{ x[@intFromBool(!big)], Loc.stack(off + 8) });
                         },
-                        .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(l.abi, a.t) else 0),
+                        .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87 and l.m.arch != .m68k) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(l.abi, a.t) else 0),
                     }
                 },
             }
@@ -1660,7 +1702,7 @@ pub const Lower = struct {
                 else => .{ .at = dst },
             },
             .x87 => {
-                _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
+                if (l.m.arch == .m68k) try opt.m68k_long.take(l, dst) else _ = try l.blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
                 return .{ .at = dst };
             },
             .parts => {},
@@ -1908,11 +1950,11 @@ pub const Lower = struct {
         }
         const al: i64 = @max(16, alignment);
         const n = try l.binc(.@"and", .i64, try l.binc(.add, .i64, size, 15 + al), -16);
-        const windows = l.abi == .win64 or l.abi == .win_arm64;
+        const probe = l.m.o.probe or l.abi == .win_arm64;
         const text: []const u8 = if (l.m.arch == .x86_64)
             // Every page in order: Windows gives the stack out that way, and elsewhere a guard page may be there.
             "1:\tcmpq $4096, %rax\n\tjb 2f\n\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tsubq $4096, %rax\n\tjmp 1b\n2:\tsubq %rax, %rsp\n\tleaq @OUT@(%rsp), %rax\n"
-        else if (windows)
+        else if (probe)
             "1:\tcmp x0, #4096\n\tb.lo 2f\n\tsub sp, sp, #4096\n\tldr xzr, [sp]\n\tsub x0, x0, #4096\n\tb 1b\n2:\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n"
         else
             "\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n";
@@ -2001,6 +2043,7 @@ pub const Lower = struct {
             },
             else => return,
         }
+        if (c.behind) return l.destroy(.{ .p = try l.load(l.ptr, try l.slotRef(c.slot), false) }, c.ty);
         if (c.flag == none) return l.destroy(try l.slotRef(c.slot), c.ty);
         const yes = try l.newBlock();
         const end = try l.newBlock();

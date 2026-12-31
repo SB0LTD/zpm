@@ -13,7 +13,8 @@
 //!     all other variables and temporaries, and values that are needed after a stop
 //!
 //! The first two words are as other compilers have them. The body is made like every function; then
-//! `move` puts its slots into the frame. Only what is used while the coroutine tells an awaiter that it
+//! `move` puts its slots into the frame, but those that no stop separates from what is read in them
+//! (`passing`). Also what is used while the coroutine tells an awaiter that it
 //! has stopped stays on the stack: from then on another thread may go on with it, or destroy it. To
 //! destroy, the body goes on where it is, sees the flag `destroying` and leaves all blocks.
 
@@ -135,6 +136,13 @@ fn enterFrame(l: *Lower, to: lower.Target, frame: V) Error!void {
     _ = try l.call(to, false, .none, try l.abiRep(.none, 0), &args, false, null);
 }
 
+/// The same for the body `code` of a coroutine in this file. It may leave by a jump to one of another library:
+/// where that changes the register of the module's data (r2 of ELFv2), only a call by address puts it right.
+fn enterBody(l: *Lower, code: *Global, frame: V) Error!void {
+    if (l.m.arch.isPpc()) return enterFrame(l, .{ .ptr = try functionPointer(l, code) }, frame);
+    return enterFrame(l, .{ .sym = try l.m.calleeOf(code) }, frame);
+}
+
 // ---- the function that is called ----
 
 pub fn start(l: *Lower, d: u32) Error!void {
@@ -223,7 +231,7 @@ pub fn start(l: *Lower, d: u32) Error!void {
         gen_unwind.finish(l, 0);
         try l.atEnd(slot, x.ty, y.object);
     }
-    try enterFrame(l, .{ .sym = try m.calleeOf(code) }, p);
+    try enterBody(l, code, p);
     gen_unwind.finish(l, 0);
     if (y.object != none) return gen_stmt.returnStatement(l, &.{ .op = .@"return", .a = y.returned, .loc = y.loc });
     return l.returnValue(v);
@@ -241,7 +249,7 @@ pub fn ending(l: *Lower, d: u32) Error!void {
     const q: Plan = try .of(l, &y);
     const p = try frameParameter(l);
     try l.store(.i8, at(p, q.destroying), try l.con(.i8, 1), false);
-    try enterFrame(l, .{ .sym = try l.m.calleeOf(try l.m.coroutineOf(d)) }, p);
+    try enterBody(l, try l.m.coroutineOf(d), p);
     return l.returnValue(.none);
 }
 /// What `resume` and `destroy` do for std::noop_coroutine().
@@ -441,7 +449,14 @@ fn jump(l: *Lower, frame: V) Error!void {
         .arm, .thumb => opt.arm32.tail,
         .x86 => opt.x86_32.tail,
         .riscv64, .riscv32, .loongarch64 => Loc.gp(1),
-        else => null,
+        // The register each backend wants the target of such a jump in.
+        .mips, .mipsel, .mips64, .mips64el => Loc.gp(25),
+        .powerpc, .powerpc64, .powerpc64le => Loc.gp(12),
+        .s390x => Loc.gp(14),
+        .sparc, .sparc64 => Loc.gp(opt.sparc64.target),
+        .m68k => Loc.gp(9),
+        // A table of functions has no jump without the extension for tail calls.
+        .wasm32 => null,
     };
     if (register) |r| {
         var s = l.newState(false);
@@ -544,6 +559,7 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
     for ([_]u32{ l.exception_slot, l.selector_slot }) |k| if (k != none) {
         f.slots[k].top = true;
     };
+    const passes = try passing(f, s);
     const places = try s.fill(u32, f.n, none);
     for (0..f.nb) |n| {
         const b: B = @intCast(n);
@@ -572,7 +588,7 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
     }
     const offs = try s.fill(u32, f.ns, none);
     for (f.insts[0..f.n]) |*i| {
-        if (i.op != .slot or i.block == none or f.slots[i.aux].top) continue;
+        if (i.op != .slot or i.block == none or f.slots[i.aux].top or passes[i.aux]) continue;
         const x = &f.slots[i.aux];
         const o = &offs[i.aux];
         if (o.* == none) o.* = if (x.keep) x.off else try room(l, x.size, @as(u32, 1) << @intCast(x.log2_align));
@@ -584,6 +600,68 @@ pub fn move(l: *Lower, s: *ir.Scratch) Error!void {
         x.off = 0;
     }
     (try l.m.coroutineOf(l.g.decl)).frame = std.mem.alignForward(u64, co.size, 16);
+}
+
+/// The slots that can stay on the stack: they are only loaded and stored by name, and where the coroutine goes on
+/// nobody reads what was stored before. There is a way from the beginning of the body to all those places,
+/// so these are the slots of which nothing is read, on any way from the beginning, before all of it is stored.
+fn passing(f: *const ir.Func, s: *ir.Scratch) Error![]bool {
+    const r = try s.fill(bool, f.ns, true);
+    for (r, f.slots[0..f.ns]) |*x, *slot| x.* = !slot.keep and !slot.top;
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            var k: u32 = 0;
+            while (f.operand(v, k)) |p| : (k += 1) {
+                if (p.* == none or f.insts[p.*].op != .slot) continue;
+                if (k != 0 or (i.op != .load and i.op != .store) or i.b != none) r[f.insts[p.*].aux] = false;
+            }
+        }
+    }
+    const words = (f.ns + 63) / 64;
+    // In a function this large all of them move.
+    if (@as(u64, words) * f.nb > 1 << 18) {
+        @memset(r, false);
+        return r;
+    }
+    // What is read at or behind the beginning of each block, and what each block stores.
+    const in = try s.fill(u64, words * f.nb, 0);
+    const stored = try s.fill(u64, words * f.nb, 0);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            if (i.op != .load and i.op != .store) continue;
+            const d = &f.insts[i.a];
+            if (d.op != .slot) continue;
+            const at_ = words * b + d.aux / 64;
+            const bit = @as(u64, 1) << @intCast(d.aux % 64);
+            if (i.op == .load) {
+                if (stored[at_] & bit == 0) in[at_] |= bit;
+            } else if (d.imm + i.imm == 0 and i.ty.size() == f.slots[d.aux].size) stored[at_] |= bit;
+        }
+    }
+    var more = true;
+    while (more) {
+        more = false;
+        var k = f.nr;
+        while (k > 0) {
+            k -= 1;
+            const b = f.rpo[k];
+            for (f.succs(b)) |to| for (0..words) |w| {
+                const x = in[words * to + w] & ~stored[words * b + w] & ~in[words * b + w];
+                if (x == 0) continue;
+                in[words * b + w] |= x;
+                more = true;
+            };
+        }
+    }
+    const start_ = words * f.rpo[0];
+    for (r, 0..) |*x, k| if ((in[start_ + k / 64] >> @intCast(k % 64)) & 1 != 0) {
+        x.* = false;
+    };
+    return r;
 }
 
 /// So many bytes more in the frame.

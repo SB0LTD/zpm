@@ -133,6 +133,7 @@ pub const Op = enum(u8) {
     jmp_reg, // b: reg or mem
     ret, // imm: bytes of arguments to take off
     ud2,
+    endbr, // a target of indirect branches
     /// Touches every page from esp down to d, which is a whole number of them below.
     probe,
     /// d <- the address of symbol aux plus imm. Leaves the flags alone.
@@ -667,6 +668,7 @@ pub fn encode(m: M) error{Unsupported}!Bytes {
             if (m.imm != 0) e.half(m.imm);
         },
         .ud2 => e.code(&.{ 0x0f, 0x0b }),
+        .endbr => e.code(&.{ 0xf3, 0x0f, 0x1e, 0xfb }),
         // sub esp, 4096; test [esp], esp; cmp esp, d; jne to the start
         .probe => e.code(&.{ 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x24, 0x24, 0x3b, @intCast(0xe0 | try general(m.d, .i32)), 0x75, 0xf3 }),
         .sym => {

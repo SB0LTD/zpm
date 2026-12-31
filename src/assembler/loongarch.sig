@@ -52,6 +52,10 @@ const mods = std.StaticStringMap(Mod).initComptime(.{
     .{ "pc_lo12", .la_pc_lo },
     .{ "got_pc_hi20", .la_got_hi },
     .{ "got_pc_lo12", .la_got_lo },
+    .{ "pc64_lo20", .la_pc64_lo },
+    .{ "pc64_hi12", .la_pc64_hi },
+    .{ "got64_pc_lo20", .la_got64_lo },
+    .{ "got64_pc_hi12", .la_got64_hi },
     .{ "ie_pc_hi20", .la_ie_hi },
     .{ "ie_pc_lo12", .la_ie_lo },
     .{ "le_hi20", .la_le_hi },
@@ -328,6 +332,27 @@ const Inst = struct {
         try i.put(second | d | (d << 5));
         try a.fixup(.l_lo12, 4, try a.node(.{ .op = .wrap, .a = e, .mod = lo }), 0, 0);
     }
+    /// An address or its place in the GOT, however far away: the upper half is made in `t`.
+    fn wideAddress(i: *Inst, d: u32, t: u32, got: bool) Error!void {
+        const a = i.a;
+        const e = try i.expr();
+        const v = try a.eval(e);
+        if (v.mod != .none or v.minus != types.none or v.plus == types.none) return a.fail("the address of a symbol is needed", .{});
+        const Step = struct { u32, Fix, Mod };
+        const steps = [4]Step{
+            // pcalau12i d; addi.d t, $zero; lu32i.d t; lu52i.d t, t
+            .{ 0x1a00_0000 | d, .l_hi20, if (got) .la_got_hi else .la_pc_hi },
+            .{ 0x02c0_0000 | t, .l_lo12, if (got) .la_got_lo else .la_pc_lo },
+            .{ 0x1600_0000 | t, .l_hi20, if (got) .la_got64_lo else .la_pc64_lo },
+            .{ 0x0300_0000 | t | (t << 5), .l_lo12, if (got) .la_got64_hi else .la_pc64_hi },
+        };
+        for (steps) |s| {
+            try i.put(s[0]);
+            try a.fixup(s[1], 4, try a.node(.{ .op = .wrap, .a = e, .mod = s[2] }), 0, 0);
+        }
+        // ldx.d or add.d d, d, t
+        return i.put((if (got) @as(u32, 0x380c_0000) else 0x0010_8000) | d | (d << 5) | (t << 10));
+    }
     fn jump(i: *Inst, w: u32, kind: Fix) Error!void {
         const e = try i.expr();
         const v = try i.a.eval(e);
@@ -555,10 +580,20 @@ fn one(i: *Inst, r: *const Row) Error!void {
         },
         .la_pc, .la_got, .la_le, .la_ie, .la_gd, .la_ld, .la_abs => {
             const d = try i.g();
-            const e = try i.expr();
             const page = 0x1a00_0000;
             const add = 0x02c0_0000;
             const ld = 0x28c0_0000;
+            // `la.got rd, rj, symbol`: any distance, with a second register.
+            const save = i.l.i;
+            if (i.l.eat(',')) {
+                if (named(i.l.word())) |t| if (t < 32 and i.l.peek() == ',') {
+                    if (r[1] != .la_pc and r[1] != .la_got) return a.unsupported("'{s}' with two registers is not supported", .{r[0]});
+                    if (d == t or d == 0 or t == 0) return a.fail("two registers are needed", .{});
+                    return i.wideAddress(d, t, r[1] == .la_got);
+                };
+                i.l.i = save;
+            }
+            const e = try i.expr();
             switch (r[1]) {
                 .la_pc => return i.pair(d, e, page, .la_pc_hi, add, .la_pc_lo),
                 .la_got => return i.pair(d, e, page, .la_got_hi, ld, .la_got_lo),
@@ -591,6 +626,8 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod) Error!Asm.Relocation {
             .la_abs_hi => 67,
             .la_pc_hi => 71,
             .la_got_hi => 75,
+            .la_pc64_lo => 73,
+            .la_got64_lo => 77,
             .la_le_hi => 83,
             .la_ie_hi => 87,
             .la_ld_hi => 95,
@@ -601,6 +638,8 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod) Error!Asm.Relocation {
             .la_abs_lo => 68,
             .la_pc_lo => 72,
             .la_got_lo => 76,
+            .la_pc64_hi => 74,
+            .la_got64_hi => 78,
             .la_le_lo => 84,
             .la_ie_lo => 88,
             else => null,
@@ -608,7 +647,7 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod) Error!Asm.Relocation {
         else => null,
     };
     const by_symbol = switch (mod) {
-        .none, .la_pc_hi, .la_pc_lo, .la_abs_hi, .la_abs_lo => false,
+        .none, .la_pc_hi, .la_pc_lo, .la_pc64_lo, .la_pc64_hi, .la_abs_hi, .la_abs_lo => false,
         else => true,
     };
     return .{ .kind = k orelse return a.fail("this instruction cannot hold such an address", .{}), .by_symbol = by_symbol };
@@ -719,8 +758,10 @@ test "LoongArch: addresses" {
         \\ la.tls.le $a0, own
         \\ call36 there
         \\ bl there
+        \\ la.got $a0, $t0, there
+        \\ la.pcrel $a0, $t0, there
     , .{ .target = .{ .arch = .loongarch64, .format = .elf } }, mem, &diag);
-    const want = [_]u32{ 75, 76, 71, 72, 83, 84, 110, 66 };
+    const want = [_]u32{ 75, 76, 71, 72, 83, 84, 110, 66, 75, 76, 77, 78, 71, 72, 73, 74 };
     try testing.expectEqual(want.len, out.relocs.len);
     for (want, out.relocs) |w, r| try testing.expectEqual(w, r.kind);
 }

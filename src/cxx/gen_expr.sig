@@ -767,13 +767,19 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
 
 /// The arguments of a function with these parameters, from `first` in the result on.
 pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize) Error![]Arg {
+    return argumentsIn(l, fty, list, first, false);
+}
+/// `backwards`: the last one is computed first.
+fn argumentsIn(l: *Lower, fty: Type, list: u32, first: usize, backwards: bool) Error![]Arg {
     const u = l.u;
     const params = u.types.params_of(fty);
     const xs = u.list(list);
     const args = try l.m.work.take(Arg, first + xs.len);
-    for (xs, args[first..], 0..) |e, *a, k| {
-        const ty = if (k < params.len) params[k] else u.tree(e).ty.bare();
-        a.* = try argument(l, e, ty);
+    for (0..xs.len) |i| {
+        const k = if (backwards) xs.len - 1 - i else i;
+        const ty = if (k < params.len) params[k] else u.tree(xs[k]).ty.bare();
+        const a = &args[first + k];
+        a.* = try argument(l, xs[k], ty);
         a.named = k < params.len;
     }
     return args;
@@ -783,7 +789,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
     if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try l.address(e) }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (l.u.types.kind(ty) == .record) {
         const z = try l.measure(ty);
-        const slot = try l.newSlot(z.size, @max(8, z.alignment));
+        const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
         try l.make(e, try l.slotRef(slot), ty.bare());
         // The caller destroys it.
         try l.later(slot, ty, false);
@@ -871,6 +877,8 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     var self: ?V = null;
     var target: lower.Target = undefined;
     var fty = c.ty;
+    // Of an overloaded `=`: they are computed before the object.
+    var before: ?[]Arg = null;
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
         if (try immediate(l, i, f, into)) |v| return v;
@@ -879,7 +887,16 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         if (try immediate(l, i, f, into)) |v| return v;
         if (!lower.hasThis(u, f)) {
             try l.discard(c.a);
-        } else self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
+        } else {
+            const plain = x.flags.alt and copiesPlainly(u, f);
+            const from = if (plain) try l.address(u.list(x.b)[0]) else null;
+            if (x.flags.alt and !plain) before = try arguments(l, u.decl(f).ty, x.b, 1);
+            self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
+            if (from) |r| {
+                try gen_object.copyObject(l, .{ .p = self.? }, .{ .p = r }, u.decl(u.memberOf(f).?).ty, true);
+                return .{ .v = self.? };
+            }
+        }
     } else if (c.op == .binary and u.types.kind(c.ty) == .bound_member) {
         const o = if (c.sub == @backingInt(Kind.arrow_star)) (try l.expr(c.a)).v else try l.address(c.a);
         const m = (try l.expr(c.b)).at;
@@ -904,7 +921,7 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
             target = .{ .sym = try l.m.calleeOf(g) };
         }
     }
-    const args = try arguments(l, fty, x.b, if (self != null) 1 else 0);
+    const args = before orelse try argumentsIn(l, fty, x.b, if (self != null) 1 else 0, x.flags.alt);
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (x.loc != 0) l.loc = x.loc;
     const r = try l.resultOf(u.types.node(fty).a);
@@ -915,6 +932,12 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
 fn returnsTwice(name: []const u8) bool {
     for ([_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "vfork", "getcontext" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
+}
+
+/// Whether `f` is an assignment that copies the bytes.
+fn copiesPlainly(u: *const unit.Unit, f: u32) bool {
+    const x = u.funcOf(f);
+    return x.role == .operator and x.op == .equal and x.synthesized and x.trivial and classes.isCopyLike(u, f);
 }
 
 /// Members that need no call: what is trivial. Null: it is called.
@@ -931,7 +954,7 @@ fn special(l: *Lower, f: u32, o: V, args: u32, qualified: bool) Error!?Value {
         return .none;
     }
     if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a))) };
-    if (x.role == .operator and x.op == .equal and x.synthesized and x.trivial and classes.isCopyLike(u, f)) {
+    if (copiesPlainly(u, f)) {
         const from = try l.address(u.list(args)[0]);
         try gen_object.copyObject(l, .{ .p = o }, .{ .p = from }, u.decl(class).ty, true);
         return .{ .v = o };
@@ -1024,7 +1047,13 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_frame_address, .__builtin_return_address => {
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
             if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
-            return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) }) };
+            const v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) });
+            if (b == .__builtin_frame_address or !l.m.o.signed_returns) return .{ .v = v };
+            // The signature is between bit 48 and the top, but for bit 55, which says what all of
+            // them were: programs have addresses of 48 bits.
+            const above: i64 = -1 << 48;
+            const top = try l.binc(.sar, .i64, try l.binc(.shl, .i64, v, 8), 63);
+            return .{ .v = try l.bin(.@"or", .i64, try l.binc(.@"and", .i64, v, ~above), try l.binc(.@"and", .i64, top, above)) };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
         .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),

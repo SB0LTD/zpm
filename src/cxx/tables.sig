@@ -31,6 +31,8 @@ fn whereOf(m: *Module, d: u32) Error!Where {
     if (m.isTemplated(d) or m.insideFunction(d)) return .{ .binding = .once };
     const f = vtable.keyFunction(m.u, d);
     if (f == none) return .{ .binding = .once };
+    // Every file that has the inline function has the tables too.
+    if (m.u.funcOf(f).inline_later and try m.hasBody(f)) return .{ .binding = .once };
     return .{ .binding = .external, .defined = try m.hasBody(f) };
 }
 
@@ -106,7 +108,7 @@ pub fn needWith(m: *Module, f: u32) Error!void {
     const list = try vtable.thunks(m.p, &m.work, f);
     for (list.slice()) |*s| try m.need(try thunkOf(m, s));
     const d = u.memberOf(f).?;
-    if (m.isTemplated(d) or vtable.keyFunction(u, d) != f) return;
+    if (m.isTemplated(d) or vtable.keyFunction(u, d) != f or u.funcOf(f).inline_later) return;
     try m.need(try vtableOf(m, d));
     if (u.classOf(d).nvbases != 0) try m.need(try vttOf(m, d));
     if (!std.mem.eql(u8, u.text(u.decl(d).name), "__fundamental_type_info")) return;

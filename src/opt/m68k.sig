@@ -65,6 +65,8 @@ pub const Config = struct {
     dynamic: bool = false,
     /// Nothing but the body: no frame, no return, every register as it comes.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
     /// Receives the operation there is no code for when the function is refused because of one.
@@ -1125,7 +1127,17 @@ fn E(comptime Sink: type) type {
         fn enter(e: *Self) !void {
             if (!e.record) return;
             const at = e.savedPlaces();
-            try e.out(.{ .op = .link, .d = reg_(fp), .imm = @as(i64, at[1]) - e.size });
+            const whole: i64 = if (e.conf.probe) e.size & ~@as(i64, 4095) else 0;
+            try e.out(.{ .op = .link, .d = reg_(fp), .imm = @as(i64, at[1]) - (if (whole != 0) 0 else e.size) });
+            if (whole != 0) {
+                try e.op2(.move, .l, reg_(sp), reg_(d1));
+                try e.op2(.sub, .l, .{ .imm = whole }, reg_(d1));
+                try e.addImm(sp, sp, -4096);
+                try e.out(.{ .op = .tst, .size = .b, .d = top });
+                try e.op2(.cmp, .l, reg_(sp), reg_(d1));
+                try e.out(.{ .op = .bcc, .size = .b, .cc = as.cond(.ne), .imm = -3 });
+                if (whole != e.size) try e.addImm(sp, sp, -(e.size - whole));
+            }
             try e.frame(.{ .cfa = .{ .reg = fp, .off = 8 } });
             try e.frame(.{ .saved = .{ .reg = fp, .off = -8 } });
             if (e.saved_gp != 0) try e.out(.{ .op = .movem_out, .d = .{ .mem = .{ .base = fp, .disp = at[0] } }, .imm = e.saved_gp });
