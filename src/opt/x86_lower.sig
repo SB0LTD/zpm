@@ -268,12 +268,19 @@ pub fn cpuBit(name: []const u8) ?u32 {
     return null;
 }
 const cpu_bits = [_][]const u8{
-    "cmov",            "mmx",          "popcnt",     "sse",        "sse2",             "sse3",       "ssse3",
-    "sse4.1",          "sse4.2",       "avx",        "avx2",       "sse4a",            "fma4",       "xop",
-    "fma",             "avx512f",      "bmi",        "bmi2",       "aes",              "pclmul",     "avx512vl",
-    "avx512bw",        "avx512dq",     "avx512cd",   "avx512er",   "avx512pf",         "avx512vbmi", "avx512ifma",
-    "avx5124vnniw",    "avx5124fmaps", "avx512vpopcntdq", "avx512vbmi2", "gfni",      "vpclmulqdq", "avx512vnni",
-    "avx512bitalg",    "avx512bf16",   "avx512vp2intersect",
+    "cmov", "mmx", "popcnt", "sse", "sse2", "sse3", "ssse3", "sse4.1",
+    "sse4.2", "avx", "avx2", "sse4a", "fma4", "xop", "fma", "avx512f",
+    "bmi", "bmi2", "aes", "pclmul", "avx512vl", "avx512bw", "avx512dq", "avx512cd",
+    "avx512er", "avx512pf", "avx512vbmi", "avx512ifma", "avx5124vnniw", "avx5124fmaps", "avx512vpopcntdq", "avx512vbmi2",
+    "gfni", "vpclmulqdq", "avx512vnni", "avx512bitalg", "avx512bf16", "avx512vp2intersect", "", "",
+    "adx", "abm", "cldemote", "clflushopt", "clwb", "", "cx16", "cx8",
+    "", "f16c", "fsgsbase", "fxsr", "", "", "sahf", "lm",
+    "", "lzcnt", "movbe", "movdir64b", "movdiri", "mwaitx", "osxsave", "",
+    "pku", "", "prfchw", "", "rdpid", "rdrnd", "rdseed", "rtm",
+    "serialize", "", "sha", "shstk", "tbm", "tsxldtrk", "vaes", "waitpkg",
+    "", "xsave", "xsavec", "xsaveopt", "xsaves", "amx-tile", "amx-int8", "amx-bf16",
+    "", "", "", "", "", "avxvnni", "avx512fp16", "x86-64",
+    "x86-64-v2", "x86-64-v3", "x86-64-v4",
 };
 
 pub const Round = union(enum) { none, imm: i64 };
