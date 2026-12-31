@@ -158,6 +158,7 @@ test {
     _ = arm64.as;
     _ = arm64.vector;
     _ = machine;
+    _ = @import("machine_test.sig");
     _ = loongarch64;
     _ = loongarch64.as;
     _ = @import("loongarch64_testing.sig");
