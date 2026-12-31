@@ -1171,7 +1171,7 @@ pub const rv64 =
     \\759d c.not a0
     \\4d9d c.mul a0, a1
     \\8841 c.lw a0, (a1)
-    \\139585036195 sext.b a0, a1
+    \\1395850313558543 sext.b a0, a1
     \\42b8 cm.push {ra}, -16
     \\5eb8 cm.push {ra, s0}, -64
     \\62b8 cm.push {ra, s0-s1}, -32

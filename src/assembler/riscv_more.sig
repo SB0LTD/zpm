@@ -169,7 +169,7 @@ fn one(a: *Asm, l: *Lex, r: *const table.Row) Error!void {
 /// What the manual reserves: groups that do not begin at a multiple of their size, a mask that is
 /// written over while it is needed.
 fn check(a: *Asm, r: *const table.Row, w: u32) Error!void {
-    if ((r.word == 0xce00_4073 and (w >> 20) & 31 != 1 and (w >> 20) & 31 != 5) or (r.word == 0xcdc0_4073 and r.form[0] == 's' and (w >> 15) & 31 != 1 and (w >> 15) & 31 != 5)) return a.fail("only ra and t0 can go there", .{});
+    if ((r.word == 0xce00_4073 and r.form[0] != 'd' and (w >> 20) & 31 != 1 and (w >> 20) & 31 != 5) or (r.word == 0xcdc0_4073 and r.form[0] == 's' and (w >> 15) & 31 != 1 and (w >> 15) & 31 != 5)) return a.fail("only ra and t0 can go there", .{});
     const code = w & 0x7f;
     const d = (w >> 7) & 31;
     const f3 = (w >> 12) & 7;
