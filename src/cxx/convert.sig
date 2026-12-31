@@ -1132,8 +1132,16 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
     // In C the zero at the end may be left out.
     const nul = @intFromBool(!u.options.c);
-    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + nul) return p.failAt(where, "the string does not fit the array", none);
-    return e;
+    if (t.node(ty).flags.unknown) return e;
+    const size = (try layout.sizeOf(u, a, where)).size;
+    const len = t.arrayLen(ty);
+    if (len >= x.b / size + nul) return e;
+    if (!u.options.c) return p.failAt(where, "the string does not fit the array", none);
+    u.log.note(.warning, where, "the string does not fit the array: its end is left out", none);
+    var y = x.*;
+    y.b = @intCast(len * size);
+    y.ty = try t.array(t.node(x.ty).a, len);
+    return p.make(y);
 }
 
 pub fn isCharacter(p: *const Parser, t: Type) bool {

@@ -2261,6 +2261,12 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         if (constexpr and made != none) try keepConstant(p, v);
         return;
     }
+    const tail = p.tail;
+    defer p.tail = tail;
+    p.tail = .{ .wanted = u.decl(v).flags.static or switch (u.scope(u.decl(v).scope).kind) {
+        .block, .function, .params => false,
+        else => true,
+    } };
     var r: u32 = undefined;
     if (whole != none) {
         r = whole;
@@ -2287,6 +2293,13 @@ pub fn initialize(p: *Parser, v: u32, form: Form, e: u32, where: u32) Error!void
         } else if (t.node(ty).flags.unknown) u.decl(v).ty = try t.withCv(n.ty, t.cvOf(ty).is_const, t.cvOf(ty).is_volatile);
     }
     u.decl(v).init = r;
+    if (p.tail.decl != none) {
+        if (p.tail.class != u.classType(ty)) return p.failAt(where, "values for an array member without a length are only for a static variable of this type itself", none);
+        if (u.linkageOf(v)) |k| k.tail = p.tail.decl else {
+            _ = try u.linkages.add(.{ .decl = v, .tail = p.tail.decl });
+            u.decl(v).flags.linkage = true;
+        }
+    }
     if (constexpr and wide.isObject(t, ty)) return keepConstant(p, v);
     if (constexpr and !t.isRef(ty)) {
         // It must have a value; numbers are kept as such.

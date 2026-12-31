@@ -1548,30 +1548,48 @@ pub const Module = struct {
             .object => from = .{ .object = g.n },
             else => {},
         }
-        if (from == .zero or from == .dynamic) {
+        // What stands behind it: `Linkage.tail`.
+        const tail: u32 = if (g.what == .variable) (if (u.linkageOf(g.decl)) |k| k.tail else none) else none;
+        var behind: Start = .zero;
+        var behind_at: u64 = 0;
+        if (tail != none) {
+            const fields = u.fieldsOf(u.classType(u.types.cvOf(g.ty)).?);
+            behind_at = u.fieldOf(fields[fields.len - 1]).offset;
+            behind = try m.startOf(tail);
+            if (behind == .dynamic or from == .dynamic) return m.fail(loc, "the values for an array member without a length are not constant", none);
+            x.size = @max(x.size, behind_at + (try layout.sizeOf(u, u.decl(tail).ty, loc)).size);
+        }
+        if ((from == .zero and behind == .zero) or from == .dynamic) {
             // Where the program says the section, and in the kernel, what is only read stands with the others.
             if (from == .zero and (g.section != null or m.inKernel()) and m.isFixed(g)) x.kind = .rodata;
             return backend.object(m, &x);
         }
         var s: base.Arena = .{ .mem = m.mem };
         const bytes = try s.fill(u8, @intCast(x.size), 0);
-        var relocs: base.List(Reloc) = undefined;
+        // Every word may be an address.
+        const more: u64 = if (behind == .object) u.objects.at(behind.object).n else 0;
+        var relocs: base.List(Reloc) = try .init(&s, @intCast(more + x.size / m.wordSize() + 2 + (if (from == .object) u.objects.at(from.object).n else 0)));
         switch (from) {
             .value => |v| {
-                relocs = try .init(&s, 2);
                 try m.writeCell(bytes, &relocs, &.{ .value = v, .at = 0, .bits = @intCast(x.size * 8), .ty = g.ty.bare(), .set = true }, loc);
             },
             .object => |o| {
                 const y = u.objects.at(o).*;
-                // Every word may be an address.
-                relocs = try .init(&s, @intCast(y.n + x.size / m.wordSize() + 1));
                 for (0..y.n) |k| {
                     const c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
                     if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
                 }
                 try tables.pointersIn(m, &relocs, u.constants.items[y.first..][0..y.n], g.ty, 0, loc);
             },
-            else => unreachable,
+            else => {},
+        }
+        if (behind == .object) {
+            const y = u.objects.at(behind.object).*;
+            for (0..y.n) |k| {
+                var c = u.constants.at(y.first + @as(u32, @intCast(k))).*;
+                c.at += behind_at * 8;
+                if (c.set and c.value != .nothing) try m.writeCell(bytes, &relocs, &c, loc);
+            }
         }
         std.mem.sort(Reloc, relocs.slice(), {}, Reloc.before);
         x.bytes = bytes;

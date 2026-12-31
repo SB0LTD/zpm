@@ -135,7 +135,6 @@ test "C: pointers and numbers without a cast, sides without a value, strings wit
     , &.{});
     // The two conversions and the comparison.
     try std.testing.expectEqual(3, t.warned());
-    try refused("char a[2] = \"abc\"; int main(void) { return 0; }", "does not fit");
 }
 
 test "C: a function that ends without its result" {
@@ -363,7 +362,8 @@ test "C: arrays whose length is said later or never" {
         \\  return sum() != 7 || never[0] != 5 || later.y || head.next->next || other.next != &head;
         \\}
     , &.{});
-    try refused("struct S { int n; char s[]; }; struct S x = { 1, \"abc\" }; int main(void) { return x.n; }", "without a length");
+    try refused("struct S { int n; char s[]; }; int main(void) { struct S x = { 1, \"abc\" }; return x.n; }", "without a length");
+    try refused("struct S { int n; char s[]; }; struct T { struct S s; } x = { { 1, \"abc\" } }; int main(void) { return x.s.n; }", "without a length");
     try refused("int main(void) { int a[]; return 0; }", "length");
 }
 
@@ -416,6 +416,43 @@ test "C: elements of a vector of bool are assigned to" {
         \\}
     , &.{});
     try refused("typedef _Bool b4 __attribute__((ext_vector_type(4))); int main(void) { const b4 r = { 1 }; r[0] = 0; return 0; }", "const");
+}
+
+test "C: values for the array at the end of a static object" {
+    try runs(
+        \\struct S { short n; char s[]; };
+        \\struct P { int n; const char *names[]; };
+        \\static struct S text = { 3, "abc" };
+        \\struct S other = { .s = { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .n = 9 };
+        \\static const struct P list = { 2, { "one", "two", 0 } };
+        \\int main(void) {
+        \\  static struct S inner = { .s = "xy" };
+        \\  if (sizeof text != 2 || text.n != 3 || text.s[2] != 'c' || text.s[3]) return 1;
+        \\  if (other.n != 9 || other.s[0] != 1 || other.s[8] != 9) return 2;
+        \\  return list.names[1][0] != 't' || list.names[2] || inner.n || inner.s[1] != 'y';
+        \\}
+    , &.{});
+}
+
+test "C: values behind a member that was named inside of another, and more than there is room for" {
+    try runs(
+        \\struct In { int a, b, c; };
+        \\struct Out { int first; struct In in; int v[3]; struct In two[2]; int last; };
+        \\static struct Out g = { .in.b = 1, 2, 3, 4, 5, .two[0].c = 6, 7, 8, 9, 10, .v[1] = 11 };
+        \\int main(void) {
+        \\  struct Out o = { .in.a = 1, .in.c = 3, .v[2] = 4, { 5 } };
+        \\  if (g.in.a || g.in.b != 1 || g.in.c != 2 || g.v[0] != 3 || g.v[1] != 11 || g.v[2] != 5) return 1;
+        \\  if (g.two[0].c != 6 || g.two[1].a != 7 || g.two[1].c != 9 || g.last != 10) return 2;
+        \\  return o.in.a != 1 || o.in.b || o.in.c != 3 || o.v[2] != 4 || o.two[0].a != 5;
+        \\}
+    , &.{});
+    try runs(
+        \\int main(void) {
+        \\  int a[2] = { 1, 2, 3, 4 }; struct { int x, y; } s = { 1, 2, 3 }; char t[2] = "abc";
+        \\  return a[1] != 2 || s.y != 2 || t[1] != 'b' || sizeof t != 2;
+        \\}
+    , &.{});
+    try std.testing.expectEqual(3, t.warned());
 }
 
 test "C: types by the name of a mode" {

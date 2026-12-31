@@ -170,6 +170,8 @@ pub const Linkage = struct {
     common: ?bool = null,
     weak_import: bool = false,
     internal: bool = false,
+    /// A variable with the values for the array without a length at the end of this one.
+    tail: u32 = none,
 };
 
 pub const Decl = struct {

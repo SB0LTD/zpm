@@ -186,6 +186,9 @@ pub const Parser = struct {
     /// Static data gets what can be known now: numbers become pointers and back, which a constant
     /// expression does not allow.
     folding: bool = false,
+    /// rules.sig: whether the object that is initialized may have values for the array without a length at
+    /// its end, and the variable with those and the class of the object.
+    tail: struct { wanted: bool = false, class: u32 = none, decl: u32 = none } = .{},
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
     /// The names read last, each at the place its first token says: what could be a type or an
