@@ -94,3 +94,13 @@ test "z/Architecture: vectors, decimal floating point and the rest of the table"
         "srp 0(17,%r1), 0, 1",  ".insn vrz,0,%v1",        "cgrjo %r1, %r2, 0",
     }) |x| try refused(x, elf);
 }
+
+test "LoongArch: LSX, LASX and the rest of the table" {
+    const elf: Target = .{ .arch = .loongarch64, .format = .elf };
+    try check(@import("vectors_loongarch.sig").known, elf, "");
+    for ([_][]const u8{
+        "vadd.b $xr1, $vr2, $vr3",   "xvadd.b $vr1, $xr2, $xr3",   "vadd.b $vr1, $vr2",        "vadd.b $vr1, $vr2, $vr32",  "vseqi.b $vr1, $vr2, 16",
+        "vslli.b $vr1, $vr2, 8",     "vldrepl.d $vr1, $r2, 12",    "vldrepl.d $vr1, $r2, 2048", "vstelm.w $vr1, $r2, 2, 0", "vstelm.d $vr1, $r2, 0, 2",
+        "vld $vr1, $r2, 2048",       "vldi $vr1, 4096",            "vld $f1, $r2, 0",          "vadd.x $vr1, $vr2, $vr3",   "x86adc.b $r1, $r2",
+    }) |x| try refused(x, elf);
+}
