@@ -1091,7 +1091,7 @@ fn matching(l: *Lower, i: u32, f: u32, of: Type, array: bool, plain: bool, align
     const name = try u.symbols.intern(if (array) "operator delete[]" else "operator delete");
     if (class) |c| {
         _ = try lookup.inClass(u, u.classType(of) orelse c, name, .any);
-    } else _ = try lookup.direct(u, u.decl(f).scope, name, lookup.no_limit, .any, mark);
+    } else _ = try lookup.direct(u, u.decl(f).scope, name, lookup.anything, .any, mark);
     for (u.stack.from(mark)) |d| {
         if (u.decl(d).kind != .function) continue;
         const qs = u.types.params_of(u.decl(d).ty);
@@ -1428,10 +1428,27 @@ pub fn initializer(l: *Lower, d: u32) Error!void {
 }
 /// The function that the C library calls before `main`.
 pub fn start(l: *Lower) Error!void {
+    var done: ?u32 = null;
+    if (l.g.n == 65535) if (l.u.mods) |s| {
+        if (s.isInterface()) {
+            const guard = try l.global(try l.m.startGuard());
+            const first = try l.newBlock();
+            const end = try l.newBlock();
+            try l.branch(try l.cmpc(.eq, .i8, try l.load(.i8, guard, false), 0), first, end, 0);
+            l.cur = first;
+            try l.store(.i8, guard, try l.con(.i8, 1), false);
+            done = end;
+        }
+        var i: u32 = 0;
+        while (s.nextImport(&i)) |x| {
+            _ = try l.call(.{ .sym = try l.m.importedStart(x) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
+        }
+    };
     for (l.m.starting.slice()) |d| if (l.m.priorityOf(d) == l.g.n) {
         const g = try l.m.initializerOf(d);
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, false, .none, try l.abiRep(.none, 0), &.{}, false, null);
     };
+    if (done) |b| try l.enter(b);
     return l.returnValue(.none);
 }
 

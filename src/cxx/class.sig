@@ -8,6 +8,7 @@ const objc = @import("objc.sig");
 const unit = @import("unit.sig");
 const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
+const modules = @import("modules.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const old_c = @import("old_c.sig");
@@ -93,8 +94,8 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         // [namespace.memdef]: a friend is not looked for behind the innermost namespace.
         const place = placeFor(p);
         if (isSpace(u, place) and isSpace(u, u.decl(d).scope) and u.decl(d).scope != place) {
-            var x = u.named(u.home(place, n.sym), n.sym);
-            while (x != none and u.decl(x).flags.hidden) x = u.decl(x).next;
+            var x = u.nextSame(u.named(u.home(place, n.sym), n.sym));
+            while (x != none and u.decl(x).flags.hidden) x = u.nextSame(u.decl(x).next);
             if (x == none) d = none;
         }
     }
@@ -110,9 +111,9 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
         // `struct X* p;` declares X in the nearest namespace or block.
         const scope = if (declares or n.sym == none) own else placeFor(p);
-        // A friend declaration can have been the first.
-        d = if (n.sym == none) none else u.named(scope, n.sym);
-        while (d != none and !(u.decl(d).kind == .class and u.decl(d).flags.hidden)) d = u.decl(d).next;
+        // A friend declaration can have been the first, or one of a module that is not seen here.
+        d = if (n.sym == none) none else u.nextSame(u.named(scope, n.sym));
+        while (d != none and !(u.decl(d).kind == .class and (u.decl(d).flags.hidden or !modules.visible(u, d)))) d = u.nextSame(u.decl(d).next);
         if (d == none) {
             d = try newClass(p, scope, n.sym, key, n.loc);
             if (s.flags.friend) u.decl(d).flags.hidden = true;
@@ -125,6 +126,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         }
         try decls.setLinkage(p, d, &a);
     } else if (!s.flags.friend) u.decl(d).flags.hidden = false;
+    if (declares) try modules.again(u, d);
     if (defines) {
         const c = u.classOf(d);
         if (u.options.c and u.options.standard >= 23 and c.complete and n.sym != none) {

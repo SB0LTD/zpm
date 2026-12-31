@@ -14,6 +14,7 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const modules = @import("modules.sig");
 const parser = @import("parser.sig");
 const mangle = @import("mangle.sig");
 const decls = @import("decl.sig");
@@ -573,8 +574,8 @@ pub fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, w
 
 /// The template `name` of this kind that is a member of `scope`, or none.
 fn existing(p: *const Parser, scope: u32, name: Sym) u32 {
-    var d = p.u.named(scope, name);
-    while (d != none) : (d = p.u.decl(d).next) if (p.u.decl(d).kind == .template) return d;
+    var d = p.u.nextSame(p.u.named(scope, name));
+    while (d != none) : (d = p.u.nextSame(p.u.decl(d).next)) if (p.u.decl(d).kind == .template) return d;
     return none;
 }
 
@@ -582,6 +583,7 @@ fn existing(p: *const Parser, scope: u32, name: Sym) u32 {
 /// `outer` is where the declaration stands.
 fn merge(p: *Parser, d: u32, h: Header, outer: u32, lexical: u32, tokens: Range, defined: bool, where: u32) Error!void {
     const u = p.u;
+    try modules.again(u, d);
     const t = u.templateOf(d);
     const instead = isMemberSpecialization(p, outer);
     if (instead) for (u.instances.slice()) |x| {
@@ -796,8 +798,8 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const tokens: Range = .{ .start = start, .end = p.pos };
     const name = u.decl(f).name;
     // Declared before with the same signature?
-    var x = u.named(if (d.name.scope != none) u.home(scope, name) else scope, name);
-    while (x != none) : (x = u.decl(x).next) {
+    var x = u.nextSame(u.named(if (d.name.scope != none) u.home(scope, name) else scope, name));
+    while (x != none) : (x = u.nextSame(u.decl(x).next)) {
         if (u.decl(x).kind != .template) continue;
         const o = u.templateOf(x);
         if (o.pattern == none or o.nparams != h.count or u.decl(o.pattern).kind != .function) continue;
