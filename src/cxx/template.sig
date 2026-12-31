@@ -28,6 +28,7 @@ const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
+const trace = @import("trace.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -1452,7 +1453,8 @@ pub fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     u.decl(d).ty = try u.types.record(d);
     u.decl(d).inner = try u.newScope(.class, o.scope, d);
     u.decl(d).flags.internal = u.decl(u.scope(u.namespaceAround(o.scope)).decl).flags.internal;
-    _ = try u.addInstance(t, args, d, where, .wanted);
+    const i = try u.addInstance(t, args, d, where, .wanted);
+    u.instances.at(i).by = trace.reader(p);
     return d;
 }
 
@@ -1483,6 +1485,8 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     const quiet = u.log.quiet;
     u.log.quiet = 0;
     defer u.log.quiet = quiet;
+    const errors = u.log.errors;
+    defer trace.note(p, c, errors);
     p.depth += 1;
     var args = x.args;
     // Its definition may stand outside of the class template it is a member of.
@@ -1650,7 +1654,8 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     u.decl(f).args = args;
     try takeDefaults(p, t, f, args);
     _ = try decls.functionEnd(p, f);
-    _ = try u.addInstance(t, args, f, where, .made);
+    const i = try u.addInstance(t, args, f, where, .made);
+    u.instances.at(i).by = trace.reader(&saved);
     return f;
 }
 
@@ -1725,8 +1730,11 @@ pub fn variableFor(p: *Parser, t: u32, written: types.Args, where: u32) Error!u3
     defer u.log.quiet = quiet;
     // Its own scope, for what the initializer names.
     const i = try u.addInstance(t, args, v, where, .being_made);
+    u.instances.at(i).by = trace.reader(&saved);
+    const errors = u.log.errors;
     // Whoever needs it next is told as well.
     errdefer u.instances.at(i).args = none;
+    errdefer trace.note(p, v, errors);
     try decls.initializer(p, v);
     u.instances.at(i).state = .made;
     return v;

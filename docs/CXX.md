@@ -216,7 +216,8 @@ Differences without an error at the place:
 - `C... Ts` and `C auto n` are taken as a whole when constraints are compared.
 - A constructor whose parameters need members of the class other than aliases gives no deduction guide.
 - Signatures of redeclared templates with long dependent expressions may not be seen to be the same.
-- `__PRETTY_FUNCTION__` is only the name.
+- `__PRETTY_FUNCTION__` (`spell.sig`) is Clang's, but default template arguments are written too, aliases are written as
+  what they stand for, and lambdas and unnamed classes do not say where they stand.
 - Friend class templates are skipped; a friend with a qualified name does not see the class's parameters.
 - Two empty classes of one type can get the same address when one is in a virtual base.
 - An object that `return` has made is not destroyed when the destructor of a local variable throws afterwards.

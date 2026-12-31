@@ -141,3 +141,31 @@ test "the type of a name in a lambda that copies it" {
         \\}
     , &.{});
 }
+
+test "names of functions" {
+    try runs(
+        \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+        \\namespace ns { enum class Color { red, green = 5 }; enum Plain { one = 1 }; inline namespace v1 { template <class T, class... A> struct box { static const char *who(T *, A...) { return __PRETTY_FUNCTION__; } }; } }
+        \\template <class T> const char *type() { return __PRETTY_FUNCTION__; }
+        \\template <auto V> constexpr const char *value() { return __PRETTY_FUNCTION__; }
+        \\template <class T, int N> T *first(T (&a)[N], const char *&out) { out = __PRETTY_FUNCTION__; return a; }
+        \\struct S { const char *a, *b; S() : a(__func__), b(__PRETTY_FUNCTION__) {} const char *get(int, ...) const { return __PRETTY_FUNCTION__; } virtual const char *v() { return __PRETTY_FUNCTION__; } bool operator<(const S &) { return same(__func__, "operator<"); } };
+        \\int main() {
+        \\  if (!same(type<int>(), "const char *type() [T = int]") || !same(type<const char *const &>(), "const char *type() [T = const char *const &]")) return 1;
+        \\  if (!same(type<void (*)(int, S)>(), "const char *type() [T = void (*)(int, S)]") || !same(type<int[3]>(), "const char *type() [T = int[3]]")) return 2;
+        \\  if (!same(value<ns::Color::green>(), "const char *value() [V = ns::Color::green]") || !same(value<(ns::Color)3>(), "const char *value() [V = (ns::Color)3]")) return 3;
+        \\  if (!same(value<ns::one>(), "const char *value() [V = ns::one]") || !same(value<-4>(), "const char *value() [V = -4]") || !same(value<'x'>(), "const char *value() [V = 'x']")) return 4;
+        \\  int a[2]; const char *p; first(a, p);
+        \\  if (!same(p, "T *first(T (&)[N], const char *&) [T = int, N = 2]")) return 5;
+        \\  if (!same(ns::box<int, char, bool>::who(0, 'a', true), "static const char *ns::box<int, char, bool>::who(int *, char, bool) [T = int, A = <char, bool>]")) return 6;
+        \\  S s; if (!same(s.a, "S") || !same(s.b, "S::S()") || !same(s.get(1), "const char *S::get(int, ...) const") || !same(s.v(), "virtual const char *S::v()") || !(s < s)) return 7;
+        \\  return same(__PRETTY_FUNCTION__, "int main()") ? 0 : 8;
+        \\}
+    , &.{});
+}
+
+test "an error in a template names the instances" {
+    const src = "template <class T> int inner(T x) { return x.nothing; }\ntemplate <class T> struct A { int go(T t) { return inner(t); } };\nint main() { A<int> a; return a.go(1); }";
+    try refused(src, "'inner<int>'");
+    try refused(src, "'A<int>::go'");
+}

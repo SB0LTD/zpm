@@ -105,6 +105,8 @@ test {
     _ = bindings;
     _ = vectors;
     _ = @import("elements.sig");
+    _ = @import("spell.sig");
+    _ = @import("trace.sig");
     _ = inline_asm;
     _ = coroutine;
     _ = gen_coroutine;

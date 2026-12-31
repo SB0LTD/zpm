@@ -15,6 +15,7 @@ const check = @import("check.sig");
 const constant = @import("constant.sig");
 const comparisons = @import("compare.sig");
 const coroutines = @import("coroutine.sig");
+const trace = @import("trace.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -50,6 +51,8 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     const quiet = u.log.quiet;
     if (!compares) u.log.quiet = 0;
     defer u.log.quiet = quiet;
+    const errors = u.log.errors;
+    defer trace.note(p, f, errors);
     const saved = p.*;
     defer p.* = saved;
     const mark = u.stack.len;

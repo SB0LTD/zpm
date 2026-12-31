@@ -393,7 +393,8 @@ pub const Template = struct {
 };
 
 /// A made instance or an explicit specialization: (template, arguments) to its declaration.
-const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State };
+/// `by`: the function or class whose text needed it first (trace.sig).
+const Instance = struct { template: u32, args: types.Args, decl: u32, next: u32, loc: u32, state: State, by: u32 = none };
 pub const State = enum(u8) { wanted, being_made, made, explicit };
 
 pub const ScopeKind = enum(u8) { global, namespace, class, enumeration, function, block, template, params };

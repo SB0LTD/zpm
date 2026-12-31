@@ -22,6 +22,7 @@ const builtins = @import("builtins.sig");
 const guides = @import("guides.sig");
 const stmts = @import("stmt.sig");
 const elements = @import("elements.sig");
+const spell = @import("spell.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -753,9 +754,8 @@ fn readPrimary(p: *Parser) Error!u32 {
         .kw___builtin_offsetof => return builtins.offsetOf(p),
         .kw___func__, .kw___FUNCTION__, .kw___PRETTY_FUNCTION__ => {
             if (p.function == none) return p.fail("there is no function here");
-            // The long form would need the types spelled as Clang does.
-            const n = u.decl(p.function).name;
-            const s = u.text(n);
+            var buf: [4096]u8 = undefined;
+            const s = if (p.at(.kw___PRETTY_FUNCTION__)) spell.pretty(u, p.function, &buf) else spell.short(u, p.function, &buf);
             p.next();
             const at = try u.strings.addAll(s);
             return stringTree(p, where, at, @intCast(s.len), .char);
