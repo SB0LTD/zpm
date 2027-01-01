@@ -1040,25 +1040,27 @@ test "the likeliest words are those of a plain search" {
     try tried.open();
     defer tried.close();
     const words = 5000;
-    const line = 5120;
+    // (the second and the third begin between two fours)
+    const line = 5101;
     const S = struct {
-        var scores: [3 * line]f32 = undefined;
-        var few: [3]Few = undefined;
+        var scores: [4 * line]f32 = undefined;
+        var few: [4]Few = undefined;
     };
     for (&S.scores) |*to| to.* = 12 * Tried.number() * Tried.number();
     // More words that are alike than fit, and one that is no number.
     @memset(S.scores[line..][0..words], 1);
     S.scores[2 * line + 77] = std.math.nan(f32);
     const c = &tried.card;
-    const heat = [_]decoder.Ask.Heat{ .{ .by = 1.25, .seed = 1 }, .{}, .{} };
+    const heat = [_]decoder.Ask.Heat{ .{ .by = 1.25, .seed = 1 }, .{}, .{}, .{ .by = 1.25, .seed = 1 } };
     tried.rounds.heat = c.memory + (1 << 20);
     tried.rounds.few = c.memory + (2 << 20);
     try c.put(c.memory, std.mem.sliceAsBytes(&S.scores));
     try c.put(tried.rounds.heat, std.mem.sliceAsBytes(&heat));
     const ends = [_]u32{ 7, 4999 };
     S.scores[7] = 50;
+    @memcpy(S.scores[3 * line ..], S.scores[0..line]);
     try c.put(c.memory, std.mem.sliceAsBytes(&S.scores));
-    try tried.rounds.likeliest(c, c.memory, line, 3, &.{ .from = 0, .words = words, .ends = &ends, .heat = &heat }, 1, 0);
+    try tried.rounds.likeliest(c, c.memory, line, 4, &.{ .from = 0, .words = words, .ends = &ends, .heat = &heat }, 1, 0);
     try c.get(std.mem.sliceAsBytes(&S.few), tried.rounds.few);
     const few = &S.few[0];
     try std.testing.expect(few.count > 0 and few.count <= more.tops and few.broken == 0);
@@ -1082,6 +1084,12 @@ test "the likeliest words are those of a plain search" {
     try std.testing.expectEqual(most, few.most);
     try std.testing.expectEqual(left, few.left);
     try std.testing.expectApproxEqRel(mass, few.mass, 1e-3);
+    // The same scores elsewhere give the same.
+    const again = &S.few[3];
+    try std.testing.expectEqual(few.count, again.count);
+    for (again.ids[0..again.count]) |id| try std.testing.expect(here[id]);
+    try std.testing.expect(again.most == few.most and again.left == few.left and again.drawn == few.drawn);
+    try std.testing.expectEqualSlices(f32, few.ends[0..2], again.ends[0..2]);
     try std.testing.expectEqual(0, S.few[1].count);
     try std.testing.expectEqual(1, S.few[2].broken);
     // Words drawn from the others come as often as their shares say: of many

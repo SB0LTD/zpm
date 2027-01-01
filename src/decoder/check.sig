@@ -98,6 +98,8 @@ fn go(tokens: []const u32, at: usize, all: ?[]f32) void {
 /// in the same passes that is one token behind.
 fn many(tokens: []const u32, all: []f32) !void {
     const d = &e.decoder;
+    // (what the driver said, when it is that)
+    errdefer if (d.card.trouble().len > 0) std.log.err("{s}", .{d.card.trouble()});
     if (!d.serves()) return error.NotAllOnCard;
     if (decoder.decoder.Decoder.linesOf(e.decoder.plan) < @as(usize, if (slot == 0) 17 else 34)) return error.NoRoom;
     const size = e.model.vocabulary;

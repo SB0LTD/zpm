@@ -1544,10 +1544,12 @@ pub const Part = struct {
         while (done < n) {
             const now = @min(p.lines, n - done);
             const from = x[done * m.width ..][0 .. now * m.width];
-            if (p.out.even) for (0..now) |i| {
-                var halves: [@import("rows.sig").most_in]u16 = undefined;
-                for (from[i * m.width ..][0..m.width], halves[0..m.width]) |one, *to_it| to_it.* = @truncate(@as(u32, @bitCast(one)) >> 16);
-                try c.put(p.normed[1] + 2 * i * kernels.lineOf(m.width), std.mem.sliceAsBytes(halves[0..m.width]));
+            if (p.out.even) {
+                for (0..now) |i| {
+                    var halves: [@import("rows.sig").most_in]u16 = undefined;
+                    for (from[i * m.width ..][0..m.width], halves[0..m.width]) |one, *to_it| to_it.* = @truncate(@as(u32, @bitCast(one)) >> 16);
+                    try c.put(p.normed[1] + 2 * i * kernels.lineOf(m.width), std.mem.sliceAsBytes(halves[0..m.width]));
+                }
             } else try p.bring(p.normed[0], from);
             const last: Work = .{ .n = now, .prompt = p.out.even };
             try p.times(&last, p.normed[@intFromBool(p.out.even)], kernels.lineOf(m.width), &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});

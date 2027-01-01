@@ -1526,7 +1526,8 @@ pub const teams = struct {
         const bins = 512;
         const steps = 32;
         /// Scores that a thread asks for before it needs the first, in pieces
-        /// of four that lie together. (A line has whole sixteens of them.)
+        /// of four that lie together. A line may begin between two of these:
+        /// then `skip` scores before it are read too.
         const ahead = 32;
         const near = 16;
         const Four = @Vector(4, f32);
@@ -1534,10 +1535,10 @@ pub const teams = struct {
         inline fn wordOf(i: u32, j: u32) u32 {
             return i + j / near * (near * threads) + j % near;
         }
-        inline fn some(from: u64, i: u32, line: u32) [ahead]f32 {
+        inline fn some(from: u64, i: u32, count: u32) [ahead]f32 {
             var x: [ahead]f32 = undefined;
             inline for (UpTo(ahead / 4).all) |q| {
-                const four: [4]f32 = at(Four, from)[@min(wordOf(i, q * 4) / 4, line / 4 - 1)];
+                const four: [4]f32 = at(Four, from)[@min(wordOf(i, q * 4) / 4, (count - 1) / 4)];
                 inline for (UpTo(4).all) |l| x[q * 4 + l] = four[l];
             }
             return x;
@@ -1571,7 +1572,9 @@ pub const teams = struct {
             return if (u < 1e-3) u + u * u / 2 else -k.log(@max(1 - u, 1e-9));
         }
         inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
-            const scores = a.p[0] + 4 * @as(u64, row) * a.n[1];
+            const skip: u32 = @truncate((@as(u64, row) * a.n[1]) % 4);
+            const scores = a.p[0] + 4 * (@as(u64, row) * a.n[1] - skip);
+            const count_all = a.n[0] + skip;
             const to = a.p[2] + @as(u64, row) * @sizeOf(Few);
             const by = at(f32, a.p[1] + 8 * @as(u64, row))[0];
             const seed = at(u32, a.p[1] + 8 * @as(u64, row))[1];
@@ -1579,11 +1582,11 @@ pub const teams = struct {
             var most: f32 = -3.0e38;
             var bad: f32 = 0;
             var i = t * near;
-            while (i < a.n[0]) : (i += ahead * threads) {
-                const x = some(scores, i, a.n[1]);
-                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < a.n[0]) {
+            while (i < count_all) : (i += ahead * threads) {
+                const x = some(scores, i, count_all);
+                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip) {
                     if (x[j] != x[j]) bad = 1;
-                    if (!ends(a, wordOf(i, j))) most = @max(most, x[j]);
+                    if (!ends(a, wordOf(i, j) - skip)) most = @max(most, x[j]);
                 };
             }
             most = k.mostOf32(most);
@@ -1598,9 +1601,9 @@ pub const teams = struct {
             most = @max(@max(s[0], s[1]), @max(s[2], s[3]));
             bad = @max(@max(s[4], s[5]), @max(s[6], s[7]));
             i = t * near;
-            while (i < a.n[0]) : (i += ahead * threads) {
-                const x = some(scores, i, a.n[1]);
-                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < a.n[0] and !ends(a, wordOf(i, j))) {
+            while (i < count_all) : (i += ahead * threads) {
+                const x = some(scores, i, count_all);
+                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip and !ends(a, wordOf(i, j) - skip)) {
                     const far = below(most, x[j]);
                     if (far < bins) _ = @atomicRmw(u32, &counts[first_bin + @as(u32, @intFromFloat(far))], .Add, 1, .monotonic);
                 };
@@ -1623,22 +1626,22 @@ pub const teams = struct {
             var first: f32 = -3.0e38;
             var drawn: u32 = 0;
             i = t * near;
-            while (i < a.n[0]) : (i += ahead * threads) {
-                const x = some(scores, i, a.n[1]);
-                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < a.n[0] and !ends(a, wordOf(i, j))) {
+            while (i < count_all) : (i += ahead * threads) {
+                const x = some(scores, i, count_all);
+                inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip and !ends(a, wordOf(i, j) - skip)) {
                     if (below(most, x[j]) < within) {
                         const spot = @atomicRmw(u32, &counts[9], .Add, 1, .monotonic);
-                        ids[spot] = wordOf(i, j);
+                        ids[spot] = wordOf(i, j) - skip;
                         values[spot] = x[j];
                     } else {
                         left = @max(left, x[j]);
                         const score = (k.capped(x[j] * a.f[0], a.f[1]) - high) * by;
                         mass += k.exp(score);
                         if (seed != 0) {
-                            const turn = score - k.log(chance(seed, wordOf(i, j)));
+                            const turn = score - k.log(chance(seed, wordOf(i, j) - skip));
                             if (turn > first) {
                                 first = turn;
-                                drawn = wordOf(i, j);
+                                drawn = wordOf(i, j) - skip;
                             }
                         }
                     }
@@ -1660,7 +1663,7 @@ pub const teams = struct {
             if (seed != 0 and its == @max(@max(s[10], s[11]), @max(s[12], s[13]))) at(u32, to + @offsetOf(Few, "drawn"))[0] = drawn;
             if (t < most_ends) {
                 const id = @as([12]u32, a.n)[4 + t];
-                at(f32, to + @offsetOf(Few, "ends"))[t] = if (id < a.n[0]) at(f32, scores)[id] else -3.0e38;
+                at(f32, to + @offsetOf(Few, "ends"))[t] = if (id < a.n[0]) at(f32, scores)[skip + id] else -3.0e38;
             }
             if (t == 0) {
                 at(u32, to + @offsetOf(Few, "count"))[0] = count;
