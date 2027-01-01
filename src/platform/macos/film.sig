@@ -175,7 +175,7 @@ pub const Writer = struct {
         }
         // Without this the writer holds one kind back until it has enough of
         // the other, and both would wait for ever.
-        if (std.c.getenv("FILM_AS_BEFORE") == null) objc.send(void, in, "setExpectsMediaDataInRealTime:", .{@as(objc.Bool, 1)});
+        objc.send(void, in, "setExpectsMediaDataInRealTime:", .{@as(objc.Bool, 1)});
         objc.send(void, f.writer, "addInput:", .{in});
         return in;
     }

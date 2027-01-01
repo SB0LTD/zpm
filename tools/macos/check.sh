@@ -20,6 +20,5 @@ step demo-run limit 100 "$out/demo" "$out/page"
 sig build-exe -lc -femit-bin="$out/probe" -Mroot=$Z/studio/tools/sandbox_probe.sig && export STUDIO_PROBE="$out/probe"
 sig build-exe -lc -femit-bin="$out/fake_mcp" -Mroot=$Z/studio/tools/mcp_fake.sig && export STUDIO_FAKE_MCP="$out/fake_mcp"
 parts tools/macos/modules.txt 300
-step film-before env FILM_AS_BEFORE=1 sig test -lc --dep objc -Mroot=src/platform/mp4_win32.sig -Mobjc=src/platform/macos/objc.sig # (for a comparison only)
 grep -h "python:\|it said:\|pictures at" "$out"/*.txt
 echo "$bad failed"; exit $((bad > 0))
