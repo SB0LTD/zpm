@@ -14,8 +14,8 @@ constant uint sgs = 4;
 constant uint sgs = 1;
 #endif
 constant uint side = sgs == 4 ? 64 : 32;
-kernel void run(device const half* xs [[buffer(0)]], device const half* ws [[buffer(1)]], device float* out [[buffer(2)]], uint t [[thread_position_in_threadgroup]], uint2 g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], threadgroup T* s [[threadgroup(0)]]) {
-  const uint row = g.x * side, column = g.y * side;
+kernel void run(device const half* xs [[buffer(0)]], device const half* ws [[buffer(1)]], device float* out [[buffer(2)]], uint2 t2 [[thread_position_in_threadgroup]], uint2 g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], threadgroup T* s [[threadgroup(0)]]) {
+  const uint t = t2.x, row = g.x * side, column = g.y * side;
   simdgroup_float8x8 c[4][4];
   for (uint m = 0; m < 4; m++) for (uint n = 0; n < 4; n++) c[m][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   threadgroup T* x = s + simd / 2 * 32 * D; threadgroup T* w = s + side * D + simd % 2 * 32 * D;

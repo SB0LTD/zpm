@@ -8,7 +8,7 @@ for i in 0..<rows * n { a[i] = UInt16(0x3000 + (i * 7919) % 1024) }
 for i in 0..<n * n { b[i] = UInt16(0x3000 + (i * 104729) % 1024) }
 for (name, v, t, deep, fill) in [("4 SIMD groups, float", 0, "float", 64, 1), ("4 SIMD groups, float, 32 deep", 0, "float", 32, 1), ("4 SIMD groups, half", 0, "half", 64, 1), ("4 SIMD groups, half, filled once", 0, "half", 64, 0), ("4 SIMD groups, float, filled once", 0, "float", 64, 0),
   ("1 SIMD group, float", 1, "float", 64, 1), ("1 SIMD group, half", 1, "half", 64, 1), ("1 SIMD group, half, filled once", 1, "half", 64, 0), ("1 SIMD group, half, 32 deep", 1, "half", 32, 1), ("1 SIMD group, from the memory", 3, "half", 64, 1)] {
-  let o = MTLCompileOptions(); o.preprocessorMacros = ["V": v as NSObject, "T": t as NSObject, "D": deep as NSObject, "FILL": fill as NSObject]; o.fastMathEnabled = true
+  let o = MTLCompileOptions(); o.preprocessorMacros = ["V": v as NSObject, "T": t as NSObject, "D": deep as NSObject, "FILL": fill as NSObject]
   do {
     let p = try d.makeComputePipelineState(function: d.makeLibrary(source: text, options: o).makeFunction(name: "run")!)
     let side = v == 0 ? 64 : 32, threads = v == 0 ? 128 : 32
