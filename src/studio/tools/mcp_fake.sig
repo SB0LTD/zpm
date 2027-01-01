@@ -2,11 +2,12 @@
 //! speaks over its pipes; the HTTP tests call `answer` directly. The kind of
 //! server is the last argument.
 const std = @import("std");
+const windows = @import("builtin").os.tag == .windows;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var line: [2048]u8 = undefined;
     const raw = init.args.vector;
-    const n = std.unicode.utf16LeToUtf8(&line, raw[0..@min(raw.len, 600)]) catch return 9;
+    const n = if (windows) std.unicode.utf16LeToUtf8(&line, raw[0..@min(raw.len, 600)]) catch return 9 else joined(raw, &line);
     const kind = line[(std.mem.findScalarLast(u8, line[0..n], ' ') orelse 0) + 1 .. n];
     if (std.mem.find(u8, line[0..n], " pr ") != null or std.mem.find(u8, line[0..n], " issue ") != null) return pullRequests(line[0..n]);
     if (is(kind, "chatty")) say("Starting up...\nnot json {\n");
@@ -17,7 +18,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var have: usize = 0;
     while (true) {
         var got: u32 = 0;
-        if (ReadFile(GetStdHandle(@bitCast(@as(i32, -10))), s.in[have..].ptr, @intCast(@min(s.in.len - have, 65536)), &got, null) == 0 or got == 0) return 0;
+        if (!windows) {
+            got = readAll(0, s.in[have..][0..@min(s.in.len - have, 65536)], false);
+            if (got == 0) return 0;
+        } else if (ReadFile(GetStdHandle(@bitCast(@as(i32, -10))), s.in[have..].ptr, @intCast(@min(s.in.len - have, 65536)), &got, null) == 0 or got == 0) return 0;
         have += got;
         while (std.mem.findScalar(u8, s.in[0..have], '\n')) |end| {
             const request = s.in[0..end];
@@ -34,11 +38,51 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 }
 
+/// The words of the command line with a blank between them.
+fn joined(words: anytype, out: []u8) usize {
+    var w: std.Io.Writer = .fixed(out);
+    for (words) |x| w.print("{s} ", .{x}) catch break;
+    return std.mem.trimEnd(u8, w.buffered(), " ").len;
+}
+/// One piece, or all there is until the buffer is full.
+fn readAll(fd: c_int, out: []u8, whole: bool) u32 {
+    var n: usize = 0;
+    while (n < out.len) {
+        const got = std.c.read(fd, out[n..].ptr, out.len - n);
+        if (got <= 0) break;
+        n += @intCast(got);
+        if (!whole) break;
+    }
+    return @intCast(n);
+}
+fn writeAll(fd: c_int, bytes: []const u8) bool {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = std.c.write(fd, bytes[at..].ptr, bytes.len - at);
+        if (n <= 0) return false;
+        at += @intCast(n);
+    }
+    return true;
+}
+
 /// A stand-in for GitHub's "gh", beside whose folder "pr.json" is what there
 /// is; "gh.log" gets what it was asked to make.
 fn pullRequests(asked: []const u8) u8 {
     var buf: [60_000]u8 = undefined;
     var n: u32 = 0;
+    if (!windows) {
+        if (std.mem.find(u8, asked, " create ") != null) {
+            const log = std.c.open("../gh.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
+            return @intFromBool(log < 0 or !writeAll(log, asked));
+        }
+        const f = std.c.open("../pr.json", .{ .ACCMODE = .RDONLY });
+        if (f < 0) {
+            _ = writeAll(2, "no pull requests found for branch\n");
+            return 1;
+        }
+        say(buf[0..readAll(f, &buf, true)]);
+        return 0;
+    }
     if (std.mem.find(u8, asked, " create ") != null) {
         const log = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("..\\gh.log"), 0x40000000, 0, null, 2, 0, null);
         _ = WriteFile(log, asked.ptr, @intCast(asked.len), &n, null);
@@ -141,6 +185,10 @@ fn is(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 fn say(bytes: []const u8) void {
+    if (!windows) {
+        if (!writeAll(1, bytes)) std.c._exit(0);
+        return;
+    }
     var at: usize = 0;
     while (at < bytes.len) {
         var n: u32 = 0;

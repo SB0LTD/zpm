@@ -224,7 +224,7 @@ fn sleepBackoff(policy: retry.RetryPolicy, attempt: u8, status: u16, retry_after
 
 fn sleepMs(ms: u32) void {
     if (@import("builtin").os.tag == .macos) {
-        var left: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(ms % 1000 * 1_000_000) };
+        var left: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
         while (std.c.nanosleep(&left, &left) != 0) {}
         return;
     }

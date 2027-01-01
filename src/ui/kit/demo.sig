@@ -141,7 +141,8 @@ fn inSpace(w: anytype) !void {
     const g = try kit.canvas_soft.Target.init(S.hard_px[0..size], w.width, w.height);
     try save(9, "gl", try g.png(&S.png));
     try save(9, "soft", try t.png(&S.png));
-    if (apart > size / 400) return error.PicturesDiffer;
+    // (a Mac without a graphics card takes other points still)
+    if (apart > size / @as(usize, if (mac) 100 else 400)) return error.PicturesDiffer;
 }
 extern "opengl32" fn glFinish() callconv(.c) void;
 

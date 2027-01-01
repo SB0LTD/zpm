@@ -2,10 +2,12 @@
 //! only walked then. Windows says that there was a change, not where; what
 //! did not change is known by its date and size and is not read again.
 //! Never waits. Network folders may stay silent: look at those from time to
-//! time as well.
+//! time as well. macOS: the same, with what watch_mac.sig has.
 const std = @import("std");
 const services = @import("studio_services");
 const sys = services.sys;
+const on_mac = @import("watch_mac.sig");
+const mac = @import("builtin").os.tag == .macos;
 
 const Win = struct {
     extern "kernel32" fn FindFirstChangeNotificationW([*:0]const u16, c_int, u32) callconv(.winapi) ?*anyopaque;
@@ -19,7 +21,7 @@ const changes: u32 = 0x1 | 0x2 | 0x8 | 0x10;
 pub fn Watch(comptime max: usize) type {
     return struct {
         const Self = @This();
-        const Slot = struct { base: u64 = 0, folder: u64 = 0, handle: ?*anyopaque = null, since: u64 = 0, last: u64 = 0 };
+        const Slot = struct { base: u64 = 0, folder: u64 = 0, handle: if (mac) ?*on_mac.Mark else ?*anyopaque = null, since: u64 = 0, last: u64 = 0 };
         pub const Changed = struct { base: u64, folder: u64 };
 
         slots: [max]Slot = @splat(.{}),
@@ -30,6 +32,10 @@ pub fn Watch(comptime max: usize) type {
             const s = for (&w.slots) |*s| {
                 if (s.handle == null) break s;
             } else return false;
+            if (mac) {
+                s.* = .{ .base = base, .folder = folder, .handle = on_mac.open(path) orelse return false };
+                return true;
+            }
             var native: sys.PathBuf = undefined;
             var wide: [sys.path_max + 8]u16 = undefined;
             const p = sys.native(path, &native) catch return false;
@@ -47,13 +53,13 @@ pub fn Watch(comptime max: usize) type {
         /// `folder` 0: all of this base.
         pub fn remove(w: *Self, base: u64, folder: u64) void {
             for (&w.slots) |*s| if (s.handle != null and s.base == base and (folder == 0 or s.folder == folder)) {
-                _ = Win.FindCloseChangeNotification(s.handle);
+                if (mac) on_mac.close(s.handle.?) else _ = Win.FindCloseChangeNotification(s.handle);
                 s.* = .{};
             };
         }
         pub fn close(w: *Self) void {
             for (&w.slots) |*s| if (s.handle != null) {
-                _ = Win.FindCloseChangeNotification(s.handle);
+                if (mac) on_mac.close(s.handle.?) else _ = Win.FindCloseChangeNotification(s.handle);
                 s.* = .{};
             };
         }
@@ -63,10 +69,10 @@ pub fn Watch(comptime max: usize) type {
         pub fn next(w: *Self, now: u64, quiet_ms: u64) ?Changed {
             for (&w.slots) |*s| {
                 if (s.handle == null) continue;
-                if (Win.WaitForSingleObject(s.handle, 0) == 0) {
+                if (if (mac) on_mac.changed(s.handle.?) else Win.WaitForSingleObject(s.handle, 0) == 0) {
                     if (s.since == 0) s.since = now;
                     s.last = now;
-                    _ = Win.FindNextChangeNotification(s.handle);
+                    if (!mac) _ = Win.FindNextChangeNotification(s.handle);
                 }
                 if (s.since == 0 or (now -| s.last < quiet_ms and now -| s.since < 10 * quiet_ms)) continue;
                 s.since = 0;
@@ -90,7 +96,7 @@ test "watch: a change is told once, after it is quiet" {
     try testing.expect(!w.add(1, 3, "C:\\no such folder at all"));
     try testing.expect(w.next(1000, 0) == null);
     try temp.write("sub\\a.txt", "two!");
-    // Windows tells it with a short delay.
+    // The system tells it with a short delay.
     const end = sys.monotonicMs() + 5000;
     while (w.next(2000, 500) == null and w.slots[0].since == 0 and sys.monotonicMs() < end) {}
     const c = w.next(2600, 500) orelse w.next(4000, 500).?;

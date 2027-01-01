@@ -506,3 +506,7 @@ test "walk: names are listed up to a number" {
     names.end(".");
     try testing.expectEqualStrings("In: a, b and 2 more.", try w.done());
 }
+
+test {
+    if (builtin.os.tag == .macos) _ = @import("walk_mac.sig");
+}

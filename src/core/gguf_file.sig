@@ -65,9 +65,11 @@ const posix = if (native_os != .windows) struct {
     extern "c" fn munmap(addr: *anyopaque, length: usize) callconv(.c) c_int;
 
     const O_RDONLY: c_int = 0;
-    const O_CLOEXEC: c_int = 0o2000000;
+    const O_CLOEXEC: c_int = if (native_os == .macos) 0x1000000 else 0o2000000;
     const PROT_READ: c_int = 1;
     const MAP_PRIVATE: c_int = 0x02;
+    const MAP_ANONYMOUS: c_int = if (native_os == .macos) 0x1000 else 0x20;
+    extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) callconv(.c) i64;
     const MAP_FAILED: [*]const u8 = @ptrFromInt(~@as(usize, 0));
 } else struct {};
 
@@ -225,9 +227,11 @@ pub const GgufFile = struct {
 
         // Get file size via fstat
         var stat_buf: [144]u8 = undefined; // Linux x86_64 stat is 144 bytes
-        const stat_ok = posix.fstat(fd, @ptrCast(&stat_buf));
         var file_size: u64 = 0;
-        if (stat_ok == 0) {
+        if (native_os == .macos) {
+            // (its stat is another struct; every read here names its place)
+            file_size = @intCast(@max(posix.lseek(fd, 0, 2), 0));
+        } else if (posix.fstat(fd, @ptrCast(&stat_buf)) == 0) {
             // st_size is at offset 48 on Linux x86_64 (i64)
             const size_ptr: *const i64 = @ptrCast(@alignCast(stat_buf[48..56].ptr));
             file_size = @intCast(@max(size_ptr.*, 0));
@@ -267,7 +271,7 @@ pub const InferenceArena = struct {
     /// Default arena size: 1 GB virtual reservation.
     /// For Qwen3-0.6B with 2048 context: ~60 MB committed.
     const DEFAULT_CAPACITY: usize = 1024 * 1024 * 1024; // 1 GB
-    const PAGE_SIZE: usize = 4096;
+    const PAGE_SIZE: usize = if (native_os == .macos) 16384 else 4096; // (Apple's processors have large ones)
 
     /// Create an inference arena. Reserves virtual address space.
     pub fn init() ?InferenceArena {
@@ -279,7 +283,7 @@ pub const InferenceArena = struct {
             const base = win32.VirtualAlloc(null, capacity, win32.MEM_RESERVE, win32.PAGE_READWRITE) orelse return null;
             return .{ .base = base, .committed = 0, .used = 0, .capacity = capacity };
         } else {
-            const base = posix.mmap(null, capacity, 0, posix.MAP_PRIVATE | 0x20, -1, 0); // MAP_ANONYMOUS = 0x20
+            const base = posix.mmap(null, capacity, 0, posix.MAP_PRIVATE | posix.MAP_ANONYMOUS, -1, 0);
             if (base == posix.MAP_FAILED) return null;
             return .{ .base = @ptrCast(@constCast(base.?)), .committed = 0, .used = 0, .capacity = capacity };
         }

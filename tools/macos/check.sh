@@ -18,4 +18,13 @@ sw_vers
 step objc sig test -lc $Z/platform/macos/objc.sig
 step demo-build demo
 step demo-run "$out/demo" "$out/page"
+# The parts side by side: each in its own process, its output whole.
+while read -r name args; do
+  case "$name" in "#"*|"") continue;; esac
+  ( timeout=600; step "$name" perl -e 'alarm shift; exec @ARGV' $timeout sig test -lc $args; exit $bad ) > "$out/$name.step" 2>&1 &
+  echo "$!" > "$out/$name.pid"
+done < tools/macos/modules.txt
+for p in "$out"/*.pid; do
+  wait "$(cat "$p")" || bad=$((bad + 1)); cat "${p%.pid}.step"; rm "$p" "${p%.pid}.step"
+done
 echo "$bad failed"; exit $((bad > 0))

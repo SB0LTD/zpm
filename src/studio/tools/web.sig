@@ -11,10 +11,12 @@
 //! A redirect to another host is not followed: the user allowed one host.
 //! It is reported, and the model can ask for the new address.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const http = @import("zpm_http");
 const tlsc = @import("tls_client");
-const w32 = @import("win32");
+const mac = builtin.os.tag == .macos;
+const w32 = if (mac) struct {} else @import("win32");
 const protocol = @import("engine_protocol");
 const json = @import("json.sig");
 const html_text = @import("html_text.sig");
@@ -95,7 +97,7 @@ const special_v4 = [_]struct { u32, u6 }{
      .{ 0xA83F8110, 32 },
 };
 
-/// Replaced in tests; the real one asks Windows and connects.
+/// Replaced in tests; the real one asks the system and connects.
 pub const Network = struct {
     ctx: *anyopaque,
     resolve: *const fn (ctx: *anyopaque, host: []const u8, out: []Address) Error![]const Address,
@@ -111,6 +113,7 @@ fn resolveSystem(_: *anyopaque, host: []const u8, out: []Address) Error![]const 
     if (host.len >= name.len) return error.BadUrl;
     @memcpy(name[0..host.len], host);
     name[host.len] = 0;
+    if (mac) return resolveMac(@ptrCast(&name), out);
     var hints: w32.addrinfo = .{ .ai_socktype = w32.SOCK_STREAM, .ai_protocol = w32.IPPROTO_TCP };
     var list: ?*w32.addrinfo = null;
     if (w32.getaddrinfo(@ptrCast(&name), null, &hints, &list) != 0) return error.NoSuchHost;
@@ -128,7 +131,41 @@ fn resolveSystem(_: *anyopaque, host: []const u8, out: []Address) Error![]const 
     return out[0..n];
 }
 
-extern "ws2_32" fn getpeername(w32.SOCKET, *anyopaque, *c_int) callconv(.winapi) c_int;
+fn resolveMac(name: [*:0]const u8, out: []Address) Error![]const Address {
+    const c = std.c;
+    var hints = std.mem.zeroes(c.addrinfo);
+    hints.socktype = c.SOCK.STREAM;
+    hints.protocol = c.IPPROTO.TCP;
+    var list: ?*c.addrinfo = null;
+    if (@backingInt(c.getaddrinfo(name, null, &hints, &list)) != 0) return error.NoSuchHost;
+    defer if (list) |l| c.freeaddrinfo(l);
+    var n: usize = 0;
+    var item = list;
+    while (item) |a| : (item = a.next) {
+        // (length and family are a byte each here; the address begins where
+        // it does on Windows)
+        const raw: [*]const u8 = @ptrCast(a.addr orelse continue);
+        const address: Address = if (a.family == c.AF.INET) .{ .v4 = raw[4..8].* } else if (a.family == c.AF.INET6) .{ .v6 = raw[8..24].* } else continue;
+        // More addresses than can be checked: none is used.
+        if (n == out.len) return error.NoSuchHost;
+        out[n] = address;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+const Peer = struct {
+    extern "ws2_32" fn getpeername(w32.SOCKET, *anyopaque, *c_int) callconv(.winapi) c_int;
+};
+/// The other end's address, as the system keeps it.
+fn peerOf(stream: *net.Stream, out: *align(8) [128]u8) bool {
+    if (mac) {
+        var len: std.c.socklen_t = out.len;
+        return std.c.getpeername(stream.fd, @ptrCast(out), &len) == 0;
+    }
+    var len: c_int = out.len;
+    return Peer.getpeername(stream.fd, out, &len) == 0;
+}
 
 fn connectSystem(_: *anyopaque, stream: *net.Stream, address: Address, port: u16, ms: u32) Error!void {
     var buf: [48]u8 = undefined;
@@ -136,8 +173,12 @@ fn connectSystem(_: *anyopaque, stream: *net.Stream, address: Address, port: u16
     stream.connect(address.format(&buf), port, ms) catch |err| return failure(err);
     // And what is at the other end is that address.
     var peer: [128]u8 align(8) = undefined;
-    var len: c_int = peer.len;
-    if (getpeername(stream.fd, &peer, &len) != 0) return error.ConnectFailed;
+    if (!peerOf(stream, &peer)) return error.ConnectFailed;
+    // (two bytes say what kind of address follows)
+    if (mac and peer[1] != @as(u8, switch (address) {
+        .v4 => std.c.AF.INET,
+        .v6 => std.c.AF.INET6,
+    })) return error.ConnectFailed;
     const same = switch (address) {
         .v4 => |a| std.mem.eql(u8, peer[4..8], &a),
         .v6 => |a| std.mem.eql(u8, peer[8..24], &a),

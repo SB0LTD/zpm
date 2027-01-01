@@ -1,6 +1,6 @@
-//! SHA-256 and SHA-1 through the system (Windows CNG, macOS CommonCrypto), which uses the processor's SHA
-//! instructions when it has them: a 50 GB model is checked in about half a
-//! minute, where portable code needs several.
+//! SHA-256 and SHA-1 through the system (Windows CNG, macOS CommonCrypto),
+//! which uses the processor's SHA instructions when it has them: a 50 GB model
+//! is checked in about half a minute, where portable code needs several.
 const std = @import("std");
 const w32 = @import("win32");
 const mac = @import("builtin").os.tag == .macos;
