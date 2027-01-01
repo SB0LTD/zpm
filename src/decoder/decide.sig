@@ -410,10 +410,17 @@ pub const Decider = struct {
         var at: usize = 0;
         while (at < d.held_len and at + 1 < n and d.held[at] == ids[at]) at += 1;
         d.held_len = 0;
+        // Layers that carry states come back to the place where this text
+        // parts from the last, for the next that parts there too.
+        const common = at;
+        at = e.decoder.goBack(0, common);
+        if (at == common) e.decoder.mark(0) catch return error.EngineFailed;
         while (at + 1 < n) {
-            const some: usize = @min(n - 1 - at, e.decoder.batch);
+            var some: usize = @min(n - 1 - at, e.decoder.batch);
+            if (at < common) some = @min(some, common - at);
             e.read(0, ids[at..][0..some], null, at, engine.Never{}) catch return error.EngineFailed;
             at += some;
+            if (at == common) e.decoder.mark(0) catch return error.EngineFailed;
         }
         e.write(ids[n - 1 ..], &.{Row{ .slot = 0, .place = @intCast(n - 1) }}) catch return error.EngineFailed;
         @memcpy(d.held[0..n], ids);

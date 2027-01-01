@@ -9,6 +9,7 @@ const model = @import("model.sig");
 const kernels = @import("card_kernels.sig");
 const kept = @import("kept.sig");
 const adapter = @import("adapter.sig");
+const states = @import("states.sig");
 const decoder = @import("decoder.sig");
 const watching = @import("card_look.sig");
 const form = @import("look_form.sig");
@@ -341,7 +342,16 @@ const Layer = struct {
     after_forward: u64,
     q_norm: u64,
     k_norm: u64,
-    /// Slot, keys then values, group.
+    /// Of a layer that carries a state; see `model.Layer`.
+    mixed: Held,
+    zed: Held,
+    alpha: Held,
+    beta: Held,
+    filter: u64,
+    rate: u64,
+    step: u64,
+    gain: u64,
+    /// Slot, keys then values, group; or slot and what states.sig says.
     memory: u64,
 };
 
@@ -469,6 +479,22 @@ pub const Part = struct {
     /// What another card gave for the same rows, when the cards add up what
     /// they gave among themselves.
     theirs: u64 = 0,
+    /// For layers that carry states, and for the gates of the others: what
+    /// questions and gates came as, or what goes into the short sum and what
+    /// comes of it; the gates; what steers the rule, as it came and as it is
+    /// used; the lengths of queries and keys; and what the rule gives.
+    fused: u64 = 0,
+    summed: u64 = 0,
+    zed: u64 = 0,
+    alpha: u64 = 0,
+    beta: u64 = 0,
+    rates: u64 = 0,
+    lengths: u64 = 0,
+    given: u64 = 0,
+    /// Rows that follow each other in one conversation: the first, how many,
+    /// and the slot, four words for each; and the first of each row's run.
+    runs: u64 = 0,
+    begins: u64 = 0,
 
     const staging_bytes = 16 << 20;
     pub const staging = staging_bytes;
@@ -502,7 +528,7 @@ pub const Part = struct {
     pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
         const without = decoder.expertsHere(m, p.plan, index);
-        var all: u64 = aligned(p.plan.slots * p.shape.slotBytes());
+        var all: u64 = aligned(p.slotBytes(m, index) * p.plan.slots);
         inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
@@ -516,9 +542,22 @@ pub const Part = struct {
         return all;
     }
 
+    /// Bytes of a layer's memory of one conversation.
+    fn slotBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
+        return if (m.carries(index)) 4 * m.delta.size() else p.shape.slotBytes();
+    }
+    /// Of all layers and conversations that are here.
+    pub fn memoryBytes(p: *const Part) u64 {
+        const m = p.m orelse return 0;
+        var all: u64 = 0;
+        for (p.first..p.first + p.layers.len) |i| all += p.slotBytes(m, i) * p.plan.slots;
+        return all;
+    }
+
     /// Whether the kernels can run this model.
     pub fn knows(m: *const model.Model, plan: decoder.Plan) bool {
-        return kept.Shape.of(plan.kind, m.head, m.groups, plan.context).size <= 512 and m.width % 4 == 0 and m.head % 4 == 0;
+        return kept.Shape.of(plan.kind, m.head, m.groups, plan.context).size <= 512 and m.width % 4 == 0 and m.head % 4 == 0 and
+            (!m.stateful() or (m.delta.key <= kernels.most_key and m.delta.key % 4 == 0 and m.delta.value % 4 == 0));
     }
     pub fn begin(p: *Part, m: *const model.Model, plan: decoder.Plan) void {
         p.* = .{};
@@ -571,9 +610,11 @@ pub const Part = struct {
     fn buffers(p: *Part, m: *const model.Model) u64 {
         const from = p.used;
         const width = kernels.lineOf(m.width);
-        const wide = kernels.lineOf(p.cut.heads * m.head);
+        const wide = @max(kernels.lineOf(p.cut.heads * m.head), kernels.lineOf(m.delta.out()));
         const q_line = kernels.lineOf(p.asked(m)[0]);
         const k_line = kernels.lineOf(p.asked(m)[1]);
+        const d = m.delta;
+        const gates = if (m.family.stateful) wide else 0;
         const used = p.usedOf(m);
         const inner = @max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner));
         const n = p.batch;
@@ -609,6 +650,16 @@ pub const Part = struct {
             .{ &p.parts, 4 * n * used },
             .{ &p.order, 2 * 4 * n * used },
             .{ &p.answers, 4 * n * used * width },
+            .{ &p.fused, if (m.family.stateful) 4 * n * @max(kernels.lineOf(2 * m.heads * m.head), kernels.lineOf(d.mixed())) else 0 },
+            .{ &p.summed, 4 * n * kernels.lineOf(d.mixed()) },
+            .{ &p.zed, 4 * n * gates },
+            .{ &p.alpha, 4 * n * d.values },
+            .{ &p.beta, 4 * n * d.values },
+            .{ &p.rates, 8 * n * d.values },
+            .{ &p.lengths, 8 * n * d.keys },
+            .{ &p.given, 4 * n * kernels.lineOf(d.out()) },
+            .{ &p.runs, if (m.stateful()) 16 * n else 0 },
+            .{ &p.begins, if (m.stateful()) 4 * n else 0 },
         };
         inline for (list) |one| {
             one[0].* = p.card.memory + p.used;
@@ -673,13 +724,21 @@ pub const Part = struct {
                 .after_forward = try p.vector(from.after_forward),
                 .q_norm = try p.vector(from.q_norm),
                 .k_norm = try p.vector(from.k_norm),
-                .memory = p.hold(p.plan.slots * p.shape.slotBytes()),
+                .mixed = try p.matrix(.all(&from.mixed), &.{}, pool, room, progress),
+                .zed = try p.matrix(.all(&from.zed), &.{}, pool, room, progress),
+                .alpha = try p.matrix(.all(&from.alpha), &.{}, pool, room, progress),
+                .beta = try p.matrix(.all(&from.beta), &.{}, pool, room, progress),
+                .filter = try p.vector(from.filter),
+                .rate = try p.vector(from.rate),
+                .step = try p.vector(from.step),
+                .gain = try p.vector(from.gain),
+                .memory = p.hold(p.slotBytes(m, i) * p.plan.slots),
             };
         }
     }
     /// What is added to the rows of q, k or v that this card makes.
     fn biasOf(p: *const Part, m: *const model.Model, comptime which: usize, bias: model.Vector) model.Vector {
-        if (bias.len == 0) return bias;
+        if (bias.len == 0 or p.cut.count == 1) return bias;
         const l = &m.layers[0];
         const s = p.slice(m, ([_][]const u8{ "q", "k", "v" })[which], ([_]*const model.Matrix{ &l.q, &l.k, &l.v })[which]);
         return bias[s.first..][0..s.out];
@@ -744,6 +803,21 @@ pub const Part = struct {
         return p.layers[layer - p.first].memory + slot * p.shape.slotBytes() + group * p.shape.groupBytes();
     }
 
+    /// The states of a layer that carries them, in one conversation.
+    pub fn takeState(p: *Part, layer: usize, slot: usize, to: []u8) Error!void {
+        try p.card.here();
+        try p.card.get(to, p.layers[layer - p.first].memory + slot * to.len);
+    }
+    pub fn putState(p: *Part, layer: usize, slot: usize, from: []const u8) Error!void {
+        try p.card.here();
+        try p.card.put(p.layers[layer - p.first].memory + slot * from.len, from);
+    }
+    pub fn clearStates(p: *Part, slot: usize) Error!void {
+        const m = p.m.?;
+        try p.card.here();
+        for (p.layers, p.first..) |*l, i| if (m.carries(i)) try p.card.zero(l.memory + slot * p.slotBytes(m, i), p.slotBytes(m, i));
+    }
+
     /// Rows on their way through the layers.
     const Pass = struct {
         work: Work,
@@ -757,6 +831,8 @@ pub const Part = struct {
         /// What the last part of a layer gave: it is added where the next
         /// begins.
         given: u64 = 0,
+        /// Conversations that the rows belong to, for states.
+        runs: usize = 0,
         /// Whose layers' inputs are wanted on the host.
         taps: ?*const @import("head.sig").Taps = null,
     };
@@ -915,7 +991,7 @@ pub const Part = struct {
             if (l.shared_router.out > 0) try p.lookEach(.copy, s.n, argsOf(.{ p.votes, p.lookAt(look, layer, .alone) }, .{}, 0));
             look.known[layer].experts = true;
         }
-        if (!backs) return;
+        if (!backs or m.carries(layer)) return;
         const groups = p.cut.groups;
         const sees = if (m.near(layer)) m.window else 1 << 30;
         for (s.ask.rows, look.wanted[0..s.n], 0..) |row, wanted, i| if (wanted) {
@@ -1014,6 +1090,19 @@ pub const Part = struct {
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
         for (0..tables) |i| try c.put(p.turns + 8 * i * p.batch * turned, std.mem.sliceAsBytes(turns[i * table_line * turned ..][0 .. n * turned]));
+        var runs: usize = 0;
+        if (m.stateful()) {
+            var table: [batch][4]u32 = undefined;
+            var begins: [batch]u32 = undefined;
+            var first: usize = 0;
+            while (states.runAt(ask.rows, first)) |run| : (first += run.count) {
+                table[runs] = .{ @intCast(run.first), @intCast(run.count), @intCast(run.slot), 0 };
+                @memset(begins[run.first..][0..run.count], @intCast(run.first));
+                runs += 1;
+            }
+            try c.put(p.runs, std.mem.sliceAsBytes(table[0..runs]));
+            try c.put(p.begins, std.mem.sliceAsBytes(begins[0..n]));
+        }
         var work: Work = .{ .n = n, .prompt = ask.prompt };
         if (p.pairs.len > 0) for (&work.wanted, 0..) |*wanted, i| {
             var shares: [batch]f32 = undefined;
@@ -1030,7 +1119,29 @@ pub const Part = struct {
             .kind = @backingInt(@as(kernels.Store, if (ask.prompt) .bf16 else .f32)),
             .how = @intFromBool(ask.prompt),
             .tables = tables,
+            .runs = runs,
         };
+    }
+    /// What a layer with a state makes of the rows at `normed`, which it takes
+    /// in, goes to `fresh`.
+    fn carry(p: *Part, s: *const Pass, l: *const Layer) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const d = m.delta;
+        const n = s.n;
+        const width = kernels.lineOf(m.width);
+        const line = kernels.lineOf(d.mixed());
+        const wide = kernels.lineOf(d.out());
+        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.mixed, .to = p.fused, .line = line }, .{ .h = &l.zed, .to = p.zed, .line = wide } });
+        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.alpha, .to = p.alpha, .line = d.values }, .{ .h = &l.beta, .to = p.beta, .line = d.values } });
+        try c.each(.short, n * line, argsOf(.{ p.fused, l.filter, l.memory, p.rows, p.begins, p.summed }, .{ line, d.mixed(), d.kernel, d.size() }, 0));
+        try c.each(.recall, s.runs * d.mixed(), argsOf(.{ p.fused, l.memory, p.runs }, .{ line, d.mixed(), d.kernel, d.size() }, 0));
+        try c.each(.lengths, n * 2 * d.keys, argsOf(.{ p.summed, p.lengths }, .{ line, 2 * d.keys, d.key }, states.small));
+        try c.each(.rates, n * d.values, argsOf(.{ p.alpha, p.beta, l.rate, l.step, p.rates }, .{d.values}, 0));
+        try c.team(.rule, argsOf(.{ p.summed, l.memory, p.given, p.lengths, p.rates, p.runs }, .{ s.runs, d.values, d.value, d.key, d.keys, line, wide, d.size(), d.history() }, 1 / @sqrt(@as(f32, @floatFromInt(d.key)))));
+        try c.team(.norm, argsOf(.{ p.given, l.gain, p.given }, .{ d.value, n * d.values, d.values, wide, wide, 0 }, m.eps));
+        try c.each(.gated, n * wide, argsOf(.{ p.zed, p.given, p.mixed[s.how] }, .{ s.kind, 0 }, 0));
+        try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
     }
     /// What the heads of this card read goes to `fresh`.
     fn attend(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!void {
@@ -1059,7 +1170,12 @@ pub const Part = struct {
             try p.fetch(t.room[0 .. n * m.width], p.x);
             t.keep(layer, t.room[0 .. n * m.width], m.width);
         };
-        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
+        if (m.carries(layer)) return p.carry(s, l);
+        // With a gate for each number that a head sees.
+        const gated = m.family.stateful;
+        const asks: Job = if (gated) .{ .h = &l.q, .to = p.fused, .line = kernels.lineOf(2 * heads * m.head) } else .{ .h = &l.q, .to = p.q, .line = q_line };
+        try p.times(&s.work, p.normed[s.how], width, &.{ asks, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
+        if (gated) try c.each(.split, n * q_line, argsOf(.{ p.fused, p.q, p.zed }, .{ m.head, asks.line, q_line, heads * m.head }, 0));
         const turning = if (m.still(layer)) 0 else turned;
         if (l.q_norm != 0 and m.family.norms_after) {
             try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ q_size, n, 1, q_line, q_line, 0 }, m.eps));
@@ -1085,6 +1201,7 @@ pub const Part = struct {
         try c.team(switch (p.plan.kind) {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
+        if (gated) try c.each(.shut, n * wide, argsOf(.{ p.mixed[s.how], p.zed }, .{s.kind}, 0));
         try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
     }
     /// The norm of what a part of a layer gave, in the families that have it.
@@ -1374,7 +1491,7 @@ pub const Driver = struct {
     cuLaunchKernel: *const fn (?*anyopaque, u32, u32, u32, u32, u32, u32, u32, ?*anyopaque, [*]const ?*const anyopaque, ?*anyopaque) callconv(.c) c_int,
 
     pub fn load() ?Driver {
-        if (builtin.os.tag != .windows) return null;
+        if (builtin.os.tag != .windows and !on_mac) return null;
         const system_folder_only = 0x800;
         const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return null;
         var d: Driver = undefined;

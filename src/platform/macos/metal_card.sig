@@ -271,7 +271,7 @@ fn release(b: *Buffer) c_int {
 
 /// Numbers along the inner side that a product has in shared memory at once:
 /// 64 or 32. For tools that measure.
-pub var depth: u32 = 32;
+pub var depth: u32 = 64;
 /// The products of matrices in Apple's own instructions; null: there are none
 /// for this kernel, and it runs as it was translated.
 fn byHand(name: []const u8, out: []u8, shared: *u32) ?[]const u8 {

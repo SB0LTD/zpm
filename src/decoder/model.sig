@@ -5,6 +5,7 @@ const std = @import("std");
 const exported = @import("model_export");
 const gguf = exported.gguf;
 const Storage = exported.Storage;
+const states = @import("states.sig");
 pub const Type = exported.quantize.Type;
 
 pub const Error = error{
@@ -47,6 +48,10 @@ pub const Family = struct {
     experts: bool = false,
     /// The header may give factors for words, layers and scores.
     scaled: bool = false,
+    /// Most layers carry a state in the place of keys and values, and what
+    /// the others see goes through a gate. The norm that is called that after
+    /// attention stands before the forward part.
+    stateful: bool = false,
 };
 pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
@@ -63,6 +68,7 @@ const families = [_]Family{
     .{ .name = "phi3", .joined = true, .joined_gate = true },
     .{ .name = "gemma2", .long_words = true, .bend = .gelu, .wide_every = 2, .capped = true },
     .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
+    .{ .name = "qwen35", .stateful = true },
 };
 
 pub const Matrix = struct {
@@ -96,6 +102,8 @@ pub const Vector = []const f32;
 pub const Layer = struct {
     /// Empty, as `forward_norm`, when only what comes out is normed.
     attention_norm: Vector,
+    /// In a stateful family each head has its numbers and then as many more,
+    /// the gate of what it sees.
     q: Matrix,
     k: Matrix,
     v: Matrix,
@@ -123,6 +131,19 @@ pub const Layer = struct {
     /// Of what attention and the forward part give, before it is added.
     after_attention: Vector,
     after_forward: Vector,
+    /// Of a layer with a state (states.sig), which has no q, k and v; `o` is
+    /// its too. Queries, keys and values in one; what gates the output; and
+    /// what each value head forgets and learns.
+    mixed: Matrix,
+    zed: Matrix,
+    alpha: Matrix,
+    beta: Matrix,
+    /// [tap][channel] of the short sum.
+    filter: Vector,
+    /// For each value head, and the last for each number of a value.
+    rate: Vector,
+    step: Vector,
+    gain: Vector,
 };
 
 /// Whether the matrix of a layer with this name belongs to its experts, when
@@ -173,6 +194,10 @@ pub const Model = struct {
     part_gain: f32,
     out_gain: f32,
     layers: []Layer,
+    /// Of the layers with a state.
+    delta: states.Shape = .{},
+    /// How many layers of its kind stand before each.
+    order: []usize = &.{},
     words: Matrix,
     norm: Vector,
     out: Matrix,
@@ -193,6 +218,24 @@ pub const Model = struct {
     /// Whether a layer sees only `window` places.
     pub fn near(m: *const Model, layer: usize) bool {
         return m.window > 0 and (m.family.wide_every == 0 or (layer + 1) % m.family.wide_every != 0);
+    }
+    /// Whether a layer carries a state in the place of keys and values.
+    pub fn carries(m: *const Model, layer: usize) bool {
+        return m.layers[layer].mixed.out > 0;
+    }
+    pub fn stateful(m: *const Model) bool {
+        return m.delta.keys > 0;
+    }
+    /// Of the layers from `first` up to `end`, those with a state or those
+    /// without.
+    pub fn countOf(m: *const Model, first: usize, end: usize, carrying: bool) usize {
+        var n: usize = 0;
+        for (first..end) |i| n += @intFromBool(m.carries(i) == carrying);
+        return n;
+    }
+    /// The longest row that goes into a matrix.
+    pub fn widest(m: *const Model) usize {
+        return @max(@max(m.width, m.inner), @max(m.heads * m.head, m.delta.out()));
     }
     /// Whether a layer leaves its heads as they are at every place.
     pub fn still(m: *const Model, layer: usize) bool {
@@ -268,7 +311,12 @@ pub const Model = struct {
         m.groups = try m.countOr("attention.head_count_kv", m.heads);
         m.head = try m.countOr("attention.key_length", m.width / m.heads);
         m.context = try m.count("context_length");
-        const layers = try m.count("block_count");
+        var layers = try m.count("block_count");
+        // Layers at the end that only guess further tokens are left alone.
+        while (m.family.stateful and layers > 1) : (layers -= 1) {
+            var b: [64]u8 = undefined;
+            if (m.tensor(std.fmt.bufPrint(&b, "blk.{d}.nextn.eh_proj.weight", .{layers - 1}) catch unreachable) == null) break;
+        }
         if (m.heads > 1024 or m.heads % m.groups != 0 or m.head % 2 != 0 or m.head > 4096 or layers > 1024) return error.Damaged;
         if (@max(m.width, @max(m.inner, m.heads * m.head)) > @import("rows.sig").most_in) return m.no("its layers are wider than this engine runs", .{});
         if (try m.countOr("attention.value_length", m.head) != m.head) return m.no("its keys and values differ in length", .{});
@@ -287,7 +335,10 @@ pub const Model = struct {
         m.inner = @max(m.inner, shared);
         m.window = try m.countOr("attention.sliding_window", if (m.family.wide_every == 2) 4096 else 0);
         if (m.family.norms_after and m.window > 0) return m.no("some of its layers see only a window, which is not known here for {s}", .{m.family.name});
-        if (m.own("rope.dimension_sections") != null) return m.no("it gives its tokens places in a picture, which is not known here", .{});
+        m.delta = .{};
+        if (m.family.stateful) try m.readStates();
+        // (For words all places of a picture are the same one.)
+        if (m.own("rope.dimension_sections") != null and !m.family.stateful) return m.no("it gives its tokens places in a picture, which is not known here", .{});
         m.attention_cap = if (m.family.capped) @floatCast(m.real("attn_logit_softcapping") orelse 50) else 0;
         m.out_cap = if (m.family.capped) @floatCast(m.real("final_logit_softcapping") orelse 30) else 0;
         // The largest Gemma 2 and Gemma 3 are the ones that differ in this.
@@ -313,6 +364,8 @@ pub const Model = struct {
         try m.readTurns(asked);
 
         m.layers = m.space.take(Layer, layers) catch return error.NotEnoughMemory;
+        m.order = m.space.take(usize, layers) catch return error.NotEnoughMemory;
+        var kinds = [2]usize{ 0, 0 };
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         for (m.layers, 0..) |*l, i| {
@@ -333,19 +386,24 @@ pub const Model = struct {
             if (router.out > 0 and !common and m.tensor(N.of(&b, i, "ffn_up_shexp.weight")) != null) return m.no("its layers also have experts that all tokens share, which are not known here", .{});
             const end = if (router.out > 0) "_exps.weight" else ".weight";
             const times = @max(1, router.out);
+            const carrying = m.family.stateful and m.tensor(N.of(&b, i, "attn_q.weight")) == null;
+            m.order[i] = kinds[@intFromBool(carrying)];
+            kinds[@intFromBool(carrying)] += 1;
+            const d = m.delta;
+            const asks = if (m.family.stateful) 2 * wide else wide;
             l.* = .{
                 .attention_norm = if (m.family.norms_after) &.{} else try m.vector(N.of(&b, i, "attn_norm.weight"), m.width),
-                .q = if (m.family.joined) all.some(0, wide) else try m.matrix(N.of(&b, i, "attn_q.weight"), wide, m.width),
-                .k = if (m.family.joined) all.some(wide, narrow) else try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
-                .v = if (m.family.joined) all.some(wide + narrow, narrow) else try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
-                .o = try m.matrix(N.of(&b, i, "attn_output.weight"), m.width, wide),
-                .q_bias = try m.maybe(N.of(&b, i, "attn_q.bias"), wide),
+                .q = if (carrying) .{} else if (m.family.joined) all.some(0, wide) else try m.matrix(N.of(&b, i, "attn_q.weight"), asks, m.width),
+                .k = if (carrying) .{} else if (m.family.joined) all.some(wide, narrow) else try m.matrix(N.of(&b, i, "attn_k.weight"), narrow, m.width),
+                .v = if (carrying) .{} else if (m.family.joined) all.some(wide + narrow, narrow) else try m.matrix(N.of(&b, i, "attn_v.weight"), narrow, m.width),
+                .o = if (carrying) try m.matrix(N.of(&b, i, "ssm_out.weight"), m.width, d.out()) else try m.matrix(N.of(&b, i, "attn_output.weight"), m.width, wide),
+                .q_bias = try m.maybe(N.of(&b, i, "attn_q.bias"), asks),
                 .k_bias = try m.maybe(N.of(&b, i, "attn_k.bias"), narrow),
                 .v_bias = try m.maybe(N.of(&b, i, "attn_v.bias"), narrow),
                 .o_bias = try m.maybe(N.of(&b, i, "attn_output.bias"), m.width),
                 .q_norm = try m.maybe(N.of(&b, i, "attn_q_norm.weight"), if (m.family.norms_after) wide else m.head),
                 .k_norm = try m.maybe(N.of(&b, i, "attn_k_norm.weight"), if (m.family.norms_after) narrow else m.head),
-                .forward_norm = if (m.family.norms_after) &.{} else try m.vector(N.of(&b, i, "ffn_norm.weight"), m.width),
+                .forward_norm = if (m.family.norms_after) &.{} else try m.vector(N.of(&b, i, if (m.family.stateful) "post_attention_norm.weight" else "ffn_norm.weight"), m.width),
                 .gate = if (m.family.joined_gate) both.some(0, m.inner) else try m.matrix(N.with(&b, i, "ffn_gate", end), times * inner, m.width),
                 .up = if (m.family.joined_gate) both.some(m.inner, m.inner) else try m.matrix(N.with(&b, i, "ffn_up", end), times * inner, m.width),
                 .down = try m.matrix(N.with(&b, i, "ffn_down", end), times * m.width, inner),
@@ -354,11 +412,50 @@ pub const Model = struct {
                 .shared_up = if (common) try m.matrix(N.of(&b, i, "ffn_up_shexp.weight"), shared, m.width) else .{},
                 .shared_down = if (common) try m.matrix(N.of(&b, i, "ffn_down_shexp.weight"), m.width, shared) else .{},
                 .shared_router = if (common) try m.matrix(N.of(&b, i, "ffn_gate_inp_shexp.weight"), 1, m.width) else .{},
-                .after_attention = try m.maybe(N.of(&b, i, "post_attention_norm.weight"), m.width),
+                .after_attention = if (m.family.stateful) &.{} else try m.maybe(N.of(&b, i, "post_attention_norm.weight"), m.width),
                 .after_forward = try m.maybe(N.of(&b, i, "post_ffw_norm.weight"), m.width),
+                .mixed = if (carrying) try m.matrix(N.of(&b, i, "attn_qkv.weight"), d.mixed(), m.width) else .{},
+                .zed = if (carrying) try m.matrix(N.of(&b, i, "attn_gate.weight"), d.out(), m.width) else .{},
+                .alpha = if (carrying) try m.matrix(N.of(&b, i, "ssm_alpha.weight"), d.values, m.width) else .{},
+                .beta = if (carrying) try m.matrix(N.of(&b, i, "ssm_beta.weight"), d.values, m.width) else .{},
+                .filter = if (carrying) try m.filter(N.of(&b, i, "ssm_conv1d.weight")) else &.{},
+                .rate = if (carrying) try m.vector(N.of(&b, i, "ssm_a"), d.values) else &.{},
+                .step = if (carrying) try m.vector(N.of(&b, i, "ssm_dt.bias"), d.values) else &.{},
+                .gain = if (carrying) try m.vector(N.of(&b, i, "ssm_norm.weight"), d.value) else &.{},
             };
             if ((l.q_norm.len == 0) != (l.k_norm.len == 0)) return error.Damaged;
         }
+        // A model all of whose layers look back has no states to care for.
+        if (kinds[1] == 0) m.delta = .{};
+    }
+    /// The shape of the layers with a state.
+    fn readStates(m: *Model) Error!void {
+        const values = try m.count("ssm.time_step_rank");
+        const inner = try m.count("ssm.inner_size");
+        const s: states.Shape = .{
+            .keys = try m.count("ssm.group_count"),
+            .key = try m.count("ssm.state_size"),
+            .values = values,
+            .value = inner / values,
+            .kernel = try m.count("ssm.conv_kernel"),
+        };
+        if (inner % values != 0 or values % s.keys != 0 or values > 1024) return error.Damaged;
+        if (s.key > states.most_key or s.value > 4096 or s.kernel > 64 or s.out() > @import("rows.sig").most_in) return m.no("the states of its layers are larger than this engine holds", .{});
+        m.delta = s;
+    }
+    /// The weights of the short sum. The file holds the taps of a channel
+    /// together; here the channels of a tap are.
+    fn filter(m: *Model, name: []const u8) Error!Vector {
+        const taps = m.delta.kernel;
+        const channels = m.delta.mixed();
+        const w = try m.matrix(name, channels, taps);
+        const out = m.space.take(f32, taps * channels) catch return error.NotEnoughMemory;
+        var one: [64]f32 = undefined;
+        for (0..channels) |c| {
+            exported.quantize.decodeRow(w.type, w.row(c), one[0..taps]) catch return error.Damaged;
+            for (one[0..taps], 0..) |x, tap| out[tap * channels + c] = x;
+        }
+        return out;
     }
 
     /// The speed at which each pair of a head turns, and how a model made for

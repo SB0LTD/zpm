@@ -15,6 +15,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const card = builtin.cpu.arch == .nvptx64;
+/// On the processor, for the tests, the threads of a team are played.
+const play = if (card) struct {} else @import("card_play.sig");
 
 /// Threads of a block, for the kernels of `list` and for the teams.
 pub const block = 256;
@@ -434,7 +436,98 @@ pub const list = struct {
         }
         at(f32, a.p[3])[i] = sum;
     }
+
+    // Of layers that carry a state; see states.sig. Lengths of lines are in
+    // numbers. "Runs" are rows that follow each other in one conversation:
+    // u32 each, the first row, how many, the slot and nothing.
+
+    /// Questions that came with their gates: for each head its numbers and as
+    /// many of the gate. p: from (f32), questions, gates (f32). n: numbers of a
+    /// head, length of a line of `from`, of the two others, numbers of a row
+    /// there. An item is a number of a line.
+    pub fn split(i: u32, a: Args) void {
+        const row = i / a.n[2];
+        const c = i % a.n[2];
+        const from = at(f32, a.p[0] + 4 * @as(u64, row) * a.n[1]);
+        const inside = c < a.n[3];
+        const where = (c / a.n[0]) * 2 * a.n[0] + c % a.n[0];
+        at(f32, a.p[1])[i] = if (inside) from[where] else 0;
+        at(f32, a.p[2])[i] = if (inside) from[where + a.n[0]] else 0;
+    }
+    /// x = x / (1 + exp(-gate)). p: x, gate (f32). n: how x is stored.
+    pub fn shut(i: u32, a: Args) void {
+        const x = if (a.n[0] == @backingInt(Store.f32)) at(f32, a.p[0])[i] else if (a.n[0] == @backingInt(Store.bf16)) brain(at(u16, a.p[0])[i]) else half(at(u16, a.p[0])[i]);
+        store(a.n[0], a.p[0], i, x / (1 + exp(-at(f32, a.p[1])[i])));
+    }
+    /// The short sum over the last tokens of each channel, bent.
+    /// p: x (f32), the filter ([tap][channel], the last tap for the token
+    /// itself), states, slot and place of each row, the first row of each
+    /// row's run (u32), out (f32). n: length of a line of x and of out,
+    /// channels, taps, numbers of the state of a slot, which begins with the
+    /// channels of the earlier tokens, the oldest first. An item is a number
+    /// of a line.
+    pub fn short(i: u32, a: Args) void {
+        const row = i / a.n[0];
+        const c = i % a.n[0];
+        if (c >= a.n[1]) {
+            at(f32, a.p[5])[i] = 0;
+            return;
+        }
+        const before = a.n[2] - 1;
+        const inside = row - at(u32, a.p[4])[row];
+        const held = at(f32, a.p[2] + 4 * @as(u64, at(u32, a.p[3] + 8 * @as(u64, row))[0]) * a.n[3]);
+        const weights = at(f32, a.p[1]);
+        var sum: f32 = 0;
+        var tap: u32 = 0;
+        while (tap < a.n[2]) : (tap += 1) {
+            const x = if (inside + tap < before) held[@as(u64, inside + tap) * a.n[1] + c] else at(f32, a.p[0])[@as(u64, row + tap - before) * a.n[0] + c];
+            sum += x * weights[@as(u64, tap) * a.n[1] + c];
+        }
+        at(f32, a.p[5])[i] = sum / (1 + exp(-sum));
+    }
+    /// Afterwards: the last tokens of each run become the earlier ones.
+    /// p: x (f32), states, runs. n: as above. An item is a channel of a run.
+    pub fn recall(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const of = at(u32, a.p[2] + 16 * @as(u64, i / a.n[1]));
+        const before = a.n[2] - 1;
+        const held = at(f32, a.p[1] + 4 * @as(u64, of[2]) * a.n[3]);
+        var to: u32 = 0;
+        while (to < before) : (to += 1) {
+            const from = of[1] + to;
+            held[@as(u64, to) * a.n[1] + c] = if (from < before) held[@as(u64, from) * a.n[1] + c] else at(f32, a.p[0])[@as(u64, of[0] + from - before) * a.n[0] + c];
+        }
+    }
+    /// 1 / sqrt(sum of squares + f0) of each head of queries and keys.
+    /// p: rows (f32), out (f32). n: length of a line, heads in it, numbers of
+    /// a head. An item is a head.
+    pub fn lengths(i: u32, a: Args) void {
+        const x = at(f32, a.p[0] + 4 * (@as(u64, i / a.n[1]) * a.n[0] + (i % a.n[1]) * a.n[2]));
+        var sum: f32 = a.f[0];
+        var k: u32 = 0;
+        while (k < a.n[2]) : (k += 1) sum = @mulAdd(f32, x[k], x[k], sum);
+        at(f32, a.p[1])[i] = 1 / @sqrt(sum);
+    }
+    /// What a value head keeps of its state and how much it learns:
+    /// exp(rate * log(1 + exp(alpha + step))) and 1 / (1 + exp(-beta)).
+    /// p: alpha, beta (f32, by row and head), rate, step (f32, by head), out
+    /// (two f32 for each row and head). n: heads. An item is a head of a row.
+    pub fn rates(i: u32, a: Args) void {
+        const head = i % a.n[0];
+        const x = at(f32, a.p[0])[i] + at(f32, a.p[3])[head];
+        // log(1 + y) for y up to 1, as a series in y / (2 + y).
+        const y = exp(-@abs(x));
+        const s = y / (2 + y);
+        const two = s * s;
+        var sum: f32 = 0;
+        inline for (UpTo(8).all) |j| sum = @mulAdd(f32, sum, two, 1 / real(15 - 2 * j));
+        const soft = @max(x, 0) + 2 * s * sum;
+        at(f32, a.p[4])[2 * i] = exp(at(f32, a.p[2])[head] * soft);
+        at(f32, a.p[4])[2 * i + 1] = 1 / (1 + exp(-at(f32, a.p[1])[i]));
+    }
 };
+/// Numbers of a key that `rule` takes at most.
+pub const most_key = 128;
 pub const Kernel = std.meta.DeclEnum(list);
 
 // ── Teams ───────────────────────────────────────────────────────────────────
@@ -451,10 +544,12 @@ pub inline fn getEight(comptime T: type, s: Shared, i: u32) T {
 }
 /// Waits for all threads of the block.
 pub inline fn wait() void {
+    if (!card) return play.wait();
     asm volatile ("bar.sync 0;" ::: .{ .memory = true });
 }
 /// The value of the thread of 32 whose number differs in the bits of `by`.
 inline fn other(x: f32, comptime by: u32) f32 {
+    if (!card) return play.other(x, by);
     return @bitCast(asm volatile ("shfl.sync.bfly.b32 %[r], %[x], %[by], 31, -1;"
         : [r] "=r" (-> u32),
         : [x] "r" (@as(u32, @bitCast(x))),
@@ -571,6 +666,81 @@ pub const teams = struct {
     }
     pub const norm = Norm(true);
     pub const pass = Norm(false);
+
+    /// The rule of the layers that carry a state, for all rows of a run one
+    /// after the other (states.sig has the lines). A block has 32 numbers of
+    /// the values of one head; four threads share one, each with 32 numbers of
+    /// its column of S, which stay with the thread from the first row to the
+    /// last. Keys and values: multiples of 4 numbers, a key `most_key` at most.
+    /// p: queries, keys and values of each row (f32), states, out (f32), what
+    /// `lengths` and `rates` gave, runs. n: runs, value heads, numbers of a
+    /// value, of a key, key heads, length of a line of the rows, of a line of
+    /// out, numbers of the state of a slot, of those before S. f0: what
+    /// queries are multiplied with beside their length.
+    pub const rule = struct {
+        /// Query and key of two rows: one is read while the other is brought.
+        pub const words = 2 * 2 * most_key;
+        inline fn pieces(a: Args) u32 {
+            return (a.n[2] + 31) / 32;
+        }
+        pub fn blocks(a: Args) u32 {
+            return a.n[0] * a.n[1] * pieces(a);
+        }
+        inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
+            const Four = @Vector(4, f32);
+            const piece = group % pieces(a);
+            const head = (group / pieces(a)) % a.n[1];
+            const of = at(u32, a.p[5] + 16 * @as(u64, group / pieces(a) / a.n[1]));
+            const first = of[0];
+            const count = of[1];
+            const size = a.n[3];
+            const column = piece * 32 + t / 4;
+            const here = column < a.n[2];
+            const from = (t % 4) * 32;
+            const asks = (head % a.n[4]) * size;
+            const held = at(Four, a.p[1] + 4 * (@as(u64, of[2]) * a.n[7] + a.n[8] + @as(u64, head * a.n[2] + column) * size + from));
+            var own: [8]Four = @splat(@splat(0));
+            inline for (UpTo(8).all) |i| if (here and from + i * 4 < size) {
+                own[i] = held[i];
+            };
+            var row: u32 = 0;
+            while (row < count) : (row += 1) {
+                const line = at(f32, a.p[0] + 4 * @as(u64, first + row) * a.n[5]);
+                const by = at(f32, a.p[3] + 8 * @as(u64, first + row) * a.n[4]);
+                const now = (row % 2) * 2 * most_key;
+                s[now + t] = if (t < size) line[asks + t] * by[head % a.n[4]] * a.f[0] else 0;
+                s[now + most_key + t] = if (t < size) line[a.n[4] * size + asks + t] * by[a.n[4] + head % a.n[4]] else 0;
+                wait();
+                const rates = at(f32, a.p[4] + 8 * (@as(u64, first + row) * a.n[1] + head));
+                const keeps: Four = @splat(rates[0]);
+                var q: [8]Four = undefined;
+                var k: [8]Four = undefined;
+                inline for (UpTo(8).all) |i| {
+                    q[i] = getEight(Four, s, now + from + i * 4);
+                    k[i] = getEight(Four, s, now + most_key + from + i * 4);
+                }
+                var all: Four = @splat(0);
+                inline for (UpTo(8).all) |i| all = @mulAdd(Four, own[i], k[i], all);
+                var sum = @reduce(.Add, all);
+                sum += other(sum, 1);
+                sum += other(sum, 2);
+                const v = if (here) line[2 * a.n[4] * size + head * a.n[2] + column] else 0;
+                const learns: Four = @splat(rates[1] * (v - rates[0] * sum));
+                all = @splat(0);
+                inline for (UpTo(8).all) |i| {
+                    own[i] = @mulAdd(Four, k[i], learns, own[i] * keeps);
+                    all = @mulAdd(Four, own[i], q[i], all);
+                }
+                sum = @reduce(.Add, all);
+                sum += other(sum, 1);
+                sum += other(sum, 2);
+                if (here and t % 4 == 0) at(f32, a.p[2] + 4 * @as(u64, first + row) * a.n[6])[head * a.n[2] + column] = sum;
+            }
+            inline for (UpTo(8).all) |i| if (here and from + i * 4 < size) {
+                held[i] = own[i];
+            };
+        }
+    };
 
     /// out[row] = sum of w[row][k] * x[k] + bias, for up to `most` rows x and
     /// up to three matrices of the same kind and inner size. What a row gives
@@ -1106,7 +1276,18 @@ pub const teams = struct {
     pub const attend_q8 = Attend(.q8);
     pub const attend_q4 = Attend(.q4);
 };
-pub const Team = enum { norm, pass, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4 };
+pub const Team = enum { norm, pass, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4, rule };
+
+/// Of a team, for who plays it on the processor.
+pub fn wordsOf(comptime which: Team) u32 {
+    return @field(teams, @tagName(which)).words;
+}
+pub fn launchOf(comptime which: Team, a: Args) u32 {
+    return @field(teams, @tagName(which)).blocks(a);
+}
+pub fn body(comptime which: Team, t: u32, group: u32, a: Args, s: Shared) void {
+    @field(teams, @tagName(which)).run(t, group, a, s);
+}
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {

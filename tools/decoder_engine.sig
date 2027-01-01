@@ -197,7 +197,7 @@ pub fn main(init: std.process.Init) !u8 {
             .parallel => options.slots = Given.number(value, "--parallel"),
             .threads => options.threads = Given.number(value, "--threads"),
             .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
-            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and Windows' number"),
+            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and the system's number"),
             .@"card-shares" => options.cards.readShares(value) catch wrong("--card-shares takes numbers with commas between them that are not all 0"),
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
             .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),

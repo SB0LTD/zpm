@@ -269,9 +269,12 @@ pub fn main(init: std.process.Init) !u8 {
         }
         // And after a part of it was overwritten by another text.
         for (ids[150..200]) |*t| t.* ^= 1;
-        read(tokens, 128);
-        for (ids[150..200]) |*t| t.* ^= 1;
+        read(tokens[0..150], 128);
+        try e.decoder.mark(slot);
         go(tokens[150..200], 150, null);
+        for (ids[150..200]) |*t| t.* ^= 1;
+        const from = e.decoder.goBack(slot, 150);
+        go(tokens[from..200], from, null);
         worst = @max(worst, apart(first, e.decoder.logits[0..e.model.vocabulary]));
         // Rows in the place of words that are the words' own.
         const width = e.model.width;
@@ -279,9 +282,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer region.close();
         const given_rows = try region.view(f32, 0, 200 * width);
         e.decoder.words(tokens, given_rows);
-        for ([_]usize{ 0, 100 }) |at| {
+        for ([_]usize{ 0, 100 }, [_]usize{ 100, 99 }) |at, n| {
             const nothing: [100]u32 = @splat(decoder.ears.tokenOf(1, 0));
-            try e.read(slot, &nothing, given_rows[at * width ..][0 .. 100 * width], at, engine.Never{});
+            try e.read(slot, nothing[0..n], given_rows[at * width ..][0 .. n * width], at, engine.Never{});
         }
         go(tokens[199..200], 199, null);
         const by_rows = apart(first, e.decoder.logits[0..e.model.vocabulary]);

@@ -12,6 +12,7 @@ const Cards = @import("cards.sig").Cards;
 const kept = @import("kept.sig");
 const adapter = @import("adapter.sig");
 const Look = @import("look.sig").Look;
+const states = @import("states.sig");
 const Model = model.Model;
 const Storage = exported.Storage;
 
@@ -82,6 +83,12 @@ pub const Decoder = struct {
     shape: kept.Shape,
     /// Keys and values: layer, slot, keys then values, group.
     memory: []align(2) u8,
+    /// Of the layers with a state that are here: layer, slot (states.sig);
+    /// copies of those of all layers: slot, room, layer; and where each
+    /// slot's states stand.
+    states: []f32,
+    copies: []f32,
+    stands: []states.Stand,
     /// For each slot.
     strengths: []Strengths,
     /// A head that guesses gets what some layers are given.
@@ -101,6 +108,12 @@ pub const Decoder = struct {
     k: []f32,
     v: []f32,
     mixed: []f32,
+    /// What questions and gates came as, or what goes into a state: as it
+    /// came and after the short sum. Then what gates and steers it.
+    fused: []f32,
+    summed_up: []f32,
+    zed: []f32,
+    steer: []f32,
     gate: []f32,
     up: []f32,
     /// Cosine and sine of each pair, for every place of the batch; then the
@@ -121,8 +134,21 @@ pub const Decoder = struct {
         const wide = m.heads * m.head;
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
-        const numbers = batch * (2 * m.width + 2 * wide + 2 * narrow + m.inner + rank + out + @max(m.inner, m.experts) + if (m.experts > 0) 2 * m.width + m.experts else 0) + batchOf(p, plan) * (m.width + 2 * m.head) + threads * scoreRoom(plan.context) + linesOf(plan) * m.vocabulary + plan.slots * adapter.most;
-        return ownOf(m, p) * plan.slots * shapeOf(m, plan).slotBytes() + numbers * 4 + (1 + rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)))) * @sizeOf(rows.Engine.Room) + 4096;
+        const room = roomsOf(m);
+        const held = m.delta.size() * plan.slots * (m.countOf(0, ownOf(m, p), true) + states.most_marks * m.countOf(0, m.layers.len, true));
+        const numbers = held + batch * (room.fused + room.summed + room.zed + room.steer + 2 * m.width + wide + room.mixed + 2 * narrow + m.inner + rank + out + @max(m.inner, m.experts) + if (m.experts > 0) 2 * m.width + m.experts else 0) + batchOf(p, plan) * (m.width + 2 * m.head) + threads * scoreRoom(plan.context) + linesOf(plan) * m.vocabulary + plan.slots * adapter.most;
+        return m.countOf(0, ownOf(m, p), false) * plan.slots * shapeOf(m, plan).slotBytes() + numbers * 4 + (1 + rows.Engine.roomFor(batch, m.widest())) * @sizeOf(rows.Engine.Room) + plan.slots * @sizeOf(states.Stand) + 8192;
+    }
+    /// Numbers for each token in the rooms that not every model needs.
+    fn roomsOf(m: *const Model) struct { mixed: usize, fused: usize, summed: usize, zed: usize, steer: usize } {
+        const wide = m.heads * m.head;
+        return .{
+            .mixed = @max(@max(wide, m.width), m.delta.out()),
+            .fused = if (m.family.stateful) @max(2 * wide, m.delta.mixed()) else 0,
+            .summed = m.delta.mixed(),
+            .zed = m.delta.out(),
+            .steer = 2 * m.delta.values,
+        };
     }
     fn shapeOf(m: *const Model, plan: Plan) kept.Shape {
         return .of(plan.kind, m.head, m.groups, plan.context);
@@ -158,16 +184,21 @@ pub const Decoder = struct {
         const narrow = m.groups * m.head;
         const rank, const out = adapted(m);
         const shape = shapeOf(m, plan);
-        const room = rows.Engine.roomFor(batch, @max(m.width, @max(wide, m.inner)));
+        const room = rows.Engine.roomFor(batch, m.widest());
+        const own = ownOf(m, p);
+        const each = roomsOf(m);
         d.* = .{
             .m = m,
             .engine = .{ .pool = pool, .room = try space.take(rows.Engine.Room, room) },
             .card = p,
             .batch = @min(plan.batch, batchOf(p, plan)),
-            .own = ownOf(m, p),
+            .own = own,
             .plan = plan,
             .shape = shape,
-            .memory = @alignCast(std.mem.sliceAsBytes(try space.take(f16, ownOf(m, p) * plan.slots * shape.slotBytes() / 2))),
+            .memory = @alignCast(std.mem.sliceAsBytes(try space.take(f16, m.countOf(0, own, false) * plan.slots * shape.slotBytes() / 2))),
+            .states = try space.take(f32, m.countOf(0, own, true) * plan.slots * m.delta.size()),
+            .copies = try space.take(f32, m.countOf(0, m.layers.len, true) * plan.slots * states.most_marks * m.delta.size()),
+            .stands = try space.take(states.Stand, plan.slots),
             .strengths = try space.take(Strengths, plan.slots),
             .small = try space.take(f32, batch * rank),
             .large = try space.take(f32, batch * out),
@@ -176,7 +207,11 @@ pub const Decoder = struct {
             .q = try space.take(f32, batch * wide),
             .k = try space.take(f32, batch * narrow),
             .v = try space.take(f32, batch * narrow),
-            .mixed = try space.take(f32, batch * @max(wide, m.width)),
+            .mixed = try space.take(f32, batch * each.mixed),
+            .fused = try space.take(f32, batch * each.fused),
+            .summed_up = try space.take(f32, batch * each.summed),
+            .zed = try space.take(f32, batch * each.zed),
+            .steer = try space.take(f32, batch * each.steer),
             .gate = try space.take(f32, batch * m.inner),
             .up = try space.take(f32, batch * @max(m.inner, m.experts)),
             .turns = try space.take([2]f32, batchOf(p, plan) * m.head),
@@ -187,6 +222,104 @@ pub const Decoder = struct {
             .logits = try space.take(f32, linesOf(plan) * m.vocabulary),
         };
         @memset(d.strengths, @splat(0));
+        @memset(d.stands, .{});
+    }
+
+    // ── States ──────────────────────────────────────────────────────────
+
+    /// That of one layer that is here, in one conversation.
+    fn stateOf(d: *const Decoder, layer: usize, slot: usize) []f32 {
+        const size = d.m.delta.size();
+        return d.states[(d.m.order[layer] * d.plan.slots + slot) * size ..][0..size];
+    }
+    fn copyOf(d: *const Decoder, slot: usize, room: usize, layer: usize) []f32 {
+        const size = d.m.delta.size();
+        return d.copies[((slot * states.most_marks + room) * d.m.countOf(0, d.m.layers.len, true) + d.m.order[layer]) * size ..][0..size];
+    }
+    fn takeState(d: *Decoder, layer: usize, slot: usize, to: []f32) card.Error!void {
+        if (layer >= d.own) return d.card.takeState(layer, slot, std.mem.sliceAsBytes(to));
+        @memcpy(to, d.stateOf(layer, slot));
+    }
+    fn putState(d: *Decoder, layer: usize, slot: usize, from: []const f32) card.Error!void {
+        if (layer >= d.own) return d.card.putState(layer, slot, std.mem.sliceAsBytes(from));
+        @memcpy(d.stateOf(layer, slot), from);
+    }
+    /// Keeps a copy of a conversation's states as they stand, so that
+    /// `goBack` can come back to this place. Nothing when there are none.
+    pub fn mark(d: *Decoder, slot: usize) card.Error!void {
+        const stand = &d.stands[slot];
+        if (!d.m.stateful() or stand.broken or stand.at == 0) return;
+        if (stand.marks.last()) |x| if (x.place == stand.at) return;
+        const room = stand.marks.add(stand.at);
+        for (0..d.m.layers.len) |layer| if (d.m.carries(layer)) d.takeState(layer, slot, d.copyOf(slot, room, layer)) catch |err| {
+            stand.marks.count -= 1;
+            return err;
+        };
+    }
+    /// Brings a conversation to `place`, or before it when its states can not
+    /// stand there, and says from which place on it has to be read again.
+    /// Whoever goes on elsewhere than where he stopped asks this first.
+    pub fn goBack(d: *Decoder, slot: usize, place: usize) usize {
+        if (!d.m.stateful()) return place;
+        const stand = &d.stands[slot];
+        if (!stand.broken and stand.at <= place) return stand.at;
+        stand.marks.cut(place);
+        if (stand.marks.last()) |x| {
+            stand.broken = true;
+            stand.at = x.place;
+            for (0..d.m.layers.len) |layer| {
+                if (d.m.carries(layer)) d.putState(layer, slot, d.copyOf(slot, x.room, layer)) catch break;
+            } else {
+                stand.broken = false;
+                return stand.at;
+            }
+        }
+        // From the beginning: the pass that reads place 0 clears them.
+        stand.* = .{};
+        return 0;
+    }
+    /// The latest place of which there is a copy; 0: none.
+    pub fn marked(d: *const Decoder, slot: usize) usize {
+        return if (d.stands[slot].marks.last()) |x| x.place else 0;
+    }
+    /// The copy of one layer at that place.
+    pub fn markedState(d: *const Decoder, slot: usize, layer: usize) []f32 {
+        return d.copyOf(slot, d.stands[slot].marks.last().?.room, layer);
+    }
+    /// Room for a copy that comes from elsewhere, in the place of all others.
+    /// Once `markedState` is filled for all layers, `goBack` goes there.
+    pub fn markAt(d: *Decoder, slot: usize, place: usize) void {
+        d.stands[slot] = .{ .broken = true };
+        _ = d.stands[slot].marks.add(place);
+    }
+    /// Forgets all of a conversation's states.
+    pub fn forget(d: *Decoder, slot: usize) void {
+        d.stands[slot] = .{};
+    }
+    /// The states must stand where the rows go on; a run from place 0 begins
+    /// with empty ones.
+    fn beginStates(d: *Decoder, all: []const Row) card.Error!void {
+        var seen: std.StaticBitSet(256) = .empty;
+        var first: usize = 0;
+        while (states.runAt(all, first)) |run| : (first += run.count) {
+            if (run.slot >= 256 or seen.isSet(run.slot)) @panic("a conversation with states comes twice in one pass");
+            seen.set(run.slot);
+            const stand = &d.stands[run.slot];
+            if (run.place == 0) {
+                stand.* = .{ .broken = true };
+                for (0..d.own) |layer| if (d.m.carries(layer)) @memset(d.stateOf(layer, run.slot), 0);
+                if (d.card.m != null) try d.card.clearStates(run.slot);
+            } else if (stand.broken or stand.at != run.place) @panic("a conversation goes on at a place where its states do not stand");
+            stand.broken = true;
+        }
+    }
+    fn endStates(d: *Decoder, all: []const Row) void {
+        var first: usize = 0;
+        while (states.runAt(all, first)) |run| : (first += run.count) {
+            const stand = &d.stands[run.slot];
+            stand.at = run.place + run.count;
+            stand.broken = false;
+        }
     }
 
     /// The rows of numbers that stand for words.
@@ -207,6 +340,7 @@ pub const Decoder = struct {
         std.debug.assert(n > 0 and n == ask.rows.len and n <= if (ask.prompt) d.batch else linesOf(d.plan));
         // Whole blocks: what they see is all there.
         std.debug.assert(n % d.plan.block == 0 and ask.rows[0].place % d.plan.block == 0);
+        if (m.stateful()) try d.beginStates(ask.rows);
         if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
         for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
             const a = @as(f64, @floatFromInt(row.place)) * speed;
@@ -233,6 +367,7 @@ pub const Decoder = struct {
         }
         if (ask.look) |l| l.at(0, .away);
         if (d.card.m != null) try d.card.read(d.x[0 .. n * m.width], d.turns, line, ask, d.strengths, Host{ .d = d, .ask = ask }, if (d.ahead) |h| &h.taps else null, stop, scored);
+        if (m.stateful()) d.endStates(ask.rows);
         if (d.ahead) |h| h.saw(ask.rows);
         const lines: usize = switch (ask.scores) {
             .none => 0,
@@ -279,7 +414,7 @@ pub const Decoder = struct {
 
     fn remembered(d: *const Decoder, layer: usize, slot: usize, group: usize) kept.Group {
         const size = d.shape.groupBytes();
-        return .{ .shape = d.shape, .bytes = @alignCast(d.memory[((layer * d.plan.slots + slot) * 2 * d.m.groups + group) * size ..][0..size]) };
+        return .{ .shape = d.shape, .bytes = @alignCast(d.memory[((d.m.order[layer] * d.plan.slots + slot) * 2 * d.m.groups + group) * size ..][0..size]) };
     }
     /// Bytes of a group's memory of any layer, keys counted before values.
     pub fn take(d: *Decoder, layer: usize, slot: usize, group: usize, at: usize, to: []u8) card.Error!void {
@@ -389,21 +524,7 @@ pub const Decoder = struct {
             if (s.look) |to| to.at(index, .look_back);
             s.normAll(l.attention_norm);
             if (d.measured) |to| to.add(index, .attention, 0, n, normed);
-            s.product(&l.q, normed, l.q_bias, d.q);
-            s.product(&l.k, normed, l.k_bias, d.k);
-            s.product(&l.v, normed, l.v_bias, d.v);
-            if (m.family.norms_after and l.q_norm.len > 0) for (0..n) |i| {
-                const q = d.q[i * l.q_norm.len ..][0..l.q_norm.len];
-                const k = d.k[i * l.k_norm.len ..][0..l.k_norm.len];
-                matrix.norm(q, l.q_norm, m.eps, q);
-                matrix.norm(k, l.k_norm, m.eps, k);
-            };
-            const keep: Keep = .{ .s = s, .l = l, .index = index };
-            d.engine.pool.each(m.heads + m.groups, &keep);
-            const attend: Attend = .{ .s = s, .index = index };
-            d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
-            if (d.measured) |to| to.add(index, .heads, 0, n, d.mixed[0 .. n * l.o.in]);
-            s.product(&l.o, d.mixed, l.o_bias, d.normed);
+            if (m.carries(index)) s.state(l, index) else s.attention(l, index);
             s.addNormed(l.after_attention);
 
             if (s.look) |to| to.at(index, if (l.router.out > 0) .pick else .work);
@@ -426,10 +547,73 @@ pub const Decoder = struct {
                 to.at(index, .watching);
                 if (!to.whole) return;
                 to.strengths(index, s.x);
+                // A layer with a state does not look back at places.
+                if (m.carries(index)) return;
                 const backs: Look.Backs = .{ .l = to, .d = d, .layer = index, .rows = s.rows };
                 d.engine.pool.each(n, &backs);
                 to.known[index].backs = true;
             }
+        }
+        /// What attention gives the rows in `normed`.
+        fn attention(s: *const Some, l: *const model.Layer, index: usize) void {
+            const d = s.d;
+            const m = d.m;
+            const n = s.rows.len;
+            const normed = d.normed[0 .. n * m.width];
+            s.product(&l.q, normed, l.q_bias, if (m.family.stateful) d.fused else d.q);
+            s.product(&l.k, normed, l.k_bias, d.k);
+            s.product(&l.v, normed, l.v_bias, d.v);
+            if (m.family.norms_after and l.q_norm.len > 0) for (0..n) |i| {
+                const q = d.q[i * l.q_norm.len ..][0..l.q_norm.len];
+                const k = d.k[i * l.k_norm.len ..][0..l.k_norm.len];
+                matrix.norm(q, l.q_norm, m.eps, q);
+                matrix.norm(k, l.k_norm, m.eps, k);
+            };
+            const keep: Keep = .{ .s = s, .l = l, .index = index };
+            d.engine.pool.each(m.heads + m.groups, &keep);
+            const attend: Attend = .{ .s = s, .index = index };
+            d.engine.pool.each(m.heads * ((n + Attend.step - 1) / Attend.step), &attend);
+            if (d.measured) |to| to.add(index, .heads, 0, n, d.mixed[0 .. n * l.o.in]);
+            s.product(&l.o, d.mixed, l.o_bias, d.normed);
+        }
+        /// What a state gives the rows in `normed`, which it takes in.
+        fn state(s: *const Some, l: *const model.Layer, index: usize) void {
+            const d = s.d;
+            const m = d.m;
+            const n = s.rows.len;
+            const shape = m.delta;
+            const line = shape.mixed();
+            const normed = d.normed[0 .. n * m.width];
+            const alpha = d.steer[0 .. n * shape.values];
+            const beta = d.steer[n * shape.values ..][0 .. n * shape.values];
+            s.product(&l.mixed, normed, &.{}, d.fused);
+            s.product(&l.zed, normed, &.{}, d.zed);
+            s.product(&l.alpha, normed, &.{}, alpha);
+            s.product(&l.beta, normed, &.{}, beta);
+            var first: usize = 0;
+            while (states.runAt(s.rows, first)) |run| : (first += run.count) {
+                const all = d.stateOf(index, run.slot);
+                const summed = d.summed_up[run.first * line ..][0 .. run.count * line];
+                const short: states.Short = .{ .s = shape, .x = d.fused[run.first * line ..], .out = summed, .filter = l.filter, .held = all[0..shape.history()], .count = run.count };
+                d.engine.pool.each(states.Short.parts(shape), &short);
+                const rule: states.Rule = .{
+                    .s = shape,
+                    .mixed = summed,
+                    .alpha = alpha[run.first * shape.values ..],
+                    .beta = beta[run.first * shape.values ..],
+                    .z = d.zed[run.first * shape.out() ..],
+                    .rate = l.rate,
+                    .step = l.step,
+                    .gain = l.gain,
+                    .eps = m.eps,
+                    .sums = all[shape.history()..],
+                    .out = d.mixed[run.first * shape.out() ..],
+                    .count = run.count,
+                };
+                d.engine.pool.each(shape.values, &rule);
+            }
+            if (d.measured) |to| to.add(index, .heads, 0, n, d.mixed[0 .. n * l.o.in]);
+            s.product(&l.o, d.mixed, l.o_bias, d.normed);
         }
         /// With what the adapters add for each row's conversation.
         fn product(s: *const Some, w: *const model.Matrix, x: []const f32, bias: []const f32, out: []f32) void {
@@ -496,6 +680,7 @@ pub const Decoder = struct {
             for (0..s.rows.len) |i| {
                 if (part < m.heads) {
                     const q = d.q[(i * m.heads + part) * h ..][0..h];
+                    if (m.family.stateful) @memcpy(q, d.fused[(i * m.heads + part) * 2 * h ..][0..h]);
                     if (!m.family.norms_after and keep.l.q_norm.len > 0) matrix.norm(q, keep.l.q_norm, m.eps, q);
                     s.turn(i, keep.index, q);
                     continue;
@@ -545,6 +730,9 @@ pub const Decoder = struct {
                 const out = d.mixed[(i * m.heads + head) * h ..][0..h];
                 @memset(out, 0);
                 for (scores[lost..seen], lost..) |w, p| values.add(p, out, w);
+                if (m.family.stateful) for (out, d.fused[((i * m.heads + head) * 2 + 1) * h ..][0..h]) |*x, much| {
+                    x.* *= states.sigmoid(much);
+                };
             }
         }
     };

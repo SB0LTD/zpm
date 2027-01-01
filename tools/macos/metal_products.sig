@@ -464,8 +464,8 @@ pub fn main(init: std.process.Init) !void {
     try halves(b, random.random());
     try attentions(a, b, random.random());
     try speed(a);
-    metal.depth = 64;
-    print("with twice the shared memory:\n", .{});
+    metal.depth = 32;
+    print("with half the shared memory:\n", .{});
     try speed(try load(init.io, path, &text_a));
     try attention(a);
     if (bad > 0) return error.NotTheSame;

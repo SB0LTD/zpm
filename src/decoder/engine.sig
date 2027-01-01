@@ -252,7 +252,9 @@ pub const Engine = struct {
         const slots = std.math.clamp(options.slots, 1, most_slots);
         // A diffusion model has nothing to guess: it writes a block at once.
         const block = if (e.blocks) |way| way.length else 1;
-        const guesses = block == 1 and (big != null or options.look_up or options.draft != null);
+        // Nor can one whose layers carry states take a wrong guess back.
+        if (big != null and m.stateful()) return m.no("its layers carry states, which can not take a wrong guess back; such a model can not guess for another", .{});
+        const guesses = block == 1 and !m.stateful() and (big != null or options.look_up or options.draft != null);
         const plan: decoder.Plan = .{
             .context = @min(options.context, @min(m.context, most_context)) / block * block,
             .block = block,
@@ -357,7 +359,7 @@ pub const Engine = struct {
         if (e.ears) |x| e.print = std.hash.Wyhash.hash(e.print, x.one.bytes[0..@min(4096, x.one.bytes.len)]);
         try e.settle(options.weights);
         if (options.shelf) |place| {
-            e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io };
+            e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io, .whole = m.stateful() };
             if (!e.shelf.?.ready()) return m.no("the folder for kept conversations can not be used: {s}", .{place[0..@min(place.len, 160)]});
         }
     }
