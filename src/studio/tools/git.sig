@@ -943,8 +943,9 @@ test "git: names that are options, patterns or elsewhere" {
     try temp.write("outside.txt", "x\n");
     for ([_][]const u8{ "../outside.txt", ".git/config", ".GIT/hooks/x", "a.txt\x00b", "", "/a.txt", "C:/x", "a\\b", "x/../a.txt" }) |p| {
         try testing.expect(std.meta.isError(git.stage(&.{p}, quick)));
-        // (on a Mac a backslash is a letter like any other)
-        if (p.len > 0 and !(mac and std.mem.eql(u8, p, "a\\b"))) try testing.expect(std.meta.isError(git.diff(p, false, quick)));
+        // (on a Mac a backslash and a colon are letters like any other)
+        const plain = mac and (std.mem.eql(u8, p, "a\\b") or std.mem.eql(u8, p, "C:/x"));
+        if (p.len > 0 and !plain) try testing.expect(std.meta.isError(git.diff(p, false, quick)));
     }
     // No pattern: there is no file called ":(glob)*".
     try testing.expect(std.meta.isError(git.stage(&.{"[a].txt"}, quick)));

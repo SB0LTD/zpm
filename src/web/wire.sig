@@ -1,10 +1,11 @@
 //! What an app and the process of a web page say to each other: one frame
 //! per message (length, kind, fields in order), over two pipes. Pixels go
-//! through shared memory. Windows only: queues, pipes and threads are here
-//! for both ends.
+//! through shared memory. Queues, pipes and threads are here for both ends,
+//! under the names that they have on Windows; wire_mac.sig has them for a Mac.
 //!
 //! Layer 0. No allocator.
 const std = @import("std");
+const windows = @import("builtin").os.tag == .windows;
 
 pub const version = 3;
 /// No message is longer.
@@ -168,6 +169,9 @@ pub const Down = union(enum(u8)) {
     /// it was found in the end, `body` in UTF-8 as in `load`. `answer` with
     /// the status 0 says that there is none.
     framed: struct { id: u32, url: []const u8, status: u32, headers: []const u8, body: []const u8 },
+    /// To an `Up.emoji`: 72 by 72 pixels, red, green, blue and alpha, not
+    /// multiplied. Empty: there is none.
+    emoji: struct { id: u32, px: []const u8 },
 };
 
 /// From the page to the app.
@@ -239,6 +243,9 @@ pub const Up = union(enum(u8)) {
     /// origin, gets no cookies and only what is open to everybody.
     frame_fetch: struct { id: u32, what: What, from: []const u8, method: []const u8, url: []const u8, headers: []const u8, body: []const u8 },
     frame_socket: struct { id: u32, from: []const u8, url: []const u8, protocols: []const u8 },
+    /// Only on a Mac: a picture of this emoji, please (code points in UTF-8).
+    /// The page waits for it, so the app's side answers on its own.
+    emoji: struct { id: u32, words: []const u8 },
 };
 
 /// Reads `Up.things.items`.
@@ -345,23 +352,53 @@ pub fn decode(comptime T: type, b: []const u8) error{Garbled}!T {
     return error.Garbled;
 }
 
-// ── Windows ─────────────────────────────────────────────────────────────────
+// ── The system ──────────────────────────────────────────────────────────────
 
 pub const Handle = *anyopaque;
-pub extern "kernel32" fn AcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
-pub extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
-pub extern "kernel32" fn CreateEventW(?*anyopaque, c_int, c_int, ?*anyopaque) callconv(.winapi) ?Handle;
-pub extern "kernel32" fn SetEvent(Handle) callconv(.winapi) c_int;
-pub extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
-pub extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?Handle;
-pub extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) c_int;
-pub extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
-pub extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
-pub extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
-pub extern "kernel32" fn VirtualFree(?*anyopaque, usize, u32) callconv(.winapi) c_int;
-pub extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?[*]u8;
-pub extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) c_int;
-pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+/// How the system calls the code of a thread.
+pub const call: std.builtin.CallingConvention = if (windows) .winapi else .c;
+const Win = struct {
+    pub extern "kernel32" fn AcquireSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
+    pub extern "kernel32" fn ReleaseSRWLockExclusive(*?*anyopaque) callconv(.winapi) void;
+    pub extern "kernel32" fn CreateEventW(?*anyopaque, c_int, c_int, ?*anyopaque) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn SetEvent(Handle) callconv(.winapi) c_int;
+    pub extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+    pub extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) c_int;
+    pub extern "kernel32" fn ReadFile(Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
+    pub extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
+    pub extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
+    pub extern "kernel32" fn VirtualFree(?*anyopaque, usize, u32) callconv(.winapi) c_int;
+    pub extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?[*]u8;
+    pub extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) c_int;
+    pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+    pub extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) c_int;
+};
+pub const mac = if (windows) void else @import("wire_mac.sig");
+const sys = if (windows) Win else mac;
+pub const AcquireSRWLockExclusive = sys.AcquireSRWLockExclusive;
+pub const ReleaseSRWLockExclusive = sys.ReleaseSRWLockExclusive;
+pub const CreateEventW = sys.CreateEventW;
+pub const SetEvent = sys.SetEvent;
+pub const WaitForSingleObject = sys.WaitForSingleObject;
+pub const CreateThread = sys.CreateThread;
+pub const CloseHandle = sys.CloseHandle;
+pub const ReadFile = sys.ReadFile;
+pub const WriteFile = sys.WriteFile;
+pub const VirtualAlloc = sys.VirtualAlloc;
+pub const VirtualFree = sys.VirtualFree;
+pub const GetTickCount64 = sys.GetTickCount64;
+pub const ResetEvent = sys.ResetEvent;
+
+/// Shared memory or a file as bytes; null: it can not be.
+pub fn view(h: Handle, size: usize, writes: bool) ?[*]u8 {
+    if (!windows) return mac.view(h, size, writes);
+    return Win.MapViewOfFile(h, if (writes) 2 else 4, 0, 0, 0);
+}
+pub fn unview(p: [*]const u8, size: usize) void {
+    if (!windows) return mac.unview(p, size);
+    _ = Win.UnmapViewOfFile(p);
+}
 
 /// Frames one thread puts in and another takes out, all at once.
 pub const Queue = struct {
@@ -461,7 +498,6 @@ pub const Queue = struct {
         _ = SetEvent(q.room.?);
     }
 };
-extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) c_int;
 
 pub fn writeAll(h: Handle, b0: []const u8) bool {
     var b = b0;
@@ -571,4 +607,41 @@ test "frames" {
     var d = Devices{ .b = b[0..room(eye)] };
     try std.testing.expectEqualDeep(eye, d.next().?);
     try std.testing.expect(d.next() == null);
+}
+
+test "queue, threads and events" {
+    const S = struct {
+        var q: Queue = .{};
+        var bell: ?Handle = null;
+        fn run(_: ?*anyopaque) callconv(call) u32 {
+            for (0..1000) |i| if (!q.put(Down{ .ping = .{ .n = @intCast(i) } })) return 1;
+            _ = SetEvent(bell.?);
+            return 0;
+        }
+    };
+    try S.q.init();
+    defer S.q.deinit();
+    S.bell = CreateEventW(null, 0, 0, null) orelse return error.OutOfMemory;
+    defer _ = CloseHandle(S.bell.?);
+    try std.testing.expectEqual(258, WaitForSingleObject(S.bell.?, 1));
+    const t = CreateThread(null, 1 << 20, S.run, null, 0, null) orelse return error.OutOfMemory;
+    var n: u32 = 0;
+    while (n < 1000) {
+        try std.testing.expectEqual(0, WaitForSingleObject(S.q.there.?, 5000));
+        var f = Frames{ .b = S.q.take() };
+        while (f.next()) |b| : (n += 1) try std.testing.expectEqual(n, (try decode(Down, b)).ping.n);
+    }
+    try std.testing.expectEqual(0, WaitForSingleObject(S.bell.?, 5000));
+    // (it was taken by the one who waited)
+    try std.testing.expectEqual(258, WaitForSingleObject(S.bell.?, 0));
+    try std.testing.expectEqual(0, WaitForSingleObject(t, 5000));
+    try std.testing.expect(CloseHandle(t) != 0);
+    // Memory that was given back is there again, and empty.
+    const m = VirtualAlloc(null, 9 << 20, 0x2000, 1) orelse return error.OutOfMemory;
+    defer _ = VirtualFree(m, 0, 0x8000);
+    try std.testing.expect(VirtualAlloc(m, 9 << 20, 0x1000, 4) != null);
+    m[5 << 20] = 7;
+    try std.testing.expect(VirtualFree(m, 9 << 20, 0x4000) != 0);
+    try std.testing.expect(VirtualAlloc(m, 9 << 20, 0x1000, 4) != null);
+    try std.testing.expectEqual(0, m[5 << 20]);
 }

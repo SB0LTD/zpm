@@ -1767,6 +1767,10 @@ const Do = struct {
         p.socketCall(.{ .close = .{ .id = try positive(vm, a, 0), .code = try positive(vm, a, 1), .reason = try argText(vm, a, 2) } });
         return Value.undef;
     }
+    /// Whether the keys and the name of the browser are those of a Mac.
+    pub fn onMac(_: *Vm, _: Value, _: []const Value) Error!Value {
+        return Value.boolean(@import("builtin").os.tag == .macos);
+    }
     /// The name of the worker that runs here; null: this is a page.
     pub fn scope(vm: *Vm, _: Value, _: []const Value) Error!Value {
         return if (Page.of(vm).boss) |w| vm.str(w.name) else Value.nil;

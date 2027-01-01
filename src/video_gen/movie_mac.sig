@@ -32,7 +32,7 @@ pub const Movie = struct {
     }
     /// A second has so many of which a picture takes a thousand.
     fn ticks(self: *const Movie) i32 {
-        return @intCast(@min(self.rate, 1000) * 1000);
+        return @intCast(@as(u64, @min(self.rate, 1000)) * 1000);
     }
     fn when(self: *const Movie, frame: u32) film.Time {
         return .{ .value = @as(i64, frame) * 1000, .scale = self.ticks() };

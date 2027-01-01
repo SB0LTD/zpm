@@ -107,7 +107,7 @@ pub const Tape = struct {
         _ = try t.runs.add(t.a, .{ .s = like.?, .m = p.m, .c = .{ c[0], c[1], c[2], c[3] * p.fade }, .box = box, .from = from, .to = t.letters.n });
     }
     fn letter(t: *Tape, p: *Paint, g: text.Glyph, x: f32, y: f32, cps: []const u32) Oom!void {
-        var l = Letter{ .g = .{ .face = g.face, .id = g.id, .x = x + g.x, .y = y + g.y }, .n = @intCast(cps.len), .pic = p.text.layers(g.face, g.id) != null };
+        var l = Letter{ .g = .{ .face = g.face, .id = g.id, .x = x + g.x, .y = y + g.y }, .n = @intCast(cps.len), .pic = p.text.drawn(g) or p.text.layers(g.face, g.id) != null };
         @memcpy(l.cps[0..cps.len], cps);
         _ = try t.letters.add(t.a, l);
     }

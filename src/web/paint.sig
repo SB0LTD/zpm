@@ -9,6 +9,7 @@ const boxes = @import("boxes.sig");
 const lines = @import("lines.sig");
 const layout = @import("layout.sig");
 const text = @import("text.sig");
+const emoji = @import("emoji.sig");
 const forms = @import("forms.sig");
 const css = @import("css.sig");
 const tone = @import("tone.sig");
@@ -1783,6 +1784,7 @@ pub const Paint = struct {
         ras.fill(.nonzero, reg.r, p.text.acc, &pt);
     }
     pub fn glyph(p: *Paint, g: text.Glyph, s: *const Style, x: f32, y: f32, c: Color, reg: Region, into: ?*v.Mask) void {
+        if (p.text.drawn(g)) return p.drawnEmoji(g.id, s.size, x, y, c[3], reg, into);
         if (into == null) if (p.text.layers(g.face, g.id)) |ls| {
             var it = ls;
             while (it.next()) |q| {
@@ -1794,6 +1796,39 @@ pub const Paint = struct {
         };
         p.shapeOf(g, s, x, y, c, reg, into);
     }
+    /// An emoji that the app drew (emoji.sig).
+    fn drawnEmoji(p: *Paint, i: u16, size: f32, x: f32, y: f32, opacity: f32, reg: Region, into: ?*v.Mask) void {
+        const wide = size * emoji.tall;
+        const q = emoji.picture(i, wide * p.m.meanScale()) orelse return;
+        const r = Rect{ .x = x + size * emoji.left, .y = y - size * emoji.above, .w = wide, .h = wide };
+        const k = wide / @as(f32, @floatFromInt(q.side));
+        const inv = p.m.mul(Mat.translate(r.x, r.y)).mul(Mat.scaling(k, k)).invert() orelse return;
+        const im = v.Image{ .px = q.px, .w = q.side, .h = q.side, .stride = q.side * 4, .premultiplied = true, .inv = inv };
+        var poly = v.Poly.init(p.points, p.contours);
+        poly.rect(r.x, r.y, r.w, r.h);
+        var ras = v.Raster.init(p.text.edges);
+        ras.addPoly(&poly, p.m);
+        if (into) |m| {
+            var w = Stencil{ .to = .{ .mask = m }, .im = &im };
+            ras.fill(.nonzero, reg.r, p.text.acc, &w);
+            return;
+        }
+        var pt = v.Painter{ .canvas = &p.canvas, .paint = .{ .image = &im }, .mask = reg.mask, .opacity = opacity };
+        ras.fill(.nonzero, reg.r, p.text.acc, &pt);
+    }
+    /// Only how much of a picture is there.
+    const Stencil = struct {
+        to: v.MaskWriter,
+        im: *const v.Image,
+        pub fn span(q: *Stencil, y: i32, x0: i32, cov: []const f32) void {
+            for (cov, 0..) |c, i| {
+                const x = x0 + @as(i32, @intCast(i));
+                const t = q.im.inv.apply(.{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 });
+                const alpha_of = [1]f32{c * @as(f32, @floatFromInt(sample(q.im, t.x, t.y)[3])) / 255};
+                q.to.span(y, x, &alpha_of);
+            }
+        }
+    };
     fn shapeOf(p: *Paint, g: text.Glyph, s: *const Style, x: f32, y: f32, c: Color, reg: Region, into: ?*v.Mask) void {
         const m = p.m;
         var look = p.text.lookOf(g.face, s);

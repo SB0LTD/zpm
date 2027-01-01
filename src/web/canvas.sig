@@ -12,6 +12,7 @@ const boxes = @import("boxes.sig");
 const layout = @import("layout.sig");
 const paint = @import("paint.sig");
 const tone = @import("tone.sig");
+const emoji = @import("emoji.sig");
 const Page = page.Page;
 const Media = page.Media;
 const Node = dom.Node;
@@ -1093,7 +1094,13 @@ pub fn measure(vm: *Vm, _: Value, a: []const Value) Error!Value {
             var x = f.x;
             for (0..f.to - f.from) |k| {
                 const i = if (f.rtl) f.to - 1 - k else f.from + k;
-                for (q.glyphs[q.chars[i].g..][0..q.chars[i].n]) |g| w.p.text.outline(&ras, g.face, g.id, s.style.size, false, Mat.translate(x + g.x, g.y));
+                for (q.glyphs[q.chars[i].g..][0..q.chars[i].n]) |g| if (w.p.text.drawn(g)) {
+                    const x0 = x + g.x + s.style.size * emoji.left;
+                    const y0 = g.y - s.style.size * emoji.above;
+                    const e = s.style.size * emoji.tall;
+                    ras.line(.{ .x = x0, .y = y0 }, .{ .x = x0, .y = y0 + e });
+                    ras.line(.{ .x = x0 + e, .y = y0 + e }, .{ .x = x0 + e, .y = y0 });
+                } else w.p.text.outline(&ras, g.face, g.id, s.style.size, false, Mat.translate(x + g.x, g.y));
                 x += q.adv(ln, i);
             }
         }

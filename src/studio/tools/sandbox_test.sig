@@ -65,8 +65,9 @@ test "sandbox: on a Mac every limit holds, then code runs" {
         // The app's environment does not come along.
         r = try box.run(&space, .{ .language = .command, .code = "env" });
         try testing.expect(std.mem.find(u8, r.output, "STUDIO_PROBE") == null);
-        // Keys stay closed on both levels.
-        r = try box.run(&space, .{ .language = .command, .code = "ls \"/Users/$(id -un)/Library/Keychains\"; security find-generic-password -s x; osascript -e 'tell application \"Finder\" to get name'; exit 0" });
+        // Keys and other programs stay closed on both levels. (A program's
+        // name alone is read from its folder, without asking the program.)
+        r = try box.run(&space, .{ .language = .command, .code = "ls \"/Users/$(id -un)/Library/Keychains\"; security find-generic-password -s x; osascript -e 'tell application \"Finder\" to count items of desktop'; exit 0" });
         try testing.expectEqualStrings("", r.output);
         // Children end with the run, and cancel ends it early.
         r = try box.run(&space, .{ .language = .command, .code = "sleep 60 & exit 0" });

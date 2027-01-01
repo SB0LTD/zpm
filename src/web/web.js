@@ -11,6 +11,7 @@ const def = (o, m) => {
 };
 /** The name of the worker that runs here; null: this is a page. */
 const W = $.scope();
+const MAC = $.onMac();
 /** Of a page inside of another one: [its name, has it no origin, is the other one itself inside]; else null. */
 const OUTER = $.around();
 /** What a worker finds of all this. */
@@ -310,7 +311,7 @@ const follow = (a, e) => {
     return;
   }
   if (raw === "#" || raw === "") { if (raw === "#") { window.scrollTo(0, 0); } if (raw === "#" && location.hash) location.hash = ""; return; }
-  if (e?.ctrlKey) go(url, 1); else aim(a.target, url);
+  if (MAC ? e?.metaKey : e?.ctrlKey) go(url, 1); else aim(a.target, url);
 };
 const noHash = (u) => u.split("#")[0];
 /** Goes to an address in the window of that name; `body`: a form that is posted. */
@@ -1822,7 +1823,7 @@ const timer = (f, ms, args, every) => $.timer(typeof f === "function" ? (args.le
 // The app says whether it took the words.
 const clips = new Map(), clip = (s) => new Promise((ok, no) => { clips.set($.copy(s, true), (yes) => (yes ? ok() : no(new DOMException("Write permission denied.", "NotAllowedError")))); });
 const navigator = {
-  userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) sig-web/1.0 Safari/537.36", appName: "Netscape", appVersion: "5.0", platform: "Win32", vendor: "", product: "Gecko", language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, doNotTrack: null, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [],
+  userAgent: "Mozilla/5.0 (" + (MAC ? "Macintosh; Intel Mac OS X 10_15_7" : "Windows NT 10.0; Win64; x64") + ") AppleWebKit/537.36 (KHTML, like Gecko) sig-web/1.0 Safari/537.36", appName: "Netscape", appVersion: "5.0", platform: MAC ? "MacIntel" : "Win32", vendor: "", product: "Gecko", language: "en-US", languages: ["en-US", "en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, doNotTrack: null, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [],
   clipboard: { writeText: (s) => clip(str(s)), write: async (l) => { for (const i of l) for (const t of i.types) if (t === "text/plain") await clip(await (await i.getType(t)).text()); else missing(`Copying ${t}`); }, readText: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")), read: () => Promise.reject(new DOMException("Read permission denied.", "NotAllowedError")) },
   permissions: { query: (o) => Promise.resolve(Object.assign(new EventTarget(), { name: o.name, state: noise.secure && (o.name === "microphone" || o.name === "camera") ? noise.permission(o.name) : "denied", onchange: null })) }, vibrate: () => false, sendBeacon: (u, d) => { fetch(u, { method: "POST", body: d }).catch(() => {}); return true; }, geolocation: { getCurrentPosition(_, no) { missing("Geolocation"); setTimeout(() => no?.({ code: 1, message: "User denied Geolocation" }), 0); }, watchPosition(_, no) { this.getCurrentPosition(_, no); return 0; }, clearWatch() {} }, getGamepads: () => [], userActivation: { isActive: true, hasBeenActive: true },
 };
@@ -2114,7 +2115,7 @@ return {
   key(what, n, key, code, m, repeat) {
     const o = at2(0, 0, m, { key, code, repeat });
     const go = fire(n, KeyboardEvent, what ? "keyup" : "keydown", o);
-    if (!what && go && (key.length === 1 || key === "Enter") && !(m & 1)) return fire(n, KeyboardEvent, "keypress", o);
+    if (!what && go && (key.length === 1 || key === "Enter") && !(m & (MAC ? 9 : 1))) return fire(n, KeyboardEvent, "keypress", o);
     if (!what && go && key === "Escape") { for (const p of [...pop]) if (p.popover !== "manual") p.hidePopover(); const d = $.all(document, "dialog[open]").filter((d) => $.isModal(d)).at(-1); if (d && simple(d, "cancel", { cancelable: true })) d.close(); }
     return go;
   },

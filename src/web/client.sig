@@ -10,13 +10,13 @@
 //!
 //! Nothing here waits for the page. The page's process may open no file, no
 //! connection and no other program, sees no windows, and has a limit on its
-//! memory; it ends with the app. What it wants from outside comes as an
+//! memory; it ends with the app. client_mac.sig says how that is on a Mac. What it wants from outside comes as an
 //! event, and the app decides.
 //!
-//! Layer 1. Windows only. No allocator.
+//! Layer 1. No allocator.
 const std = @import("std");
-/// The engine runs on Windows only. Elsewhere a client never starts.
-const here = @import("builtin").os.tag == .windows;
+const mac = @import("builtin").os.tag == .macos;
+const on_mac = if (mac) @import("client_mac.sig") else void;
 pub const wire = @import("web_wire");
 const Handle = wire.Handle;
 
@@ -50,9 +50,9 @@ pub const StartError = error{ AlreadyRunning, BadPath, NotFound, OutOfMemory, St
 /// Each half of the shared pixels: room for 4096 by 2400.
 const half: usize = 40 << 20;
 const max_fonts = 48;
-const FontFile = struct { family: []const u8, file: []const u8, weight: f32 = 400, italic: bool = false, role: wire.Role = .named, index: u32 = 0 };
-/// What pages find on this Windows. Files that are not there are left out.
-pub const files = [_]FontFile{
+pub const FontFile = struct { family: []const u8, file: []const u8, weight: f32 = 400, italic: bool = false, role: wire.Role = .named, index: u32 = 0 };
+/// What pages find on this system. Files that are not there are left out.
+pub const files = if (mac) on_mac.files else [_]FontFile{
     .{ .family = "arial", .file = "arial.ttf" },
     .{ .family = "arial", .file = "arialbd.ttf", .weight = 700 },
     .{ .family = "arial", .file = "ariali.ttf", .italic = true },
@@ -105,7 +105,8 @@ pub const Client = struct {
     section: ?Handle = null,
     pixels: ?[*]u8 = null,
     fonts: [max_fonts]?Handle = @splat(null),
-    threads: [2]?Handle = .{ null, null },
+    threads: [3]?Handle = @splat(null),
+    mac: if (mac) on_mac.State else void = if (mac) .{} else {},
     down: wire.Queue = .{},
     up: wire.Queue = .{},
     frames: wire.Frames = .{ .b = "" },
@@ -120,7 +121,6 @@ pub const Client = struct {
     ping_at: u64 = 0,
 
     pub fn start(c: *Client, o: Options) StartError!void {
-        if (!here) return error.StartFailed;
         if (c.running) return error.AlreadyRunning;
         c.* = .{ .options = o };
         errdefer c.release();
@@ -128,7 +128,7 @@ pub const Client = struct {
         try c.up.init();
         try c.launch();
         c.running = true;
-        for ([_]*const fn (?*anyopaque) callconv(.winapi) u32{ reader, writer }, 0..) |f, i| {
+        for ([_]*const fn (?*anyopaque) callconv(wire.call) u32{ reader, writer }, 0..) |f, i| {
             c.threads[i] = wire.CreateThread(null, 1 << 20, f, c, 0, null) orelse {
                 c.stop();
                 return error.StartFailed;
@@ -136,6 +136,7 @@ pub const Client = struct {
         }
     }
     fn launch(c: *Client) StartError!void {
+        if (mac) return on_mac.launch(c, half);
         const o = &c.options;
         var name: [1024]u16 = undefined;
         const path = wide(o.program, &name) orelse return error.BadPath;
@@ -158,7 +159,7 @@ pub const Client = struct {
 
         // Memory of a section is taken as it is first used.
         c.section = Win.CreateFileMappingW(@ptrFromInt(std.math.maxInt(usize)), &inherit, 0x04 | 0x04000000, 0, 2 * half, null) orelse return error.OutOfMemory;
-        c.pixels = wire.MapViewOfFile(c.section.?, 4, 0, 0, 0) orelse return error.OutOfMemory;
+        c.pixels = wire.view(c.section.?, 2 * half, false) orelse return error.OutOfMemory;
 
         var child: [2]?Handle = .{ null, null };
         defer for (child) |h| if (h) |x| {
@@ -226,22 +227,26 @@ pub const Client = struct {
     }
     /// Ends the page, whatever it does.
     pub fn stop(c: *Client) void {
-        if (!here) return;
         if (!c.running) return;
         c.running = false;
-        _ = Win.TerminateJobObject(c.job.?, 1);
+        c.halt();
         c.down.end();
         c.up.end();
+        if (mac) on_mac.wake(c);
         for (&c.threads) |*t| if (t.*) |h| {
-            _ = Win.CancelSynchronousIo(h);
+            if (!mac) _ = Win.CancelSynchronousIo(h);
             _ = wire.WaitForSingleObject(h, 5000);
             _ = wire.CloseHandle(h);
             t.* = null;
         };
         c.release();
     }
+    fn halt(c: *Client) void {
+        if (mac) return on_mac.kill(c);
+        _ = Win.TerminateJobObject(c.job.?, 1);
+    }
     fn release(c: *Client) void {
-        if (c.pixels) |p| _ = wire.UnmapViewOfFile(p);
+        if (c.pixels) |p| wire.unview(p, 2 * half);
         for ([_]*?Handle{ &c.input, &c.output, &c.section, &c.process, &c.job }) |h| if (h.*) |x| {
             _ = wire.CloseHandle(x);
             h.* = null;
@@ -252,14 +257,15 @@ pub const Client = struct {
         };
         c.pixels = null;
         c.front = null;
+        if (mac) on_mac.release(c);
         c.down.deinit();
         c.up.deinit();
     }
-    fn reader(ctx: ?*anyopaque) callconv(.winapi) u32 {
+    fn reader(ctx: ?*anyopaque) callconv(wire.call) u32 {
         const c: *Client = @ptrCast(@alignCast(ctx.?));
-        while (wire.pull(c.output.?, &c.up, if (c.options.sound != null) .{ .ctx = c, .f = quick } else null)) |there| if (there) if (c.options.wake) |f| f(c.options.ctx);
+        while (wire.pull(c.output.?, &c.up, if (mac or c.options.sound != null) .{ .ctx = c, .f = quick } else null)) |there| if (there) if (c.options.wake) |f| f(c.options.ctx);
         // It closed its end, or said something that cannot be.
-        _ = Win.TerminateJobObject(c.job.?, 1);
+        c.halt();
         c.up.end();
         if (c.options.wake) |f| f(c.options.ctx);
         return 0;
@@ -267,6 +273,10 @@ pub const Client = struct {
     fn quick(ctx: ?*anyopaque, b: []const u8) bool {
         const c: *Client = @ptrCast(@alignCast(ctx.?));
         const T = @typeInfo(wire.Up).@"union".tag_type.?;
+        if (mac) {
+            if (b[0] == @intFromEnum(T.emoji)) return on_mac.emoji(c, b);
+            if (c.options.sound == null) return false;
+        }
         switch (b[0]) {
             @intFromEnum(T.sound_open), @intFromEnum(T.sound), @intFromEnum(T.sound_end), @intFromEnum(T.media_got), @intFromEnum(T.picture_done) => {},
             else => return false,
@@ -275,8 +285,12 @@ pub const Client = struct {
         c.options.sound.?(c.options.ctx, wire.decode(wire.Up, b) catch return false);
         return true;
     }
-    fn writer(ctx: ?*anyopaque) callconv(.winapi) u32 {
+    fn writer(ctx: ?*anyopaque) callconv(wire.call) u32 {
         const c: *Client = @ptrCast(@alignCast(ctx.?));
+        if (mac) if (!on_mac.confined(c)) {
+            c.halt();
+            return 0;
+        };
         while (true) {
             _ = wire.WaitForSingleObject(c.down.there.?, std.math.maxInt(u32));
             const b = c.down.take();
@@ -290,13 +304,12 @@ pub const Client = struct {
     /// The next event; null: none now. Texts in it are good until the next
     /// call. After the page ended there is none; see `exited`.
     pub fn poll(c: *Client) ?Event {
-        if (!here) return null;
         if (!c.running) return null;
         var again = true;
         while (true) {
             while (c.frames.next()) |b| {
                 const e = wire.decode(wire.Up, b) catch {
-                    _ = Win.TerminateJobObject(c.job.?, 1);
+                    c.halt();
                     continue;
                 };
                 switch (e) {
@@ -337,12 +350,11 @@ pub const Client = struct {
     /// stop a script after `script_ms` by itself; when this grows far past
     /// that, only `stop` helps.
     pub fn silent(c: *const Client) u64 {
-        if (!here) return 0;
         return if (c.ping_n == c.pong_n) 0 else wire.GetTickCount64() - c.ping_at;
     }
     /// How it ended; null while it runs.
     pub fn exited(c: *Client) ?Exit {
-        if (!here) return null;
+        if (mac) return on_mac.exited(c);
         const p = c.process orelse return null;
         if (wire.WaitForSingleObject(p, 0) != 0) return null;
         var code: u32 = 0;
@@ -354,13 +366,12 @@ pub const Client = struct {
 
     /// False: the page is not there or far behind.
     pub fn send(c: *Client, m: wire.Down) bool {
-        if (!here) return false;
         return c.running and c.down.put(m);
     }
     /// Lets the page's process read a section of memory; its handle there.
     pub fn share(c: *Client, section: *anyopaque, size: usize) ?u64 {
-        if (!here) return null;
         if (!c.running or size == 0) return null;
+        if (mac) return on_mac.share(c, section);
         var h: ?Handle = null;
         if (Win.DuplicateHandle(Win.GetCurrentProcess(), section, c.process orelse return null, &h, 4, 0, 0) == 0) return null;
         return @intFromPtr(h orelse return null);
@@ -498,5 +509,8 @@ const Win = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) ?Handle;
     extern "kernel32" fn GetFileSizeEx(Handle, *i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetWindowsDirectoryW([*]u16, u32) callconv(.winapi) u32;
-
 };
+
+test {
+    if (mac) _ = on_mac;
+}

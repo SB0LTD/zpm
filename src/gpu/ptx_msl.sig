@@ -907,6 +907,8 @@ pub const Work = struct {
             n += 1;
         }
         const a = args[0..n];
+        // Where a thread's own memory begins is 0 by definition (`operand`).
+        if (n == 2 and (std.mem.eql(u8, a[0], "%SPL") or std.mem.eql(u8, a[0], "%SP"))) return;
         // The halves of 32 bits apart, or put together.
         if (std.mem.eql(u8, i.op, "mov.b64") and n == 3 and i.args[0] == '{') {
             for (a[0..2], [_]u8{ 0, 32 }) |x, by| if (!std.mem.eql(u8, x, "tmp")) {

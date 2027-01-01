@@ -269,6 +269,43 @@ fn release(b: *Buffer) c_int {
     return code;
 }
 
+/// The products of matrices in Apple's own instructions; null: there are none
+/// for this kernel, and it runs as it was translated.
+fn byHand(name: []const u8, out: []u8) ?[]const u8 {
+    const Head = struct { part: u8, kind: ?usize = null, many: u8 = 1, x_down: bool = false, w_down: bool = false };
+    var found: ?Head = null;
+    for ([_]struct { []const u8, Head }{
+        .{ "sbai_multiply_half", .{ .part = 4, .kind = 0 } },
+        .{ "sbai_multiply_brain", .{ .part = 4, .kind = 1 } },
+        .{ "sbai_convolve_half", .{ .part = 5, .kind = 0 } },
+        .{ "train_product", .{ .part = 6 } },
+        .{ "train_product_back", .{ .part = 6, .w_down = true } },
+        .{ "train_product_grad", .{ .part = 6, .x_down = true, .w_down = true } },
+    }) |x| {
+        if (std.mem.eql(u8, name, x[0])) found = x[1];
+    }
+    for ([_]struct { []const u8, Head }{
+        .{ "decoder_product_", .{ .part = 1 } },
+        .{ "decoder_vector_", .{ .part = 2 } },
+        .{ "decoder_vectors_", .{ .part = 2, .many = 4 } },
+        .{ "decoder_expert_", .{ .part = 3 } },
+    }) |x| {
+        if (!std.mem.startsWith(u8, name, x[0])) continue;
+        for ([_][]const u8{ "f16", "bf16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k" }, 0..) |kind, i| if (std.mem.eql(u8, name[x[0].len..], kind)) {
+            found = x[1];
+            found.?.kind = i;
+        };
+    }
+    const head = found orelse return null;
+    const text = @embedFile("products.metal");
+    const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n", .{ head.part, head.many, head.x_down, head.w_down }) catch return null;
+    var n = start_text.len;
+    if (head.kind) |kind| n += (std.fmt.bufPrint(out[n..], "#define KIND {d}\n", .{kind}) catch return null).len;
+    if (text.len > out.len - n) return null;
+    @memcpy(out[n..][0..text.len], text);
+    return out[0 .. n + text.len];
+}
+
 /// Makes a kernel ready to start.
 const Room = struct {
     var work: ptx_msl.Work = .{};
@@ -281,6 +318,11 @@ fn prepare(f: *Function) c_int {
         say("{s}: {s} {s}", .{ f.name, @errorName(err), Room.work.trouble });
         return invalid_image;
     };
+    if (byHand(f.name, &Room.text)) |text| {
+        f.made.text = text;
+        f.made.shared = ptx_msl.shared_most;
+        f.made.spills = false;
+    }
     var err: Id = null;
     var room: [1500]u8 = undefined;
     const options = send(Id, send(Id, objc.class("MTLCompileOptions"), "alloc", .{}), "init", .{});
@@ -402,7 +444,7 @@ fn eventOf(e: ?*anyopaque) *Event {
     return @ptrCast(@alignCast(e.?));
 }
 
-const calls = struct {
+pub const calls = struct {
     pub fn cuInit(_: u32) callconv(.c) c_int {
         return if (s.device != null) ok else no_device;
     }

@@ -2,6 +2,7 @@
 //! It asks the outside (the app, by way of the process it runs in) for
 //! everything that is not in it.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
 const js = @import("js");
 const v = @import("vector");
 const png = @import("png_decode");
@@ -3153,7 +3154,14 @@ pub const Page = struct {
         return null;
     }
     fn modsOf(m: Mods) Value {
-        return Value.int(@as(u8, @bitCast(m)));
+        var x = m;
+        // On a Mac the app says Command as `ctrl`, so that shortcuts work
+        // with it, and Control as `meta`. Scripts get the keys themselves.
+        if (mac) {
+            x.ctrl = m.meta;
+            x.meta = m.ctrl;
+        }
+        return Value.int(@as(u8, @bitCast(x)));
     }
     /// what: 0 move, 1 down, 2 up, 3 click, 4 double click, 5 right click, 6 out.
     fn tell(p: *Page, what: i32, n: ?*Node, button: u8, m: Mods, detail: u32) bool {
@@ -4119,6 +4127,16 @@ pub const Page = struct {
             if (p.nextFocus(m.shift)) |x| p.focus(x, true, true);
             return;
         }
+        if (mac) if (macKey(name, m)) |k| {
+            if (forms.isText(n)) {
+                _ = p.fieldKey(n, k.name, k.m);
+                return;
+            }
+            if (editRoot(n)) |e| {
+                _ = p.editKey(e, k.name, k.m);
+                return;
+            }
+        };
         if (forms.isText(n)) {
             if (p.fieldKey(n, name, m)) return;
             if (words.len > 0 and (!m.ctrl or m.alt)) return p.replace(n, words, "insertText");
@@ -4133,6 +4151,25 @@ pub const Page = struct {
     }
     fn eq(a: []const u8, b: []const u8) bool {
         return std.mem.eql(u8, a, b);
+    }
+    /// Moving in a text with Command (to an end) or Option (by words), as the
+    /// keys that do it elsewhere.
+    fn macKey(name: []const u8, m: Mods) ?struct { name: []const u8, m: Mods } {
+        var x = m;
+        if (m.alt and !m.ctrl) {
+            x.alt = false;
+            x.ctrl = true;
+            for ([_][]const u8{ "ArrowLeft", "ArrowRight", "Backspace", "Delete" }) |k| if (eq(name, k)) return .{ .name = k, .m = x };
+        }
+        if (m.ctrl and !m.alt) {
+            x = m;
+            x.ctrl = false;
+            if (eq(name, "ArrowLeft")) return .{ .name = "Home", .m = x };
+            if (eq(name, "ArrowRight")) return .{ .name = "End", .m = x };
+            if (eq(name, "ArrowUp")) return .{ .name = "Home", .m = m };
+            if (eq(name, "ArrowDown")) return .{ .name = "End", .m = m };
+        }
+        return null;
     }
     fn eqi(a: []const u8, b: []const u8) bool {
         return std.ascii.eqlIgnoreCase(a, b);
