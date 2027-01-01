@@ -6,6 +6,7 @@ const exported = @import("model_export");
 const gguf = exported.gguf;
 const Storage = exported.Storage;
 const states = @import("states.sig");
+const streams = @import("streams.sig");
 pub const Type = exported.quantize.Type;
 
 pub const Error = error{
@@ -52,6 +53,11 @@ pub const Family = struct {
     /// the others see goes through a gate. The norm that is called that after
     /// attention stands before the forward part.
     stateful: bool = false,
+    /// Several rows stand side by side between the layers and are mixed
+    /// before each part (streams.sig); queries find the places they look at
+    /// through an index; and the shares of the chosen experts make 1, though
+    /// there is a shared one.
+    streamed: bool = false,
 };
 pub const Bend = enum(u32) { silu, gelu };
 const families = [_]Family{
@@ -69,6 +75,7 @@ const families = [_]Family{
     .{ .name = "gemma2", .long_words = true, .bend = .gelu, .wide_every = 2, .capped = true },
     .{ .name = "gemma3", .long_words = true, .bend = .gelu, .wide_every = 6 },
     .{ .name = "qwen35", .stateful = true },
+    .{ .name = "qwen4exp", .stateful = true, .experts = true, .shared = true, .streamed = true },
 };
 
 pub const Matrix = struct {
@@ -78,6 +85,9 @@ pub const Matrix = struct {
     in: usize = 0,
     /// What adapters add to its products.
     added: []const Added = &.{},
+    /// The largest part of its model, and packed so well that it would not
+    /// fit a card when it is opened to halves there.
+    tight: bool = false,
 
     pub fn rowBytes(m: *const Matrix) usize {
         return m.bytes.len / m.out;
@@ -89,7 +99,7 @@ pub const Matrix = struct {
     /// `count` rows from `first` on, as a matrix.
     pub fn some(m: *const Matrix, first: usize, count: usize) Matrix {
         const size = m.rowBytes();
-        return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in };
+        return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in, .tight = m.tight };
     }
 };
 /// The largest rank of an adapter.
@@ -144,6 +154,27 @@ pub const Layer = struct {
     rate: Vector,
     step: Vector,
     gain: Vector,
+    /// In a streamed family, in place of the two norms: what mixes the
+    /// streams before attention or the state, and before the experts.
+    look_norm: Vector = &.{},
+    look_down: Matrix = .{},
+    look_up: Matrix = .{},
+    work_norm: Vector = &.{},
+    work_down: Matrix = .{},
+    work_up: Matrix = .{},
+    /// The index of a layer that looks back.
+    index_q: Matrix = .{},
+    index_k: Matrix = .{},
+    index_q_norm: Vector = &.{},
+    index_k_norm: Vector = &.{},
+    /// Of the one layer that looks into the table of word pairs.
+    gram_key: Matrix = .{},
+    gram_value: Matrix = .{},
+    gram_key_norm: Vector = &.{},
+    gram_ask_norm: Vector = &.{},
+    gram_row_norm: Vector = &.{},
+    /// [tap][channel].
+    gram_filter: Vector = &.{},
 };
 
 /// Whether the matrix of a layer with this name belongs to its experts, when
@@ -198,6 +229,16 @@ pub const Model = struct {
     delta: states.Shape = .{},
     /// How many layers of its kind stand before each.
     order: []usize = &.{},
+    /// Rows side by side between the layers, each as long as `width`, and
+    /// the numbers between the two matrices that mix them.
+    streams: usize = 1,
+    rank: usize = 0,
+    /// Before the last matrix, in a streamed family; `norm` goes before.
+    end_down: Matrix = .{},
+    end_up: Matrix = .{},
+    index: streams.Index = .{},
+    grams: streams.Grams = .{},
+    gram_table: Matrix = .{},
     words: Matrix,
     norm: Vector,
     out: Matrix,
@@ -233,9 +274,33 @@ pub const Model = struct {
         for (first..end) |i| n += @intFromBool(m.carries(i) == carrying);
         return n;
     }
+    /// Numbers of a token between the layers.
+    pub fn span(m: *const Model) usize {
+        return m.streams * m.width;
+    }
+    /// Numbers of what belongs to a layer's state beside the table of word
+    /// pairs: S and its short sum, or the last keys of the index.
+    pub fn ownState(m: *const Model, layer: usize) usize {
+        return if (m.carries(layer)) m.delta.size() else m.index.ring();
+    }
+    /// Numbers of all that a layer carries from token to token in one
+    /// conversation: `ownState`, and behind it the rows of the table.
+    pub fn stateSize(m: *const Model, layer: usize) usize {
+        return m.ownState(layer) + if (layer == m.grams.layer) m.grams.reach() * m.span() else 0;
+    }
+    /// The same of the layers from `first` up to `end`.
+    pub fn statesOf(m: *const Model, first: usize, end: usize) usize {
+        var n: usize = 0;
+        for (first..end) |i| n += m.stateSize(i);
+        return n;
+    }
+    /// Whether the shares of all experts make 1 and not those of the chosen.
+    pub fn sharesOfAll(m: *const Model) bool {
+        return m.family.shared and !m.family.streamed;
+    }
     /// The longest row that goes into a matrix.
     pub fn widest(m: *const Model) usize {
-        return @max(@max(m.width, m.inner), @max(m.heads * m.head, m.delta.out()));
+        return @max(@max(@max(m.span(), m.inner), m.grams.in()), @max(m.heads * m.head, m.delta.out()));
     }
     /// Whether a layer leaves its heads as they are at every place.
     pub fn still(m: *const Model, layer: usize) bool {
@@ -306,7 +371,7 @@ pub const Model = struct {
     /// `asked`: the longest text it will be used for.
     pub fn read(m: *Model, asked: usize) Error!void {
         m.width = try m.count("embedding_length");
-        m.inner = try m.count("feed_forward_length");
+        m.inner = if (m.family.streamed) try m.count("expert_feed_forward_length") else try m.count("feed_forward_length");
         m.heads = try m.count("attention.head_count");
         m.groups = try m.countOr("attention.head_count_kv", m.heads);
         m.head = try m.countOr("attention.key_length", m.width / m.heads);
@@ -337,6 +402,14 @@ pub const Model = struct {
         if (m.family.norms_after and m.window > 0) return m.no("some of its layers see only a window, which is not known here for {s}", .{m.family.name});
         m.delta = .{};
         if (m.family.stateful) try m.readStates();
+        m.streams = 1;
+        m.rank = 0;
+        m.end_down = .{};
+        m.end_up = .{};
+        m.index = .{};
+        m.grams = .{};
+        m.gram_table = .{};
+        if (m.family.streamed) try m.readStreams(layers);
         // (For words all places of a picture are the same one.)
         if (m.own("rope.dimension_sections") != null and !m.family.stateful) return m.no("it gives its tokens places in a picture, which is not known here", .{});
         m.attention_cap = if (m.family.capped) @floatCast(m.real("attn_logit_softcapping") orelse 50) else 0;
@@ -359,9 +432,10 @@ pub const Model = struct {
         const words = m.tensor("token_embd.weight") orelse return m.no("the table of words is not in the file", .{});
         m.vocabulary = @intCast(words.info.dims[1]);
         m.words = try m.matrix("token_embd.weight", m.vocabulary, m.width);
-        m.norm = try m.vector("output_norm.weight", m.width);
+        m.norm = try m.vector(if (m.family.streamed) "output_hc_norm.weight" else "output_norm.weight", m.span());
         m.out = if (m.tensor("output.weight") == null) m.words else try m.matrix("output.weight", m.vocabulary, m.width);
         try m.readTurns(asked);
+        if (m.family.streamed and 2 * m.turns[0].len > m.index.size) return m.no("the keys of its index are shorter than what turns in them", .{});
 
         m.layers = m.space.take(Layer, layers) catch return error.NotEnoughMemory;
         m.order = m.space.take(usize, layers) catch return error.NotEnoughMemory;
@@ -389,6 +463,10 @@ pub const Model = struct {
             const carrying = m.family.stateful and m.tensor(N.of(&b, i, "attn_q.weight")) == null;
             m.order[i] = kinds[@intFromBool(carrying)];
             kinds[@intFromBool(carrying)] += 1;
+            if (m.family.streamed) {
+                l.* = try m.streamedLayer(i, carrying, shared);
+                continue;
+            }
             const d = m.delta;
             const asks = if (m.family.stateful) 2 * wide else wide;
             l.* = .{
@@ -427,6 +505,146 @@ pub const Model = struct {
         }
         // A model all of whose layers look back has no states to care for.
         if (kinds[1] == 0) m.delta = .{};
+        if (m.family.streamed and (kinds[0] == 0 or kinds[1] == 0)) return m.no("its layers are all of one kind, which is not known here for {s}", .{m.family.name});
+    }
+    /// The streams, the index and the table of word pairs of a streamed
+    /// family, which has `layers` layers.
+    fn readStreams(m: *Model, layers: usize) Error!void {
+        m.streams = try m.count("hyper_connection.count");
+        m.rank = try m.count("hyper_connection.low_rank");
+        if (m.streams < 2 or m.streams > 16 or m.rank > 4096) return m.no("it has {d} streams of {d} numbers between its layers, which is not known here", .{ m.streams, m.rank });
+        if (m.span() > @import("rows.sig").most_in) return m.no("its layers are wider than this engine runs", .{});
+        if (m.experts == 0) return m.no("it has no experts, which is not known here for {s}", .{m.family.name});
+        m.end_down = try m.matrix("output_hc_down.weight", m.rank, m.span());
+        m.end_up = try m.matrix("output_hc_up.weight", m.span(), m.rank);
+
+        // How many places make a pool is said for each layer; those that look
+        // back have all the same.
+        var list = (m.own("attention.compress_ratios") orelse return m.no("the header lacks attention.compress_ratios", .{})).items() orelse return error.Damaged;
+        if (list.count < layers) return error.Damaged;
+        var pool: usize = 0;
+        for (0..layers) |_| {
+            const x = std.math.cast(usize, list.nextUnsigned() orelse return error.Damaged) orelse return error.Damaged;
+            if (x == 0) continue;
+            if (pool != 0 and x != pool) return m.no("its layers index their places in different ways, which is not known here", .{});
+            pool = x;
+        }
+        const top = try m.count("attention.indexer.top_k");
+        m.index = .{ .heads = try m.count("attention.indexer.head_count"), .size = try m.count("attention.indexer.key_length"), .pool = pool, .top = if (pool == 0) 0 else top / pool };
+        // (The card turns pairs of them with the table of the heads.)
+        if (pool == 0 or pool > 16 or top % pool != 0 or m.index.top > 4096 or m.index.heads > 64 or m.index.size > 1024) return m.no("the index of its places has a shape that is not known here", .{});
+
+        // The table. Exactly the kind that is known: pairs and triples.
+        const table = m.tensor("per_layer_token_embd.weight") orelse return m.no("the table of word pairs is not in the file", .{});
+        var g: streams.Grams = .{
+            .each = try m.count("ple.heads_per_ngram"),
+            .size = try m.count("embedding_length_per_layer_input"),
+            .kernel = try m.count("ple.conv_kernel"),
+            .apart = try m.count("ple.ngram_size"),
+            .eos = std.math.cast(u32, (m.own("ple.eos_token_id") orelse return m.no("the header lacks ple.eos_token_id", .{})).unsigned() orelse return error.Damaged) orelse return error.Damaged,
+        };
+        if (g.apart != 3 or 2 * g.each > streams.most_tables or g.kernel > 16 or g.in() > @import("rows.sig").most_in) return m.no("its table of word pairs is of a kind that is not known here", .{});
+        g.layer = try m.only("ple.layers");
+        if (g.layer >= layers) return error.Damaged;
+        try m.numbersOf("ple.layer_multipliers", &g.times);
+        try m.numbersOf("ple.head_offsets", g.first[0 .. 2 * g.each]);
+        try m.numbersOf("ple.head_vocab_sizes", g.count[0 .. 2 * g.each]);
+        const lines = table.info.rows();
+        for (g.first[0 .. 2 * g.each], g.count[0 .. 2 * g.each]) |first, some| if (some == 0 or first > lines or some > lines - first) return error.Damaged;
+        m.gram_table = try m.matrix("per_layer_token_embd.weight", std.math.cast(usize, lines) orelse return error.Damaged, g.size);
+        m.grams = g;
+    }
+    /// A list in the header that has to hold one number.
+    fn only(m: *Model, name: []const u8) Error!usize {
+        var one: [1]u64 = undefined;
+        try m.numbersOf(name, &one);
+        return std.math.cast(usize, one[0]) orelse return error.Damaged;
+    }
+    fn numbersOf(m: *Model, name: []const u8, to: []u64) Error!void {
+        var list = (m.own(name) orelse return m.no("the header lacks {s}", .{name})).items() orelse return error.Damaged;
+        if (list.count != to.len) return m.no("the header's {s} has {d} numbers, which is not known here", .{ name, list.count });
+        for (to) |*x| x.* = list.nextUnsigned() orelse return error.Damaged;
+    }
+    fn streamedLayer(m: *Model, i: usize, carrying: bool, shared: usize) Error!Layer {
+        const Here = struct {
+            m: *Model,
+            i: usize,
+            b: [64]u8 = undefined,
+
+            fn name(h: *@This(), part: []const u8) []const u8 {
+                return std.fmt.bufPrint(&h.b, "blk.{d}.{s}", .{ h.i, part }) catch unreachable;
+            }
+            fn w(h: *@This(), part: []const u8, out: usize, in: usize) Error!Matrix {
+                return h.m.matrix(h.name(part), out, in);
+            }
+            fn v(h: *@This(), part: []const u8, len: usize) Error!Vector {
+                return h.m.vector(h.name(part), len);
+            }
+            /// All experts one below the other.
+            fn e(h: *@This(), part: []const u8, out: usize, in: usize) Error!Matrix {
+                var x = try h.w(part, h.m.experts * out, in);
+                x.tight = true;
+                return x;
+            }
+        };
+        var h: Here = .{ .m = m, .i = i };
+        const d = m.delta;
+        const x = m.index;
+        const wide = m.heads * m.head;
+        const narrow = m.groups * m.head;
+        const across = m.span();
+        const both: Matrix = if (carrying) try h.w("attn_qkv_gate.weight", d.mixed() + d.out(), m.width) else .{};
+        // (In this file what is learned stands before what is forgotten.)
+        const steers: Matrix = if (carrying) try h.w("ssm_beta_alpha.weight", 2 * d.values, m.width) else .{};
+        const gram = i == m.grams.layer;
+        return .{
+            .attention_norm = &.{},
+            .q = if (carrying) .{} else try h.w("attn_q.weight", 2 * wide, m.width),
+            .k = if (carrying) .{} else try h.w("attn_k.weight", narrow, m.width),
+            .v = if (carrying) .{} else try h.w("attn_v.weight", narrow, m.width),
+            .o = if (carrying) try h.w("ssm_out.weight", m.width, d.out()) else try h.w("attn_output.weight", m.width, wide),
+            .q_bias = &.{},
+            .k_bias = &.{},
+            .v_bias = &.{},
+            .o_bias = &.{},
+            .q_norm = if (carrying) &.{} else try h.v("attn_q_norm.weight", m.head),
+            .k_norm = if (carrying) &.{} else try h.v("attn_k_norm.weight", m.head),
+            .forward_norm = &.{},
+            .gate = try h.e("ffn_gate_exps.weight", m.expert_inner, m.width),
+            .up = try h.e("ffn_up_exps.weight", m.expert_inner, m.width),
+            .down = try h.e("ffn_down_exps.weight", m.width, m.expert_inner),
+            .router = try h.w("ffn_gate_inp.weight", m.experts, m.width),
+            .shared_gate = try h.w("ffn_gate_shexp.weight", shared, m.width),
+            .shared_up = try h.w("ffn_up_shexp.weight", shared, m.width),
+            .shared_down = try h.w("ffn_down_shexp.weight", m.width, shared),
+            .shared_router = try h.w("ffn_gate_inp_shexp.weight", 1, m.width),
+            .after_attention = &.{},
+            .after_forward = &.{},
+            .mixed = if (carrying) both.some(0, d.mixed()) else .{},
+            .zed = if (carrying) both.some(d.mixed(), d.out()) else .{},
+            .beta = if (carrying) steers.some(0, d.values) else .{},
+            .alpha = if (carrying) steers.some(d.values, d.values) else .{},
+            .filter = if (carrying) try m.filter(h.name("ssm_conv1d.weight")) else &.{},
+            .rate = if (carrying) try h.v("ssm_a", d.values) else &.{},
+            .step = if (carrying) try h.v("ssm_dt.bias", d.values) else &.{},
+            .gain = if (carrying) try h.v("ssm_norm.weight", d.value) else &.{},
+            .look_norm = try h.v("hc_attn_norm.weight", across),
+            .look_down = try h.w("hc_attn_down_inject.weight", m.rank + m.streams, across),
+            .look_up = try h.w("hc_attn_up.weight", across, m.rank),
+            .work_norm = try h.v("hc_ffn_norm.weight", across),
+            .work_down = try h.w("hc_ffn_down_inject.weight", m.rank + m.streams, across),
+            .work_up = try h.w("hc_ffn_up.weight", across, m.rank),
+            .index_q = if (carrying) .{} else try h.w("indexer.q_proj.weight", x.heads * x.size, m.width),
+            .index_k = if (carrying) .{} else try h.w("indexer.k_proj.weight", x.size, m.width),
+            .index_q_norm = if (carrying) &.{} else try h.v("indexer.q_norm.weight", x.size),
+            .index_k_norm = if (carrying) &.{} else try h.v("indexer.k_norm.weight", x.size),
+            .gram_key = if (gram) try h.w("ple_key.weight", across, m.grams.in()) else .{},
+            .gram_value = if (gram) try h.w("ple_value.weight", m.width, m.grams.in()) else .{},
+            .gram_key_norm = if (gram) try h.v("ple_norm_key.weight", across) else &.{},
+            .gram_ask_norm = if (gram) try h.v("ple_norm_query.weight", across) else &.{},
+            .gram_row_norm = if (gram) try h.v("ple_norm_conv.weight", across) else &.{},
+            .gram_filter = if (gram) try m.taps(h.name("ple_conv1d.weight"), m.grams.kernel, across) else &.{},
+        };
     }
     /// The shape of the layers with a state.
     fn readStates(m: *Model) Error!void {
@@ -446,14 +664,15 @@ pub const Model = struct {
     /// The weights of the short sum. The file holds the taps of a channel
     /// together; here the channels of a tap are.
     fn filter(m: *Model, name: []const u8) Error!Vector {
-        const taps = m.delta.kernel;
-        const channels = m.delta.mixed();
-        const w = try m.matrix(name, channels, taps);
-        const out = m.space.take(f32, taps * channels) catch return error.NotEnoughMemory;
+        return m.taps(name, m.delta.kernel, m.delta.mixed());
+    }
+    fn taps(m: *Model, name: []const u8, kernel: usize, channels: usize) Error!Vector {
+        const w = try m.matrix(name, channels, kernel);
+        const out = m.space.take(f32, kernel * channels) catch return error.NotEnoughMemory;
         var one: [64]f32 = undefined;
         for (0..channels) |c| {
-            exported.quantize.decodeRow(w.type, w.row(c), one[0..taps]) catch return error.Damaged;
-            for (one[0..taps], 0..) |x, tap| out[tap * channels + c] = x;
+            exported.quantize.decodeRow(w.type, w.row(c), one[0..kernel]) catch return error.Damaged;
+            for (one[0..kernel], 0..) |x, tap| out[tap * channels + c] = x;
         }
         return out;
     }

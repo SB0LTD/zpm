@@ -398,6 +398,15 @@ pub const Cards = struct {
         const p, _ = c.holder(layer, 0);
         try p.putState(layer, slot, from);
     }
+    /// The pools of a layer's index (streams.sig), from number `at` on.
+    pub fn takePools(c: *Cards, layer: usize, slot: usize, at: usize, to: []f32) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.takePools(layer, slot, at, to);
+    }
+    pub fn putPools(c: *Cards, layer: usize, slot: usize, at: usize, from: []const f32) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.putPools(layer, slot, at, from);
+    }
     /// Empties those of all layers here.
     pub fn clearStates(c: *Cards, slot: usize) card.Error!void {
         for (c.parts[0..c.count]) |*p| try p.clearStates(slot);

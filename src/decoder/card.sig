@@ -304,7 +304,7 @@ const Slice = struct {
     }
     /// Bytes on the card.
     fn bytes(s: *const Slice) u64 {
-        return if (s.w.out == 0) 0 else Part.aligned(@as(u64, s.out) * kernels.lineBytes(kindOf(s.w.type), s.in));
+        return if (s.w.out == 0) 0 else Part.aligned(@as(u64, s.out) * kernels.lineBytes(laid(s.w), s.in));
     }
 };
 /// What an adapter adds; see `model.Added`.
@@ -320,6 +320,14 @@ fn kindOf(t: model.Type) kernels.Kind {
         .q6_k => .q6_k,
         else => .f16,
     };
+}
+/// The same for a matrix. Halves of the experts of a model in one or two bits
+/// would take ten times the room of the file; in four bits they take about
+/// three times as much, and what is rounded then is less than what the file
+/// rounded before.
+fn laid(w: *const model.Matrix) kernels.Kind {
+    const kind = kindOf(w.type);
+    return if (w.tight and kind == .f16 and w.type.quantized()) .q4_0 else kind;
 }
 /// A layer of the model with the card's matrices and vectors.
 const Layer = struct {
@@ -353,6 +361,28 @@ const Layer = struct {
     gain: u64,
     /// Slot, keys then values, group; or slot and what states.sig says.
     memory: u64,
+    /// What `Model.stateSize` counts, by slot: the same as `memory` in a layer
+    /// that carries a state.
+    states: u64,
+    /// Of a family with several streams; see `model.Layer`. The pools: slot,
+    /// pool, number.
+    look_norm: u64,
+    look_down: Held,
+    look_up: Held,
+    work_norm: u64,
+    work_down: Held,
+    work_up: Held,
+    index_q: Held,
+    index_k: Held,
+    index_q_norm: u64,
+    index_k_norm: u64,
+    pools: u64,
+    gram_key: Held,
+    gram_value: Held,
+    gram_key_norm: u64,
+    gram_ask_norm: u64,
+    gram_row_norm: u64,
+    gram_filter: u64,
 };
 
 /// What a card has to be watched with (see look.sig): kernels, rooms and
@@ -428,6 +458,8 @@ pub const Part = struct {
     cut: Cut = undefined,
     norm: u64 = 0,
     out: Held = .{},
+    end_down: Held = .{},
+    end_up: Held = .{},
     plan: decoder.Plan = .{ .context = 0 },
     /// Tokens read at once, and those that need not be a prompt's.
     batch: usize = 0,
@@ -495,7 +527,27 @@ pub const Part = struct {
     /// and the slot, four words for each; and the first of each row's run.
     runs: u64 = 0,
     begins: u64 = 0,
+    /// For several streams: them after their norms, what opens each number,
+    /// what the first matrix of a mix gives and what goes into the second,
+    /// and rows for the products of a prompt.
+    streamed: u64 = 0,
+    opened: u64 = 0,
+    low: u64 = 0,
+    slim: [2]u64 = .{ 0, 0 },
+    rough: u64 = 0,
+    /// What the rows take out of the table of word pairs.
+    grams: u64 = 0,
+    /// The index: keys, what asks for them, room for either, how the pools
+    /// turn that the rows complete, how well pools suit `suit_rows` of them,
+    /// and which were picked.
+    index_keys: u64 = 0,
+    index_asks: u64 = 0,
+    index_room: u64 = 0,
+    pool_turns: u64 = 0,
+    suits: u64 = 0,
+    picks: u64 = 0,
 
+    const suit_rows = 64;
     const staging_bytes = 16 << 20;
     pub const staging = staging_bytes;
 
@@ -528,7 +580,7 @@ pub const Part = struct {
     pub fn layerBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
         const l: *const model.Layer = &m.layers[index];
         const without = decoder.expertsHere(m, p.plan, index);
-        var all: u64 = aligned(p.slotBytes(m, index) * p.plan.slots);
+        var all: u64 = aligned(p.slotBytes(m, index) * p.plan.slots) + p.besideBytes(m, index);
         inline for (@typeInfo(model.Layer).@"struct".field_names) |name| {
             const x = &@field(l, name);
             if (@TypeOf(x) == *const model.Matrix) {
@@ -544,20 +596,30 @@ pub const Part = struct {
 
     /// Bytes of a layer's memory of one conversation.
     fn slotBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
-        return if (m.carries(index)) 4 * m.delta.size() else p.shape.slotBytes();
+        return if (m.carries(index)) 4 * m.stateSize(index) else p.shape.slotBytes();
+    }
+    /// Of a layer that looks back: what it carries from token to token, and
+    /// its pools, of all conversations.
+    fn besideBytes(p: *const Part, m: *const model.Model, index: usize) u64 {
+        return if (m.carries(index)) 0 else aligned(4 * m.stateSize(index) * p.plan.slots) + aligned(4 * p.poolNumbers(m) * p.plan.slots);
+    }
+    fn poolNumbers(p: *const Part, m: *const model.Model) usize {
+        return m.index.poolsOf(p.plan.context) * m.index.size;
     }
     /// Of all layers and conversations that are here.
     pub fn memoryBytes(p: *const Part) u64 {
         const m = p.m orelse return 0;
         var all: u64 = 0;
-        for (p.first..p.first + p.layers.len) |i| all += p.slotBytes(m, i) * p.plan.slots;
+        for (p.first..p.first + p.layers.len) |i| all += p.slotBytes(m, i) * p.plan.slots + p.besideBytes(m, i);
         return all;
     }
 
     /// Whether the kernels can run this model.
     pub fn knows(m: *const model.Model, plan: decoder.Plan) bool {
         return kept.Shape.of(plan.kind, m.head, m.groups, plan.context).size <= 512 and m.width % 4 == 0 and m.head % 4 == 0 and
-            (!m.stateful() or (m.delta.key <= kernels.most_key and m.delta.key % 4 == 0 and m.delta.value % 4 == 0));
+            (!m.stateful() or (m.delta.key <= kernels.most_key and m.delta.key % 4 == 0 and m.delta.value % 4 == 0)) and
+            // Streams and what the table gives lie without gaps.
+            (m.streams == 1 or (m.width % 64 == 0 and m.grams.in() % 64 == 0 and m.index.size % 4 == 0 and 2 * m.turns[0].len <= m.span()));
     }
     pub fn begin(p: *Part, m: *const model.Model, plan: decoder.Plan) void {
         p.* = .{};
@@ -580,7 +642,7 @@ pub const Part = struct {
     /// Bytes it takes beside its layers.
     pub fn fixed(p: *Part, m: *const model.Model) u64 {
         p.used = 0;
-        return p.buffers(m) + if (p.last) p.outSlice(m).bytes() + aligned(4 * m.width) else 0;
+        return p.buffers(m) + if (p.last) p.outSlice(m).bytes() + aligned(4 * m.norm.len) + Slice.all(&m.end_down).bytes() + Slice.all(&m.end_up).bytes() else 0;
     }
     /// Takes the memory for the layers from `first` to `end`: `used` bytes.
     pub fn reserve(p: *Part, m: *const model.Model, end: usize) Error!void {
@@ -618,9 +680,16 @@ pub const Part = struct {
         const used = p.usedOf(m);
         const inner = @max(kernels.lineOf(p.cut.inner), used * kernels.lineOf(m.expert_inner));
         const n = p.batch;
+        // `@min` with a constant gives a type that only its result fits.
+        const suited: u64 = @min(n, suit_rows);
+        const streamed = m.streams > 1;
+        const across = if (streamed) m.span() else width;
+        const low = if (streamed) kernels.lineOf(m.rank + m.streams) else 0;
+        const keys = kernels.lineOf(m.index.size);
+        const asks = kernels.lineOf(m.index.heads * m.index.size);
         const loose = if (p.plan.kind == .f16) 0 else 2 * n * p.cut.groups * p.shape.size;
         const list = .{
-            .{ &p.x, 4 * n * width },
+            .{ &p.x, 4 * n * across },
             .{ &p.fresh, 4 * n * width },
             .{ &p.theirs, if (p.cut.count > 1) 4 * n * width else 0 },
             .{ &p.q, 4 * n * q_line },
@@ -660,6 +729,19 @@ pub const Part = struct {
             .{ &p.given, 4 * n * kernels.lineOf(d.out()) },
             .{ &p.runs, if (m.stateful()) 16 * n else 0 },
             .{ &p.begins, if (m.stateful()) 4 * n else 0 },
+            .{ &p.streamed, if (streamed) 4 * n * across else 0 },
+            .{ &p.opened, if (streamed) 4 * n * across else 0 },
+            .{ &p.low, 4 * n * low },
+            .{ &p.slim[0], 4 * p.lines * kernels.lineOf(m.rank) },
+            .{ &p.slim[1], 2 * n * kernels.lineOf(m.rank) },
+            .{ &p.rough, if (streamed) 2 * n * @max(across, m.grams.in()) else 0 },
+            .{ &p.grams, 4 * n * m.grams.in() },
+            .{ &p.index_keys, 4 * n * keys },
+            .{ &p.index_asks, 4 * n * asks },
+            .{ &p.index_room, 4 * n * @max(keys, asks) },
+            .{ &p.pool_turns, if (streamed) 8 * n * m.turns[0].len else 0 },
+            .{ &p.suits, 4 * suited * m.index.poolsOf(p.plan.context) },
+            .{ &p.picks, 4 * n * m.index.top },
         };
         inline for (list) |one| {
             one[0].* = p.card.memory + p.used;
@@ -677,7 +759,7 @@ pub const Part = struct {
     /// Bytes of weights that `load` will bring over.
     pub fn weightBytes(p: *const Part) u64 {
         const m = p.m orelse return 0;
-        var all: u64 = if (p.last) p.outSlice(m).fileBytes() else 0;
+        var all: u64 = if (p.last) p.outSlice(m).fileBytes() + m.end_down.bytes.len + m.end_up.bytes.len else 0;
         for (m.layers[p.first..][0..p.layers.len], p.first..) |*l, i| inline for (@typeInfo(Layer).@"struct".field_names) |name| {
             if (@FieldType(Layer, name) == Held) {
                 if (!(model.ofExperts(name) and decoder.expertsHere(m, p.plan, i))) {
@@ -702,6 +784,8 @@ pub const Part = struct {
         if (p.last) {
             p.norm = try p.vector(m.norm);
             p.out = try p.matrix(p.outSlice(m), &.{}, pool, room, progress);
+            p.end_down = try p.matrix(.all(&m.end_down), &.{}, pool, room, progress);
+            p.end_up = try p.matrix(.all(&m.end_up), &.{}, pool, room, progress);
         }
         for (m.layers[p.first..][0..p.layers.len], p.layers, p.first..) |*from, *to, i| {
             const without = decoder.expertsHere(m, p.plan, i);
@@ -733,7 +817,31 @@ pub const Part = struct {
                 .step = try p.vector(from.step),
                 .gain = try p.vector(from.gain),
                 .memory = p.hold(p.slotBytes(m, i) * p.plan.slots),
+                .states = 0,
+                .look_norm = try p.vector(from.look_norm),
+                .look_down = try p.matrix(.all(&from.look_down), &.{}, pool, room, progress),
+                .look_up = try p.matrix(.all(&from.look_up), &.{}, pool, room, progress),
+                .work_norm = try p.vector(from.work_norm),
+                .work_down = try p.matrix(.all(&from.work_down), &.{}, pool, room, progress),
+                .work_up = try p.matrix(.all(&from.work_up), &.{}, pool, room, progress),
+                .index_q = try p.matrix(.all(&from.index_q), &.{}, pool, room, progress),
+                .index_k = try p.matrix(.all(&from.index_k), &.{}, pool, room, progress),
+                .index_q_norm = try p.vector(from.index_q_norm),
+                .index_k_norm = try p.vector(from.index_k_norm),
+                .pools = 0,
+                .gram_key = try p.matrix(.all(&from.gram_key), &.{}, pool, room, progress),
+                .gram_value = try p.matrix(.all(&from.gram_value), &.{}, pool, room, progress),
+                .gram_key_norm = try p.vector(from.gram_key_norm),
+                .gram_ask_norm = try p.vector(from.gram_ask_norm),
+                .gram_row_norm = try p.vector(from.gram_row_norm),
+                .gram_filter = try p.vector(from.gram_filter),
             };
+            if (m.carries(i)) {
+                to.states = to.memory;
+            } else {
+                to.states = p.hold(4 * m.stateSize(i) * p.plan.slots);
+                to.pools = p.hold(4 * p.poolNumbers(m) * p.plan.slots);
+            }
         }
     }
     /// What is added to the rows of q, k or v that this card makes.
@@ -752,7 +860,7 @@ pub const Part = struct {
     fn matrix(p: *Part, from: Slice, bias: model.Vector, pool: *Pool, room: []u8, progress: anytype) !Held {
         const w = from.w;
         if (w.out == 0) return .{};
-        var h: Held = .{ .at = p.hold(from.bytes()), .kind = kindOf(w.type), .out = from.out, .in = from.in, .bias = try p.vector(bias) };
+        var h: Held = .{ .at = p.hold(from.bytes()), .kind = laid(w), .out = from.out, .in = from.in, .bias = try p.vector(bias) };
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
         var i: usize = 0;
@@ -806,16 +914,28 @@ pub const Part = struct {
     /// The states of a layer that carries them, in one conversation.
     pub fn takeState(p: *Part, layer: usize, slot: usize, to: []u8) Error!void {
         try p.card.here();
-        try p.card.get(to, p.layers[layer - p.first].memory + slot * to.len);
+        try p.card.get(to, p.layers[layer - p.first].states + slot * to.len);
     }
     pub fn putState(p: *Part, layer: usize, slot: usize, from: []const u8) Error!void {
         try p.card.here();
-        try p.card.put(p.layers[layer - p.first].memory + slot * from.len, from);
+        try p.card.put(p.layers[layer - p.first].states + slot * from.len, from);
+    }
+    /// Numbers of the pools of a layer's index.
+    pub fn takePools(p: *Part, layer: usize, slot: usize, at: usize, to: []f32) Error!void {
+        try p.card.here();
+        try p.card.get(std.mem.sliceAsBytes(to), p.layers[layer - p.first].pools + 4 * (slot * p.poolNumbers(p.m.?) + at));
+    }
+    pub fn putPools(p: *Part, layer: usize, slot: usize, at: usize, from: []const f32) Error!void {
+        try p.card.here();
+        try p.card.put(p.layers[layer - p.first].pools + 4 * (slot * p.poolNumbers(p.m.?) + at), std.mem.sliceAsBytes(from));
     }
     pub fn clearStates(p: *Part, slot: usize) Error!void {
         const m = p.m.?;
         try p.card.here();
-        for (p.layers, p.first..) |*l, i| if (m.carries(i)) try p.card.zero(l.memory + slot * p.slotBytes(m, i), p.slotBytes(m, i));
+        for (p.layers, p.first..) |*l, i| {
+            const bytes = 4 * m.stateSize(i);
+            if (bytes > 0) try p.card.zero(l.states + slot * bytes, bytes);
+        }
     }
 
     /// Rows on their way through the layers.
@@ -845,6 +965,7 @@ pub const Part = struct {
     pub fn read(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, taps: ?*const @import("head.sig").Taps, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
         const m = p.m.?;
         const c = &p.card;
+        if (m.streams > 1) return p.readStreams(x, turns, table_line, ask, strengths, host, stop, to);
         var s = try p.start(x, turns, table_line, ask, strengths);
         s.taps = taps;
         p.beginLook(ask.look);
@@ -982,8 +1103,11 @@ pub const Part = struct {
         p.mark(layer, .watching);
         var a = argsOf(.{ p.x, p.fresh, p.lookAt(look, layer, .squares) }, .{ kernels.lineOf(m.width), f.cells, f.each, m.width }, 0);
         a.f[1] = m.part_gain;
-        try p.lookEach(.squares, s.n * f.cells, a);
-        look.known[layer].squares = true;
+        // (How strong several streams are is not told.)
+        if (m.streams == 1) {
+            try p.lookEach(.squares, s.n * f.cells, a);
+            look.known[layer].squares = true;
+        }
         if (l.router.out > 0) {
             const pairs = s.n * m.experts_used;
             try p.lookEach(.copy, pairs, argsOf(.{ p.chosen, p.lookAt(look, layer, .chosen) }, .{}, 0));
@@ -1124,7 +1248,7 @@ pub const Part = struct {
     }
     /// What a layer with a state makes of the rows at `normed`, which it takes
     /// in, goes to `fresh`.
-    fn carry(p: *Part, s: *const Pass, l: *const Layer) Error!void {
+    fn carry(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!void {
         const m = p.m.?;
         const c = &p.card;
         const d = m.delta;
@@ -1132,15 +1256,19 @@ pub const Part = struct {
         const width = kernels.lineOf(m.width);
         const line = kernels.lineOf(d.mixed());
         const wide = kernels.lineOf(d.out());
+        const size = m.stateSize(layer);
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.mixed, .to = p.fused, .line = line }, .{ .h = &l.zed, .to = p.zed, .line = wide } });
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.alpha, .to = p.alpha, .line = d.values }, .{ .h = &l.beta, .to = p.beta, .line = d.values } });
-        try c.each(.short, n * line, argsOf(.{ p.fused, l.filter, l.memory, p.rows, p.begins, p.summed }, .{ line, d.mixed(), d.kernel, d.size() }, 0));
-        try c.each(.recall, s.runs * d.mixed(), argsOf(.{ p.fused, l.memory, p.runs }, .{ line, d.mixed(), d.kernel, d.size() }, 0));
+        try c.each(.short, n * line, argsOf(.{ p.fused, l.filter, l.memory, p.rows, p.begins, p.summed }, .{ line, d.mixed(), d.kernel, size }, 0));
+        try c.each(.recall, s.runs * d.mixed(), argsOf(.{ p.fused, l.memory, p.runs }, .{ line, d.mixed(), d.kernel, size }, 0));
         try c.each(.lengths, n * 2 * d.keys, argsOf(.{ p.summed, p.lengths }, .{ line, 2 * d.keys, d.key }, states.small));
         try c.each(.rates, n * d.values, argsOf(.{ p.alpha, p.beta, l.rate, l.step, p.rates }, .{d.values}, 0));
-        try c.team(.rule, argsOf(.{ p.summed, l.memory, p.given, p.lengths, p.rates, p.runs }, .{ s.runs, d.values, d.value, d.key, d.keys, line, wide, d.size(), d.history() }, 1 / @sqrt(@as(f32, @floatFromInt(d.key)))));
+        try c.team(.rule, argsOf(.{ p.summed, l.memory, p.given, p.lengths, p.rates, p.runs }, .{ s.runs, d.values, d.value, d.key, d.keys, line, wide, size, d.history() }, 1 / @sqrt(@as(f32, @floatFromInt(d.key)))));
         try c.team(.norm, argsOf(.{ p.given, l.gain, p.given }, .{ d.value, n * d.values, d.values, wide, wide, 0 }, m.eps));
-        try c.each(.gated, n * wide, argsOf(.{ p.zed, p.given, p.mixed[s.how] }, .{ s.kind, 0 }, 0));
+        if (m.family.streamed) {
+            try c.each(.shut, n * wide, argsOf(.{ p.given, p.zed }, .{@as(u32, @backingInt(kernels.Store.f32))}, 0));
+            try c.each(.recast, n * wide, argsOf(.{ p.given, p.mixed[s.how] }, .{s.kind}, 0));
+        } else try c.each(.gated, n * wide, argsOf(.{ p.zed, p.given, p.mixed[s.how] }, .{ s.kind, 0 }, 0));
         try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
     }
     /// What the heads of this card read goes to `fresh`.
@@ -1165,12 +1293,14 @@ pub const Part = struct {
         const sees = if (near) m.window else 1 << 30;
         const values = l.memory + groups * p.shape.groupBytes();
         const pairs = n * m.head / 2;
-        try p.join(p.x, s.given, l.attention_norm, p.normed[s.how], n, s.kind);
+        // (Several streams were mixed into one already.)
+        if (m.streams == 1) try p.join(p.x, s.given, l.attention_norm, p.normed[s.how], n, s.kind);
         if (s.taps) |t| if (t.wants(layer)) {
             try p.fetch(t.room[0 .. n * m.width], p.x);
             t.keep(layer, t.room[0 .. n * m.width], m.width);
         };
-        if (m.carries(layer)) return p.carry(s, l);
+        if (m.carries(layer)) return p.carry(s, l, layer);
+        const picked = if (m.index.heads > 0) try p.find(s, l, layer) else false;
         // With a gate for each number that a head sees.
         const gated = m.family.stateful;
         const asks: Job = if (gated) .{ .h = &l.q, .to = p.fused, .line = kernels.lineOf(2 * heads * m.head) } else .{ .h = &l.q, .to = p.q, .line = q_line };
@@ -1198,11 +1328,172 @@ pub const Part = struct {
         if (ask.prompt) a.p[4] = 0;
         a.p[5] = p.plan.block - 1;
         a.f[1] = m.attention_cap;
+        if (picked) {
+            a.p[4] = p.rows;
+            a.p[5] = p.picks;
+            a.n[1] = @intCast(m.index.pool);
+            a.n[9] = @intCast(m.index.top);
+        }
         try c.team(switch (p.plan.kind) {
-            inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
+            inline else => |kind| if (picked) @field(kernels.Team, "few_" ++ @tagName(kind)) else if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
         if (gated) try c.each(.shut, n * wide, argsOf(.{ p.mixed[s.how], p.zed }, .{s.kind}, 0));
         try p.times(&s.work, p.mixed[s.how], wide, &.{.{ .h = &l.o, .to = p.fresh, .line = width }});
+    }
+    // ── Several streams (streams.sig) ───────────────────────────────────
+
+    /// `read` for a family with several streams: what a part of a layer gives
+    /// is added at once.
+    fn readStreams(p: *Part, x: []f32, turns: []const [2]f32, table_line: usize, ask: decoder.Ask, strengths: []const decoder.Strengths, host: anytype, stop: anytype, to: []f32) (error{Cancelled} || Error)!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const width = m.width;
+        const s = try p.start(x, turns, table_line, ask, strengths);
+        try c.put(p.grams, std.mem.sliceAsBytes(ask.grams));
+        // How the pools turn that some rows complete: by their first place.
+        // `x` is free now.
+        const pairs = m.turns[0].len;
+        const table = x[0 .. s.n * 2 * pairs];
+        for (ask.rows, 0..) |row, i| for (m.turns[0], 0..) |speed, pair| {
+            const a = @as(f64, @floatFromInt((row.place + 1) -| m.index.pool)) * speed;
+            table[2 * (i * pairs + pair) ..][0..2].* = .{ @floatCast(@cos(a)), @floatCast(@sin(a)) };
+        };
+        try c.put(p.pool_turns, std.mem.sliceAsBytes(table));
+
+        p.beginLook(ask.look);
+        defer p.watch.look = null;
+        for (p.layers, p.first..) |*l, layer| {
+            if (ask.prompt and (layer - p.first) % 4 == 0) try c.wait();
+            if (stop.now()) return error.Cancelled;
+            p.mark(layer, .look_back);
+            if (layer == m.grams.layer) try p.fromTable(&s, l, layer);
+            try p.mingle(&s.work, p.x, l.look_norm, &l.look_down, &l.look_up, p.normed[s.how], s.kind);
+            try p.attend(&s, l, layer);
+            try p.spread(s.n);
+            p.mark(layer, .pick);
+            if (decoder.expertsHere(m, p.plan, layer)) {
+                try p.mingle(&s.work, p.x, l.work_norm, &l.work_down, &l.work_up, p.fresh, 0);
+                p.mark(layer, .away);
+                const some = x[0 .. s.n * width];
+                try p.fetch(some, p.fresh);
+                host.experts(layer, some);
+                try p.bring(p.fresh, some);
+                p.mark(layer, .other);
+            } else {
+                try p.mingle(&s.work, p.x, l.work_norm, &l.work_down, &l.work_up, p.normed[s.how], s.kind);
+                try p.experts(&s.work, l, layer, ask);
+            }
+            try p.spread(s.n);
+            try p.seen(&s, l, layer, !p.few(&s));
+        }
+        if (!p.last) {
+            p.mark(0, .other);
+            try p.fetch(x, p.x);
+            return p.endLook();
+        }
+        const from = firstScore(&s);
+        var i = from;
+        p.mark(m.layers.len, .word);
+        while (i < s.n) : (i += p.lines) {
+            const now = @min(p.lines, s.n - i);
+            const last: Work = .{ .n = now, .prompt = false };
+            try p.mingle(&last, p.x + 4 * i * m.span(), p.norm, &p.end_down, &p.end_up, p.normed[0], 0);
+            try p.times(&last, p.normed[0], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
+            try c.get(std.mem.sliceAsBytes(to[(i - from) * m.vocabulary ..][0 .. now * m.vocabulary]), p.scores);
+        }
+        try p.endLook();
+        if (stop.now()) return error.Cancelled;
+    }
+    /// The norm of each stream of `n` rows, by its own part of the gain.
+    fn norms(p: *Part, n: usize, x: u64, gain: u64, to: u64) Error!void {
+        const m = p.m.?;
+        for (0..m.streams) |i| {
+            const by = 4 * i * m.width;
+            try p.card.team(.norm, argsOf(.{ x + by, gain + by, to + by }, .{ m.width, n, 1, m.span(), m.span(), 0 }, m.eps));
+        }
+    }
+    /// The streams at `x` become one row each at `to`; what the first matrix
+    /// gave stays in `low` for `spread`.
+    fn mingle(p: *Part, w: *const Work, x: u64, gain: u64, down: *const Held, up: *const Held, to: u64, kind: u32) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const n = w.n;
+        const across = m.span();
+        const how = @intFromBool(w.prompt);
+        const stored: u32 = @backingInt(@as(kernels.Store, if (w.prompt) .bf16 else .f32));
+        const line = kernels.lineOf(m.rank + m.streams);
+        const slim = kernels.lineOf(m.rank);
+        try p.norms(n, x, gain, p.streamed);
+        try p.times(w, try p.inputs(w, p.streamed, across), across, &.{.{ .h = down, .to = p.low, .line = line }});
+        try c.each(.narrow, n * slim, argsOf(.{ p.low, p.slim[how] }, .{ line, slim, m.rank, m.streams, stored }, 0));
+        try p.times(w, p.slim[how], slim, &.{.{ .h = up, .to = p.opened, .line = across }});
+        try c.each(.merge, n * m.width, argsOf(.{ p.streamed, p.opened, to }, .{ m.width, m.streams, kind }, 0));
+    }
+    /// Rows of f32 as the products of this work take them.
+    fn inputs(p: *Part, w: *const Work, x: u64, line: usize) Error!u64 {
+        if (!w.prompt) return x;
+        try p.card.each(.recast, w.n * line, argsOf(.{ x, p.rough }, .{@as(u32, @backingInt(kernels.Store.bf16))}, 0));
+        return p.rough;
+    }
+    /// What a part of a layer gave, at `fresh`, goes to each stream.
+    fn spread(p: *Part, n: usize) Error!void {
+        const m = p.m.?;
+        try p.card.each(.spread, n * m.span(), argsOf(.{ p.x, p.fresh, p.low }, .{ m.width, m.streams, kernels.lineOf(m.rank + m.streams), m.rank }, 0));
+    }
+    /// What the table of word pairs says goes to the streams.
+    fn fromTable(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!void {
+        const m = p.m.?;
+        const c = &p.card;
+        const g = &m.grams;
+        const n = s.n;
+        const across = m.span();
+        const size = m.stateSize(layer);
+        const held = l.states + 4 * m.ownState(layer);
+        try p.times(&s.work, try p.inputs(&s.work, p.grams, g.in()), g.in(), &.{ .{ .h = &l.gram_key, .to = p.opened, .line = across }, .{ .h = &l.gram_value, .to = p.fresh, .line = m.width } });
+        try p.norms(n, p.opened, l.gram_key_norm, p.opened);
+        try p.norms(n, p.x, l.gram_ask_norm, p.streamed);
+        try c.each(.weigh, n * m.streams, argsOf(.{ p.opened, p.streamed, p.low }, .{m.width}, 0));
+        try c.each(.grant, n * across, argsOf(.{ p.fresh, p.low, p.opened }, .{ m.width, m.streams }, 0));
+        try p.norms(n, p.opened, l.gram_row_norm, p.streamed);
+        try c.each(.distant, n * across, argsOf(.{ p.streamed, p.opened, l.gram_filter, held, p.rows, p.begins, p.x }, .{ across, g.kernel, g.apart, size }, 0));
+        try c.each(.recall, s.runs * across, argsOf(.{ p.streamed, held, p.runs }, .{ across, across, g.reach() + 1, size }, 0));
+    }
+    /// Whether any row does not see all places before it.
+    fn few(p: *const Part, s: *const Pass) bool {
+        return for (s.ask.rows) |row| {
+            if (p.m.?.index.few(row.place)) break true;
+        } else false;
+    }
+    /// The index of a layer takes in the keys of the rows at `normed`. True:
+    /// some of them do not see all places, and `picks` says what those see.
+    fn find(p: *Part, s: *const Pass, l: *const Layer, layer: usize) Error!bool {
+        const m = p.m.?;
+        const c = &p.card;
+        const x = m.index;
+        const n = s.n;
+        const size = m.stateSize(layer);
+        const keys = kernels.lineOf(x.size);
+        const asks = kernels.lineOf(x.heads * x.size);
+        const turned = m.turns[0].len;
+        const pools = x.poolsOf(p.plan.context);
+        try p.times(&s.work, p.normed[s.how], m.width, &.{.{ .h = &l.index_k, .to = p.index_keys, .line = keys }});
+        try c.each(.average, n * keys, argsOf(.{ p.index_keys, l.states, p.rows, p.begins, p.index_room }, .{ keys, x.size, x.pool, size }, 0));
+        try c.each(.ring, s.runs * x.size, argsOf(.{ p.index_keys, l.states, p.rows, p.runs }, .{ keys, x.size, x.pool, size }, 0));
+        try c.team(.norm, argsOf(.{ p.index_room, l.index_k_norm, p.index_room }, .{ x.size, n, 1, keys, keys, 0 }, m.eps));
+        try c.each(.swing, n * keys, argsOf(.{ p.index_room, p.pool_turns, l.pools, p.rows }, .{ keys, x.size, turned, x.pool, pools }, 0));
+        if (!p.few(s)) return false;
+        try p.times(&s.work, p.normed[s.how], m.width, &.{.{ .h = &l.index_q, .to = p.index_asks, .line = asks }});
+        try c.team(.norm, argsOf(.{ p.index_asks, l.index_q_norm, p.index_asks }, .{ x.size, n * x.heads, x.heads, asks, asks, 0 }, m.eps));
+        try c.each(.swing, n * asks, argsOf(.{ p.index_asks, p.turns, p.index_room }, .{ asks, x.size, turned }, 0));
+        var first: usize = 0;
+        while (first < n) : (first += suit_rows) {
+            const now = @min(suit_rows, n - first);
+            var most: usize = 1;
+            for (s.ask.rows[first..][0..now]) |row| most = @max(most, x.poolsOf(row.place + 1));
+            try c.each(.suit, now * most, argsOf(.{ p.index_room, l.pools, p.rows, p.suits }, .{ asks, x.heads, x.size, x.pool, pools, first, most }, 0));
+            try c.team(.pick, argsOf(.{ p.suits, p.rows, p.picks }, .{ now, x.top, x.pool, most, first }, 0));
+        }
+        return true;
     }
     /// The norm of what a part of a layer gave, in the families that have it.
     fn after(p: *Part, s: *const Pass, gain: u64) Error!void {
@@ -1297,7 +1588,7 @@ pub const Part = struct {
             for (ask.rows, 0..) |row, i| @memcpy(p.lists[i * used ..][0..used], ask.choices.?.of(index, row.place));
             try c.put(p.chosen, std.mem.sliceAsBytes(p.lists[0..pairs]));
         }
-        try c.each(.choose, w.n, argsOf(.{ p.votes, p.chosen, p.parts }, .{ m.experts, used, @intFromBool(m.family.shared), @intFromBool(told) }, 0));
+        try c.each(.choose, w.n, argsOf(.{ p.votes, p.chosen, p.parts }, .{ m.experts, used, @intFromBool(m.sharesOfAll()), @intFromBool(told) }, 0));
         if (ask.choices) |x| if (!told) {
             try c.get(std.mem.sliceAsBytes(p.lists[0..pairs]), p.chosen);
             for (ask.rows, 0..) |row, i| @memcpy(x.of(index, row.place), p.lists[i * used ..][0..used]);
@@ -1424,6 +1715,16 @@ pub const Part = struct {
 };
 
 pub fn layRow(kind: kernels.Kind, t: model.Type, row: []const u8, in: usize, to: []u8) void {
+    if (kind == .q4_0 and t != .q4_0) {
+        // Packed anew: see `laid`.
+        const most = @import("rows.sig").most_in;
+        var whole: [most]f32 = undefined;
+        var boxes: [most / 32 * 18]u8 = undefined;
+        const four = boxes[0 .. in / 32 * 18];
+        exported.quantize.decodeRow(t, row, whole[0..in]) catch unreachable;
+        exported.quantize.encodeRow(.q4_0, whole[0..in], four, null, null) catch @panic("the model's file has weights that are no numbers");
+        return layRow(.q4_0, .q4_0, four, in, to);
+    }
     const n = kernels.lineOf(in);
     // Bytes of a block, and its parts: from, length, and where they begin.
     const Piece = struct { usize, usize, usize };

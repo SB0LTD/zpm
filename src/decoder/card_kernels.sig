@@ -525,6 +525,177 @@ pub const list = struct {
         at(f32, a.p[4])[2 * i] = exp(at(f32, a.p[2])[head] * soft);
         at(f32, a.p[4])[2 * i + 1] = 1 / (1 + exp(-at(f32, a.p[1])[i]));
     }
+
+    // Of several streams, the table of word pairs and the index of places:
+    // streams.sig has the sums. All numbers are f32 unless it is said.
+
+    /// Numbers as they are, stored in another way. p: from, to. n: how `to`
+    /// is stored.
+    pub fn recast(i: u32, a: Args) void {
+        store(a.n[0], a.p[1], i, at(f32, a.p[0])[i]);
+    }
+    /// What goes into the second matrix of a mix: x / (1 + exp(-x)) for
+    /// x = low / streams. p: low, out. n: length of a line of low, of a line
+    /// of out, numbers of a row of out, streams, how `out` is stored. An item
+    /// is a number of a line of out.
+    pub fn narrow(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const x = if (c < a.n[2]) at(f32, a.p[0] + 4 * @as(u64, i / a.n[1]) * a.n[0])[c] / real(a.n[3]) else 0;
+        store(a.n[4], a.p[1], i, x / (1 + exp(-x)));
+    }
+    /// The streams become one: the mean of x / (1 + exp(-gate)). p: x, gates
+    /// (row, stream, number), out. n: numbers of a stream, streams, how `out`
+    /// is stored. An item is a number of out.
+    pub fn merge(i: u32, a: Args) void {
+        const c = i % a.n[0];
+        const first = @as(u64, i / a.n[0]) * a.n[1];
+        var sum: f32 = 0;
+        var s: u32 = 0;
+        while (s < a.n[1]) : (s += 1) {
+            const k = (first + s) * a.n[0] + c;
+            sum += at(f32, a.p[0])[k] / (1 + exp(-at(f32, a.p[1])[k]));
+        }
+        store(a.n[2], a.p[2], i, sum / real(a.n[1]));
+    }
+    /// x += given * 2 / (1 + exp(-share / streams)). p: x (row, stream,
+    /// number), given (row, number), low. n: numbers of a stream, streams,
+    /// length of a line of low, where the shares of the streams begin there.
+    /// An item is a number of x.
+    pub fn spread(i: u32, a: Args) void {
+        const c = i % a.n[0];
+        const stream = (i / a.n[0]) % a.n[1];
+        const row: u64 = i / a.n[0] / a.n[1];
+        const share = at(f32, a.p[2] + 4 * row * a.n[2])[a.n[3] + stream] / real(a.n[1]);
+        at(f32, a.p[0])[i] += at(f32, a.p[1] + 4 * row * a.n[0])[c] * (2 / (1 + exp(-share)));
+    }
+    /// How much of its value each stream takes out of the table. p: keys, what
+    /// asks for them (row, stream, number), out. n: numbers of a stream. An
+    /// item is a stream of a row.
+    pub fn weigh(i: u32, a: Args) void {
+        const keys = at(f32, a.p[0] + 4 * @as(u64, i) * a.n[0]);
+        const asks = at(f32, a.p[1] + 4 * @as(u64, i) * a.n[0]);
+        var dot: f32 = 0;
+        var k: u32 = 0;
+        while (k < a.n[0]) : (k += 1) dot = @mulAdd(f32, keys[k], asks[k], dot);
+        dot /= @sqrt(real(a.n[0]));
+        const much = @sqrt(@max(@abs(dot), 1e-6));
+        const x = if (dot < 0) -much else if (dot > 0) much else 0;
+        at(f32, a.p[2])[i] = 1 / (1 + exp(-x));
+    }
+    /// What each stream takes: its share of the row's value. p: values (row,
+    /// number), what `weigh` gave, out (row, stream, number). n: numbers of a
+    /// stream, streams. An item is a number of out.
+    pub fn grant(i: u32, a: Args) void {
+        const row: u64 = i / a.n[0] / a.n[1];
+        at(f32, a.p[2])[i] = at(f32, a.p[0] + 4 * row * a.n[0])[i % a.n[0]] * at(f32, a.p[1])[i / a.n[0]];
+    }
+    /// x += taken + the bent short sum over tokens that lie apart.
+    /// p: the rows that are summed, taken, the filter ([tap][channel]), the
+    /// earlier rows in the states, slot and place of each row (u32), the
+    /// first row of each row's run (u32), x. n: channels, which make a line,
+    /// taps, how far these lie apart, numbers of the state of a slot. `recall`
+    /// keeps the rows afterwards. An item is a number of x.
+    pub fn distant(i: u32, a: Args) void {
+        const row = i / a.n[0];
+        const c = i % a.n[0];
+        const before = (a.n[1] - 1) * a.n[2];
+        const inside = row - at(u32, a.p[5])[row];
+        const held = at(f32, a.p[3] + 4 * @as(u64, at(u32, a.p[4] + 8 * @as(u64, row))[0]) * a.n[3]);
+        var sum: f32 = 0;
+        var tap: u32 = 0;
+        while (tap < a.n[1]) : (tap += 1) {
+            const where = tap * a.n[2];
+            const x = if (inside + where < before) held[@as(u64, inside + where) * a.n[0] + c] else at(f32, a.p[0])[@as(u64, row + where - before) * a.n[0] + c];
+            sum += x * at(f32, a.p[2])[@as(u64, tap) * a.n[0] + c];
+        }
+        at(f32, a.p[6])[i] += at(f32, a.p[1])[i] + sum / (1 + exp(-sum));
+    }
+    /// The mean of the keys of each pool, at the row that completes it; other
+    /// rows give zeros. p: keys, the last keys in the states (place in the
+    /// pool, number), slot and place of each row (u32), the first row of each
+    /// row's run (u32), out. n: length of a line of keys and of out, numbers
+    /// of a key, places of a pool, numbers of the state of a slot. An item is
+    /// a number of a line.
+    pub fn average(i: u32, a: Args) void {
+        const row = i / a.n[0];
+        const c = i % a.n[0];
+        const of = at(u32, a.p[2] + 8 * @as(u64, row));
+        at(f32, a.p[4])[i] = 0;
+        if (c >= a.n[1] or (of[1] + 1) % a.n[2] != 0) return;
+        const inside = row - at(u32, a.p[3])[row];
+        const held = at(f32, a.p[1] + 4 * @as(u64, of[0]) * a.n[3]);
+        var sum: f32 = 0;
+        var k: u32 = 0;
+        while (k < a.n[2]) : (k += 1) {
+            const back = a.n[2] - 1 - k;
+            sum += if (back <= inside) at(f32, a.p[0])[@as(u64, row - back) * a.n[0] + c] else held[@as(u64, k) * a.n[1] + c];
+        }
+        at(f32, a.p[4])[i] = sum / real(a.n[2]);
+    }
+    /// Turns the first numbers of each head, halves together. p: from, cosine
+    /// and sine of each pair of each row, to, and 0 or slot and place of each
+    /// row (u32): then a row that completes a pool goes to this pool's place
+    /// in `to` (slot, pool, number) and others nowhere. n: length of a line,
+    /// numbers of a head, pairs that turn, places of a pool, pools of a slot.
+    /// An item is a number of a line.
+    pub fn swing(i: u32, a: Args) void {
+        const row = i / a.n[0];
+        const c = i % a.n[0];
+        const k = c % a.n[1];
+        const from = at(f32, a.p[0]);
+        var x = from[i];
+        if (k < 2 * a.n[2]) {
+            const pair = if (k < a.n[2]) k else k - a.n[2];
+            const t = at(f32, a.p[1] + 8 * (@as(u64, row) * a.n[2] + pair));
+            const one = from[i - k + pair];
+            const two = from[i - k + a.n[2] + pair];
+            x = if (k < a.n[2]) one * t[0] - two * t[1] else one * t[1] + two * t[0];
+        }
+        if (a.p[3] == 0) {
+            at(f32, a.p[2])[i] = x;
+            return;
+        }
+        const of = at(u32, a.p[3] + 8 * @as(u64, row));
+        if (c < a.n[1] and (of[1] + 1) % a.n[3] == 0) at(f32, a.p[2])[(@as(u64, of[0]) * a.n[4] + of[1] / a.n[3]) * a.n[1] + c] = x;
+    }
+    /// Afterwards: the last keys of each run go into the states. p: keys,
+    /// states, slot and place of each row (u32), runs. n: as for `average`.
+    /// An item is a number of a key of a run.
+    pub fn ring(i: u32, a: Args) void {
+        const c = i % a.n[1];
+        const of = at(u32, a.p[3] + 16 * @as(u64, i / a.n[1]));
+        const held = at(f32, a.p[1] + 4 * @as(u64, of[2]) * a.n[3]);
+        var back: u32 = 0;
+        while (back < @min(a.n[2], of[1])) : (back += 1) {
+            const row = of[0] + of[1] - 1 - back;
+            const place = at(u32, a.p[2] + 8 * @as(u64, row))[1];
+            held[@as(u64, place % a.n[2]) * a.n[1] + c] = at(f32, a.p[0])[@as(u64, row) * a.n[0] + c];
+        }
+    }
+    /// How well a pool suits a row: the sum over the heads that ask of
+    /// max(0, ask . key) / sqrt(numbers of a key). p: asks (row, head,
+    /// number), pools (slot, pool, number), slot and place of each row (u32),
+    /// out (row, pool). n: length of a line of asks, heads, numbers of a key,
+    /// places of a pool, pools of a slot, the first row, pools of a row of
+    /// out. An item is a pool of a row; of those not complete nothing is said.
+    pub fn suit(i: u32, a: Args) void {
+        const pool = i % a.n[6];
+        const row = a.n[5] + i / a.n[6];
+        const of = at(u32, a.p[2] + 8 * @as(u64, row));
+        if (pool >= (of[1] + 1) / a.n[3]) return;
+        const key = at(f32, a.p[1] + 4 * (@as(u64, of[0]) * a.n[4] + pool) * a.n[2]);
+        const root = 1 / @sqrt(real(a.n[2]));
+        var score: f32 = 0;
+        var head: u32 = 0;
+        while (head < a.n[1]) : (head += 1) {
+            const ask = at(f32, a.p[0] + 4 * (@as(u64, row) * a.n[0] + head * a.n[2]));
+            var dot: f32 = 0;
+            var k: u32 = 0;
+            while (k < a.n[2]) : (k += 1) dot = @mulAdd(f32, ask[k], key[k], dot);
+            score += @max(0, dot) * root;
+        }
+        at(f32, a.p[3])[i] = score;
+    }
 };
 /// Numbers of a key that `rule` takes at most.
 pub const most_key = 128;
@@ -1275,8 +1446,185 @@ pub const teams = struct {
     pub const attend_f16 = Attend(.f16);
     pub const attend_q8 = Attend(.q8);
     pub const attend_q4 = Attend(.q4);
+
+    /// The pools that suit a row best, in the order of their places; of equal
+    /// ones the first. A block is a row; one that sees all its pools gets
+    /// none. p: what `suit` gave, slot and place of each row (u32), out (u32:
+    /// row, pool). n: rows, how many pools are wanted, places of a pool, pools
+    /// of a row of scores, the first row (of the places and of out).
+    pub const pick = struct {
+        pub const words = 4 + 2 * threads;
+        pub fn blocks(a: Args) u32 {
+            return a.n[0];
+        }
+        /// Over all threads of the block; counts are exact in f32.
+        inline fn sumOfAll(t: u32, x: f32, s: Shared) f32 {
+            const y = sumOf32(x);
+            if (t % 32 == 0) s[t / 32] = y;
+            wait();
+            const sum = s[0] + s[1] + s[2] + s[3];
+            wait();
+            return sum;
+        }
+        inline fn run(t: u32, group: u32, a: Args, s: Shared) void {
+            const row = a.n[4] + group;
+            const pools = (at(u32, a.p[1] + 8 * @as(u64, row))[1] + 1) / a.n[2];
+            const wanted = a.n[1];
+            if (pools <= wanted) return;
+            // None is below zero: then the bits are in the order of the
+            // numbers.
+            const scores = at(u32, a.p[0] + 4 * @as(u64, group) * a.n[3]);
+            const each = (pools + threads - 1) / threads;
+            const from = @min(t * each, pools);
+            const end = @min(from + each, pools);
+            var least: u32 = 0;
+            var bit: u32 = 1 << 30;
+            while (bit > 0) : (bit >>= 1) {
+                var n: u32 = 0;
+                var i = from;
+                while (i < end) : (i += 1) {
+                    if (scores[i] >= (least | bit)) n += 1;
+                }
+                if (sumOfAll(t, real(n), s) >= real(wanted)) least |= bit;
+            }
+            var above: u32 = 0;
+            var equal: u32 = 0;
+            var i = from;
+            while (i < end) : (i += 1) {
+                if (scores[i] > least) above += 1;
+                if (scores[i] == least) equal += 1;
+            }
+            s[4 + t] = real(above);
+            s[4 + threads + t] = real(equal);
+            wait();
+            // Those of the threads before, and of all.
+            var above_before: f32 = 0;
+            var equal_before: f32 = 0;
+            var above_all: f32 = 0;
+            var k: u32 = 0;
+            while (k < threads) : (k += 1) {
+                if (k < t) {
+                    above_before += s[4 + k];
+                    equal_before += s[4 + threads + k];
+                }
+                above_all += s[4 + k];
+            }
+            var left = wanted - @as(u32, @intFromFloat(above_all));
+            const taken = @min(left, @as(u32, @intFromFloat(equal_before)));
+            left -= taken;
+            var to = @as(u64, row) * wanted + @as(u32, @intFromFloat(above_before)) + taken;
+            i = from;
+            while (i < end) : (i += 1) {
+                const same = scores[i] == least;
+                if (scores[i] > least or (same and left > 0)) {
+                    at(u32, a.p[2])[to] = i;
+                    to += 1;
+                    if (same) left -= 1;
+                }
+            }
+        }
+    };
+    /// `Look` for queries that see only some pools of places: those that
+    /// `pick` gave, and every place behind the last complete pool. A query
+    /// with no more pools than are wanted sees all before it. p as for `Look`,
+    /// but p5: what `pick` gave. n as well, but n1: places of a pool, n9: how
+    /// many pools were wanted.
+    fn Few(comptime kind: Kept) type {
+        return struct {
+            const part = 128;
+            pub const words = 4 * (part + 8) + 512;
+            pub fn blocks(a: Args) u32 {
+                return a.n[0] * a.n[3] * ((a.n[6] + part - 1) / part);
+            }
+            inline fn run(t: u32, index: u32, a: Args, s: Shared) void {
+                @setEvalBranchQuota(100_000);
+                const parts = (a.n[6] + part - 1) / part;
+                const first = (index % parts) * part;
+                const head = (index / parts) % a.n[3];
+                const query = index / parts / a.n[3];
+                const size = a.n[2];
+                const C = Cell(kind);
+                const group = placeGroup(a.p[4], query, a.n[10], head / a.n[4]) * C.whole(size, a.n[7]);
+                const q_room = 4 * (part + 8);
+                var i = t;
+                while (i < size) : (i += threads) s[q_room + i] = half(at(u16, a.p[0] + 2 * (@as(u64, head) * a.n[0] + query) * size)[i]);
+                wait();
+                var out: [part]f32 = @splat(0);
+                var most: f32 = -3.0e38;
+                var sum: f32 = 0;
+                const end = at(u32, a.p[4] + 8 * @as(u64, query))[1] + 1;
+                const chosen = end / a.n[1] > a.n[9];
+                const inside = a.n[9] * a.n[1];
+                const places = at(u32, a.p[5] + 4 * @as(u64, query) * a.n[9]);
+                const count = if (chosen) inside + end % a.n[1] else end;
+                var step = t;
+                while (step < count) : (step += threads) {
+                    const key = if (!chosen) step else if (step < inside) places[step / a.n[1]] * a.n[1] + (step % a.n[1]) else end - count + step;
+                    var score: f32 = 0;
+                    // Whole rows are asked for before they are needed.
+                    const pieces = part / 32;
+                    var lane: u32 = 0;
+                    while (lane < size) : (lane += part) {
+                        var k: [pieces]C = undefined;
+                        inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
+                            k[j] = C.fetch(a.p[1] + group, size, a.n[7], key, lane + j * 32);
+                        };
+                        inline for (UpTo(pieces).all) |j| if (lane + j * 32 < size) {
+                            var some: f32 = 0;
+                            inline for (UpTo(8).all) |l| {
+                                const q = getEight(@Vector(4, f32), s, q_room + lane + j * 32 + l * 4);
+                                inline for (UpTo(4).all) |o| some = @mulAdd(f32, q[o], k[j].number(l * 4 + o), some);
+                            }
+                            score += some * k[j].scale;
+                        };
+                    }
+                    score = capped(score * a.f[0], a.f[1]);
+                    if (score > most) {
+                        const by = exp(most - score);
+                        inline for (UpTo(part).all) |j| out[j] *= by;
+                        sum *= by;
+                        most = score;
+                    }
+                    const share = exp(score - most);
+                    sum += share;
+                    var v: [pieces]C = undefined;
+                    inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
+                        v[j] = C.fetch(a.p[2] + group, size, a.n[7], key, first + j * 32);
+                    };
+                    inline for (UpTo(pieces).all) |j| if (first + j * 32 < size) {
+                        const by = share * v[j].scale;
+                        inline for (UpTo(32).all) |l| out[j * 32 + l] = @mulAdd(f32, by, v[j].number(l), out[j * 32 + l]);
+                    };
+                }
+                const peak = mostOf32(most);
+                if (t % 32 == 0) s[t / 32] = peak;
+                wait();
+                const by = exp(most - @max(@max(s[0], s[1]), @max(s[2], s[3])));
+                wait();
+                const row = t / 32 * (part + 8);
+                inline for (UpTo(part).all) |j| {
+                    const x = sumOf32(out[j] * by);
+                    if (t % 32 == j % 32) s[row + j] = x;
+                }
+                sum = sumOf32(sum * by);
+                if (t % 32 == 0) s[row + part] = sum;
+                wait();
+                if (first + t < a.n[6]) {
+                    var x: [2]f32 = .{ 0, 0 };
+                    inline for (UpTo(4).all) |w| {
+                        x[0] += s[w * (part + 8) + t];
+                        x[1] += s[w * (part + 8) + part];
+                    }
+                    store(a.n[8], a.p[3], @as(u64, query) * a.n[5] + head * a.n[6] + first + t, x[0] / x[1]);
+                }
+            }
+        };
+    }
+    pub const few_f16 = Few(.f16);
+    pub const few_q8 = Few(.q8);
+    pub const few_q4 = Few(.q4);
 };
-pub const Team = enum { norm, pass, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4, rule };
+pub const Team = enum { norm, pass, expert_f16, expert_bf16, expert_q4_0, expert_q8_0, expert_q4_k, expert_q5_k, expert_q6_k, vector_f16, vectors_f16, product_f16, vector_bf16, vectors_bf16, product_bf16, vector_q4_0, vectors_q4_0, product_q4_0, vector_q8_0, vectors_q8_0, product_q8_0, vector_q4_k, vectors_q4_k, product_q4_k, vector_q5_k, vectors_q5_k, product_q5_k, vector_q6_k, vectors_q6_k, product_q6_k, look_f16, look_q8, look_q4, attend_f16, attend_q8, attend_q4, rule, pick, few_f16, few_q8, few_q4 };
 
 /// Of a team, for who plays it on the processor.
 pub fn wordsOf(comptime which: Team) u32 {

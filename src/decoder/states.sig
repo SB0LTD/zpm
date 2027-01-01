@@ -111,6 +111,10 @@ pub const Stand = struct {
     /// A pass changed some of the layers and not all.
     broken: bool = false,
     marks: Marks = .{},
+    /// The last two tokens, for models with a table of word pairs
+    /// (streams.sig); and those before each copy, by its room.
+    before: [2]u32 = @splat(0),
+    kept: [most_marks][2]u32 = @splat(@splat(0)),
 };
 
 /// The short sum of a run and what bends it. A part is some of the channels.
@@ -183,6 +187,8 @@ pub const Rule = struct {
     sums: []f32,
     out: []f32,
     count: usize,
+    /// What gates the output is z / (1 + e^-z) or, here, 1 / (1 + e^-z).
+    plain: bool = false,
 
     pub fn run(j: *const Rule, head: usize) void {
         const s = j.s;
@@ -202,7 +208,10 @@ pub const Rule = struct {
             const y = j.out[t * s.out() + head * s.value ..][0..s.value];
             for (y, v, 0..) |*to, x, i| to.* = column(own[i * s.key ..][0..s.key], q[0..s.key], k[0..s.key], g, beta, x);
             matrix.norm(y, j.gain, j.eps, y);
-            matrix.gate(j.z[t * s.out() + head * s.value ..][0..s.value], y, y);
+            const z = j.z[t * s.out() + head * s.value ..][0..s.value];
+            if (j.plain) {
+                for (y, z) |*to, x| to.* *= sigmoid(x);
+            } else matrix.gate(z, y, y);
         }
     }
     fn short(x: []const f32, by: f32, to: []f32) void {

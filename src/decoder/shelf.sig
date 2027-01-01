@@ -86,6 +86,10 @@ pub const Shelf = struct {
         };
         return best;
     }
+    /// Numbers of a layer's index that so many places complete.
+    fn poolNumbers(d: *const Decoder, len: usize) usize {
+        return d.m.index.poolsOf(len) * d.m.index.size;
+    }
     /// Puts the first `f.common` places into `slot`.
     pub fn load(s: *const Shelf, d: *Decoder, slot: usize, f: *const Found) !void {
         const dir = s.open() orelse return error.FileNotFound;
@@ -96,24 +100,42 @@ pub const Shelf = struct {
         var at: u64 = @sizeOf(Head) + 4 * f.len;
         const stateful = d.m.stateful();
         if (stateful) {
-            if (f.common != f.len) return error.Damaged;
-            d.markAt(slot, f.len);
+            if (f.common != f.len or f.len < 2) return error.Damaged;
+            // What a table of word pairs asks for next begins with the last
+            // two tokens.
+            var two: [2]u32 = undefined;
+            if (try file.readPositionalAll(s.io, std.mem.asBytes(&two), at - 8) != 8) return error.Damaged;
+            d.markAt(slot, f.len, .{ two[1], two[0] });
         }
         errdefer d.forget(slot);
-        for (0..d.m.layers.len) |layer| if (stateful and d.m.carries(layer)) {
-            const to = std.mem.sliceAsBytes(d.markedState(slot, layer));
-            if (try file.readPositionalAll(s.io, to, at) != to.len) return error.Damaged;
-            at += to.len;
-        } else for (0..2 * d.m.groups) |group| for (d.shape.parts(f.len), d.shape.parts(f.common)) |whole, part| {
-            var done: usize = 0;
-            while (done < part.len) {
-                const now = room[0..@min(room.len, part.len - done)];
-                if (try file.readPositionalAll(s.io, now, at + done) != now.len) return error.Damaged;
-                try d.put(layer, slot, group, part.at + done, now);
-                done += now.len;
+        for (0..d.m.layers.len) |layer| {
+            if (d.m.stateSize(layer) > 0) {
+                const to = std.mem.sliceAsBytes(d.markedState(slot, layer));
+                if (try file.readPositionalAll(s.io, to, at) != to.len) return error.Damaged;
+                at += to.len;
             }
-            at += whole.len;
-        };
+            if (stateful and d.m.carries(layer)) continue;
+            const pools = poolNumbers(d, f.len);
+            var from: usize = 0;
+            while (from < pools) {
+                const now = std.mem.bytesAsSlice(f32, room[0..])[0..@min(room.len / 4, pools - from)];
+                const bytes = std.mem.sliceAsBytes(now);
+                if (try file.readPositionalAll(s.io, bytes, at) != bytes.len) return error.Damaged;
+                try d.putPools(layer, slot, from, now);
+                from += now.len;
+                at += bytes.len;
+            }
+            for (0..2 * d.m.groups) |group| for (d.shape.parts(f.len), d.shape.parts(f.common)) |whole, part| {
+                var done: usize = 0;
+                while (done < part.len) {
+                    const now = room[0..@min(room.len, part.len - done)];
+                    if (try file.readPositionalAll(s.io, now, at + done) != now.len) return error.Damaged;
+                    try d.put(layer, slot, group, part.at + done, now);
+                    done += now.len;
+                }
+                at += whole.len;
+            };
+        }
         if (stateful and d.goBack(slot, f.len) != f.len) return error.Damaged;
         // Written again, its beginning makes it the one used last.
         const again = dir.openFile(s.io, name, .{ .mode = .read_write }) catch return;
@@ -129,7 +151,7 @@ pub const Shelf = struct {
         var bytes: u64 = @sizeOf(Head) + 4 * tokens.len;
         const carrying = if (stateful) d.m.countOf(0, d.m.layers.len, true) else 0;
         for (d.shape.parts(tokens.len)) |part| bytes += part.len * 2 * d.m.groups * (d.m.layers.len - carrying);
-        bytes += 4 * d.m.delta.size() * carrying;
+        if (stateful) bytes += 4 * (d.m.statesOf(0, d.m.layers.len) + poolNumbers(d, tokens.len) * (d.m.layers.len - carrying));
         if (bytes > s.limit) return;
         const dir = s.open() orelse return error.FileNotFound;
         defer dir.close(s.io);
@@ -167,18 +189,30 @@ pub const Shelf = struct {
             var out: Out = .{ .s = s, .file = file };
             try out.put(std.mem.asBytes(&Head{ .print = print, .len = tokens.len, .bytes = bytes }));
             try out.put(std.mem.sliceAsBytes(tokens));
-            for (0..d.m.layers.len) |layer| if (stateful and d.m.carries(layer)) {
-                try out.put(std.mem.sliceAsBytes(d.markedState(slot, layer)));
-            } else for (0..2 * d.m.groups) |group| for (d.shape.parts(tokens.len)) |part| {
-                var done: usize = 0;
-                while (done < part.len) {
-                    if (out.used == room.len) try out.flush();
-                    const now = room[out.used..][0..@min(room.len - out.used, part.len - done)];
-                    try d.take(layer, slot, group, part.at + done, now);
-                    out.used += now.len;
-                    done += now.len;
+            for (0..d.m.layers.len) |layer| {
+                if (d.m.stateSize(layer) > 0) try out.put(std.mem.sliceAsBytes(d.markedState(slot, layer)));
+                if (stateful and d.m.carries(layer)) continue;
+                const pools = poolNumbers(d, tokens.len);
+                if (pools > 0) try out.flush();
+                var from: usize = 0;
+                while (from < pools) {
+                    const now = std.mem.bytesAsSlice(f32, room[0..])[0..@min(room.len / 4, pools - from)];
+                    try d.takePools(layer, slot, from, now);
+                    out.used = 4 * now.len;
+                    try out.flush();
+                    from += now.len;
                 }
-            };
+                for (0..2 * d.m.groups) |group| for (d.shape.parts(tokens.len)) |part| {
+                    var done: usize = 0;
+                    while (done < part.len) {
+                        if (out.used == room.len) try out.flush();
+                        const now = room[out.used..][0..@min(room.len - out.used, part.len - done)];
+                        try d.take(layer, slot, group, part.at + done, now);
+                        out.used += now.len;
+                        done += now.len;
+                    }
+                };
+            }
             try out.flush();
         }
         var name: [40]u8 = undefined;

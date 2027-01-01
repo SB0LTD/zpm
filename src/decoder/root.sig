@@ -1,6 +1,7 @@
 //! Chat models of the Llama family out of a GGUF: Llama, Mistral, Qwen2,
 //! Qwen3, Phi, Gemma, Granite, OLMo, SmolLM and GLM, some also made of experts;
-//! and Qwen3.5, most of whose layers carry a state.
+//! Qwen3.5, most of whose layers carry a state, and Qwen4, which has experts
+//! and several streams beside that.
 pub const model = @import("model.sig");
 pub const text = @import("text.sig");
 pub const chat = @import("chat.sig");
@@ -22,6 +23,7 @@ pub const eyes = @import("eyes.sig");
 pub const experts = @import("experts.sig");
 pub const inputs = @import("inputs.sig");
 pub const states = @import("states.sig");
+pub const streams = @import("streams.sig");
 pub const Storage = @import("model_export").Storage;
 pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
@@ -49,5 +51,7 @@ test {
     _ = inputs;
     _ = @import("tests.sig");
     _ = @import("state_tests.sig");
+    _ = streams;
+    _ = @import("qwen4_tests.sig");
     _ = @import("eyes_tests.sig");
 }
