@@ -591,10 +591,13 @@ pub const Drafter = struct {
             }
         }
         x.turnsOf(x.rows[0 .. some.len * n.block]);
+        @import("card_times.sig").all.lap("guesses: words");
         (if (x.on_card) x.there.think(x, some) else x.think(some)) catch |err| {
             x.broken = true;
             return std.log.warn("the model that guesses does so no more: {s}", .{@errorName(err)});
         };
+        @import("card_times.sig").all.lap("guesses: the card");
+        defer @import("card_times.sig").all.lap("guesses: walk");
         var at: usize = 0;
         for (some) |one| {
             one.found = x.walk(one.tokens[one.tokens.len - 1], at, one.out, one.shares);

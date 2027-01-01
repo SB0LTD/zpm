@@ -85,6 +85,11 @@ pub const Rounds = struct {
         if (!d.serves() or s.e.ears != null) return;
         r.on = true;
         r.pace = .{ .goal = @as(f32, @floatFromInt(@max(1, gap))) * 1e6, .most = d.mostRows() };
+        // There is only one way then.
+        if (s.e.card.parts[0].woven) {
+            r.limit = 0;
+            return;
+        }
         try r.measure(s);
     }
     /// Finds out from how many rows on the tensor cores are faster. No
@@ -129,20 +134,28 @@ pub const Rounds = struct {
     }
 
     pub fn step(r: *Rounds, s: *Server) !void {
+        decoder.times.all.lap("-");
         for (s.slots) |*slot| try r.utter(s, slot);
+        decoder.times.all.lap("text, while the card works");
         for (s.slots) |*slot| if (slot.cancelled and slot.state != .free) {
             slot.cancelled = false;
             try s.done(slot, .cancelled);
         };
         if (s.e.decoder.plan.shared) try r.makeRoom(s);
+        decoder.times.all.lap("room");
         try r.layPrompts(s);
+        decoder.times.all.lap("prompts");
         if (r.flying) try r.land(s);
+        decoder.times.all.lap("land");
         // Guesses need to know what the text says.
         if (s.e.decoder.plan.ahead > 0) {
             for (s.slots) |*slot| try r.utter(s, slot);
+            decoder.times.all.lap("text");
             try s.guessAll();
+            decoder.times.all.lap("guesses: choose");
         }
         try r.fly(s);
+        decoder.times.all.lap("fly: launch");
     }
 
     // ── Prompts ─────────────────────────────────────────────────────────
@@ -205,6 +218,22 @@ pub const Rounds = struct {
     }
 
     // ── Memory that is shared ───────────────────────────────────────────
+
+    /// Before the first request: as long as no more than half of the memory
+    /// is given away, every conversation gets some. To map it takes longer
+    /// than to read a short prompt.
+    pub fn settle(r: *Rounds, s: *Server) !void {
+        const d = &s.e.decoder;
+        if (!r.on or !d.plan.shared) return;
+        const book = &s.e.card.parts[0].book;
+        const half = book.left / 2;
+        for (0..s.slots.len) |number| {
+            const end = @min(d.plan.context, usual_places);
+            if (!d.fits(number, end) or book.left < half) return;
+            try d.grow(number, end);
+        }
+    }
+    const usual_places = 8192;
 
     /// Before any row of the next pass is laid out: every answer gets memory
     /// for what it may say in it. Those whose memory was taken come back when
@@ -319,14 +348,16 @@ pub const Rounds = struct {
         }
         if (best) |x| if (x.state == .reading and x.read < most) return false;
         if (s.e.decoder.plan.shared) {
-            // What it does not have in common is of no use to anybody.
+            const end = @min(s.e.decoder.plan.context, next.len + @min(slot.limit, room_ahead));
+            // What it does not have in common is of no use to anybody, but the
+            // memory is: to give pieces back and take others holds the card up.
             if (s.e.shelf == null) {
-                try s.e.decoder.shrink(s.numberOf(slot), slot.common);
+                try s.e.decoder.shrink(s.numberOf(slot), @max(slot.common, end));
                 slot.read = @min(slot.read, slot.common);
             }
-            const end = @min(s.e.decoder.plan.context, next.len + @min(slot.limit, room_ahead));
             if (!try r.secure(s, slot, best, end)) return false;
         }
+        decoder.times.all.lap("prompts: memory");
         s.prepare(slot);
         if (best) |x| if (most >= slot.read + least_copy) {
             try s.e.decoder.copy(s.numberOf(x), s.numberOf(slot), slot.read, most);
@@ -334,6 +365,7 @@ pub const Rounds = struct {
             slot.read = most;
             slot.reused = most;
         };
+        decoder.times.all.lap("prompts: enter");
         return true;
     }
 
@@ -366,6 +398,7 @@ pub const Rounds = struct {
             r.piece_count += 1;
             d.lay(r.read, r.tokens[r.read..n], r.rows[r.read..n]);
         }
+        decoder.times.all.lap("fly: words");
         r.began = s.host.nowNs();
         try d.launch(.{
             .tokens = r.tokens[0..n],
@@ -380,6 +413,7 @@ pub const Rounds = struct {
     /// answer.
     fn land(r: *Rounds, s: *Server) !void {
         try s.e.decoder.takeFew(r.few[0..r.said]);
+        decoder.times.all.lap("waiting for the card");
         r.flying = false;
         const now = s.host.nowNs();
         const took: f32 = @floatFromInt(now -| r.began);
@@ -392,6 +426,8 @@ pub const Rounds = struct {
         }
         if (r.beside == 0 and r.said > 0) s.cost.saw(r.said, made_all, took);
         const answers = r.single_count;
+        decoder.times.all.add("answers", answers);
+        decoder.times.all.add("guesses made", made_all);
         for (r.singles[0..answers]) |x| {
             const slot = &s.slots[x.slot];
             // Cancelled, or its text ended it, or it is another's by now.
@@ -413,6 +449,7 @@ pub const Rounds = struct {
                 if (right == made or !hit) break;
                 right += 1;
                 slot.right += 1;
+                decoder.times.all.add("guesses right", 1);
             }
             slot.drafted = @min(slot.drafted, slot.read);
             slot.found = 0;
@@ -420,7 +457,7 @@ pub const Rounds = struct {
                 slot.asked_small = false;
                 // (what the guesses of all took, by how many were its own)
                 const part = s.cost.more(answers, made_all) * @as(f32, @floatFromInt(made)) / @as(f32, @floatFromInt(@max(1, made_all)));
-                slot.trust.asked(@as(f32, @floatFromInt(right)) * s.cost.worth(answers) - slot.spent - part);
+                slot.trust.asked(@as(f32, @floatFromInt(right)) * s.cost.worth(answers) - slot.spent - part, answers > 1);
                 s.known = slot.trust;
             }
         }

@@ -93,6 +93,8 @@ pub const Rounds = struct {
     /// suit the number of rows.
     pub fn products(r: *const Rounds, c: *Card, kind: kernels.Kind, x: u64, x_line: usize, rows: usize, jobs: []const Job) card.Error!void {
         const in = kernels.lineOf(jobs[0].in);
+        // All of them are, or none.
+        if (jobs[0].even) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, r.parts + parts_room);
         if (kind == .f16 or kind == .bf16 or r.parts == 0 or rows * in / 32 * 48 > packed_room) {
             for (jobs) |j| {
                 var a: Args = .{};
@@ -103,12 +105,6 @@ pub const Rounds = struct {
             return;
         }
         const narrowed = r.parts + parts_room;
-        const even = for (jobs) |j| {
-            if (!j.even) break false;
-        } else true;
-        // (up to 16 rows wait for the memory either way, and the other way it
-        // gives more)
-        if (kind == .q4_k and even and rows > 16 and in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, narrowed);
         const items = rows * in / 32;
         var n: Args = .{};
         n.p[0..2].* = .{ x, narrowed };
@@ -147,6 +143,20 @@ pub const Rounds = struct {
 
     /// The same for matrices that are all `even`.
     fn evenProducts(r: *const Rounds, c: *Card, x: u64, x_line: usize, rows: usize, in: u32, jobs: []const Job, level: u64) card.Error!void {
+        const fits = packed_room / (128 * more.evenLine(in)) * 128;
+        if (rows > fits) {
+            // (a drafter's first matrix has five times the numbers)
+            var from: usize = 0;
+            while (from < rows) : (from += fits) {
+                var part: [3]Job = undefined;
+                for (jobs, part[0..jobs.len]) |j, *to| {
+                    to.* = j;
+                    to.to += 4 * from * j.to_line;
+                }
+                try r.evenProducts(c, x + 2 * from * x_line, x_line, @min(fits, rows - from), in, part[0..jobs.len], level);
+            }
+            return;
+        }
         var n: Args = .{};
         n.p[0..2].* = .{ x, level };
         n.n[0..3].* = .{ in, @intCast(x_line), @intCast(rows) };
@@ -168,8 +178,9 @@ pub const Rounds = struct {
                 places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
             }
             const each = 4 * more.even_columns * side;
-            // Of the larger tiles a processor holds only one or two.
-            const busy = if (side > 32) r.busy / blocks_each * 2 else r.busy;
+            // These read the weights as fast as they come: a block for every
+            // third processor is enough, and more spans are more to add up.
+            const busy = r.busy / blocks_each / 3;
             const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             const below = a.p[0] - r.parts;
@@ -305,6 +316,8 @@ pub const Rounds = struct {
         a.n[4..12].* = @splat(std.math.maxInt(u32));
         for (ask.ends, a.n[4..][0..ask.ends.len]) |id, *to| to.* = id;
         try r.start(c, .top, a);
+        // (nothing follows before the processor asks for it)
+        if (c.times) |t| t.mark(c, @import("card_times.sig").Times.idle);
     }
 };
 
@@ -498,6 +511,7 @@ test "products with one scale for 256 weights" {
     const most = 512;
     const S = struct {
         var w: [out * line]u8 align(4) = undefined;
+        var woven: [more.wovenBytes(in, out - 60)]u8 align(4) = undefined;
         var x: [most * in]u16 = undefined;
         var one: [most * out]f32 = undefined;
         var other: [most * out]f32 = undefined;
@@ -524,6 +538,12 @@ test "products with one scale for 256 weights" {
     const to = c.memory + (25 << 20);
     tried.rounds.parts = c.memory + (44 << 20);
     try c.put(c.memory, &S.w);
+    const woven = c.memory + (170 << 20);
+    const group = more.even_columns;
+    var rows_of: [out - 60][]const u8 = undefined;
+    for (&rows_of, 0..) |*row, i| row.* = S.w[i * line ..][0..line];
+    for (0..(out - 60 + group - 1) / group) |g| more.weave(rows_of[g * group .. @min((g + 1) * group, out - 60)], in, S.woven[g * (in / 256) * more.woven_piece ..][0 .. in / 256 * more.woven_piece]);
+    try c.put(woven, &S.woven);
     try c.put(x, std.mem.sliceAsBytes(&S.x));
     for ([_]usize{ 1, 16, 17, 40, 64, 100, 128, 200, 512 }) |rows| {
         var a: Args = .{};
@@ -531,9 +551,10 @@ test "products with one scale for 256 weights" {
         a.n[0..6].* = .{ in, out - 60, @intCast(rows), line, in, out };
         try c.team(.product_q4_k, a);
         try c.get(std.mem.sliceAsBytes(&S.one), to);
-        const job: Rounds.Job = .{ .w = c.memory, .line = line, .in = in, .out = out - 60, .bias = 0, .to = to + (9 << 20), .to_line = out, .even = true };
+        const job: Rounds.Job = .{ .w = woven, .line = line, .in = in, .out = out - 60, .bias = 0, .to = to + (9 << 20), .to_line = out, .even = true };
         var plain = job;
         plain.even = false;
+        plain.w = c.memory;
         var took: [2]u64 = undefined;
         for ([2]Rounds.Job{ plain, job }, &took) |j, *ns| {
             try tried.rounds.products(c, .q4_k, x, in, rows, &.{ j, j });

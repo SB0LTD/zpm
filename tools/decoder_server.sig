@@ -305,6 +305,7 @@ pub const Server = struct {
             if (turn == 0 and points[0].ns > 100 * std.time.ns_per_ms) break;
         }
         s.cost.set(points[0..n]);
+        if (s.rounds.on) for (points[0..n]) |x| std.debug.print("decoder_engine: {d} rows take {d:.2} ms\n", .{ x.rows, x.ns / 1e6 });
         if (s.e.draft) |small| {
             _ = try s.time(small, 1);
             s.cost.small = @min(try s.time(small, 1), try s.time(small, 1));
@@ -360,6 +361,7 @@ pub const Server = struct {
             if (answers == most) break;
         }
         s.passes.set(points[0..n]);
+        if (s.rounds.on) for (points[0..n]) |at| std.debug.print("decoder_engine: guesses for {d} take {d:.2} ms\n", .{ at.rows, at.ns / 1e6 });
         s.cost.small = s.passes.each(1) / @as(f32, @floatFromInt(plan.ahead));
     }
     fn time(s: *Server, e: *engine.Engine, rows: usize) !f32 {
@@ -373,6 +375,8 @@ pub const Server = struct {
 
     /// Until quit or the end of input.
     pub fn run(s: *Server) !void {
+        try s.rounds.settle(s);
+        decoder.times.all.lap("start");
         while (!s.ended) {
             try s.poll(s.busy() == 0);
             if (s.ended) break;
@@ -433,7 +437,9 @@ pub const Server = struct {
                 if (s.ended) return;
             }
             const to = s.lines.space();
+            decoder.times.all.lap("requests");
             const n = if (waiting) try s.host.waitRead(to) else try s.host.tryRead(to) orelse return;
+            decoder.times.all.lap("waiting for requests");
             if (n == 0) {
                 if (s.lines.unfinished()) try s.fail(null, code.bad_request, "the input ended inside a line");
                 s.ended = true;
@@ -558,6 +564,7 @@ pub const Server = struct {
     fn accept(s: *Server, request: protocol.Generate) !void {
         const id = request.id;
         const start = s.host.nowNs();
+        decoder.times.all.lap("requests: lines");
         const context = s.e.decoder.plan.context;
         if (s.busy() == s.slots.len) return s.fail(id, code.busy, if (s.slots.len == 1) "another answer is being written" else "as many answers are being written as were asked for at the start");
         for (s.slots) |*slot| if (slot.state != .free and slot.id == id) return s.fail(id, code.bad_request, "this id is in use");
@@ -575,6 +582,7 @@ pub const Server = struct {
         if (request.form.len > 0 and request.tools.len > 0 and s.table.mark_count == 0 and !talks) return s.fail(id, code.bad_request, "this model's tool calls have no mark, so it can not have tools and a form at once");
 
         if (!try s.hear(&request)) return;
+        decoder.times.all.lap("requests: form");
 
         // Room for an answer is part of what must fit when it may be shortened.
         const kept = if (request.shorten) context - @min(context / 2, if (request.max_tokens == 0) context / 4 else request.max_tokens) else context;
@@ -607,6 +615,7 @@ pub const Server = struct {
             if (cut and head == 1) all[all.len - messages.len] = all[0];
             count = s.encode(request, messages);
         }
+        decoder.times.all.lap("requests: tokens");
         const n = count catch |err| {
             const full = err == error.TokenCapacity;
             return s.fail(id, if (full) code.context_full else code.bad_request, if (full) "the conversation does not fit the context" else chat.reason(&s.e.chat, err));
@@ -909,7 +918,7 @@ pub const Server = struct {
             slot.found = 0;
             if (slot.asked_small) {
                 slot.asked_small = false;
-                slot.trust.asked(@as(f32, @floatFromInt(right)) * worth - slot.spent - s.cost.more(pass.n - made, made));
+                slot.trust.asked(@as(f32, @floatFromInt(right)) * worth - slot.spent - s.cost.more(pass.n - made, made), false);
                 s.known = slot.trust;
             }
         };
@@ -1197,7 +1206,7 @@ pub const Server = struct {
                 }
             }
             // The small model has no ears.
-            if ((s.e.draft == null and s.e.ahead == null and s.e.drafter == null) or slot.hears() or (!(s.cost.another(answers, answers, most, 0.95) and slot.trust.asks()) and !s.cost.always)) continue;
+            if ((s.e.draft == null and s.e.ahead == null and s.e.drafter == null) or slot.hears() or (!((s.rounds.on or s.cost.another(answers, answers, most, 0.95)) and slot.trust.asks()) and !s.cost.always)) continue;
             slot.found = 0;
             want.* = most;
             some = true;
@@ -1236,6 +1245,7 @@ pub const Server = struct {
         };
         if (n == 0) return;
         const start = s.host.nowNs();
+        decoder.times.all.add("answers guessed for", n);
         x.guess(all[0..n]);
         const took: f32 = @floatFromInt(s.host.nowNs() -| start);
         s.passes.saw(n, took);

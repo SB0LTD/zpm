@@ -378,9 +378,22 @@ pub const Decoder = struct {
     /// takes them from.
     pub fn lay(d: *Decoder, from: usize, tokens: []const u32, places: []const Row) void {
         std.debug.assert(tokens.len == places.len and from + tokens.len <= d.mostRows());
-        d.words(tokens, d.x[from * d.m.width ..]);
-        d.turnRows(from, places);
+        const all: Laid = .{ .d = d, .from = from, .tokens = tokens, .places = places };
+        d.engine.pool.each((tokens.len + Laid.step - 1) / Laid.step, &all);
     }
+    const Laid = struct {
+        const step = 8;
+        d: *Decoder,
+        from: usize,
+        tokens: []const u32,
+        places: []const Row,
+        pub fn run(l: *const Laid, part: usize) void {
+            const first = part * step;
+            const end = @min(l.tokens.len, first + step);
+            l.d.words(l.tokens[first..end], l.d.x[(l.from + first) * l.d.m.width ..]);
+            l.d.turnRows(l.from + first, l.places[first..end]);
+        }
+    };
     /// Starts a pass over rows that were laid out, and does not wait for it.
     /// The one before must be over. The places before those of a row must have
     /// been read, or stand in the same pass.

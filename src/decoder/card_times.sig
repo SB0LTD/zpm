@@ -3,6 +3,7 @@
 //! between two of them belongs to the first. That costs a few microseconds for
 //! each kernel. The first card only.
 const std = @import("std");
+const builtin = @import("builtin");
 const Card = @import("card.sig").Card;
 
 pub const Times = struct {
@@ -26,6 +27,52 @@ pub const Times = struct {
     ms: [most_names]f64 = undefined,
     calls: [most_names]usize = undefined,
     known: usize = 0,
+
+    /// What the processor did, by name, and since when.
+    laps: [32]struct { name: []const u8 = "", ns: u64 = 0 } = @splat(.{}),
+    since: u64 = 0,
+    counts: [16]struct { name: []const u8 = "", n: f64 = 0 } = @splat(.{}),
+
+    /// What the processor did since the last call has this name.
+    pub fn lap(t: *Times, name: []const u8) void {
+        if (t.every == 0) return;
+        const now = nowNs();
+        defer t.since = now;
+        for (&t.laps) |*x| if (x.name.len == 0 or x.name.ptr == name.ptr) {
+            x.name = name;
+            x.ns += now -| t.since;
+            return;
+        };
+    }
+    /// The pass had so many of these.
+    pub fn add(t: *Times, name: []const u8, n: usize) void {
+        if (t.every == 0) return;
+        for (&t.counts) |*x| if (x.name.len == 0 or x.name.ptr == name.ptr) {
+            x.name = name;
+            x.n += @floatFromInt(n);
+            return;
+        };
+    }
+    /// 0 where nobody asked for it yet.
+    fn nowNs() u64 {
+        if (builtin.os.tag == .windows) {
+            const S = struct {
+                extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) c_int;
+                extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) c_int;
+            };
+            var count: i64 = 0;
+            var each: i64 = 1;
+            _ = S.QueryPerformanceCounter(&count);
+            _ = S.QueryPerformanceFrequency(&each);
+            return @intCast(@divFloor(@as(i128, count) * 1_000_000_000, each));
+        }
+        if (builtin.os.tag == .linux) {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+            return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+        }
+        return 0;
+    }
 
     fn numberOf(t: *Times, name: []const u8) ?u8 {
         for (t.names[0..t.known], 0..) |x, i| if (x.ptr == name.ptr or std.mem.eql(u8, x, name)) return @intCast(i);
@@ -89,6 +136,14 @@ pub const Times = struct {
             if (t.calls[best] == 0) continue;
             std.debug.print("times:   {d:>8.3} ms {d:>7.1} calls  {s}\n", .{ t.ms[best] / n, @as(f64, @floatFromInt(t.calls[best])) / n, t.names[best] });
         }
+        for (&t.laps) |*x| if (x.ns > 0) {
+            std.debug.print("times:   {d:>8.3} ms on the processor: {s}\n", .{ @as(f64, @floatFromInt(x.ns)) / 1e6 / n, x.name });
+            x.ns = 0;
+        };
+        for (&t.counts) |*x| if (x.name.len > 0) {
+            std.debug.print("times:   {d:>8.2} {s}\n", .{ x.n / n, x.name });
+            x.n = 0;
+        };
         if (t.lost > 0) std.debug.print("times:   {d} kernels had no event of their own\n", .{t.lost});
         @memset(t.ms[0..t.known], 0);
         @memset(t.calls[0..t.known], 0);

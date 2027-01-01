@@ -20,7 +20,7 @@ const argsOf = card.argsOf;
 const lineOf = kernels.lineOf;
 
 /// Rows of one pass that guesses: as many as a block of a product takes.
-pub const most_rows = kernels.threads;
+pub const most_rows = 512;
 
 const whole = @backingInt(kernels.Store.f32);
 const brains = @backingInt(kernels.Store.bf16);
@@ -30,6 +30,8 @@ const Weight = struct {
     kind: kernels.Kind = .f16,
     in: usize = 0,
     out: usize = 0,
+    /// As `card.Held.even`.
+    even: bool = false,
 
     fn line(w: *const Weight) usize {
         return kernels.lineBytes(w.kind, w.in);
@@ -199,7 +201,15 @@ pub const Place = struct {
             if (@TypeOf(w) == *const model.Matrix) try p.bring(&@field(to, name), w, pool, room) else try p.part.card.put(@field(to, name), std.mem.sliceAsBytes(w.*));
         };
     }
-    fn bring(p: *Place, to: *const Weight, from: *const model.Matrix, pool: *Pool, room: []u8) card.Error!void {
+    fn bring(p: *Place, to: *Weight, from: *const model.Matrix, pool: *Pool, room: []u8) card.Error!void {
+        const all: card.Woven.Rows = .{ .bytes = from.bytes, .line = from.rowBytes() };
+        if (p.part.rounds.on() and to.kind == .q4_k and card.Woven.fits(all, to.in, to.out, pool)) {
+            to.even = true;
+            const some = card.Woven.rowsAt(to.in, room.len);
+            var at: usize = 0;
+            while (at < to.out) : (at += some) try p.part.card.put(to.at + card.Woven.bytes(to.in, at), card.Woven.lay(all, to.in, at, @min(some, to.out - at), pool, room));
+            return;
+        }
         const line = to.line();
         const rows = @max(1, room.len / line);
         var i: usize = 0;
@@ -234,6 +244,7 @@ pub const Place = struct {
     fn times(p: *Place, w: *const Weight, from: u64, from_line: usize, count: usize, to: u64, to_line: usize) card.Error!void {
         const a = argsOf(.{ w.at, from, 0, to }, .{ w.in, w.out, count, w.line(), from_line, to_line }, 0);
         const c = &p.part.card;
+        if (w.even) return p.part.rounds.products(c, w.kind, from, from_line, count, &.{.{ .w = w.at, .line = w.line(), .in = w.in, .out = w.out, .bias = 0, .to = to, .to_line = to_line, .even = true }});
         // An engine for many users has products for few rows as well.
         if (comptime @hasField(card.Part, "rounds")) {
             if (p.part.rounds.on()) return p.part.rounds.product(c, w.kind, a);
@@ -340,7 +351,7 @@ pub const Place = struct {
             wanted += its;
         }
         try p.times(&p.hidden, p.normed, width, wanted, p.codes, lineOf(n.rank));
-        const last: Weight = .{ .at = p.part.out.at, .kind = p.part.out.kind, .in = p.part.out.in, .out = p.part.out.out };
+        const last: Weight = .{ .at = p.part.out.at, .kind = p.part.out.kind, .in = p.part.out.in, .out = p.part.out.out, .even = p.part.out.even };
         var from: usize = 0;
         while (from < wanted) : (from += p.part.lines) {
             const now = @min(p.part.lines, wanted - from);

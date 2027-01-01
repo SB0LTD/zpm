@@ -252,6 +252,27 @@ pub inline fn evenLine(in: u32) u32 {
 }
 /// Columns of a block of `Even`.
 pub const even_columns = 128;
+/// A matrix for `Even` lies as its blocks read it: of every 128 of its rows,
+/// one such group after the other, 256 numbers at a time: 64 bytes of each row
+/// with the first 128, 64 bytes of each with the others, and two f32 of each,
+/// what a number is multiplied with and what is then added.
+pub const woven_piece = even_columns * (128 + 8);
+pub fn wovenBytes(in: usize, out: usize) usize {
+    return (out + even_columns - 1) / even_columns * (in / 256) * woven_piece;
+}
+/// Puts one group of rows of Q4_K there; those that are missing are 0.
+pub fn weave(from: []const []const u8, in: usize, to: []u8) void {
+    @memset(to, 0);
+    for (from, 0..) |its, row| for (0..in / 256) |i| {
+        const b = its[i * 144 ..][0..144];
+        const piece = to[i * woven_piece ..][0..woven_piece];
+        piece[row * 64 ..][0..64].* = b[16..80].*;
+        piece[even_columns * 64 + row * 64 ..][0..64].* = b[80..144].*;
+        const scale = @as(f32, @as(f16, @bitCast(b[0..2].*))) * @as(f32, @floatFromInt(b[4] & 63));
+        const less = -@as(f32, @as(f16, @bitCast(b[2..4].*))) * @as(f32, @floatFromInt(b[8] & 63));
+        piece[even_columns * 128 + row * 8 ..][0..8].* = @bitCast([2]f32{ scale, less });
+    };
+}
 /// Threads of a block of `which`.
 pub fn crewOf(comptime which: Team) u32 {
     const T = @field(teams, @tagName(which));
@@ -678,7 +699,8 @@ pub const teams = struct {
     /// `Whole` for Q4_K whose blocks of 256 have one scale and one offset, as
     /// in models that were trained so (`Held.even`), and with one scale for as
     /// many of x: 256 products are added as whole numbers before one is rounded.
-    /// p and n as there; p0: x as `level` left it.
+    /// p and n as there; p0: x as `level` left it, and the weights as `weave`
+    /// leaves them.
     fn Even(comptime side: u32) type {
         return struct {
             pub const crew = 256;
@@ -711,15 +733,19 @@ pub const teams = struct {
                 const line = evenLine(a.n[0]);
                 inline for (UpTo(pieces).all) |i| {
                     const piece = t + i * crew;
-                    if (piece < side * 8) copy(16, s + piece / 8 * pitch + (piece % 8) * 4, a.p[0] + @as(u64, @min(m.row + piece / 8, a.n[1] - 1)) * line + from + (piece % 8) * 16);
+                    // (nobody looks at what the lines that are missing give; to
+                    // read another for each would keep one bank of the memory busy)
+                    if (piece < side * 8 and m.row + piece / 8 < a.n[1]) copy(16, s + piece / 8 * pitch + (piece % 8) * 4, a.p[0] + @as(u64, m.row + piece / 8) * line + from + (piece % 8) * 16);
                 }
-                const block = 144 * @as(u64, from / 256);
+                const block = m.w + (@as(u64, m.column / columns) * (a.n[0] / 256) + from / 256) * woven_piece;
                 inline for (UpTo(loads).all) |i| {
                     const piece = t + i * crew;
-                    copy(16, s + side * pitch + piece / 4 * slim + (piece % 4) * 4, m.w + @as(u64, @min(m.column + piece / 4, m.count - 1)) * m.line + block + 16 + (from % 256) / 2 + (piece % 4) * 16);
+                    copy(16, s + side * pitch + piece / 4 * slim + (piece % 4) * 4, block + @as(u64, (from % 256) / 128) * columns * 64 + piece * 16);
                 }
-                if (t < columns) copy(16, s + side * pitch + t * slim + depth / 8, m.w + @as(u64, @min(m.column + t, m.count - 1)) * m.line + block);
-                if (t < side) copy(8, s + t * pitch + beside, a.p[0] + @as(u64, @min(m.row + t, a.n[1] - 1)) * line + a.n[0] + from / 256 * 8);
+                if (from % 256 != 0) {
+                    if (t < columns) copy(8, s + side * pitch + t * slim + depth / 8, block + columns * 128 + t * 8);
+                    if (t < side and m.row + t < a.n[1]) copy(8, s + t * pitch + beside, a.p[0] + @as(u64, m.row + t) * line + a.n[0] + from / 256 * 8);
+                }
                 asm volatile ("cp.async.commit_group;" ::: .{ .memory = true });
             }
             const downs = @min(side, 64) / 16;
@@ -790,9 +816,9 @@ pub const teams = struct {
                             sums[y][i] = s[at_x + 1];
                         };
                         inline for (UpTo(acrosses).all) |n| inline for (UpTo(2).all) |i| {
-                            const head = k.getEight(Eight, s, side * pitch + (right + n * 8 + (lane % 4) * 2 + i) * slim + depth / 8);
-                            const scale = k.half(head[0] & 0xffff) * @as(f32, @floatFromInt(head[1] & 63));
-                            const less = -k.half(head[0] >> 16) * @as(f32, @floatFromInt(head[2] & 63));
+                            const head = side * pitch + (right + n * 8 + (lane % 4) * 2 + i) * slim + depth / 8;
+                            const scale = s[head];
+                            const less = s[head + 1];
                             inline for (UpTo(downs).all) |y| inline for (UpTo(2).all) |j| {
                                 const to = &c[y][n][j * 2 + i];
                                 to.* = @mulAdd(f32, less, sums[y][j], @mulAdd(f32, (@as(f32, @bitCast(v[y][n][j * 2 + i])) - lift) * scales[y][j], scale, to.*));

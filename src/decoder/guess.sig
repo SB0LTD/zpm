@@ -126,9 +126,10 @@ pub const Trust = struct {
         t.rest -= 1;
         return false;
     }
-    /// Asking it won so much, or lost it.
-    pub fn asked(t: *Trust, gain: f32) void {
-        t.won += (gain - t.won) / 4;
+    /// Asking it won so much, or lost it. `slow`: a pass is shared by many
+    /// answers, so that a few losses are cheap, and a rest is not.
+    pub fn asked(t: *Trust, gain: f32, slow: bool) void {
+        t.won += (gain - t.won) / @as(f32, if (slow) 24 else 4);
         if (gain > 0) t.pause = @max(8, t.pause / 2) else if (t.won < 0) {
             t.rest = t.pause;
             t.pause = @min(longest_rest, 2 * t.pause);
@@ -375,7 +376,7 @@ test "trust follows what came true, and the small model rests when it loses" {
     for (0..40) |_| t.learn(1, false);
     try std.testing.expect(t.chance(1) < 0.2);
     try std.testing.expect(t.asks());
-    for (0..4) |_| t.asked(-0.5);
+    for (0..4) |_| t.asked(-0.5, false);
     try std.testing.expect(!t.asks());
     // The next answer begins with the rest.
     var next: Trust = .init(8, &t);

@@ -207,8 +207,9 @@ const Held = struct {
     in: usize = 0,
     bias: u64 = 0,
     added: []const Pair = &.{},
-    /// Q4_K whose blocks of 256 each have one scale and one offset; looked for
-    /// only with `Plan.serve`.
+    /// Q4_K whose blocks of 256 each have one scale and one offset, which then
+    /// lies as `weave` of card_serve.sig leaves it; looked for only with
+    /// `Plan.serve`.
     even: bool = false,
 
     fn line(h: *const Held) usize {
@@ -216,7 +217,7 @@ const Held = struct {
     }
 };
 /// Whether the 8 scales of each Q4_K block are alike, and its 8 offsets.
-fn isEven(blocks: []const u8) bool {
+pub fn isEven(blocks: []const u8) bool {
     var i: usize = 0;
     while (i < blocks.len) : (i += 144) {
         // 6 bits each: of 4 all, and the lower and upper ones of 4 more.
@@ -228,6 +229,68 @@ fn isEven(blocks: []const u8) bool {
     }
     return true;
 }
+/// Puts Q4_K where `Even` of card_serve.sig reads it.
+pub const Woven = struct {
+    const serve = @import("card_serve.sig");
+    const group = serve.even_columns;
+    /// Rows of a matrix in a file, one after the other.
+    pub const Rows = struct {
+        bytes: []const u8,
+        /// From one row to the next, and the part of each that is meant.
+        line: usize,
+        fn of(r: *const Rows, i: usize, in: usize) []const u8 {
+            return r.bytes[i * r.line ..][0 .. in / 256 * 144];
+        }
+    };
+    const Check = struct {
+        const step = 64;
+        from: *const Rows,
+        in: usize,
+        out: usize,
+        even: *std.atomic.Value(bool),
+        pub fn run(l: *const Check, part: usize) void {
+            for (part * step..@min(l.out, (part + 1) * step)) |i| {
+                if (!l.even.load(.monotonic)) return;
+                if (!isEven(l.from.of(i, l.in))) l.even.store(false, .monotonic);
+            }
+        }
+    };
+    const Put = struct {
+        from: *const Rows,
+        in: usize,
+        first: usize,
+        count: usize,
+        to: []u8,
+        pub fn run(l: *const Put, part: usize) void {
+            var some: [group][]const u8 = undefined;
+            const count = @min(group, l.count - part * group);
+            for (some[0..count], l.first + part * group..) |*row, i| row.* = l.from.of(i, l.in);
+            const each = bytes(l.in, group);
+            serve.weave(some[0..count], l.in, l.to[part * each ..][0..each]);
+        }
+    };
+    pub fn bytes(in: usize, out: usize) usize {
+        return serve.wovenBytes(in, out);
+    }
+    /// Whether it can lie so, in the room that it has otherwise.
+    pub fn fits(from: Rows, in: usize, out: usize, pool: *Pool) bool {
+        if (in % 256 != 0 or bytes(in, out) > out * (in / 256 * 144)) return false;
+        var even: std.atomic.Value(bool) = .init(true);
+        const check: Check = .{ .from = &from, .in = in, .out = out, .even = &even };
+        pool.each((out + Check.step - 1) / Check.step, &check);
+        return even.load(.monotonic);
+    }
+    /// Rows that fit into a room of so many bytes: whole groups.
+    pub fn rowsAt(in: usize, room: usize) usize {
+        return @max(1, room / bytes(in, group)) * group;
+    }
+    /// `count` rows from `first` on, which begin a group.
+    pub fn lay(from: Rows, in: usize, first: usize, count: usize, pool: *Pool, room: []u8) []const u8 {
+        const put: Put = .{ .from = &from, .in = in, .first = first, .count = count, .to = room };
+        pool.each((count + group - 1) / group, &put);
+        return room[0..bytes(in, count)];
+    }
+};
 test isEven {
     var b: [288]u8 = @splat(0);
     try std.testing.expect(isEven(&b));
@@ -343,6 +406,11 @@ const Slice = struct {
     fn row(s: *const Slice, i: usize) []const u8 {
         const whole = s.w.row(s.first + i);
         return whole[whole.len * s.from / @max(1, s.w.in) ..][0..s.rowBytes()];
+    }
+    /// All of them, for `Woven`.
+    fn rowsOf(s: *const Slice) Woven.Rows {
+        const line = s.w.rowBytes();
+        return .{ .bytes = s.w.bytes[s.first * line + line * s.from / @max(1, s.w.in) ..], .line = line };
     }
     fn fileBytes(s: *const Slice) u64 {
         return if (s.w.out == 0) 0 else @as(u64, s.out) * s.rowBytes();
@@ -518,6 +586,9 @@ pub const Part = struct {
     rounds: Rounds = .{},
     /// What the conversations share, see `Plan.shared`.
     book: Book = .{},
+    /// Some of the matrices lie as `Held.even` says: all passes go through the
+    /// tensor cores.
+    woven: bool = false,
     /// A drafter that is given what goes into some of the layers.
     drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
@@ -781,18 +852,24 @@ pub const Part = struct {
         var h: Held = .{ .at = p.hold(from.bytes()), .kind = kindOf(w.type), .out = from.out, .in = from.in, .bias = try p.vector(bias) };
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
-        var even: std.atomic.Value(bool) = .init(p.rounds.on() and h.kind == .q4_k and h.in % 256 == 0);
+        // (the matrices of experts are cut by other kernels)
+        if (p.rounds.on() and h.kind == .q4_k and p.m.?.experts == 0) h.even = Woven.fits(from.rowsOf(), h.in, h.out, pool);
+        p.woven = p.woven or h.even;
         var i: usize = 0;
+        if (h.even) while (i < h.out) : (i += Woven.rowsAt(h.in, room.len)) {
+            const some = @min(Woven.rowsAt(h.in, room.len), h.out - i);
+            try p.card.put(h.at + Woven.bytes(h.in, i), Woven.lay(from.rowsOf(), h.in, i, some, pool, room));
+            try progress.more(some * from.rowBytes());
+        };
         while (i < h.out) : (i += rows) {
             const some = @min(rows, h.out - i);
             // This part and the one after it, while this one is worked on.
             pages.soon(w.bytes[w.rowBytes() * (from.first + i) ..][0 .. w.rowBytes() * @min(2 * rows, h.out - i)]);
-            const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room, .even = &even };
+            const lay: Lay = .{ .from = from, .kind = h.kind, .first = i, .count = some, .line = line, .to = room };
             pool.each((some + Lay.step - 1) / Lay.step, &lay);
             try p.card.put(h.at + i * line, room[0 .. some * line]);
             try progress.more(some * from.rowBytes());
         }
-        h.even = even.load(.monotonic);
         const first = p.pair_count;
         p.pair_count += w.added.len;
         h.added = p.pairs[first..p.pair_count];
@@ -813,14 +890,10 @@ pub const Part = struct {
         count: usize,
         line: usize,
         to: []u8,
-        /// Stays true when all blocks are so; see `Held`.
-        even: *std.atomic.Value(bool),
 
         pub fn run(l: *const Lay, part: usize) void {
             for (part * step..@min(l.count, (part + 1) * step)) |i| {
-                const line = l.to[i * l.line ..][0..l.line];
-                layRow(l.kind, l.from.w.type, l.from.row(l.first + i), l.from.in, line);
-                if (l.even.load(.monotonic) and !isEven(line[0 .. l.from.in / 256 * 144])) l.even.store(false, .monotonic);
+                layRow(l.kind, l.from.w.type, l.from.row(l.first + i), l.from.in, l.to[i * l.line ..][0..l.line]);
             }
         }
     };
@@ -1208,7 +1281,7 @@ pub const Part = struct {
         if (p.drafter) |drafter| if (p.last and p.cut.index == 0) try drafter.begin(ask.rows);
         const tables: usize = if (m.family.wide_every > 0) 2 else 1;
         for (0..tables) |i| try c.put(p.turns + 8 * i * p.batch * turned, std.mem.sliceAsBytes(turns[i * table_line * turned ..][0 .. n * turned]));
-        const tensors = ask.prompt or ask.wide;
+        const tensors = ask.prompt or ask.wide or p.woven;
         var work: Work = .{ .n = n, .prompt = tensors };
         if (p.pairs.len > 0) for (&work.wanted, 0..) |*wanted, i| {
             var shares: [batch]f32 = undefined;
@@ -1364,9 +1437,10 @@ pub const Part = struct {
     fn score(p: *Part, s: *const Pass, i: usize) Error!usize {
         const width = kernels.lineOf(p.m.?.width);
         const now = @min(p.lines, s.n - i);
-        const how = @intFromBool(s.ask.wide);
-        try p.join(p.x + 4 * i * width, s.given + 4 * i * width, p.norm, p.normed[how], now, @backingInt(@as(kernels.Store, if (s.ask.wide) .bf16 else .f32)));
-        const last: Work = .{ .n = now, .prompt = s.ask.wide };
+        const wide = s.ask.wide or p.woven;
+        const how = @intFromBool(wide);
+        try p.join(p.x + 4 * i * width, s.given + 4 * i * width, p.norm, p.normed[how], now, @backingInt(@as(kernels.Store, if (wide) .bf16 else .f32)));
+        const last: Work = .{ .n = now, .prompt = wide };
         try p.times(&last, p.normed[how], width, &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
         return now;
     }
@@ -1379,9 +1453,14 @@ pub const Part = struct {
         var done: usize = 0;
         while (done < n) {
             const now = @min(p.lines, n - done);
-            try p.bring(p.normed[0], x[done * m.width ..][0 .. now * m.width]);
-            const last: Work = .{ .n = now, .prompt = false };
-            try p.times(&last, p.normed[0], kernels.lineOf(m.width), &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
+            const from = x[done * m.width ..][0 .. now * m.width];
+            if (p.out.even) for (0..now) |i| {
+                var halves: [@import("rows.sig").most_in]u16 = undefined;
+                for (from[i * m.width ..][0..m.width], halves[0..m.width]) |one, *to_it| to_it.* = @truncate(@as(u32, @bitCast(one)) >> 16);
+                try c.put(p.normed[1] + 2 * i * kernels.lineOf(m.width), std.mem.sliceAsBytes(halves[0..m.width]));
+            } else try p.bring(p.normed[0], from);
+            const last: Work = .{ .n = now, .prompt = p.out.even };
+            try p.times(&last, p.normed[@intFromBool(p.out.even)], kernels.lineOf(m.width), &.{.{ .h = &p.out, .to = p.scores, .line = p.cut.words }});
             for (0..now) |i| try c.get(std.mem.sliceAsBytes(to[(done + i) * m.vocabulary + p.cut.first_word ..][0..p.cut.words]), p.scores + 4 * i * p.cut.words);
             done += now;
         }
@@ -1518,7 +1597,7 @@ pub const Part = struct {
             for (jobs, 0..) |first, i| if (!took[i]) {
                 var some: [3]Rounds.Job = undefined;
                 var count: usize = 0;
-                for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind) {
+                for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind and j.h.even == first.h.even) {
                     some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even };
                     count += 1;
                     t.* = true;
