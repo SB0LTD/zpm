@@ -216,3 +216,27 @@ test "what is written again or never read is not stored" {
     while (v != none) : (v = f.insts[v].next) n += @intFromBool(f.insts[v].op == .store);
     try std.testing.expectEqual(4, n);
 }
+
+test "a slot whose address is the index of another" {
+    const mem = try std.testing.allocator.alignedAlloc(u8, .@"16", 4 << 20);
+    defer std.testing.allocator.free(mem);
+    var s: Scratch = .{ .mem = mem };
+    var f: Func = try .init(&s, .{ .insts = 100, .blocks = 4, .extra = 100, .slots = 4 });
+    const b = try f.newBlock();
+    const n = try f.append(b, .{ .op = .param, .ty = .i64, .aux = ir.Loc.gp(7) });
+    const a = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(8, 3) });
+    const x = try f.append(b, .{ .op = .iconst, .ty = .i64, .imm = 0 });
+    const y = try f.append(b, .{ .op = .iconst, .ty = .i8, .imm = 1 });
+    _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = a, .c = x });
+    // n[a], as others write a[n].
+    const st = try f.append(b, .{ .op = .store, .ty = .i8, .a = n, .b = a, .c = y });
+    const z = try f.append(b, .{ .op = .load, .ty = .i64, .a = a });
+    const at = try f.newExtra(3);
+    f.extra[at..][0..3].* = .{ 1, z, ir.Loc.gp(0) };
+    _ = try f.append(b, .{ .op = .ret, .aux = at });
+    try @import("cfg.sig").analyze(&f, &s);
+    _ = try simplify.run(&f, &s);
+    _ = try run(&f, &s);
+    try std.testing.expect(f.insts[st].op == .store);
+    try std.testing.expect(f.insts[f.extra[f.insts[f.term(b)].aux + 1]].op == .load);
+}

@@ -226,8 +226,8 @@ pub fn escapes(f: *const Func, out: []bool) void {
             while (f.operand(v, k)) |p| : (k += 1) {
                 if (p.* == none or f.insts[p.*].op != .slot) continue;
                 switch (i.op) {
-                    .load => {},
-                    .store => if (k == 2) {
+                    // As the index of another address it is not seen as what is touched (`alias`).
+                    .load, .store => if (k != 0) {
                         out[f.insts[p.*].aux] = true;
                     },
                     .memcpy, .memmove, .memset => {},
