@@ -73,7 +73,7 @@ pub const Rounds = struct {
     /// Rows of answers, and of prompts in the same pass.
     said: usize = 0,
     beside: usize = 0,
-    heat: [engine.most_said]f32 = undefined,
+    heat: [engine.most_said]decoder.Ask.Heat = undefined,
     few: [engine.most_said]Few = undefined,
 
     /// `gap`: milliseconds between two tokens of an answer while prompts are
@@ -117,7 +117,7 @@ pub const Rounds = struct {
         for (r.tokens[0..rows], r.rows[0..rows], r.heat[0..rows], 0..) |*token, *row, *heat, i| {
             token.* = 0;
             row.* = .{ .slot = 0, .place = @intCast(i) };
-            heat.* = 1;
+            heat.* = .{};
         }
         try d.grow(0, rows);
         const before = s.host.nowNs();
@@ -407,7 +407,8 @@ pub const Rounds = struct {
             for (slot.guesses[0..slot.guess_count], r.tokens[n + 1 ..][0..slot.guess_count]) |token, *to| to.* = token;
             for (r.rows[n..][0 .. 1 + slot.guess_count], r.heat[n - r.read ..][0 .. 1 + slot.guess_count], slot.read..) |*row, *heat, place| {
                 row.* = .{ .slot = @intCast(i), .place = @intCast(place) };
-                heat.* = if (slot.settings.temperature > 0) 1 / slot.settings.temperature else 1;
+                // (a seed gives each place of an answer its own chance)
+                heat.* = if (slot.settings.temperature > 0) .{ .by = 1 / slot.settings.temperature, .seed = @as(u32, @truncate(std.hash.Wyhash.hash(slot.settings.seed, std.mem.asBytes(&@as(u64, place))))) | 1 } else .{};
             }
             n += 1 + slot.guess_count;
         }
@@ -552,12 +553,16 @@ pub const Rounds = struct {
         var end = few.ends[0];
         for (few.ends[1..ends.len]) |x| end = @max(end, x);
         var mass = few.mass;
+        var end_share: f32 = 0;
         if (n > 0) {
             if (end > few.left) {
                 ids[n] = ends[0];
                 values[n] = end;
                 n += 1;
-            } else if (slot.settings.temperature > 0) mass += @exp((end - few.most) / slot.settings.temperature);
+            } else if (slot.settings.temperature > 0) {
+                end_share = @exp((end - few.most) / slot.settings.temperature);
+                mass += end_share;
+            }
         }
         if (slot.settings.greedy()) {
             if (n == 0) return @intCast(std.mem.findMax(f32, try all(s, row)));
@@ -571,8 +576,13 @@ pub const Rounds = struct {
         if (n > 0 and end > few.most) mass *= @exp((few.most - end) / @max(1e-6, slot.settings.temperature));
         return switch (try slot.sampler.pickFew(.{ .ids = ids[0..n], .values = values[0..n], .left = few.left, .mass = mass })) {
             .token => |token| token,
-            .all => slot.sampler.pick(try all(s, row)),
-            .rest => |rest| slot.sampler.pickLeft(try all(s, row), ids[0..n], rest),
+            .all => blk: {
+                decoder.times.all.add("words chosen from all", 1);
+                break :blk slot.sampler.pick(try all(s, row));
+            },
+            // The card has drawn one of them, unless penalties change their
+            // shares; the end is not among those it knows.
+            .rest => |rest| if (slot.settings.plain() and few.mass > 0) (if (rest * mass < end_share) ends[0] else few.drawn) else slot.sampler.pickLeft(try all(s, row), ids[0..n], rest),
         };
     }
     /// All scores of a row of the pass that has just ended.

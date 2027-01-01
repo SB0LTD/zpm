@@ -98,7 +98,11 @@ pub const Sampling = struct {
 
     /// The likeliest token every time: an engine may draft ahead.
     pub fn greedy(self: Sampling) bool {
-        return self.temperature == 0 and self.repeat_penalty == 1 and self.presence_penalty == 0 and self.frequency_penalty == 0;
+        return self.temperature == 0 and self.plain();
+    }
+    /// No penalties: a word's score is what the model gave it.
+    pub fn plain(self: Sampling) bool {
+        return self.repeat_penalty == 1 and self.presence_penalty == 0 and self.frequency_penalty == 0;
     }
 };
 

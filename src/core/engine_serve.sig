@@ -1067,7 +1067,28 @@ pub fn Sampler(comptime max_vocabulary: usize) type {
                         break;
                     }
                 }
-                if (!decided) return .all;
+                if (!decided) {
+                    // The words it takes go on beyond those that are here, until
+                    // their sum is `top_p` of all or up to one share more. The
+                    // random number decides, when it means the same word of these
+                    // either way.
+                    var random = self.random;
+                    const u = random.float();
+                    const least = settings.top_p * all;
+                    const most = least + @exp((few.left - values[0]) * by);
+                    if (u * most < sum) {
+                        var so_far: f64 = 0;
+                        for (shares[0..count], ids[0..count]) |x, id| {
+                            so_far += x;
+                            if (so_far > u * least) {
+                                if (so_far <= u * most) break;
+                                self.random = random;
+                                return .{ .token = id };
+                            }
+                        }
+                    }
+                    return .all;
+                }
             }
             if (!decided) {
                 const at = self.random.float() * (some + rest);

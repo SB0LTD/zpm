@@ -102,7 +102,7 @@ fn many(tokens: []const u32, all: []f32) !void {
     if (decoder.decoder.Decoder.linesOf(e.decoder.plan) < @as(usize, if (slot == 0) 17 else 34)) return error.NoRoom;
     const size = e.model.vocabulary;
     const other: u32 = 0;
-    const heat: [512]f32 = @splat(1);
+    const heat: [512]decoder.Ask.Heat = @splat(.{});
     // Rows of prompts, then of answers.
     const turns = [_][2]usize{ .{ 17, 0 }, .{ 0, 1 }, .{ 8, 5 }, .{ 0, 9 }, .{ 1, 0 }, .{ 12, 1 } };
     var at: usize = 0;

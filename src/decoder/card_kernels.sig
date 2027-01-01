@@ -85,6 +85,16 @@ pub inline fn exp(x: f32) f32 {
     );
 }
 
+/// The natural logarithm of a number above 0.
+pub inline fn log(x: f32) f32 {
+    if (!card) return @log(x);
+    // (the card's own, right to about 22 bits)
+    return 0.6931471805599453 * asm ("lg2.approx.f32 %[r], %[x];"
+        : [r] "=r" (-> f32),
+        : [x] "r" (x),
+    );
+}
+
 /// What a gate lets through: `how` as for `gated`.
 pub inline fn bent(how: u32, g: f32) f32 {
     return if (how == 0) g / (1 + exp(-g)) else if (how == 2) 1 / (1 + exp(-g)) else blk: {

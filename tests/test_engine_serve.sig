@@ -660,6 +660,8 @@ test "the likeliest words decide as all of them would" {
         .{ .temperature = 1 },
         // More words than are here.
         .{ .temperature = 1, .top_k = 60 },
+        // The same, but most random numbers mean one of these all the same.
+        .{ .temperature = 3, .top_p = 0.9 },
     }) |settings| {
         const few = fewOf(&logits, ids.len, settings.temperature, &ids, &values);
         var counts: [2][500]u32 = @splat(@splat(0));
@@ -679,7 +681,8 @@ test "the likeliest words decide as all of them would" {
                 break :blk try sampler.pick(&logits);
             },
         }] += 1;
-        try t.expectEqual(settings.top_k == 60, alls > 0);
+        try t.expectEqual(settings.top_k == 60 or settings.temperature == 3, alls > 0);
+        if (settings.temperature == 3) try t.expect(alls < rounds);
         try t.expectEqual(settings.top_k == 0 and settings.top_p == 1 and settings.min_p == 0, lefts > 0);
         for (counts[0], counts[1]) |a, b| try t.expect(@abs(@as(f64, @floatFromInt(a)) - @as(f64, @floatFromInt(b))) < 0.015 * rounds);
         // The same seed says the same again.

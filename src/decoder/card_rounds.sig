@@ -60,7 +60,7 @@ pub const Rounds = struct {
     pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, runs: u64 = 0, parts: u64 = 0 };
     pub fn sizes(plan: decoder.Plan, lines: usize, last: bool) Sizes {
         if (!plan.serve) return .{};
-        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) 4 * lines else 0, .spans = 4 * more.gaze_room * most_spans, .runs = 8 * lines, .parts = parts_room + packed_room };
+        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) @sizeOf(decoder.Ask.Heat) * lines else 0, .spans = 4 * more.gaze_room * most_spans, .runs = 8 * lines, .parts = parts_room + packed_room };
     }
     pub fn open(r: *Rounds, c: *Card) card.Error!void {
         const d = &c.driver;
@@ -1040,7 +1040,7 @@ test "the likeliest words are those of a plain search" {
     @memset(S.scores[line..][0..words], 1);
     S.scores[2 * line + 77] = std.math.nan(f32);
     const c = &tried.card;
-    const heat = [_]f32{ 1.25, 1, 1 };
+    const heat = [_]decoder.Ask.Heat{ .{ .by = 1.25, .seed = 1 }, .{}, .{} };
     tried.rounds.heat = c.memory + (1 << 20);
     tried.rounds.few = c.memory + (2 << 20);
     try c.put(c.memory, std.mem.sliceAsBytes(&S.scores));
@@ -1067,11 +1067,30 @@ test "the likeliest words are those of a plain search" {
     };
     var mass: f32 = 0;
     for (S.scores[0..words], here, 0..) |x, is, id| if (id != 7 and id != 4999 and !is) {
-        mass += @exp((x - most) * heat[0]);
+        mass += @exp((x - most) * heat[0].by);
     };
     try std.testing.expectEqual(most, few.most);
     try std.testing.expectEqual(left, few.left);
     try std.testing.expectApproxEqRel(mass, few.mass, 1e-3);
     try std.testing.expectEqual(0, S.few[1].count);
     try std.testing.expectEqual(1, S.few[2].broken);
+    // Words drawn from the others come as often as their shares say: of many
+    // draws, by eighths of the sum of the shares.
+    const draws = 400;
+    var counts: [8]f64 = @splat(0);
+    for (0..draws) |i| {
+        try c.put(tried.rounds.heat, std.mem.asBytes(&decoder.Ask.Heat{ .by = 1.25, .seed = @intCast(i * 7919 + 1) }));
+        try tried.rounds.likeliest(c, c.memory, line, 1, &.{ .from = 0, .words = words, .ends = &ends, .heat = &heat }, 1, 0);
+        try c.get(std.mem.asBytes(few), tried.rounds.few);
+        try std.testing.expect(!here[few.drawn] and few.drawn != 7 and few.drawn != 4999);
+        var sum: f64 = 0;
+        for (S.scores[0..few.drawn], here[0..few.drawn], 0..) |x, is, id| if (id != 7 and id != 4999 and !is) {
+            sum += @exp((x - most) * heat[0].by);
+        };
+        counts[@min(7, @as(usize, @intFromFloat(sum / few.mass * 8)))] += 1;
+    }
+    var chi: f64 = 0;
+    for (counts) |x| chi += (x - draws / 8) * (x - draws / 8) / (draws / 8);
+    // 7 degrees of freedom: above 24 once in a thousand.
+    try std.testing.expect(chi < 24);
 }

@@ -37,6 +37,9 @@ pub const Few = extern struct {
     /// exp((score - most) / temperature), these with their factor and limit.
     left: f32 = 0,
     mass: f32 = 0,
+    /// One of those words, drawn by these shares, when a seed was given. There
+    /// is none when `mass` is 0.
+    drawn: u32 = 0,
     ends: [most_ends]f32 = @splat(0),
     ids: [tops]u32 = @splat(0),
     values: [tops]f32 = @splat(0),
@@ -1513,7 +1516,8 @@ pub const teams = struct {
     /// The likeliest words of a row of scores, a block for each row. The
     /// words are counted by how far they are below the highest, in steps of
     /// 1/32, and those of as many steps as fit go out.
-    /// p: scores (f32), 1 / temperature of each row (f32), out (`Few`).
+    /// p: scores (f32), of each row 1 / temperature (f32) and a
+    /// seed (u32, see `chance`), out (`Few`).
     /// n: words, length of a line of the scores, rows, 0, and from n4 on the
     /// words that end an answer, which go out apart; those that are not used
     /// are 0xffffffff. f0, f1: factor and limit of the scores, for the sum
@@ -1538,10 +1542,24 @@ pub const teams = struct {
         inline fn below(most: f32, x: f32) f32 {
             return (most - x) * steps;
         }
+        /// A random number for a word, from the exponential distribution. Of
+        /// all words the one with the highest `score - log(chance)` is a draw
+        /// by the shares exp(score): each waits so long for its turn, and the
+        /// first one wins.
+        pub inline fn chance(seed: u32, word: u32) f32 {
+            var h = seed ^ (word *% 0x9E3779B1);
+            h = (h ^ (h >> 16)) *% 0x85EBCA6B;
+            h = (h ^ (h >> 13)) *% 0xC2B2AE35;
+            h ^= h >> 16;
+            const u = (@as(f32, @floatFromInt(h)) + 0.5) * 2.3283064365386963e-10;
+            // Small ones decide, and 1 - u has no room for them.
+            return if (u < 1e-3) u + u * u / 2 else -k.log(@max(1 - u, 1e-9));
+        }
         inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
             const from = at(f32, a.p[0] + 4 * @as(u64, row) * a.n[1]);
             const to = a.p[2] + @as(u64, row) * @sizeOf(Few);
-            const by = at(f32, a.p[1])[row];
+            const by = at(f32, a.p[1] + 8 * @as(u64, row))[0];
+            const seed = at(u32, a.p[1] + 8 * @as(u64, row))[1];
             const counts: Counts = @ptrCast(s);
             const last = a.n[0] - 1;
             var most: f32 = -3.0e38;
@@ -1590,6 +1608,8 @@ pub const teams = struct {
             const values = at(f32, to + @offsetOf(Few, "values"));
             var left: f32 = -3.0e38;
             var mass: f32 = 0;
+            var first: f32 = -3.0e38;
+            var drawn: u32 = 0;
             i = t;
             while (i < a.n[0]) : (i += ahead * threads) {
                 var x: [ahead]f32 = undefined;
@@ -1601,19 +1621,32 @@ pub const teams = struct {
                         values[spot] = x[j];
                     } else {
                         left = @max(left, x[j]);
-                        mass += k.exp((k.capped(x[j] * a.f[0], a.f[1]) - high) * by);
+                        const score = (k.capped(x[j] * a.f[0], a.f[1]) - high) * by;
+                        mass += k.exp(score);
+                        if (seed != 0) {
+                            const turn = score - k.log(chance(seed, i + j * threads));
+                            if (turn > first) {
+                                first = turn;
+                                drawn = i + j * threads;
+                            }
+                        }
                     }
                 };
             }
             left = k.mostOf32(left);
             mass = k.sumOf32(mass);
+            const its = first;
+            first = k.mostOf32(first);
             wait();
             const count = counts[9];
             if (t % 32 == 0) {
                 s[t / 32] = left;
                 s[4 + t / 32] = mass;
+                s[10 + t / 32] = first;
             }
             wait();
+            // (two that wait equally long: either)
+            if (seed != 0 and its == @max(@max(s[10], s[11]), @max(s[12], s[13]))) at(u32, to + @offsetOf(Few, "drawn"))[0] = drawn;
             if (t < most_ends) {
                 const id = @as([12]u32, a.n)[4 + t];
                 at(f32, to + @offsetOf(Few, "ends"))[t] = if (id < a.n[0]) from[id] else -3.0e38;

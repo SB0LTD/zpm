@@ -28,6 +28,7 @@ pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
 pub const Strengths = decoder.Strengths;
 pub const Row = decoder.Row;
+pub const Ask = decoder.Ask;
 pub const engine = @import("engine.sig");
 pub const decide = @import("decide.sig");
 pub const shares = @import("shares.sig");

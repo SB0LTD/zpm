@@ -117,9 +117,12 @@ pub const Ask = struct {
     /// that are each of any.
     pub const Piece = struct { from: usize, count: usize, prompt: bool };
     /// The likeliest words are wanted of the rows from `from` on, of the first
-    /// `words` words, those of `ends` apart. `heat`: what the scores of each
-    /// of these rows are multiplied with before they become shares.
-    pub const Few = struct { from: usize, words: usize, ends: []const u32, heat: []const f32 };
+    /// `words` words, those of `ends` apart. `heat`: of each of
+    /// these rows, how its words become shares.
+    pub const Few = struct { from: usize, words: usize, ends: []const u32, heat: []const Heat };
+    /// What the scores of a row are multiplied with before they become shares,
+    /// and what its random number is made of: with 0 none is wanted.
+    pub const Heat = extern struct { by: f32 = 1, seed: u32 = 0 };
 };
 
 pub const Decoder = struct {
