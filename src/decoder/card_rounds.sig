@@ -19,6 +19,9 @@ const least_span = 1024;
 const blocks_each = 6;
 /// Bytes for what the spans of a product leave, and the fewest numbers of one.
 const parts_room = 64 << 20;
+/// It begins with the counters of `Whole` and `Even`, which find them all 0:
+/// nothing else may write there.
+const counters = 4 * more.most_places;
 const least_part = 256;
 /// Bytes for the rows of a product as `narrow` leaves them.
 const packed_room = 40 << 20;
@@ -122,7 +125,7 @@ pub const Rounds = struct {
                 places += (j.out + more.whole_columns - 1) / more.whole_columns * ((now + more.tiles[size] - 1) / more.tiles[size]);
             }
             const each = 4 * more.whole_columns * more.tiles[size];
-            const cut = if (places > more.most_places) 1 else @max(1, @min((r.busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
+            const cut = if (places > more.most_places) 1 else @max(1, @min((r.busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             a.f[1] = @bitCast(@as(u32, @intCast((a.p[0] - r.parts) / 256)));
             try r.start(c, switch (kind) {
@@ -161,7 +164,7 @@ pub const Rounds = struct {
             const each = 4 * more.even_columns * side;
             // Of the larger tiles a processor holds only one or two.
             const busy = if (side > 32) r.busy / blocks_each * 2 else r.busy;
-            const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - 4 * more.most_places) / (places * each), in / least_part));
+            const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             const below = a.p[0] - r.parts;
             // (lines are whole 16 bytes, and 128 of them went before)
@@ -195,7 +198,7 @@ pub const Rounds = struct {
             const cut = r.cutOf(in, blocks, 4 * @as(usize, a.n[1]) * now);
             b.n[7] = @intCast(cut);
             b.n[8] = @intCast(partOf(in, cut));
-            b.p[5] = r.parts;
+            b.p[5] = r.parts + counters;
             try r.start(c, which, b);
             if (cut > 1) {
                 const items = @as(usize, a.n[1]) * now;
@@ -210,7 +213,7 @@ pub const Rounds = struct {
     /// many blocks whose results need `bytes`.
     fn cutOf(r: *const Rounds, in: usize, blocks: usize, bytes: usize) usize {
         if (r.parts == 0) return 1;
-        const want = @min((r.busy + blocks - 1) / blocks, parts_room / bytes, in / least_part);
+        const want = @min((r.busy + blocks - 1) / blocks, (parts_room - counters) / bytes, in / least_part);
         if (want < 2) return 1;
         const part = partOf(in, want);
         return (in + part - 1) / part;
@@ -413,6 +416,45 @@ test "products in whole numbers are close to those in bf16" {
             }
         }
     }
+}
+test "products in bf16 leave the counters of those in whole numbers alone" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const in = 1024;
+    const out = 256;
+    const S = struct {
+        var w: [out * 2 * in]u8 align(4) = undefined;
+        var x: [64 * in]u16 = undefined;
+        var one: [64 * out]f32 = undefined;
+        var other: [64 * out]f32 = undefined;
+    };
+    for (&S.x) |*to| to.* = @truncate(@as(u32, @bitCast(Tried.number())) >> 16);
+    const line = kernels.lineBytes(.q8_0, in);
+    const half: [2]u8 = @bitCast(@as(f16, 0.01));
+    for (S.w[0 .. out * line]) |*b| b.* = Tried.random.random().int(u8);
+    for (0..out) |i| for (0..in / 32) |p| {
+        S.w[i * line + in + p * 2 ..][0..2].* = half;
+    };
+    const c = &tried.card;
+    const x = c.memory + (1 << 20);
+    const to = c.memory + (2 << 20);
+    tried.rounds.parts = c.memory + (20 << 20);
+    try c.put(c.memory, S.w[0 .. out * line]);
+    try c.put(x, std.mem.sliceAsBytes(&S.x));
+    const job: Rounds.Job = .{ .w = c.memory, .line = line, .in = in, .out = out, .bias = 0, .to = to, .to_line = out };
+    try tried.rounds.products(c, .q8_0, x, in, 64, &.{job});
+    try c.get(std.mem.sliceAsBytes(&S.one), to);
+    // A drafter's products go this way. They are cut into spans, too.
+    var a: Args = .{};
+    a.p[0..4].* = .{ c.memory, x, 0, to + (1 << 20) };
+    a.n[0..6].* = .{ in, out, 64, @intCast(line), in, out };
+    try std.testing.expect(tried.rounds.cutOf(in, 2, 4 * out * 64) > 1);
+    try tried.rounds.product(c, .q8_0, a);
+    try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, 4 * out * 64));
+    try tried.rounds.products(c, .q8_0, x, in, 64, &.{job});
+    try c.get(std.mem.sliceAsBytes(&S.other), to);
+    try std.testing.expectEqualSlices(f32, &S.one, &S.other);
 }
 test "products with one scale for 256 weights" {
     tried = .{};
