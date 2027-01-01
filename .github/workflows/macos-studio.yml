@@ -131,3 +131,30 @@ jobs:
           find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
       - name: Film
         run: bash tools/macos/media.sh "$RUNNER_TEMP/out" film
+  # The same on a Mac with an Intel processor.
+  intel-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/sig"
+          curl -sfL https://github.com/SB0LTD/sig/releases/download/sig-0.7.1-zig0.18.0.496e03f/sig-x86_64-linux.tar.xz | tar -xJ -C "$RUNNER_TEMP/sig" --strip-components 1
+          export PATH="$(find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1):$PATH"
+          bash tools/macos/intel.sh build "$RUNNER_TEMP/out"; r=$?; tar -czf "$RUNNER_TEMP/intel.tgz" -C "$RUNNER_TEMP/out" .; exit $r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: intel, path: "${{ runner.temp }}/intel.tgz", retention-days: 2, compression-level: 0 }
+  intel:
+    needs: intel-build
+    if: always()
+    # (GitHub has no name for "the newest Intel Mac")
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: intel, path: "${{ runner.temp }}" }
+      - name: Intel
+        run: mkdir "$RUNNER_TEMP/out"; tar -xzf "$RUNNER_TEMP/intel.tgz" -C "$RUNNER_TEMP/out"; bash tools/macos/intel.sh run "$RUNNER_TEMP/out"
