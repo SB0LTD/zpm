@@ -10,6 +10,8 @@
 //! It is a warning system, not a wall: the sandbox is what confines code. A
 //! hit makes the call ask; nothing here ever makes a call ask less.
 const std = @import("std");
+const mac = @import("risk_mac.sig");
+const on_mac = @import("builtin").os.tag == .macos;
 
 pub const Risk = enum {
     none,
@@ -51,11 +53,12 @@ pub const Risk = enum {
     }
 };
 
-pub const Shell = enum { command, powershell, python };
+/// `zsh`: the shell of a Mac, and any other that reads like it.
+pub const Shell = enum { command, powershell, python, zsh };
 /// The stricter look at a command that runs outside the sandbox.
 pub const real_commands = @import("risk_real.sig");
 
-fn set(comptime names: []const u8, comptime risk: Risk) [std.mem.count(u8, names, " ") + 1]struct { []const u8, Risk } {
+pub fn set(comptime names: []const u8, comptime risk: Risk) [std.mem.count(u8, names, " ") + 1]struct { []const u8, Risk } {
     @setEvalBranchQuota(40_000);
     var out: [std.mem.count(u8, names, " ") + 1]struct { []const u8, Risk } = undefined;
     var it = std.mem.splitScalar(u8, names, ' ');
@@ -128,16 +131,20 @@ pub fn ofScript(shell: Shell, text: []const u8) Risk {
         .command => j.command(text),
         .powershell => j.powershell(text),
         .python => j.python(text),
+        .zsh => j.hit(real_commands.ofBoxed(text)),
     }
     return j.found;
 }
 /// A path that has been resolved to its real name.
 pub fn ofPath(path: []const u8) Risk {
+    if (on_mac and mac.sensitive(path)) return .credentials;
     return if (sensitivePlace(path)) .credentials else .none;
 }
 /// The same for a file that is to be written.
 pub fn ofWrite(path: []const u8) Risk {
     if (sensitivePlace(path)) return .credentials;
+    if (on_mac and mac.sensitive(path)) return .credentials;
+    if (on_mac and mac.runsLater(path)) return .runs_later;
     for (later) |place| if (holds(path, place)) return .runs_later;
     for (program_ends) |end| if (endsWith(path, end) and !endsWith(path, ".js") and !endsWith(path, ".url")) return .runs_later;
     return .none;

@@ -28,6 +28,8 @@ const uni = @import("unicode.sig");
 const face_mod = @import("face.sig");
 const sysfonts = @import("sysfonts.sig");
 const emoji_png = @import("emoji_png.sig");
+const on_mac = @import("builtin").os.tag == .macos;
+const Own = if (on_mac) @import("emoji_mac.sig").Table else void;
 const inflate = @import("inflate");
 
 const Face = face_mod.Face;
@@ -374,12 +376,15 @@ pub const System = struct {
     picture: [PICTURE * PICTURE * 4]u8,
     picture_raw: [(PICTURE * 4 + 1) * PICTURE]u8,
     inflater: inflate.Inflate,
+    /// The system's emoji, where it draws them itself.
+    own: Own,
 
     const ParaKey = struct { hash: u64 = 0, len: usize = 0, dir: bidi.Direction = .auto };
 
     /// Make a System ready, in place (it is far too large for a stack).
     pub fn init(t: *System) Error!void {
         t.system = .{};
+        if (on_mac) t.own = .{};
         t.sink = null;
         t.marks = null;
         t.chosen = @splat(false);
@@ -995,6 +1000,11 @@ pub const System = struct {
 
     /// An emoji (a sequence is one picture where the font has it).
     fn shapeEmoji(t: *System, c: *Cluster, cps: []const u32, style: Style) bool {
+        if (on_mac and t.system.enabled) if (t.own.find(cps)) |i| {
+            t.addItem(.{ .kind = .picture, .code = @intCast(pictures.len + i), .x = c.adv });
+            c.adv += style.size * PICTURE_EM;
+            return true;
+        };
         const id = t.emojiFace() orelse {
             // The bundled pictures: each part of a sequence on its own.
             var any = false;
@@ -1599,7 +1609,9 @@ pub const System = struct {
 
     fn rasterisePicture(t: *System, index: u32, size: f32) Error!Cached {
         const side: u32 = @intFromFloat(std.math.clamp(@round(size * PICTURE_EM * 0.94), 1, raster.MAX_H));
-        emoji_png.decode(pictures[index].png, &t.inflater, &t.picture_raw, &t.picture) catch return error.BadImage;
+        if (on_mac and index >= pictures.len) {
+            if (!t.own.draw(index - pictures.len, PICTURE, &t.picture)) return error.BadImage;
+        } else emoji_png.decode(pictures[index].png, &t.inflater, &t.picture_raw, &t.picture) catch return error.BadImage;
         const w: f32 = PICTURE;
         const step = w / @as(f32, @floatFromInt(side));
         const taps: usize = @intFromFloat(@max(1, @ceil(step)));
