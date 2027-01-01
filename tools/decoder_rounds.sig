@@ -479,7 +479,9 @@ pub const Rounds = struct {
                 slot.asked_small = false;
                 // (what the guesses of all took, by how many were its own)
                 const part = s.cost.more(answers, made_all) * @as(f32, @floatFromInt(made)) / @as(f32, @floatFromInt(@max(1, made_all)));
-                slot.trust.asked(@as(f32, @floatFromInt(right)) * s.cost.worth(answers) - slot.spent - part, answers > 1);
+                // A token won is worth its part of a whole round, prompts and all.
+                const worth = if (answers > 1) s.cost.worth(answers) + r.each * @as(f32, @floatFromInt(r.beside)) / s.cost.unit / @as(f32, @floatFromInt(answers)) else s.cost.worth(answers);
+                slot.trust.asked(@as(f32, @floatFromInt(right)) * worth - slot.spent - part, answers > 1);
                 s.known = slot.trust;
             }
         }

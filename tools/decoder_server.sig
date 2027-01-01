@@ -698,7 +698,8 @@ pub const Server = struct {
         slot.found = 0;
         slot.asked_small = false;
         slot.block = .{};
-        slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0, &s.known);
+        const ahead = if (request.guess) s.e.decoder.plan.ahead else 0;
+        slot.trust = if (s.rounds.on) .initShared(ahead, &s.known) else .init(ahead, &s.known);
         @memcpy(slot.next[0..n], tokens);
         slot.heard = s.heard;
         // Until its turn `strengths` says what its memory was made with.

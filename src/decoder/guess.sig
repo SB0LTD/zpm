@@ -93,6 +93,9 @@ pub const Trust = struct {
     /// earns its trust without costing time.
     const first = [kinds]f32{ 0.15, 0.25, 0.4, 0.6, 0.8, 0.4, 0.6, 0.8, 0.9 };
     const longest_rest = 256;
+    /// When many answers share a pass: one more costs the drafter little, and
+    /// what it says of a text changes from one paragraph to the next.
+    const longest_shared_rest = 16;
 
     most: usize = 0,
     right: [kinds]f32 = @splat(0),
@@ -113,6 +116,16 @@ pub const Trust = struct {
         }
         return t;
     }
+    /// The same where answers share their passes: the one before says how good
+    /// the drafter is, not whether this text is one for it.
+    pub fn initShared(count: usize, before: *const Trust) Trust {
+        var t = init(count, before);
+        const fresh: Trust = .{};
+        t.won = fresh.won;
+        t.pause = fresh.pause;
+        t.rest = 0;
+        return t;
+    }
     pub fn chance(t: *const Trust, kind: u8) f32 {
         return (t.right[kind] + 2 * first[kind]) / (t.tries[kind] + 2);
     }
@@ -127,12 +140,12 @@ pub const Trust = struct {
         return false;
     }
     /// Asking it won so much, or lost it. `slow`: a pass is shared by many
-    /// answers, so that a few losses are cheap, and a rest is not.
+    /// answers, so that a few losses are cheap, and a long rest is not.
     pub fn asked(t: *Trust, gain: f32, slow: bool) void {
         t.won += (gain - t.won) / @as(f32, if (slow) 24 else 4);
         if (gain > 0) t.pause = @max(8, t.pause / 2) else if (t.won < 0) {
             t.rest = t.pause;
-            t.pause = @min(longest_rest, 2 * t.pause);
+            t.pause = @min(@as(usize, if (slow) longest_shared_rest else longest_rest), 2 * t.pause);
         }
     }
 };
