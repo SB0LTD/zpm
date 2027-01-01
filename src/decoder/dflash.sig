@@ -586,6 +586,8 @@ pub const Drafter = struct {
             x.firsts[i] = @intCast(s.first);
             for (0..n.block) |j| {
                 x.rows[i * n.block + j] = .{ .slot = @intCast(one.slot), .place = @intCast(known + j) };
+                // (the card has the words that are not known yet)
+                if (x.on_card and j > 0) continue;
                 const to = x.words[(i * n.block + j) * width ..][0..width];
                 if (j > 1) @memcpy(to, x.words[(i * n.block + 1) * width ..][0..width]) else x.word(if (j == 0) one.tokens[known] else n.blank, to);
             }
@@ -604,7 +606,7 @@ pub const Drafter = struct {
             at += one.out.len;
         }
     }
-    fn word(x: *const Drafter, token: u32, to: []f32) void {
+    pub fn word(x: *const Drafter, token: u32, to: []f32) void {
         const m = x.m;
         // As the table has it: without the model's own factor and norm.
         exported.quantize.decodeRow(m.words.type, m.words.row(@min(token, m.vocabulary - 1)), to) catch unreachable;

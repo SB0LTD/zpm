@@ -94,7 +94,7 @@ pub const Rounds = struct {
     pub fn products(r: *const Rounds, c: *Card, kind: kernels.Kind, x: u64, x_line: usize, rows: usize, jobs: []const Job) card.Error!void {
         const in = kernels.lineOf(jobs[0].in);
         // All of them are, or none.
-        if (jobs[0].even) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, r.parts + parts_room);
+        if (jobs[0].even) return r.evenProducts(c, x, x_line, rows, @intCast(in), jobs, r.leveled());
         if (kind == .f16 or kind == .bf16 or r.parts == 0 or rows * in / 32 * 48 > packed_room) {
             for (jobs) |j| {
                 var a: Args = .{};
@@ -141,14 +141,41 @@ pub const Rounds = struct {
         }
     }
 
-    /// The same for matrices that are all `even`.
+    /// Where rows lie as `level` leaves them.
+    fn leveled(r: *const Rounds) u64 {
+        return r.parts + parts_room;
+    }
+    /// Whether so many rows fit there at once.
+    pub fn holds(in: usize, rows: usize) bool {
+        return in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room;
+    }
+    /// What a part of a layer gave (`given` or 0, by its norm `before` or 0) is
+    /// added to the rows at `x`, and the norm of the sum is ready for
+    /// `products`: these are then asked for x = 0.
+    pub fn settle(r: *const Rounds, c: *Card, x: u64, width: usize, rows: usize, norm: u64, eps: f32, given: u64, gain: f32, before: u64, before_eps: f32) card.Error!void {
+        var a: Args = .{ .f = .{ eps, gain } };
+        a.p[0..5].* = .{ x, norm, r.leveled(), given, before };
+        a.n[0..3].* = .{ @intCast(width), @intCast(rows), @bitCast(before_eps) };
+        try r.start(c, .settle, a);
+    }
+    pub const widest = more.teams.settle.widest;
+    /// bent(gate) * up of `rows` lines of `in` numbers is ready in the same way.
+    pub fn gate(r: *const Rounds, c: *Card, from: u64, up: u64, in: usize, rows: usize, how: u32) card.Error!void {
+        var a: Args = .{};
+        a.p[0..3].* = .{ from, r.leveled(), up };
+        a.n[0..4].* = .{ @intCast(in), @intCast(in), @intCast(rows), how };
+        try r.start(c, .gate, a);
+    }
+    /// The same for up to four matrices that are all `even`. x = 0: the rows
+    /// are at `level` already.
     fn evenProducts(r: *const Rounds, c: *Card, x: u64, x_line: usize, rows: usize, in: u32, jobs: []const Job, level: u64) card.Error!void {
         const fits = packed_room / (128 * more.evenLine(in)) * 128;
         if (rows > fits) {
             // (a drafter's first matrix has five times the numbers)
             var from: usize = 0;
             while (from < rows) : (from += fits) {
-                var part: [3]Job = undefined;
+                std.debug.assert(x != 0);
+                var part: [4]Job = undefined;
                 for (jobs, part[0..jobs.len]) |j, *to| {
                     to.* = j;
                     to.to += 4 * from * j.to_line;
@@ -160,7 +187,7 @@ pub const Rounds = struct {
         var n: Args = .{};
         n.p[0..2].* = .{ x, level };
         n.n[0..3].* = .{ in, @intCast(x_line), @intCast(rows) };
-        try r.start(c, .level, n);
+        if (x != 0) try r.start(c, .level, n);
         var done: usize = 0;
         while (done < rows) {
             const left = rows - done;
@@ -171,10 +198,10 @@ pub const Rounds = struct {
             a.n[0..2].* = .{ in, @intCast(now) };
             var places: usize = 0;
             for (jobs, 0..) |j, i| {
-                a.p[1 + 3 * i ..][0..3].* = .{ j.w, j.bias, j.to + 4 * done * j.to_line };
+                std.debug.assert(j.bias == 0);
+                a.p[1 + 2 * i ..][0..2].* = .{ j.w, j.to + 4 * done * j.to_line };
                 a.n[2 + i] = @intCast(j.out);
-                a.n[5 + i] = @intCast(j.line);
-                a.n[8 + i] = @intCast(j.to_line);
+                a.n[6 + i] = @intCast(j.to_line);
                 places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
             }
             const each = 4 * more.even_columns * side;
@@ -348,6 +375,7 @@ const Tried = struct {
         if (driver.devices() == 0) return error.SkipZigTest;
         t.card.open(driver, 0) catch |err| return if (err == error.TooOld) error.SkipZigTest else err;
         errdefer t.card.close();
+        errdefer std.debug.print("{s}\n", .{t.card.trouble()});
         try t.card.prepare();
         try t.rounds.open(&t.card);
         try t.card.check("cuMemAlloc", driver.cuMemAlloc_v2(&t.card.memory, bytes));
@@ -500,6 +528,80 @@ test "products in bf16 leave the counters of those in whole numbers alone" {
     try tried.rounds.products(c, .q8_0, x, in, 64, &.{job});
     try c.get(std.mem.sliceAsBytes(&S.other), to);
     try std.testing.expectEqualSlices(f32, &S.one, &S.other);
+}
+test "what lies between two products gives in one kernel what it gives in several" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const rows = 40;
+    const width = 6656;
+    const S = struct {
+        var x: [rows * width]f32 = undefined;
+        var given: [rows * width]f32 = undefined;
+        var gains: [2][width]f32 = undefined;
+        var sums: [2][rows * width]f32 = undefined;
+        var bytes: [2][rows * more.evenLine(width)]u8 align(4) = undefined;
+    };
+    for (&S.x, &S.given) |*a, *b| {
+        a.* = Tried.number() * 3;
+        b.* = Tried.number() * 0.2;
+    }
+    for (&S.gains) |*of| for (of) |*a| {
+        a.* = 1 + 0.3 * Tried.number();
+    };
+    const c = &tried.card;
+    const r = &tried.rounds;
+    r.parts = c.memory + (44 << 20);
+    const x = c.memory;
+    const given = x + (8 << 20);
+    const gain = given + (8 << 20);
+    const before = gain + 4 * width;
+    const normed = before + 4 * width;
+    const S_bytes = r.leveled();
+    try c.put(gain, std.mem.asBytes(&S.gains[0]));
+    try c.put(before, std.mem.asBytes(&S.gains[1]));
+    // With a norm of its own, without one, and with nothing given.
+    for (0..3) |how| {
+        for (0..2) |turn| {
+            try c.put(x, std.mem.sliceAsBytes(&S.x));
+            try c.put(given, std.mem.sliceAsBytes(&S.given));
+            if (turn == 0) {
+                if (how == 0) try c.team(.norm, card.argsOf(.{ given, before, given }, .{ width, rows, 1, width, width, 0 }, 1e-5));
+                var a = card.argsOf(.{ x, gain, normed, if (how < 2) given else 0 }, .{ width, rows, 1, width, width, @backingInt(kernels.Store.bf16) }, 1e-6);
+                a.f[1] = 0.7;
+                try c.team(.norm, a);
+                try r.start(c, .level, card.argsOf(.{ normed, S_bytes }, .{ width, width, rows }, 0));
+            } else try r.settle(c, x, width, rows, gain, 1e-6, if (how < 2) given else 0, 0.7, if (how == 0) before else 0, 1e-5);
+            try c.get(std.mem.sliceAsBytes(&S.sums[turn]), x);
+            try c.get(&S.bytes[turn], S_bytes);
+        }
+        for (S.sums[0], S.sums[1]) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5 * (1 + @abs(a)));
+        try alike(&S.bytes[0], &S.bytes[1], width, rows);
+    }
+    for ([_]u32{ 0, 2 }) |how| {
+        try c.put(x, std.mem.sliceAsBytes(&S.x));
+        try c.put(given, std.mem.sliceAsBytes(&S.given));
+        try c.each(.gated, rows * width, card.argsOf(.{ x, given, normed }, .{ @backingInt(kernels.Store.bf16), how }, 0));
+        try r.start(c, .level, card.argsOf(.{ normed, S_bytes }, .{ width, width, rows }, 0));
+        try c.get(&S.bytes[0], S_bytes);
+        try r.gate(c, x, given, width, rows, how);
+        try c.get(&S.bytes[1], S_bytes);
+        try alike(&S.bytes[0], &S.bytes[1], width, rows);
+    }
+}
+/// Lines of `level`: no number further apart than what bf16 cuts off.
+fn alike(one: []align(4) const u8, other: []align(4) const u8, width: usize, rows: usize) !void {
+    const line = more.evenLine(@intCast(width));
+    for (0..rows) |row| for (0..width / 256) |i| {
+        const a: [2]f32 = @bitCast(one[row * line + width + i * 8 ..][0..8].*);
+        const b: [2]f32 = @bitCast(other[row * line + width + i * 8 ..][0..8].*);
+        try std.testing.expectApproxEqRel(a[0], b[0], 0.005);
+        try std.testing.expectApproxEqAbs(a[1], b[1], 256 * a[0]);
+        for (one[row * line + i * 256 ..][0..256], other[row * line + i * 256 ..][0..256]) |p, q| {
+            const far = @as(i32, @as(i8, @bitCast(p))) - @as(i8, @bitCast(q));
+            try std.testing.expect(@abs(far) <= 1);
+        }
+    };
 }
 test "products with one scale for 256 weights" {
     tried = .{};

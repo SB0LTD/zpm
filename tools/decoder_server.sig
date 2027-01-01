@@ -290,14 +290,20 @@ pub const Server = struct {
     fn measure(s: *Server) !void {
         const plan = &s.e.decoder.plan;
         const all = @min(@min(decoder.decoder.Decoder.linesOf(plan.*), guess.Cost.most_rows), plan.context - 1);
-        var points: [10]guess.Cost.Point = undefined;
+        var points: [16]guess.Cost.Point = undefined;
         var n: usize = 0;
         var rows: usize = 1;
-        while (true) : (rows = @min(all, if (rows == 1) 2 else 2 * rows - 1)) {
+        // The tiles of the products have so many rows: a pass takes longer
+        // from one to the next, and hardly within one.
+        if (s.rounds.on) for ([_]usize{ 1, 8, 16, 17, 32, 33, 64, 65, 96, 128, 129, 160, 192 }) |one| if (one <= all) {
+            points[n] = .{ .rows = one, .ns = std.math.inf(f32) };
+            n += 1;
+        };
+        if (n == 0) while (true) : (rows = @min(all, if (rows == 1) 2 else 2 * rows - 1)) {
             points[n] = .{ .rows = rows, .ns = std.math.inf(f32) };
             n += 1;
             if (rows == all) break;
-        }
+        };
         // The largest goes first, only to wake the card up.
         _ = try s.time(s.e, all);
         for (0..3) |turn| {

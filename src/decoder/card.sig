@@ -589,6 +589,14 @@ pub const Part = struct {
     /// Some of the matrices lie as `Held.even` says: all passes go through the
     /// tensor cores.
     woven: bool = false,
+    /// All of them do, and nothing else is in the way: what lies between two
+    /// products is then one kernel. `owed`: the norm of what a part of a layer
+    /// gave, which the next of them does; `ready`: whose rows are bytes now.
+    /// `plain`: it could be so, when nobody looks at what lies between.
+    smooth: bool = false,
+    plain: bool = false,
+    owed: u64 = 0,
+    ready: u64 = 0,
     /// A drafter that is given what goes into some of the layers.
     drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
@@ -832,6 +840,23 @@ pub const Part = struct {
             };
             held += p.plan.slots * p.shapeOf(m, i).slotBytes();
         }
+        p.plain = p.canBeSmooth();
+        if (p.woven and !p.plain) std.log.info("what lies between two products takes several kernels for this model", .{});
+    }
+    fn canBeSmooth(p: *const Part) bool {
+        const m = p.m.?;
+        const width = kernels.lineOf(m.width);
+        const wide = kernels.lineOf(p.cut.heads * m.head);
+        const inner = kernels.lineOf(p.cut.inner);
+        if (!p.woven or !p.last or p.first != 0 or p.cut.count != 1 or p.pairs.len > 0 or m.experts > 0) return false;
+        if (!p.out.even or p.norm == 0 or m.width != width or width > Rounds.widest) return false;
+        for ([_]usize{ width, wide, inner }) |in| if (!Rounds.holds(in, p.batch)) return false;
+        for (p.layers) |*l| {
+            for ([_]*const Held{ &l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down }) |h| if (!h.even) return false;
+            if (l.attention_gate.out > 0 and !l.attention_gate.even) return false;
+            if (l.attention_norm == 0 or l.forward_norm == 0) return false;
+        }
+        return true;
     }
     /// What is added to the rows of q, k or v that this card makes.
     fn biasOf(p: *const Part, m: *const model.Model, comptime which: usize, bias: model.Vector) model.Vector {
@@ -853,7 +878,7 @@ pub const Part = struct {
         const line = h.line();
         const rows = @max(1, staging_bytes / line);
         // (the matrices of experts are cut by other kernels)
-        if (p.rounds.on() and h.kind == .q4_k and p.m.?.experts == 0) h.even = Woven.fits(from.rowsOf(), h.in, h.out, pool);
+        if (p.rounds.on() and h.kind == .q4_k and h.bias == 0 and p.m.?.experts == 0) h.even = Woven.fits(from.rowsOf(), h.in, h.out, pool);
         p.woven = p.woven or h.even;
         var i: usize = 0;
         if (h.even) while (i < h.out) : (i += Woven.rowsAt(h.in, room.len)) {
@@ -1271,6 +1296,9 @@ pub const Part = struct {
         const n = ask.rows.len;
         const turned = m.turns[0].len;
         try c.here();
+        p.owed = 0;
+        p.ready = 0;
+        p.smooth = p.plain and ask.look == null and ask.pieces.len > 0;
         if (c.times) |t| try t.turn(c, n);
         // All that goes over does so before the first kernel: a copy to the
         // card waits for those that were started.
@@ -1334,7 +1362,9 @@ pub const Part = struct {
                 drafter.take(tap, 0, drafter.room[0 .. n * m.width]);
             }
         };
-        try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line } });
+        // (a gate behind them wants the same rows)
+        const all = [_]Job{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line }, .{ .h = &l.attention_gate, .to = p.gate, .line = wide } };
+        try p.times(&s.work, p.normed[s.how], width, all[0..if (p.smooth and l.attention_gate.out > 0) 4 else 3]);
         const turning = if (m.still(layer)) 0 else turned;
         if (l.q_norm != 0 and m.family.norms_after) {
             try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ q_size, n, 1, q_line, q_line, 0 }, m.eps));
@@ -1362,7 +1392,10 @@ pub const Part = struct {
         if (ask.pieces.len > 0) try p.attendPieces(ask, a, q, q_line, table, turning, together) else try c.team(switch (p.plan.kind) {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
-        if (gated) {
+        if (gated and p.smooth) {
+            try p.rounds.gate(c, p.gate, p.up, wide, n, 2);
+            p.ready = p.mixed[s.how];
+        } else if (gated) {
             try p.times(&s.work, p.normed[s.how], width, &.{.{ .h = &l.attention_gate, .to = p.gate, .line = wide }});
             try c.each(.gated, n * wide, argsOf(.{ p.gate, p.up, p.mixed[s.how] }, .{ s.kind, 2 }, 0));
         }
@@ -1410,6 +1443,10 @@ pub const Part = struct {
     fn after(p: *Part, s: *const Pass, gain: u64) Error!void {
         const m = p.m.?;
         const width = kernels.lineOf(m.width);
+        if (p.smooth) {
+            p.owed = gain;
+            return;
+        }
         if (gain != 0) try p.card.team(.norm, argsOf(.{ p.fresh, gain, p.fresh }, .{ m.width, s.n, 1, width, width, 0 }, m.after_eps));
     }
     /// What attention gave is added, and what the forward part makes of it
@@ -1421,7 +1458,10 @@ pub const Part = struct {
         try p.join(p.x, p.fresh, l.forward_norm, p.normed[s.how], s.n, s.kind);
         if (l.router.out > 0) return p.experts(&s.work, l, layer, s.ask);
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
-        try p.card.each(.gated, s.n * inner, argsOf(.{ p.gate, p.up, p.bent[s.how] }, .{ s.kind, @as(u32, @backingInt(m.family.bend)) }, 0));
+        if (p.smooth) {
+            try p.rounds.gate(&p.card, p.gate, p.up, inner, s.n, @backingInt(m.family.bend));
+            p.ready = p.bent[s.how];
+        } else try p.card.each(.gated, s.n * inner, argsOf(.{ p.gate, p.up, p.bent[s.how] }, .{ s.kind, @as(u32, @backingInt(m.family.bend)) }, 0));
         try p.times(&s.work, p.bent[s.how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
     }
     /// The first row whose scores were asked for.
@@ -1483,6 +1523,11 @@ pub const Part = struct {
     fn join(p: *Part, x: u64, given: u64, gain: u64, to: u64, n: usize, kind: u32) Error!void {
         const m = p.m.?;
         const width = kernels.lineOf(m.width);
+        if (p.smooth) {
+            try p.rounds.settle(&p.card, x, width, n, gain, m.eps, given, m.part_gain, if (given != 0) p.owed else 0, m.after_eps);
+            p.ready = to;
+            return;
+        }
         var a = argsOf(.{ x, gain, to, given }, .{ m.width, n, 1, width, width, kind }, m.eps);
         a.f[1] = m.part_gain;
         try p.card.team(if (gain == 0) .pass else .norm, a);
@@ -1593,16 +1638,18 @@ pub const Part = struct {
     }
     fn plainTimes(p: *Part, w: *const Work, x: u64, x_line: usize, jobs: []const Job) Error!void {
         if (w.prompt and p.rounds.on()) {
-            var took: [3]bool = @splat(false);
+            const from = if (p.ready == x) 0 else x;
+            p.ready = 0;
+            var took: [4]bool = @splat(false);
             for (jobs, 0..) |first, i| if (!took[i]) {
-                var some: [3]Rounds.Job = undefined;
+                var some: [4]Rounds.Job = undefined;
                 var count: usize = 0;
                 for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind and j.h.even == first.h.even) {
                     some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even };
                     count += 1;
                     t.* = true;
                 };
-                try p.rounds.products(&p.card, first.h.kind, x, x_line, w.n, some[0..count]);
+                try p.rounds.products(&p.card, first.h.kind, from, x_line, w.n, some[0..count]);
             };
             return;
         }

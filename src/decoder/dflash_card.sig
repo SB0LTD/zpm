@@ -76,6 +76,8 @@ pub const Place = struct {
 
     joined: u64 = 0,
     x: u64 = 0,
+    /// Lines of the word that stands for one that is not known.
+    blanks: u64 = 0,
     fresh: u64 = 0,
     normed: u64 = 0,
     turned: u64 = 0,
@@ -143,6 +145,7 @@ pub const Place = struct {
             .{ &p.turns, 8 * all * n.head / 2 },
             .{ &p.rows, 8 * all },
             .{ &p.x, 4 * most_rows * n.width },
+            .{ &p.blanks, 4 * most_rows * n.width },
             .{ &p.turned, 2 * most_rows * n.width },
             .{ &p.change, 4 * most_rows * lineOf(n.changes()) },
             .{ &p.q, 4 * most_rows * lineOf(heads) },
@@ -196,6 +199,9 @@ pub const Place = struct {
         try p.bring(&p.hidden, &n.hidden, pool, room);
         try p.part.card.put(p.join_norm, std.mem.sliceAsBytes(n.join_norm));
         try p.part.card.put(p.norm, std.mem.sliceAsBytes(n.norm));
+        var blank: [@import("rows.sig").most_in]f32 = undefined;
+        x.word(n.blank, blank[0..n.width]);
+        for (0..most_rows) |i| try p.part.card.put(p.blanks + 4 * i * n.width, std.mem.sliceAsBytes(blank[0..n.width]));
         for (n.layers, p.layers[0..n.layers.len]) |*from, *to| inline for (@typeInfo(dflash.Layer).@"struct".field_names) |name| {
             const w = &@field(from, name);
             if (@TypeOf(w) == *const model.Matrix) try p.bring(&@field(to, name), w, pool, room) else try p.part.card.put(@field(to, name), std.mem.sliceAsBytes(w.*));
@@ -316,7 +322,8 @@ pub const Place = struct {
         const groups = lineOf(n.groups * n.head);
         const inner = lineOf(n.inner);
         try c.here();
-        try c.put(p.x, std.mem.sliceAsBytes(x.words[0 .. count * width]));
+        try c.check("cuMemcpyDtoD", c.driver.cuMemcpyDtoD_v2(p.x, p.blanks, 4 * count * width));
+        for (0..some.len) |i| try c.put(p.x + 4 * i * n.block * width, std.mem.sliceAsBytes(x.words[i * n.block * width ..][0..width]));
         try c.put(p.rows, std.mem.sliceAsBytes(x.rows[0..count]));
         try c.put(p.turns, std.mem.sliceAsBytes(x.turns[0 .. count * n.head / 2]));
         try c.put(p.firsts, std.mem.sliceAsBytes(x.firsts[0..some.len]));

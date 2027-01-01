@@ -229,9 +229,30 @@ pub const Rounds = struct {
         const half = book.left / 2;
         for (0..s.slots.len) |number| {
             const end = @min(d.plan.context, usual_places);
-            if (!d.fits(number, end) or book.left < half) return;
+            if (!d.fits(number, end) or book.left < half) break;
             try d.grow(number, end);
         }
+        // The first long prompt would wait for all that a card does once.
+        const n = (d.mostRows() - @min(d.mostRows(), decoder.decoder.Decoder.linesOf(d.plan))) / 128 * 128;
+        if (n == 0 or s.e.card.grownTo(0) < n) return;
+        for (r.tokens[0..n], r.rows[0..n], 0..) |*token, *row, i| {
+            token.* = 0;
+            row.* = .{ .slot = 0, .place = @intCast(i) };
+        }
+        for (0..3) |_| {
+            const before = s.host.nowNs();
+            d.lay(0, r.tokens[0..n], r.rows[0..n]);
+            try d.launch(.{
+                .tokens = r.tokens[0..n],
+                .rows = r.rows[0..n],
+                .pieces = &.{.{ .from = 0, .count = n, .prompt = true }},
+                .wide = true,
+                .few = .{ .from = n, .words = s.e.text.texts.len, .ends = s.e.text.ends[0..s.e.text.end_count], .heat = &.{} },
+            });
+            try d.takeFew(&.{});
+            r.each = @as(f32, @floatFromInt(s.host.nowNs() -| before)) / @as(f32, @floatFromInt(n));
+        }
+        std.debug.print("decoder_engine: {d} rows of a prompt take {d:.1} ms\n", .{ n, r.each * @as(f32, @floatFromInt(n)) / 1e6 });
     }
     const usual_places = 8192;
 

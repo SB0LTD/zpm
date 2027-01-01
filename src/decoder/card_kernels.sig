@@ -85,6 +85,14 @@ pub inline fn exp(x: f32) f32 {
     );
 }
 
+/// What a gate lets through: `how` as for `gated`.
+pub inline fn bent(how: u32, g: f32) f32 {
+    return if (how == 0) g / (1 + exp(-g)) else if (how == 2) 1 / (1 + exp(-g)) else blk: {
+        // g / 2 * (1 + tanh y)
+        const y = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        break :blk g / (1 + exp(-2 * y));
+    };
+}
 /// Goes towards `most` and never past it; 0: as it is.
 pub inline fn capped(x: f32, most: f32) f32 {
     return if (most == 0) x else most * (2 / (1 + exp(-2 * x / most)) - 1);
@@ -375,13 +383,7 @@ pub const list = struct {
     /// out = bent(gate) * up. p: gate, up, out. n: how `out` is stored, 1 to
     /// bend as Gemma does, 2 for 1 / (1 + exp(-gate)).
     pub fn gated(i: u32, a: Args) void {
-        const g = at(f32, a.p[0])[i];
-        const bent = if (a.n[1] == 0) g / (1 + exp(-g)) else if (a.n[1] == 2) 1 / (1 + exp(-g)) else blk: {
-            // g / 2 * (1 + tanh y)
-            const y = 0.7978845608028654 * (g + 0.044715 * g * g * g);
-            break :blk g / (1 + exp(-2 * y));
-        };
-        store(a.n[0], a.p[2], i, bent * at(f32, a.p[1])[i]);
+        store(a.n[0], a.p[2], i, bent(a.n[1], at(f32, a.p[0])[i]) * at(f32, a.p[1])[i]);
     }
     /// The experts that a row's router scores highest, the highest first, and
     /// the share of each: exp(score), so that those of a row make 1.
