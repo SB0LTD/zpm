@@ -169,7 +169,9 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
         if (first) {
           device const ushort4* at = (device const ushort4*)(x + 2 * (k + from));
           for (uint i = 0; i < depth / 4; i++) to[i] = half4(brain(at[i]) * by_x.there);
-        } else for (uint i = 0; i < depth / 4; i++) to[i] = half4(four(r, from / 4 + i, k) * by_w.there);
+        } else
+#pragma clang loop unroll(full)
+          for (uint i = 0; i < depth / 4; i++) to[i] = half4(four(r, from / 4 + i, k) * by_w.there);
         WAIT;
         multiply(c, h, h + side * depth, simd, depth);
         WAIT;
@@ -214,6 +216,9 @@ static inline void go(uint t, uint group, constant Args& a, Matrix m, threadgrou
       const Raw raw = fetch(m.w + ulong(first + r) * a.n[1], line, k);
       float4 got[MANY];
       for (uint q = 0; q < MANY; q++) got[q] = 0;
+      // (Written out: else the chip looks each part of `raw` up in its slow
+      // own memory.)
+#pragma clang loop unroll(full)
       for (uint i = 0; i < 16; i++) {
         const float4 w = four(raw, i, k);
         for (uint q = 0; q < MANY; q++) got[q] = fma(w, x[q][i], got[q]);

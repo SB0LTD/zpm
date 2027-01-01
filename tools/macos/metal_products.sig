@@ -151,7 +151,9 @@ fn packed_(module: ?*anyopaque, comptime kind: decoder.Kind, r: std.Random) !voi
     a.n[0..7].* = .{ in, out, rows, @intCast(line), in, out, 1 };
     _ = try launch(module, "decoder_product_" ++ name, decoder.teams.product_f16.blocks(a), a, 0);
     try y.take(std.mem.sliceAsBytes(B.got[0 .. rows * out]));
-    judge("decoder_product_" ++ name, farthest(rows, out, in, true), 2e-5);
+    // The chip's products are of halves. Packed weights have more than their 11
+    // bits once the scale is on them, so one may be off by 2^-12 of itself.
+    judge("decoder_product_" ++ name, farthest(rows, out, in, true), if (kind == .f16 or kind == .bf16) 2e-6 else 0x1p-12);
 
     // Few rows, two matrices: the second is the last 100 rows of the first.
     try x.put(std.mem.sliceAsBytes(B.x[0 .. rows * in]));
