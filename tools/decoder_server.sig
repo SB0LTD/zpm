@@ -572,7 +572,7 @@ pub const Server = struct {
         if (2 * slot.common < slot.read) s.keep(slot);
         slot.strengths = s.askedOf(slot).*;
         e.decoder.strengths[number] = slot.strengths;
-        slot.read = s.blocksOf(slot.common);
+        slot.read = e.decoder.goBack(number, s.blocksOf(slot.common));
         slot.drafted = @min(slot.drafted, slot.common);
         if (e.shelf) |*shelf| if (next.len - slot.read > decoder.shelf.least) {
             if (shelf.find(e.printOf(&slot.strengths), next[0 .. next.len - 1])) |found| if (found.common >= slot.read + decoder.shelf.least) {
@@ -608,6 +608,14 @@ pub const Server = struct {
     fn toRead(s: *const Server, slot: *const Slot) usize {
         return if (s.e.blocks != null) s.blocksOf(slot.prompt) else slot.prompt - 1;
     }
+    /// Where a model whose layers carry states keeps a copy of them: a little
+    /// before the end of the prompt, because the next one of a conversation
+    /// often parts from it in its last few tokens, which ask for the answer.
+    /// And about every so many tokens.
+    fn markOf(s: *const Server, slot: *const Slot) usize {
+        return s.toRead(slot) -| 16;
+    }
+    const mark_step = 1024;
     fn readSome(s: *Server, slot: *Slot, shared: bool) !void {
         if (!slot.prepared) s.prepare(slot);
         const left = s.toRead(slot) - slot.read;
@@ -615,6 +623,8 @@ pub const Server = struct {
             var most = s.e.decoder.batch;
             if (shared) most = s.sharedBatch();
             var n: usize = @min(left, most);
+            // A pass ends where states are to be copied.
+            if (s.e.model.stateful() and slot.read < s.markOf(slot)) n = @min(n, s.markOf(slot) - slot.read);
             try s.report(slot);
             const stop: Stop = .{ .s = s, .slot = slot };
             // Words, or rows of one window of a recording.
@@ -634,9 +644,15 @@ pub const Server = struct {
             };
             const watched = slot.look and s.watch(&.{});
             defer s.e.looked = null;
-            s.e.read(s.numberOf(slot), slot.tokens[slot.read..][0..n], rows, slot.read, stop) catch |err| return if (err == error.Cancelled) {} else err;
+            s.e.read(s.numberOf(slot), slot.tokens[slot.read..][0..n], rows, slot.read, stop) catch |err| {
+                if (err != error.Cancelled) return err;
+                // Layers that carry states stand somewhere in between.
+                slot.read = s.e.decoder.goBack(s.numberOf(slot), slot.read);
+                return;
+            };
             if (watched) try s.tellBlock(slot, n);
             slot.read += n;
+            if (s.e.model.stateful() and (slot.read == s.markOf(slot) or slot.read / mark_step > (slot.read - n) / mark_step)) try s.e.decoder.mark(s.numberOf(slot));
         }
         if (slot.read < s.toRead(slot)) return;
         try s.report(slot);

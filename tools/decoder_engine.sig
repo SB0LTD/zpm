@@ -298,7 +298,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     const plan = &it.decoder.plan;
     const card = &it.card;
     const thinks = it.chat.thinks();
-    const cache = card.layers() * plan.slots * it.decoder.shape.slotBytes();
+    const cache = card.memoryBytes();
     const made = it.made.bytes.len > 0;
     const in_blocks = it.blocks != null;
     var out: protocol.Ready = .{
@@ -328,7 +328,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {
-        const read = p.layers.len * plan.slots * p.shape.slotBytes();
+        const read = p.memoryBytes();
         _ = out.cards.add(.{ .name = p.card.label(), .layers = @intCast(p.layers.len), .mb = .{ .weights = megabytes(p.used - p.work -| read), .cache = megabytes(read), .work = megabytes(p.work) } });
     };
     for (card.idle[0..card.idle_count]) |*x| _ = out.notes.add(.{ .code = "card_not_used", .value = .{ .name = x.label() }, .reason = x.why });
@@ -349,6 +349,8 @@ fn ready(options: *const engine.Options) protocol.Ready {
     if (options.shared_batch > it.decoder.batch) _ = out.notes.add(.{ .code = "shared_batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "it is no more than what is read at once" });
     if (in_blocks and (options.look_up or options.draft != null)) {
         _ = out.notes.add(.{ .code = "guesses_not_used", .value = .{ .number = plan.block }, .reason = "it is a diffusion model, which writes so many tokens at once: there is nothing to guess" });
+    } else if (m.stateful() and (options.look_up or options.draft != null)) {
+        _ = out.notes.add(.{ .code = "guesses_not_used", .value = .{ .number = 0 }, .reason = "its layers carry states, which can not take a wrong guess back" });
     } else if ((options.look_up or options.draft != null) and plan.ahead < options.ahead) _ = out.notes.add(.{ .code = "guesses_cut", .value = .{ .number = plan.ahead }, .reason = "so many answers at once leave room for no more" });
     const way = options.blocks.?;
     if (!in_blocks and (way.length > 0 or way.rounds > 0)) _ = out.notes.add(.{ .code = "blocks_not_used", .value = .{ .number = way.length }, .reason = "only diffusion models fill in blocks of tokens" });
@@ -368,8 +370,9 @@ fn layoutOf() protocol.Layout {
     S.columns[layers] = 'h';
     var n: usize = 0;
     for (Server.opsOf(m), 0..) |op, i| n += (std.fmt.bufPrint(S.names[n..], "{s}{s}", .{ if (i == 0) "" else ",", @tagName(op) }) catch unreachable).len;
-    // With a piece of every layer on each card none has all heads.
-    const heads = !it.card.each_layer;
+    // With a piece of every layer on each card none has all heads, and layers
+    // that carry a state do not look back at places.
+    const heads = !it.card.each_layer and !m.stateful();
     return .{
         .columns = S.columns[0 .. layers + 1],
         .ops = S.names[0..n],

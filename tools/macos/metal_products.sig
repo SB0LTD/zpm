@@ -456,13 +456,17 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(fixed.allocator());
     _ = args.next();
     _ = metal.loadLibrary("nvcuda.dll", null, 0) orelse return error.NoChip;
-    const a = try load(init.io, args.next() orelse return error.NoFile, &text_a);
+    const path = args.next() orelse return error.NoFile;
+    const a = try load(init.io, path, &text_a);
     const b = try load(init.io, args.next() orelse return error.NoFile, &text_b);
     var random: std.Random.DefaultPrng = .init(11);
     inline for (comptime std.enums.values(decoder.Kind)) |kind| try packed_(a, kind, random.random());
     try halves(b, random.random());
     try attentions(a, b, random.random());
     try speed(a);
+    metal.depth = 64;
+    print("with twice the shared memory:\n", .{});
+    try speed(try load(init.io, path, &text_a));
     try attention(a);
     if (bad > 0) return error.NotTheSame;
 }

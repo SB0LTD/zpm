@@ -22,12 +22,13 @@ static inline float brain(ushort x) { return as_type<float>(uint(x) << 16); }
 static inline float4 brain(ushort4 x) { return as_type<float4>(uint4(x) << 16); }
 static inline float half_at(ulong at) { return float(*(device const half*)at); }
 
-// ── A product of 64 x 64 results, 64 numbers deep at a time ─────────────────
+// ── A product of 64 x 64 results, `depth` numbers deep at a time ───────────
 
-// Threadgroup memory: 64 rows of x, then 64 rows of w, 64 numbers each. In the
-// end the results stand where x was.
+// Threadgroup memory: 64 rows of x, then 64 rows of w, `depth` numbers each. In
+// the end the results stand there. The less of it a block takes, the more blocks
+// a core of the chip has at work.
 constant uint side = 64;
-constant uint depth = 64;
+constant uint depth = DEPTH;
 
 // c += x . w for a quarter of the results: 32 x 32, by one SIMD group.
 static inline void multiply(thread simdgroup_float8x8 (&c)[4][4], threadgroup const float* x, threadgroup const float* w, uint simd, uint deep) {
@@ -131,17 +132,18 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     const ulong x = a.p[1] + 2 * ulong(x_line) * a.n[4];
     const ulong w = a.p[0] + ulong(min(column + t - (first ? 0 : side), a.n[1] - 1)) * a.n[3];
     threadgroup float4* to = (threadgroup float4*)(s + t * depth);
-    for (uint k = 0; k < line; k += depth) {
-      if (first) {
-        device const ushort4* from = (device const ushort4*)(x + 2 * k);
-        for (uint i = 0; i < 16; i++) to[i] = brain(from[i]);
-      } else {
-        const Raw r = fetch(w, line, k);
-        for (uint i = 0; i < 16; i++) to[i] = four(r, i, k);
+    for (uint k = 0; k < line; k += 64) {
+      Raw r;
+      if (!first) r = fetch(w, line, k);
+      for (uint from = 0; from < 64; from += depth) {
+        if (first) {
+          device const ushort4* at = (device const ushort4*)(x + 2 * (k + from));
+          for (uint i = 0; i < depth / 4; i++) to[i] = brain(at[i]);
+        } else for (uint i = 0; i < depth / 4; i++) to[i] = four(r, from / 4 + i, k);
+        WAIT;
+        multiply(c, s, s + side * depth, simd, depth);
+        WAIT;
       }
-      WAIT;
-      multiply(c, s, s + side * depth, simd, depth);
-      WAIT;
     }
     lay_down(c, s, simd);
     WAIT;
@@ -258,7 +260,7 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     const bool there = mine < (first ? rows : columns);
     threadgroup float4* to = (threadgroup float4*)(s + t * depth);
     for (uint k = 0; k < inner; k += depth) {
-      for (uint i = 0; i < 8; i++) {
+      for (uint i = 0; i < depth / 8; i++) {
         const uint lane = k + i * 8;
         bool good = there && lane < inner;
         ulong from = 0;
@@ -307,6 +309,7 @@ static inline ushort to_brain(float x) { const uint b = as_type<uint>(x); return
 // the matrix lies the other way, k counts its rows.
 static inline void bring(bool down, uint t, Lies m, uint k, threadgroup float* to) {
   if (down) {
+    if (t >= depth) return;
     const uint row = k + t;
     device const ushort* from = (device const ushort*)(m.at + 2 * (ulong(min(row, m.rows - 1)) * m.line + m.first));
     for (uint i = 0; i < side; i++) to[i * depth + t] = row < m.rows && m.first + i < m.line ? brain(from[i]) : 0.0f;
@@ -314,7 +317,7 @@ static inline void bring(bool down, uint t, Lies m, uint k, threadgroup float* t
     const uint row = m.first + t;
     device const ushort4* from = (device const ushort4*)(m.at + 2 * (ulong(min(row, m.rows - 1)) * m.line + k));
     threadgroup float4* line = (threadgroup float4*)(to + t * depth);
-    for (uint i = 0; i < 16; i++) line[i] = row < m.rows && k + i * 4 < m.line ? brain(from[i]) : float4(0);
+    for (uint i = 0; i < depth / 4; i++) line[i] = row < m.rows && k + i * 4 < m.line ? brain(from[i]) : float4(0);
   }
 }
 kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer(1)]], uint t [[thread_position_in_threadgroup]], uint inner_group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], threadgroup float* s [[threadgroup(0)]]) {

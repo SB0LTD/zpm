@@ -269,9 +269,12 @@ fn release(b: *Buffer) c_int {
     return code;
 }
 
+/// Numbers along the inner side that a product has in shared memory at once:
+/// 64 or 32. For tools that measure.
+pub var depth: u32 = 32;
 /// The products of matrices in Apple's own instructions; null: there are none
 /// for this kernel, and it runs as it was translated.
-fn byHand(name: []const u8, out: []u8) ?[]const u8 {
+fn byHand(name: []const u8, out: []u8, shared: *u32) ?[]const u8 {
     const Head = struct { part: u8, kind: ?usize = null, many: u8 = 1, lanes: u8 = 128, kept: u8 = 0, x_down: bool = false, w_down: bool = false };
     var found: ?Head = null;
     for ([_]struct { []const u8, Head }{
@@ -303,8 +306,13 @@ fn byHand(name: []const u8, out: []u8) ?[]const u8 {
         };
     }
     const head = found orelse return null;
+    shared.* = switch (head.part) {
+        2, 3 => 8192 * @as(u32, head.many),
+        7, 8 => if (head.lanes == 64) 24576 else 32768,
+        else => 512 * depth,
+    };
     const text = @embedFile("products.metal");
-    const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n#define LANES {d}\n#define KEPT {d}\n", .{ head.part, head.many, head.x_down, head.w_down, head.lanes, head.kept }) catch return null;
+    const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n#define LANES {d}\n#define KEPT {d}\n#define DEPTH {d}\n", .{ head.part, head.many, head.x_down, head.w_down, head.lanes, head.kept, depth }) catch return null;
     var n = start_text.len;
     if (head.kind) |kind| n += (std.fmt.bufPrint(out[n..], "#define KIND {d}\n", .{kind}) catch return null).len;
     if (text.len > out.len - n) return null;
@@ -334,9 +342,8 @@ fn prepare(f: *Function) c_int {
         say("{s}: {s} {s}", .{ f.name, @errorName(err), Room.work.trouble });
         return invalid_image;
     };
-    if (byHand(f.name, &Room.text)) |text| {
+    if (byHand(f.name, &Room.text, &f.made.shared)) |text| {
         f.made.text = text;
-        f.made.shared = ptx_msl.shared_most;
         f.made.spills = false;
     }
     var err: Id = null;
