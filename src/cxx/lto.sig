@@ -352,6 +352,7 @@ fn share(m: *Module, w: *Writer, g: *const Global, k: *const whole.Kept) Error!v
     f.ptr = .int(m.wordSize());
     f.big = m.u.target.isBig();
     f.strict = m.o.strict_align;
+    f.tables = m.knowsTables();
     f.has_call = true;
     var host: Host = .{ .m = m };
     try whole.run(&f, &s, k.id, .{ .small = m.o.small, .growth = 3000 }, &host);
@@ -393,9 +394,10 @@ fn costOf(f: *const ir.Func, s: *ir.Scratch) Error!u32 {
     g.ptr = f.ptr;
     g.big = f.big;
     g.strict = f.strict;
+    g.tables = f.tables;
     g.apart = false;
     g.has_call = true;
-    try opt.optimize(&g, s, .{});
+    try opt.optimize(&g, s, .{ .tables = g.tables });
     return whole.cost(&g);
 }
 

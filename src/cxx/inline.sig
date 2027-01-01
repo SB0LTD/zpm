@@ -240,6 +240,7 @@ fn shrinkOne(m: *Module, x: *Fn, s: *ir.Scratch) Error!void {
     f.ptr = .int(m.wordSize());
     f.big = m.u.target.isBig();
     f.strict = m.o.strict_align;
+    f.tables = m.knowsTables();
     f.apart = false;
     f.has_call = true;
     f.cheap_div = m.arch.isBpf();
@@ -249,7 +250,7 @@ fn shrinkOne(m: *Module, x: *Fn, s: *ir.Scratch) Error!void {
     if (!try opt.compact.run(&f, s)) return;
     const small = try opt.compact.body(&f, s);
     if (small.insts.len > whole.max_insts) return;
-    try opt.optimize(&f, s, .{});
+    try opt.optimize(&f, s, .{ .tables = f.tables });
     const cost = whole.cost(&f);
     if (cost > x.kept.cost) return;
     const room = &m.inl.room;
@@ -357,7 +358,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
     };
     s.pos = mark2;
     if (wish != .always) {
-        try opt.optimize(f, s, .{});
+        try opt.optimize(f, s, .{ .tables = f.tables });
         r.kept.cost = whole.cost(f);
         r.never = whole.neverReturns(f);
         if (r.kept.cost > whole.max_cost) {

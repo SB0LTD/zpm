@@ -580,6 +580,18 @@ fn labelName(p: *Parser, name: Sym) Error!Sym {
     return p.u.symbols.intern(std.fmt.bufPrint(&buf, ":{s}", .{p.u.text(name)}) catch return error.NoSpace);
 }
 /// Labels have names of their own, `:x`.
+/// The function takes the address of label `d`, which is a number: the next one from 1 on, so that a jump
+/// to any of them needs a small table.
+pub fn number(u: *unit.Unit, d: u32) void {
+    if (u.decl(d).flags.used) return;
+    var n: u32 = 1;
+    var other = u.scope(u.decl(d).scope).first;
+    while (other != none) : (other = u.decl(other).sibling) {
+        if (u.decl(other).kind == .label and u.decl(other).flags.used) n += 1;
+    }
+    u.decl(d).flags.used = true;
+    u.decl(d).x = n;
+}
 pub fn label(p: *Parser, name: Sym) Error!u32 {
     const u = p.u;
     const own = try labelName(p, name);

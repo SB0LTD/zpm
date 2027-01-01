@@ -491,6 +491,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     f.apart = false;
     f.big = m.u.target.isBig();
     f.strict = m.o.strict_align;
+    f.tables = m.knowsTables();
     var halves: ir.Halves = .{};
     // A division takes as long as an addition there, and a multiplication for it more instructions.
     f.cheap_div = m.arch.isBpf();
@@ -591,7 +592,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
             .bytes = if (f.big or m.o.small or m.o.general_only or !m.o.vectorize or m.cpu != null) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = !m.o.general_only and (lanes or m.features.sse41),
             .small = !m.o.general_only and (lanes or m.features.avx2),
-            .tables = m.arch.isWasm() or (m.cpu == null and m.o.jump_tables),
+            .tables = m.knowsTables(),
             .masks = m.cpu == null and !m.o.general_only and !f.big,
             .cmp64 = lanes or m.features.sse42,
             .unaligned = m.cpu == null and !m.o.strict_align,

@@ -1614,3 +1614,25 @@ test "__builtin_is_within_lifetime" {
     , &.{});
     try refused("static_assert(__builtin_is_within_lifetime((int *)nullptr)); int main() { return 0; }", "null pointer");
 }
+
+test "switches with many cases" {
+    const pick =
+        \\int dense(int x) { switch (x) { case -2: return 1; case -1: return 20; case 0: return 3; case 1: case 2: return 40; case 3 ... 6: return 5; case 9: return 60; case 12: return 7; } return 0; }
+        \\int wide(long long x) { switch (x) { case 1LL << 40: return 1; case (1LL << 40) + 1: return 2; case (1LL << 40) + 2: return 3; case (1LL << 40) + 4: return 4; case (1LL << 40) + 5: return 5; case (1LL << 40) + 7: return 6; default: return 9; } }
+        \\int small(unsigned char c) { switch (c) { case 0: return 1; case 1: return 2; case 2: return 3; case 254: return 4; case 255: return 5; case 253: return 6; default: return 7; } }
+        \\bool space(char c) { switch (c) { case ' ': case '\t': case '\n': case '\r': case '\v': return true; } return false; }
+        \\int falls(unsigned x) { int n = 0; switch (x) { case 0: n++; case 1: n++; case 2: n++; break; default: n = 50; case 7: n += 5; case 5: n += 7; } return n; }
+        \\int mixed(int x) { switch (x) { case 0x7fffffff: return 1; case -0x7fffffff - 1: return 2; case 5: return 3; case 6: return 4; case 7: return 5; case 8: return 6; case 100000: return 7; } return 8; }
+        \\extern "C" void note(int);
+        \\int main() {
+        \\  int n = 0; for (int i = -5; i < 15; ++i) n = n * 3 + dense(i); note(n);
+        \\  n = 0; for (long long i = -1; i < 9; ++i) n = n * 3 + wide((1LL << 40) + i) + wide(i); note(n);
+        \\  n = 0; for (int i = 250; i < 260; ++i) n = n * 3 + small(i); note(n);
+        \\  n = 0; for (int i = -128; i < 128; ++i) n += space(i) * i; note(n);
+        \\  n = 0; for (int i = 0; i < 9; ++i) n = n * 3 + falls(i); note(n); note(falls(-1));
+        \\  note(mixed(0x7fffffff) * 1000 + mixed(-0x7fffffff - 1) * 100 + mixed(7) * 10 + mixed(9)); note(mixed(100000) * 10 + mixed(8));
+        \\  return 0;
+        \\}
+    ;
+    try runs(pick, &.{ 430731171, 458739, 204829, 75, 45719, 62, 1258, 76 });
+}

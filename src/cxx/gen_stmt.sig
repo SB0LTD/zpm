@@ -194,8 +194,9 @@ pub fn stmt(l: *Lower, i: u32) Error!void {
         .case, .default => {
             const s = l.switch_ orelse return l.no(i, "this stands outside of a switch");
             if (l.m.cleanups.len > s.depth) return l.no(i, jumps_past);
-            const b = try l.newBlock();
-            try l.enter(b);
+            // `case 1: case 2:` is one place.
+            const b = if (isCase(l, s)) l.cur else try l.newBlock();
+            if (b != l.cur) try l.enter(b);
             if (x.op == .default) {
                 if (s.default != none) return l.no(i, "a switch has one 'default' only");
                 s.default = b;
@@ -408,9 +409,30 @@ fn switchStatement(l: *Lower, i: u32, x: *const Tree) Error!void {
         };
         try opt.coverage.chosen(l, int, v.v, values[0..n]);
     }
-    try dispatch(l, v.v, int, list, if (s.default == none) end else s.default);
+    try dispatch(l, v.v, int, joined(list), if (s.default == none) end else s.default);
     l.cur = end;
     return l.leave(outer);
+}
+
+/// Whether the code goes on right behind a `case` or `default` of the switch `s`.
+fn isCase(l: *const Lower, s: *const Switch) bool {
+    if (l.f.blocks[l.cur].first != none) return false;
+    if (s.default == l.cur) return true;
+    const list = l.m.cases.from(s.first);
+    return list.len != 0 and list[list.len - 1].block == l.cur;
+}
+/// Neighbours in the sorted list `s` that go to the same place, joined.
+fn joined(s: []Case) []Case {
+    var n: usize = 0;
+    for (s) |c| {
+        if (n > 0 and s[n - 1].block == c.block and s[n - 1].hi + 1 == c.lo) {
+            s[n - 1].hi = c.hi;
+            continue;
+        }
+        s[n] = c;
+        n += 1;
+    }
+    return s[0..n];
 }
 
 /// The same as `dispatch` for a number in two registers.
@@ -447,6 +469,8 @@ fn wideNumber(l: *Lower, x: i128) Error![2]V {
 /// Finds the case by halves; `s` is sorted and has no overlaps.
 pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void {
     if (s.len == 0) return l.branch(v, default, default, 0);
+    if (s.len > 2 and try inSet(l, v, i, s, default)) return;
+    if (s.len > 4 and try table(l, v, i, s, default)) return;
     if (s.len <= 3) {
         for (s, 0..) |c, k| {
             const next = if (k + 1 == s.len) default else try l.newBlock();
@@ -468,6 +492,61 @@ pub fn dispatch(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!void
     try dispatch(l, v, i, s[0..mid], default);
     l.cur = hi;
     try dispatch(l, v, i, s[mid..], default);
+}
+fn fromFirst(l: *Lower, v: V, i: Int, lo: i128) Error!V {
+    return if (lo == 0) v else l.bin(.sub, i.ty, v, try l.con(i.ty, @truncate(lo)));
+}
+/// One place for all of `s`, close together: a bit for each number.
+fn inSet(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!bool {
+    const lo = s[0].lo;
+    const span = s[s.len - 1].hi - lo;
+    if (!l.m.o.optimize or span >= l.ptr.bits() or i.ty.size() > l.ptr.size()) return false;
+    var set: u64 = 0;
+    for (s) |c| {
+        if (c.block != s[0].block) return false;
+        // Never all 64: there are gaps.
+        set |= ((@as(u64, 1) << @intCast(c.hi - c.lo + 1)) - 1) << @intCast(c.lo - lo);
+    }
+    const at = try fromFirst(l, v, i, lo);
+    const near = try l.newBlock();
+    try l.branch(try l.cmp(.ule, i.ty, at, try l.con(i.ty, @intCast(span))), near, default, 0);
+    l.cur = near;
+    const index = if (i.ty == l.ptr) at else try l.conv(if (i.ty.size() < l.ptr.size()) .zext else .trunc, l.ptr, i.ty, at);
+    const bits = try l.bin(.shr, l.ptr, try l.con(l.ptr, @bitCast(set)), index);
+    try l.branch(try l.cmp(.ne, l.ptr, try l.binc(.@"and", l.ptr, bits, 1), try l.con(l.ptr, 0)), s[0].block, default, 0);
+    return true;
+}
+/// All of `s` with one jump, if they are close enough together.
+fn table(l: *Lower, v: V, i: Int, s: []const Case, default: B) Error!bool {
+    const lo = s[0].lo;
+    const span = s[s.len - 1].hi - lo;
+    if (!l.m.knowsTables() or span >= 1024 or i.ty.size() > l.ptr.size()) return false;
+    var n: i128 = 0;
+    for (s) |c| n += c.hi - c.lo + 1;
+    if (span + 1 > 8 * n) return false;
+    const count: u32 = @intCast(span + 1);
+    const at = try l.f.newExtra(2 + @as(u32, @intCast(s.len)) + 1 + count);
+    const ex = l.f.extra[at..];
+    // The successors, each once.
+    ex[2] = default;
+    var ns: u32 = 1;
+    for (s) |c| {
+        if (std.mem.indexOfScalar(u32, ex[2..][0..ns], c.block) != null) continue;
+        ex[2 + ns] = c.block;
+        ns += 1;
+    }
+    ex[0] = ns;
+    ex[1] = count;
+    const list = ex[2 + ns ..][0..count];
+    @memset(list, 0);
+    for (s) |c| {
+        const k: u32 = @intCast(std.mem.indexOfScalar(u32, ex[2..][0..ns], c.block).?);
+        @memset(list[@intCast(c.lo - lo)..@intCast(c.hi - lo + 1)], k);
+    }
+    const from = try fromFirst(l, v, i, lo);
+    const index = if (i.ty == l.ptr) from else try l.conv(.zext, l.ptr, i.ty, from);
+    _ = try l.add(.{ .op = .table, .ty = l.ptr, .a = index, .aux = at });
+    return true;
 }
 
 // ---- variables ----
@@ -668,7 +747,8 @@ pub fn computedGotos(l: *Lower, f: u32) Error!void {
     var d = u.scope(u.decl(f).inner).first;
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind != .label or !u.decl(d).flags.used) continue;
-        _ = try l.m.cases.add(.{ .lo = d, .hi = d, .block = try labelBlock(l, d) });
+        const n = u.decl(d).x;
+        _ = try l.m.cases.add(.{ .lo = n, .hi = n, .block = try labelBlock(l, d) });
     }
     const list = l.m.cases.from(mark);
     std.mem.sort(Case, list, false, before);

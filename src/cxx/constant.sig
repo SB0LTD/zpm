@@ -1124,7 +1124,7 @@ pub const Runner = struct {
             .int => return .{ .int = wrap(p, t.ty, @bitCast(exprs.integerOf(&t))) },
             .real => return .{ .real = u.reals.at(t.a).* },
             .null_ptr => return .{ .address = .{} },
-            .label_address => return .{ .address = .{ .offset = t.a } },
+            .label_address => return .{ .address = .{ .offset = u.decl(t.a).x } },
             .string => return .{ .address = .{ .base = .string, .x = i } },
             .paren => return r.eval(t.a),
             .name => return r.name(i, t.a),

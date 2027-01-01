@@ -2,8 +2,8 @@
 //! and nothing unused is left. Each copy is then cheaper to make and to optimize, and a function has
 //! room for more of them.
 //!
-//! Only passes that are right for every caller run here. A function with a `table` stays as it is:
-//! where the caller's processor knows none, the branches that replace it need values without phis.
+//! Only passes that are right for every caller run here. A function with a `table` stays as it is
+//! where the processor knows none: the branches that replace it need values without phis.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -20,7 +20,7 @@ const none = ir.none;
 
 /// Simplifies `f`, to which nothing may have been done before. False: it has to be copied as it is.
 pub fn run(f: *Func, s: *Scratch) Error!bool {
-    for (f.insts[0..f.n]) |*i| if (i.op == .table) return false;
+    if (!f.tables) for (f.insts[0..f.n]) |*i| if (i.op == .table) return false;
     try cfg.analyze(f, s);
     for (0..4) |_| {
         if (!cfg.tidy(f)) break;

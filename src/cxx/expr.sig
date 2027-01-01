@@ -353,7 +353,7 @@ fn readUnary(p: *Parser) Error!u32 {
             if (!p.at(.ident) or p.function == none) return p.fail("the name of a label of the function is expected here");
             const d = try stmts.label(p, p.token().sym);
             // A computed goto may come to it.
-            p.u.decl(d).flags.used = true;
+            stmts.number(p.u, d);
             p.next();
             return p.over(.label_address, where, &.{}, .{ .op = .label_address, .a = d, .ty = try p.u.types.pointer(.basic(.void)) });
         },

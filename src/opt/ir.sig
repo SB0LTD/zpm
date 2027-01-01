@@ -786,6 +786,8 @@ pub const Func = struct {
     /// A load or store of an address that is no multiple of its size fails: the front end makes
     /// none, and no pass may.
     strict: bool = false,
+    /// The processor knows `table`, as `Options.tables`.
+    tables: bool = false,
     /// For split64.sig.
     halves: ?*const Halves = null,
     /// Every access to memory is announced to this library.

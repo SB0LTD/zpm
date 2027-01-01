@@ -618,6 +618,10 @@ pub const Module = struct {
         return s;
     }
     /// Bytes of an address.
+    /// Whether the processor's code can jump through a table.
+    pub fn knowsTables(m: *const Module) bool {
+        return m.arch.isWasm() or (m.cpu == null and m.o.jump_tables);
+    }
     pub fn wordSize(m: *const Module) u32 {
         return m.arch.word();
     }

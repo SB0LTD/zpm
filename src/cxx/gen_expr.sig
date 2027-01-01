@@ -141,7 +141,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             if (rec.kind == .library) return .{ .v = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.outside(u.text(rec.a)) }) };
             return .{ .v = try l.addr(try l.global(try l.m.recordOf(x.a))) };
         },
-        .label_address => return .{ .v = try l.con(l.ptr, x.a) },
+        .label_address => return .{ .v = try l.con(l.ptr, l.u.decl(x.a).x) },
         .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
             if (x.a != none and gen_arc.isCounted(l, x.ty)) return gen_arc.kept(l, i);

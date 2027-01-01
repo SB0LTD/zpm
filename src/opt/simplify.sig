@@ -815,6 +815,7 @@ fn step(p: *Pass, v: V) Error!bool {
                             i.imm = d.imm + y;
                             return true;
                         }
+                        if (i.op == .shl and try field(p, v)) return true;
                         if (i.op == .shr and y > 0 and y < bits) {
                             const all: u64 = @bitCast(ir.zeroExtend(-1, bits));
                             const up = all >> @intCast(y);
@@ -1104,6 +1105,11 @@ fn step(p: *Pass, v: V) Error!bool {
                     const all: u64 = @bitCast(ir.zeroExtend(-1, bits));
                     if (~knownZero(f, d.a, 0) & all & ~low == 0) return become(p, v, d.a);
                 }
+                // No number below zero.
+                if (i.op == .sext and (knownZero(f, i.a, 0) >> @intCast(i.from.bits() - 1)) & 1 != 0) {
+                    i.op = .zext;
+                    return true;
+                }
                 if (d.op == .zext or (d.op == .sext and i.op == .sext)) {
                     i.op = d.op;
                     i.from = d.from;
@@ -1304,6 +1310,36 @@ fn lowest(p: *Pass, v: V) Error!bool {
     w.b = b;
     w.flags = .{};
     f.insts[v].a = try f.before(v, w);
+    return true;
+}
+/// `((x >> a) & m) << b`, widened in between or not, is `(x >> (a - b)) & (m << b)`.
+fn field(p: *Pass, v: V) Error!bool {
+    const f = p.f;
+    const i = f.insts[v];
+    // A smaller shift is part of an address.
+    if (i.imm <= 3 or i.imm >= i.ty.bits()) return false;
+    const by: u6 = @intCast(i.imm);
+    const wide = f.insts[i.a].op == .zext;
+    var d = f.insts[if (wide) f.insts[i.a].a else i.a];
+    if (!d.ty.isInt() or d.ty.size() < 4) return false;
+    const all: u64 = @bitCast(ir.zeroExtend(-1, d.ty.bits()));
+    var mask = all;
+    if (d.op == .@"and" and d.b == none) {
+        mask = @bitCast(ir.zeroExtend(d.imm, d.ty.bits()));
+        d = f.insts[d.a];
+    }
+    if (d.op != .shr or d.b != none or d.imm < by or d.imm >= d.ty.bits()) return false;
+    mask &= all >> @intCast(d.imm);
+    const up = mask << by;
+    if (up > all >> 1 or up >> by != mask or up > std.math.maxInt(i32)) return false;
+    const low = if (d.imm == by) d.a else try f.before(v, .{ .op = .shr, .ty = d.ty, .a = d.a, .imm = d.imm - by });
+    const part_ = if (wide) try f.before(v, .{ .op = .@"and", .ty = d.ty, .a = low, .imm = @bitCast(up) }) else low;
+    const j = &f.insts[v];
+    j.op = if (wide) .zext else .@"and";
+    j.a = part_;
+    j.imm = if (wide) 0 else @bitCast(up);
+    if (wide) j.from = d.ty;
+    j.flags = .{};
     return true;
 }
 fn unmasked(f: *const Func, x: V, mask: i64) V {
