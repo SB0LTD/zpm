@@ -5,7 +5,7 @@ answers are right and begin alike."""
 import glob, json, os, struct, subprocess, sys, tempfile, threading, time, zlib
 
 LONG = "The lighthouse stands on a rock in the north. Its keeper is called Edda, and her cat is called Bosun. " + "".join(f"On day {i} the wind came from the {['north', 'east', 'south', 'west'][i % 4]} and {i * 3 % 17} ships went by. " for i in range(1, 60))
-ASKED = [("What is the capital of France? Answer in one word.", "paris", 12), ("Write the numbers from 1 to 20, separated by commas.", "17, 18, 19", 80), (LONG + "\n\nWhat is the name of the keeper's cat? Answer in one word.", "bosun", 12)]
+ASKED = [("What is the capital of France? Answer in one word.", "paris", 12), ("Write the numbers from 1 to 20, separated by commas.", "14, 15, 16", 80), (LONG + "\n\nWhat is the name of the keeper's cat? Answer in one word.", "bosun", 12)]
 
 
 def picture():

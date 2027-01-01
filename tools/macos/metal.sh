@@ -6,7 +6,7 @@ M="--dep objc --dep ptx_msl -Mmetal_card=src/platform/macos/metal_card.sig -Mobj
 echo "== layer"
 sig test -lc --dep objc --dep ptx_msl -Mroot=src/platform/macos/metal_card.sig -Mobjc=src/platform/macos/objc.sig -Mptx_msl=src/gpu/ptx_msl.sig 2>&1 | head -150 || bad=1
 [ "${PIPESTATUS[0]}" = 0 ] || bad=1
-echo "== products"
+echo "== products"; swiftc -O -o "$out/peak" tools/macos/peak.swift && "$out/peak" tools/macos/peak.metal
 sig build-exe -lc -OReleaseFast -femit-bin="$out/products" --dep metal_card --dep decoder_kernels --dep image_kernels -Mroot=tools/macos/metal_products.sig $M -Mdecoder_kernels=src/decoder/card_kernels.sig -Mimage_kernels=src/image_gen/kernels.sig && "$out/products" src/decoder/card_kernels.ptx src/image_gen/kernels.ptx || bad=1
 echo "== kernels"
 sig build-exe -lc -OReleaseSafe -femit-bin="$out/kernels" --dep metal_card --dep ptx_msl -Mroot=tools/macos/metal_kernels.sig $M || exit 1
