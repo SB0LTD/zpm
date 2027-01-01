@@ -10,15 +10,19 @@ const mac = builtin.os.tag == .macos;
 const mark = if (mac) "/studio-tools-" else "\\studio-tools-";
 
 /// A path in a test, or what is said about one, with this system's slash.
-pub fn os(comptime path: []const u8) []const u8 {
-    if (!mac) return path;
-    comptime {
-        @setEvalBranchQuota(20_000);
-        var out: [path.len]u8 = path[0..path.len].*;
-        std.mem.replaceScalar(u8, &out, '\\', '/');
-        const done = out;
-        return &done;
-    }
+pub inline fn os(comptime path: []const u8) []const u8 {
+    return if (mac) Slashed(path).path else path;
+}
+fn Slashed(comptime of: []const u8) type {
+    return struct {
+        const path: []const u8 = &turned;
+        const turned = blk: {
+            @setEvalBranchQuota(20_000);
+            var out: [of.len]u8 = of[0..of.len].*;
+            std.mem.replaceScalar(u8, &out, '\\', '/');
+            break :blk out;
+        };
+    };
 }
 
 pub const Temp = struct {

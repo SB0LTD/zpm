@@ -161,10 +161,10 @@ const Peer = struct {
 fn peerOf(stream: *net.Stream, out: *align(8) [128]u8) bool {
     if (mac) {
         var len: std.c.socklen_t = out.len;
-        return std.c.getpeername(stream.fd, @ptrCast(out), &len) == 0;
+        return std.c.getpeername(@intCast(stream.fd), @ptrCast(out), &len) == 0;
     }
     var len: c_int = out.len;
-    return Peer.getpeername(stream.fd, out, &len) == 0;
+    return Peer.getpeername(@intCast(stream.fd), out, &len) == 0;
 }
 
 fn connectSystem(_: *anyopaque, stream: *net.Stream, address: Address, port: u16, ms: u32) Error!void {

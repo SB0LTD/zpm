@@ -4,6 +4,7 @@
 //! that are null or not set up are named by `unavailable`, and their tools
 //! are not offered.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
 const services = @import("studio_services");
 const registry = @import("registry.sig");
 const agent = @import("agent.sig");
@@ -90,6 +91,8 @@ pub const Engine = struct {
         if (tool.effects.runs_code) {
             const b = self.box orelse return "Code cannot run: the sandbox has not been tested.";
             if (!b.status.usable() or self.workspace == null) return "Code cannot run: the sandbox is not proven on this computer.";
+            // There, run_command is the same shell.
+            if (mac and is(tool, "run_powershell")) return "There is no PowerShell on a Mac: run_command uses zsh.";
             if (is(tool, "run_python") and b.python_len == 0) return "Python is not installed where the sandbox can read it.";
         }
         if (is(tool, "fetch_page") and self.web == null) return "Web access is switched off.";
@@ -115,7 +118,7 @@ pub const Engine = struct {
                 // Git's paths are below its folder; it checks them itself.
                 if (std.mem.startsWith(u8, tool.name, "git_")) {
                     const g = self.git orelse return;
-                    const p = std.fmt.bufPrint(&out.buf, "{s}\\{s}", .{ g.root[0..g.root_len], path }) catch return;
+                    const p = std.fmt.bufPrint(&out.buf, sys.local("{s}\\{s}"), .{ g.root[0..g.root_len], path }) catch return;
                     out.target = .{ .kind = .path, .value = p };
                     out.outside = false;
                     return;
@@ -352,7 +355,7 @@ pub const Engine = struct {
         while (it.next()) |raw| : (n += 1) {
             if (n == list.len) return error.TooBig;
             const own = copy(self.scratch[used..], json.string(raw, self.out[0..]) orelse return error.BadArguments) orelse return error.TooBig;
-            std.mem.replaceScalar(u8, self.scratch[used..][0..own.len], '\\', '/');
+            if (sys.separator == '\\') std.mem.replaceScalar(u8, self.scratch[used..][0..own.len], '\\', '/');
             list[n] = own;
             used += own.len;
         }
@@ -385,8 +388,8 @@ pub const Engine = struct {
         const g = self.git.?;
         const text = try g.committed(path, o);
         var full: [sys.path_max]u8 = undefined;
-        const p = std.fmt.bufPrint(&full, "{s}\\{s}", .{ g.root[0..g.root_len], path }) catch return error.PathTooLong;
-        std.mem.replaceScalar(u8, p, '/', '\\');
+        const p = std.fmt.bufPrint(&full, sys.local("{s}\\{s}"), .{ g.root[0..g.root_len], path }) catch return error.PathTooLong;
+        if (sys.separator == '\\') std.mem.replaceScalar(u8, p, '/', '\\');
         return self.files.prepareWrite(chat, p, text) catch |err| if (err == error.NoChange) null else err;
     }
 
@@ -479,7 +482,7 @@ test "engine: a whole reply, with the user's answers" {
     try S.rules.setLevel(.owner, .default);
     _ = S.loop.begin(1, 0);
     // Reading runs; outside the folder nothing does.
-    step = S.loop.modelAnswer(.{ .text = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"..\\\\private.txt\"}}</tool_call>" }, 0);
+    step = S.loop.modelAnswer(.{ .text = "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"" ++ (if (mac) "../private.txt" else "..\\\\private.txt") ++ "\"}}</tool_call>" }, 0);
     step = S.loop.toolResult(step.run.id, S.engine.run(1, step.run, 1, null), 1);
     try testing.expect(step == .ask_model);
     try testing.expectEqualStrings("1\tone\n2\ttwo\n", S.loop.messages()[1].content);
@@ -487,7 +490,7 @@ test "engine: a whole reply, with the user's answers" {
 
     // An edit asks, with the real path, and can be undone.
     step = S.loop.modelAnswer(.{ .text = "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"A.TXT\",\"edits\":[{\"old\":\"two\",\"new\":\"2\"}]}}</tool_call>" }, 2);
-    try testing.expect(std.mem.endsWith(u8, S.rules.waiting(0).?.target.value, "\\work\\a.txt"));
+    try testing.expect(std.mem.endsWith(u8, S.rules.waiting(0).?.target.value, support.os("\\work\\a.txt")));
     try S.rules.answer(.owner, step.wait, true, .once);
     step = S.loop.poll(3);
     step = S.loop.toolResult(step.run.id, S.engine.run(1, step.run, 3, null), 3);
@@ -528,12 +531,12 @@ test "engine: files are found by name and by rule" {
             unreachable;
         }
     };
-    try testing.expectEqualStrings("src\\a.zig\n", A.run("find_files", "{\"pattern\":\"**/*.{zig,sig}\"}").text);
+    try testing.expectEqualStrings(support.os("src\\a.zig\n"), A.run("find_files", "{\"pattern\":\"**/*.{zig,sig}\"}").text);
     try testing.expectEqualStrings("a.zig\n", A.run("find_files", "{\"path\":\"src\",\"pattern\":\"*\"}").text);
     try testing.expect(!A.run("find_files", "{\"pattern\":\"../*.zig\"}").ok);
     try testing.expect(!A.run("find_files", "{\"path\":\"..\",\"pattern\":\"*.zig\"}").ok);
     try testing.expect(!A.run("find_files", "{\"pattern\":\"/\"}").ok);
-    try testing.expectEqualStrings("src\\a.zig\n1: fn one() void {}\n", A.run("search_files", "{\"regex\":true,\"text\":\"^FN \\\\w+\\\\(\"}").text);
+    try testing.expectEqualStrings(support.os("src\\a.zig\n1: fn one() void {}\n"), A.run("search_files", "{\"regex\":true,\"text\":\"^FN \\\\w+\\\\(\"}").text);
     try testing.expectEqualStrings("[Nothing found]\n", A.run("search_files", "{\"match_case\":true,\"path\":\".\",\"regex\":true,\"text\":\"^FN\"}").text);
     try testing.expect(!A.run("search_files", "{\"regex\":true,\"text\":\"(\"}").ok);
     // The policy sees the folder also when none is named.
@@ -542,7 +545,7 @@ test "engine: files are found by name and by rule" {
         if (std.mem.eql(u8, t.name, "find_files")) break t;
     } else unreachable;
     Engine.locate(&S.engine, 1, tool, "{\"pattern\":\"*\"}", &located);
-    try testing.expect(!located.outside and std.mem.endsWith(u8, located.target.value, "\\work"));
+    try testing.expect(!located.outside and std.mem.endsWith(u8, located.target.value, support.os("\\work")));
     Engine.locate(&S.engine, 2, tool, "{\"pattern\":\"*\"}", &located);
     try testing.expect(located.outside);
 }
@@ -581,7 +584,7 @@ test "engine: git restore puts files back, all or none, and each can be undone" 
     try testing.expectEqualStrings("changed\n", try temp.read("repo\\a.txt", &small));
     try testing.expect(!S.engine.run(1, .{ .id = 1, .tool = tool, .arguments = "{\"paths\":[\"../x\"]}", .deadline_ms = 60_000 }, 0, null).ok);
 
-    got = S.engine.run(1, .{ .id = 2, .tool = tool, .arguments = "{\"paths\":[\"a.txt\",\"sub\\\\b.txt\"]}", .deadline_ms = 60_000 }, 0, null);
+    got = S.engine.run(1, .{ .id = 2, .tool = tool, .arguments = "{\"paths\":[\"a.txt\",\"" ++ (if (mac) "sub/b.txt" else "sub\\\\b.txt") ++ "\"]}", .deadline_ms = 60_000 }, 0, null);
     try testing.expect(got.ok);
     try testing.expectEqualStrings("one\n", try temp.read("repo\\a.txt", &small));
     try testing.expectEqualStrings("two\n", try temp.read("repo\\sub\\b.txt", &small));

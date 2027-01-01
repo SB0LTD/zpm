@@ -800,6 +800,9 @@ fn questions(socket: usize) usize {
     return n;
 }
 
+/// On a Mac: where a Python mostly is, one after the other, from `at` 0 on.
+pub const usualPython = if (mac) m.python else {};
+
 /// A folder that every container on this computer may read and only this
 /// user may change: for programs that code in a sandbox needs.
 pub fn sharedFolder(path: []const u8) Error!void {
