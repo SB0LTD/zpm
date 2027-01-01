@@ -64,32 +64,56 @@ pub const gaze_heads = 16;
 const gaze_line = 128 + 2;
 pub const gaze_room = gaze_heads * gaze_line;
 
+/// Four halves from number `one` on, and four from `two` on.
+inline fn putHalves(to: u64, one: u32, two: u32, y: *const [8]f32) void {
+    at(@Vector(2, u32), to + 2 * @as(u64, one))[0] = .{ k.toHalf(y[0]) | (k.toHalf(y[1]) << 16), k.toHalf(y[2]) | (k.toHalf(y[3]) << 16) };
+    at(@Vector(2, u32), to + 2 * @as(u64, two))[0] = .{ k.toHalf(y[4]) | (k.toHalf(y[5]) << 16), k.toHalf(y[6]) | (k.toHalf(y[7]) << 16) };
+}
 pub const list = struct {
-    /// `turn` of card_kernels.sig where neighbours turn together and all pairs
-    /// do, or none: an item is four pairs. p and n as there.
+    /// `turn` of card_kernels.sig where all pairs turn, or none: an item is four
+    /// pairs. p and n as there.
     pub fn turn_eight(i: u32, a: Args) void {
         const Four = @Vector(4, f32);
         const parts = a.n[0] / 8;
         const part = i % parts;
         const head = (i / parts) % a.n[1];
         const row = i / parts / a.n[1];
-        const from = 4 * (@as(u64, row) * a.n[2] + head * a.n[0] + part * 8);
-        const to = 2 * ((if (a.p[5] == 0) @as(u64, head) * a.n[4] + row else k.placeOf(a.p[5], row, a.n[5], head, a.n[4])) * a.n[6] + part * 8);
-        const x = at(Four, a.p[0] + from);
-        var word: Eight = undefined;
-        inline for (UpTo(2).all) |j| {
-            const two = x[j];
-            const t: Four = if (a.n[7] == 0) .{ 1, 0, 1, 0 } else at(Four, a.p[2] + 8 * (@as(u64, row) * a.n[7] + part * 4))[j];
-            inline for (UpTo(2).all) |l| word[j * 2 + l] = k.toHalf(two[l * 2] * t[l * 2] - two[l * 2 + 1] * t[l * 2 + 1]) | (k.toHalf(two[l * 2] * t[l * 2 + 1] + two[l * 2 + 1] * t[l * 2]) << 16);
+        // The ones and the others of the pairs beside each other, or in halves.
+        const apart = a.n[3] == 0 and a.n[7] != 0;
+        const one: u32 = if (apart) part * 4 else part * 8;
+        const two: u32 = if (apart) one + a.n[0] / 2 else one + 4;
+        const from = 4 * (@as(u64, row) * a.n[2] + head * a.n[0]);
+        const to = 2 * (if (a.p[5] == 0) @as(u64, head) * a.n[4] + row else k.placeOf(a.p[5], row, a.n[5], head, a.n[4])) * a.n[6];
+        const x = at(f32, a.p[0] + from);
+        const first = at(Four, @intFromPtr(x + one))[0];
+        const second = at(Four, @intFromPtr(x + two))[0];
+        var t: [2]Four = @splat(.{ 1, 0, 1, 0 });
+        if (a.n[7] != 0) inline for (UpTo(2).all) |j| {
+            t[j] = at(Four, a.p[2] + 8 * (@as(u64, row) * a.n[7] + part * 4))[j];
+        };
+        var y: [8]f32 = undefined;
+        inline for (UpTo(4).all) |j| {
+            const c = t[j / 2][(j % 2) * 2];
+            const s = t[j / 2][(j % 2) * 2 + 1];
+            if (apart) {
+                y[j] = first[j] * c - second[j] * s;
+                y[4 + j] = first[j] * s + second[j] * c;
+            } else {
+                const pair = if (j < 2) first else second;
+                y[j * 2] = pair[(j % 2) * 2] * c - pair[(j % 2) * 2 + 1] * s;
+                y[j * 2 + 1] = pair[(j % 2) * 2] * s + pair[(j % 2) * 2 + 1] * c;
+            }
         }
-        at(Eight, a.p[1] + to)[0] = word;
+        putHalves(a.p[1] + to, one, two, &y);
         if (a.p[3] == 0) return;
-        const v = at(Four, a.p[3] + from);
-        inline for (UpTo(2).all) |j| {
-            const two = v[j];
-            inline for (UpTo(2).all) |l| word[j * 2 + l] = k.toHalf(two[l * 2]) | (k.toHalf(two[l * 2 + 1]) << 16);
+        const v = at(f32, a.p[3] + from);
+        const lower = at(Four, @intFromPtr(v + one))[0];
+        const upper = at(Four, @intFromPtr(v + two))[0];
+        inline for (UpTo(4).all) |j| {
+            y[j] = lower[j];
+            y[4 + j] = upper[j];
         }
-        at(Eight, a.p[4] + to)[0] = word;
+        putHalves(a.p[4] + to, one, two, &y);
     }
     /// Puts the spans of `Gaze` together. An item is a number of a head of a
     /// query. p0: what the blocks left, p3: out. n as there.

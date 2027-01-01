@@ -168,7 +168,7 @@ pub const Rounds = struct {
     /// The kernel `turn` of card_kernels.sig, by eights when that can be;
     /// `items` are those of that.
     pub fn turn(r: *const Rounds, c: *Card, items: usize, a: Args) card.Error!void {
-        if (!r.on() or a.n[3] != 1 or a.n[0] % 8 != 0 or a.n[6] % 8 != 0 or a.n[2] % 8 != 0 or (a.n[7] != 0 and a.n[7] != a.n[0] / 2)) return c.each(.turn, items, a);
+        if (!r.on() or a.n[0] % 8 != 0 or a.n[6] % 8 != 0 or a.n[2] % 8 != 0 or (a.n[7] != 0 and a.n[7] != a.n[0] / 2)) return c.each(.turn, items, a);
         try c.start("turn_eight", r.each[@backingInt(more.Kernel.turn_eight)], (items / 4 + kernels.block - 1) / kernels.block, kernels.block, items / 4, a);
     }
     /// Where rows lie as `level` leaves them.
@@ -792,10 +792,10 @@ test "the kernel that turns eight numbers gives what the one for two gives" {
     try c.put(table, std.mem.sliceAsBytes(&S.table));
     try c.put(places, std.mem.sliceAsBytes(&S.places));
     const size = std.mem.sliceAsBytes(&S.got[0]).len;
-    for ([_]usize{ 64, 0 }) |pairs| for ([_]bool{ false, true }) |kept| {
+    for ([_]usize{ 64, 0, 64 }, [_]u32{ 1, 1, 0 }) |pairs, beside| for ([_]bool{ false, true }) |kept| {
         for (0..2) |turn| {
             try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, size));
-            const a = card.argsOf(.{ x, to, table, if (kept) v else 0, to + size / 2, if (kept) places else 0 }, .{ 128, heads, heads * 128, 1, 30, @as(usize, if (kept) 2 * heads else 0), 128, pairs }, 0);
+            const a = card.argsOf(.{ x, to, table, if (kept) v else 0, to + size / 2, if (kept) places else 0 }, .{ 128, heads, heads * 128, beside, 30, @as(usize, if (kept) 2 * heads else 0), 128, pairs }, 0);
             if (turn == 0) try c.each(.turn, rows * heads * 64, a) else try r.turn(c, rows * heads * 64, a);
             try c.get(std.mem.sliceAsBytes(&S.got[turn]), to);
         }

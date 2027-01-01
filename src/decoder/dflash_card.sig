@@ -274,7 +274,7 @@ pub const Place = struct {
         const n = &x.net;
         const values = l.memory + n.groups * x.groupBytes();
         try p.normHeads(p.k, l.k_norm, n.head, n.groups, count, n.eps);
-        try p.part.card.each(.turn, count * n.groups * n.head / 2, argsOf(.{ p.k, l.memory, p.turns, p.v, values, p.rows }, .{ n.head, n.groups, lineOf(n.groups * n.head), 0, x.places, 2 * n.groups, n.head, n.head / 2 }, 0));
+        try p.part.rounds.turn(&p.part.card, count * n.groups * n.head / 2, argsOf(.{ p.k, l.memory, p.turns, p.v, values, p.rows }, .{ n.head, n.groups, lineOf(n.groups * n.head), 0, x.places, 2 * n.groups, n.head, n.head / 2 }, 0));
     }
 
     /// Before the first kernel of a pass of the model: the rows it will have.
@@ -335,7 +335,7 @@ pub const Place = struct {
             try p.times(&l.k, p.turned, width, count, p.k, groups);
             try p.times(&l.v, p.turned, width, count, p.v, groups);
             try p.normHeads(p.q, l.q_norm, n.head, n.heads, count, n.eps);
-            try c.each(.turn, count * heads / 2, argsOf(.{ p.q, p.heads, p.turns }, .{ n.head, n.heads, wide, 0, count, 0, n.head, n.head / 2 }, 0));
+            try p.part.rounds.turn(c, count * heads / 2, argsOf(.{ p.q, p.heads, p.turns }, .{ n.head, n.heads, wide, 0, count, 0, n.head, n.head / 2 }, 0));
             try p.keep(x, l, count);
             try p.asTeam(.heed, argsOf(.{ p.heads, l.memory, l.memory + n.groups * x.groupBytes(), p.mixed, p.rows, p.firsts }, .{ some.len, n.block, n.head, n.heads, n.heads / n.groups, wide, n.head, x.places, brains, n.window, 2 * n.groups }, n.scale));
             try p.times(&l.o, p.mixed, wide, count, p.fresh, width);
