@@ -1289,6 +1289,10 @@ fn makeView() Id {
 const Program = struct {
     /// Quitting is the program's to do, when its work is saved.
     fn terminate(_: Id, _: Sel, _: Id) callconv(.c) usize {
+        // When the person logs out or turns the Mac off, a "not now" would stop
+        // that. ('why?' is kAEQuitReason; 1 is NSTerminateNow.)
+        const event = send(Id, send(Id, objc.class("NSAppleEventManager"), "sharedAppleEventManager", .{}), "currentAppleEvent", .{});
+        if (send(Id, event, "attributeDescriptorForKeyword:", .{@as(u32, 0x7768793F)}) != null) return 1;
         quit_asked = true;
         if (oldest()) |w| w.push(.close);
         post();

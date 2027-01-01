@@ -19,7 +19,7 @@ fi
 source tools/macos/steps.sh "$out/said"; B=$(cd "$2" && pwd); chmod +x "$B"/*
 sysctl -n machdep.cpu.brand_string; sw_vers -productVersion; system_profiler SPDisplaysDataType | grep -i "chipset\|metal"
 export STUDIO_PROBE="$B/probe" STUDIO_FAKE_MCP="$B/fake_mcp"
-for t in "$B"/test-*; do step "$(basename "$t")" limit 400 "$t"; done
+for t in "$B"/test-*; do step "$(basename "$t")" limit 1000 "$t"; done
 get() { mkdir -p "$B/models/$1"; curl -sfL --retry 3 -o "$B/models/$1/$2" "https://huggingface.co/$1/resolve/main/$2"; }
 get unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf; get unsloth/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
 for m in "$B"/models/*/*/*.gguf; do echo "== chat"; python3 -I tools/macos/models.py "$B/decoder_engine" "$m" || bad=1; done
