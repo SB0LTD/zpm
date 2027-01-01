@@ -746,6 +746,17 @@ pub const Scratch = struct {
 /// them for registers that are given back. Only of processors Windows runs on.
 pub const Built = struct { size: u32, saved: u32 };
 
+/// The front end's symbols of `memcpy` and `memmove`, and of `memset`.
+pub const Copiers = struct {
+    copy: [4]u32 = @splat(none),
+    fill: [2]u32 = @splat(none),
+
+    pub fn any(x: *const Copiers) bool {
+        for (x.copy ++ x.fill) |s| if (s != none) return true;
+        return false;
+    }
+};
+
 pub const Caps = struct { insts: u32, blocks: u32, extra: u32, slots: u32 };
 
 /// A place in the frame that stays from the end of the prologue to the way out: a register by
@@ -781,6 +792,8 @@ pub const Func = struct {
     threads: ?*const Threads = null,
     /// `optimize` protects the function with it.
     canary: ?*const Canary = null,
+    /// For copies.sig.
+    copiers: Copiers = .{},
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
     /// Calls and traps from different places of the source stay two, for whoever reads a trace. Not for

@@ -43,10 +43,20 @@ pub const max_insts = 1200;
 /// The same for one that has to be copied.
 pub const max_always = 12_000;
 
-/// Instructions left after optimization, about.
+/// Instructions left after optimization, about. What only an exception reaches does not count: nobody
+/// waits for it.
 pub fn cost(f: *const Func) u32 {
     var n: u32 = 0;
+    var behind: [64]u64 = @splat(0);
+    for (f.rpo[0..f.nr]) |b| if (b < 4096 and b != f.rpo[0]) {
+        for (f.preds(b)) |p| {
+            if (isIn(&behind, p)) continue;
+            const t = f.term(p);
+            if (t == none or f.insts[t].op != .invoke or f.blocks[p].succ[1] != b) break;
+        } else behind[b / 64] |= @as(u64, 1) << @intCast(b % 64);
+    };
     for (f.rpo[0..f.nr]) |b| {
+        if (isIn(&behind, b)) continue;
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .nop, .param, .slot, .iconst, .copy, .phi, .br, .ret, .callres => {},
@@ -55,6 +65,10 @@ pub fn cost(f: *const Func) u32 {
         };
     }
     return n;
+}
+
+fn isIn(set: *const [64]u64, b: ir.B) bool {
+    return b < 4096 and (set[b / 64] >> @intCast(b % 64)) & 1 != 0;
 }
 
 /// Bytes of the variables that `x` keeps in memory, about. A caller that calls itself would have them in
@@ -122,6 +136,7 @@ const max_calls = 2048;
 /// - `isQuiet(sym) bool`: no exception leaves it,
 /// - `symbols(k) Error![]const u32`: this function's number for each symbol of `k`,
 /// - `took(k) void`: a copy was made,
+/// - perhaps `moved(k, first) Error!void`: the copy begins with instruction `first`,
 /// - perhaps `isEnd(sym) bool`: the function never returns (`neverReturns`).
 pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error!void {
     if (!f.has_call) return;
@@ -160,7 +175,9 @@ pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error
         };
         const k = found orelse continue;
         const again = c.again + @intFromBool(k.id == self);
-        if (again > 2 or c.depth > 8) continue;
+        if (again > 2) continue;
+        // C++ has layers of functions that do next to nothing. Two that call each other end at some depth, too.
+        if (c.depth > 8 and (c.depth > 24 or k.cost > max_tiny or f.n + k.body.insts.len > limit)) continue;
         if (k.id == self and k.cost > 25) continue;
         const most = worth(f, c.v, k, rare[b], o.small, c.depth == 0);
         if (k.wish != .always and k.cost > most) {
@@ -179,6 +196,7 @@ pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error
         @memset(rare[blocks..f.nb], was_rare);
         for (blocks..f.nb) |x| spread(f, rare, @intCast(x));
         host.took(k);
+        if (@hasDecl(@typeInfo(@TypeOf(host)).pointer.child, "moved")) try host.moved(k, first);
         for (first..first + k.body.insts.len) |v| if (f.insts[v].op == .call and f.insts[v].block != none and n < list.len) {
             list[n] = .{ .v = @intCast(v), .depth = c.depth + 1, .again = again };
             n += 1;

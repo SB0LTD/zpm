@@ -91,7 +91,8 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
-    const gaps = l.quiet and (m.format != .coff or (m.arch == .x86 and !l.u.target.msvc())) and !m.arch.isWasm();
+    // A copy of this function may end up in one whose table says something about every call.
+    const gaps = l.quiet and !(l.keeping and mayMove(l)) and (m.format != .coff or (m.arch == .x86 and !l.u.target.msvc())) and !m.arch.isWasm();
     const first = m.chain.len;
     if (l.unwinding) {
         if (gaps) {
@@ -135,6 +136,11 @@ pub fn guard(l: *Lower) Error!?Guard {
     return .{ .action = action, .pad = try landing(l, try way(l, top), if (some) action else null) };
 }
 
+/// Whether the landing pads of a function work in another one that it is copied to.
+pub fn mayMove(l: *const Lower) bool {
+    return !l.m.arch.isWasm() and !l.u.target.msvc();
+}
+
 /// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
 fn under(l: *const Lower, n: u32) u32 {
     var k = n;
@@ -144,6 +150,15 @@ fn under(l: *const Lower, n: u32) u32 {
         k -= 1;
     }
 }
+
+/// The number of an action in the function of `l` that does what `x` did where it was: it undoes
+/// something, or catches everything.
+pub fn sameAction(l: *Lower, x: Undo) Error!u32 {
+    const first = l.m.chain.len;
+    for (0..x.all) |_| _ = try l.m.chain.add(try filterOf(l, null));
+    return actionOf(l, first, x.cleanup);
+}
+pub const Undo = struct { all: u32, cleanup: bool };
 
 /// The number of the action with the filters from `first` on in `Module.chain`.
 fn actionOf(l: *Lower, first: u32, cleanup: bool) Error!u32 {
@@ -322,6 +337,7 @@ fn resumeBlock(l: *Lower) Error!B {
         return l.resume_block;
     }
     // On ARM the personality function has noted which exception it is.
+    @import("inline.sig").throws(l, none);
     if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, try ms_eh.nameOf(l, "_Unwind_Resume"), &.{try exception(l)});
     return l.resume_block;
 }
@@ -338,10 +354,9 @@ fn stopBlock(l: *Lower) Error!B {
     try last(l, if (plain) "objc_terminate" else try ms_eh.nameOf(l, "_ZSt9terminatev"), &.{});
     return l.stop_block;
 }
-/// Calls a function of the library that does not come back; what it throws goes past this function.
+/// Calls a function of the library that does not come back.
 fn last(l: *Lower, name: []const u8, xs: []const V) Error!void {
     l.nothrow = true;
-    @import("inline.sig").throws(l, none);
     return raise(l, name, xs);
 }
 /// Calls a function of the library that does not come back.

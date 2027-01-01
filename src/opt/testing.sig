@@ -2626,6 +2626,84 @@ test "a slot read whole and in halves becomes values" {
     try opt.optimize(&f, &s, .{});
     try onlyStores(&f, 1);
 }
+test "how far apart two addresses are, and small bit fields" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+    const b = try f.newBlock();
+    const x = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[0].loc });
+    const y = try f.append(b, .{ .op = .param, .ty = .i64, .aux = params[1].loc });
+    const twice = try f.append(b, .{ .op = .shl, .ty = .i64, .a = y, .imm = 1 });
+    // &table[2 * y], and two bytes behind it.
+    const first = try f.append(b, .{ .op = .add, .ty = .i64, .a = x, .b = twice });
+    const last = try f.append(b, .{ .op = .add, .ty = .i64, .a = first, .imm = 2 });
+    const n = try f.append(b, .{ .op = .sub, .ty = .i64, .a = last, .b = first });
+    const same = try f.append(b, .{ .op = .icmp, .ty = .i64, .cc = .eq, .a = first, .b = last });
+    const same8 = try f.append(b, .{ .op = .zext, .ty = .i64, .from = .i8, .a = same });
+    const odd = try f.append(b, .{ .op = .@"or", .ty = .i64, .a = x, .imm = 1 });
+    const none_ = try f.append(b, .{ .op = .icmp, .ty = .i64, .cc = .eq, .a = odd, .imm = 0 });
+    const zero8 = try f.append(b, .{ .op = .zext, .ty = .i64, .from = .i8, .a = none_ });
+    const back = try f.append(b, .{ .op = .sub, .ty = .i64, .a = first, .b = x });
+    const nothing = try f.append(b, .{ .op = .sub, .ty = .i64, .a = back, .b = twice });
+    var sum = n;
+    for ([_]V{ same8, zero8, nothing }) |v| sum = try f.append(b, .{ .op = .add, .ty = .i64, .a = sum, .b = v });
+    // The lowest bit, as a bit field is read.
+    const up = try f.append(b, .{ .op = .shl, .ty = .i64, .a = y, .imm = 61 });
+    const bit = try f.append(b, .{ .op = .shr, .ty = .i64, .a = up, .imm = 63 });
+    const e = try f.newExtra(5);
+    f.extra[e..][0..5].* = .{ 2, sum, ir.Loc.gp(0), bit, ir.Loc.gp(2) };
+    _ = try f.append(b, .{ .op = .ret, .aux = e });
+    try opt.optimize(&f, &s, .{});
+    const r = f.extra[f.insts[f.term(0)].aux..][0..5];
+    try std.testing.expectEqual(2, f.constOf(r[1]));
+    const field = &f.insts[r[3]];
+    try std.testing.expectEqual(ir.Op.@"and", field.op);
+    try std.testing.expectEqual(1, field.imm);
+    try std.testing.expectEqual(2, f.insts[field.a].imm);
+}
+test "calls that copy or fill a few bytes become loads and stores" {
+    for (0..33) |size| for ([_]bool{ false, true }) |fills| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 400, .blocks = 40, .extra = 200, .slots = 20 });
+        const b = try f.newBlock();
+        const from = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(48, 3) });
+        const to = try f.append(b, .{ .op = .slot, .ty = .i64, .aux = try f.newSlot(48, 3) });
+        for (0..6) |k| {
+            const x = try f.append(b, .{ .op = .iconst, .ty = .i64, .imm = @bitCast(0x1122334455667788 *% @as(u64, k + 3)) });
+            _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = from, .imm = @intCast(8 * k), .c = x });
+            _ = try f.append(b, .{ .op = .store, .ty = .i64, .a = to, .imm = @intCast(8 * k), .c = from });
+        }
+        const what = if (fills) try f.append(b, .{ .op = .iconst, .ty = .i32, .imm = 0xa5 }) else from;
+        const n = try f.append(b, .{ .op = .iconst, .ty = .i64, .imm = @intCast(size) });
+        const info = try f.newExtra(ir.Call.words + 6);
+        f.extra[info..][0 .. ir.Call.words + 6].* = .{ 0xfff, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, none, none, none, none, 3, to, ir.Loc.gp(7), what, ir.Loc.gp(6), n, ir.Loc.gp(2) };
+        f.has_call = true;
+        const r = try f.append(b, .{ .op = .call, .ty = .i64, .aux = 9, .info = info });
+        const e = try f.newExtra(3);
+        f.extra[e..][0..3].* = .{ 1, r, ir.Loc.gp(0) };
+        _ = try f.append(b, .{ .op = .ret, .aux = e });
+        try opt.cfg.analyze(&f, &s);
+        try std.testing.expect(!try opt.copies.run(&f));
+        f.copiers = if (fills) .{ .fill = .{ 9, none } } else .{ .copy = .{ none, 9, none, none } };
+        try std.testing.expect(try opt.copies.run(&f));
+        // Every byte of the size, and no other.
+        var bytes: [48]bool = @splat(false);
+        var seen = false;
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            try std.testing.expect(i.op != .call);
+            if (v == n) seen = true;
+            if (i.op != .store or !seen) continue;
+            try std.testing.expectEqual(to, i.a);
+            for (0..i.ty.size()) |k| bytes[@as(usize, @intCast(i.imm)) + k] = true;
+            const x = &f.insts[i.c];
+            if (fills) try std.testing.expectEqual(@as(i64, ir.signExtend(@bitCast(@as(u64, 0xa5a5a5a5a5a5a5a5)), i.ty.bits())), x.imm) else try std.testing.expect(x.op == .load and x.a == from and x.imm == i.imm);
+        }
+        for (bytes, 0..) |x, k| try std.testing.expectEqual(k < size, x);
+        try std.testing.expectEqual(to, f.insts[r].a);
+        try opt.optimize(&f, &s, .{});
+    };
+}
 test "a loop writes to an address that was computed twice" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 60, .extra = 2000, .slots = 40 });

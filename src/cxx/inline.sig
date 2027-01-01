@@ -18,6 +18,7 @@ const module = @import("module.sig");
 const lower = @import("lower.sig");
 const lto_ = @import("lto.sig");
 const ubsan = @import("ubsan.sig");
+const gen_unwind = @import("gen_unwind.sig");
 
 const ir = opt.ir;
 const whole = opt.whole;
@@ -34,6 +35,8 @@ pub const Fn = struct {
     blobs: []const Blob,
     /// The symbols of its calls that an exception may leave; none: a call by address.
     throwing: []const u32,
+    /// What the `invoke`s in it mean by their numbers.
+    undo: []const gen_unwind.Undo = &.{},
     never: bool = false,
     leaves_out: u3 = 0,
     /// What of an x86 it may use.
@@ -149,6 +152,7 @@ pub fn isMissing(l: *Lower) Error!bool {
 /// Looks at all functions that are asked for, and at those they call.
 pub fn summarize(m: *Module) Error!void {
     const x = &m.inl;
+    const first = x.fns.len;
     while (x.wanted.len != 0) {
         x.wanted.len -= 1;
         const g = m.globals.at(x.wanted.items[x.wanted.len]);
@@ -169,7 +173,126 @@ pub fn summarize(m: *Module) Error!void {
             error.NoSpace, error.Unsupported => {},
         };
     }
+    if (m.o.optimize and m.o.inlining) try shrink(m, first);
 }
+
+/// C++ has functions that only call others, which only call others. What such a one costs shows when those
+/// it calls are in it, so they are put there, the innermost first. It stays as it was where that makes it
+/// larger: the caller decides then, and knows more.
+fn shrink(m: *Module, first: u32) Error!void {
+    const x = &m.inl;
+    const n = x.fns.len - first;
+    if (n == 0) return;
+    var s: ir.Scratch = .{ .mem = m.mem };
+    const seen = s.fill(bool, n, false) catch return;
+    const Step = struct { f: u32, at: u32 };
+    const stack = s.take(Step, n) catch return;
+    for (0..n) |k| {
+        if (seen[k]) continue;
+        seen[k] = true;
+        stack[0] = .{ .f = @intCast(k), .at = 0 };
+        var depth: u32 = 1;
+        while (depth != 0) {
+            const top = &stack[depth - 1];
+            const insts = x.fns.at(first + top.f).kept.body.insts;
+            const next: ?u32 = while (top.at < insts.len) {
+                const i = &insts[top.at];
+                top.at += 1;
+                if (i.op != .call or i.aux == none or i.block == none) continue;
+                const g = globalOf(m, i.aux) orelse continue;
+                if (g.kept == none or g.kept < first or seen[g.kept - first]) continue;
+                break g.kept - first;
+            } else null;
+            if (next) |f| {
+                seen[f] = true;
+                stack[depth] = .{ .f = f, .at = 0 };
+                depth += 1;
+                continue;
+            }
+            depth -= 1;
+            const mark = s.pos;
+            defer s.pos = mark;
+            shrinkOne(m, x.fns.at(first + top.f), &s) catch |e| switch (e) {
+                error.Invalid => return error.Invalid,
+                error.NoSpace, error.Unsupported => {},
+            };
+        }
+    }
+}
+fn shrinkOne(m: *Module, x: *Fn, s: *ir.Scratch) Error!void {
+    const b = x.kept.body;
+    if (b.insts.len == 0 or x.kept.wish == .always) return;
+    var host: Within = .{ .m = m, .of = x, .gp = x.kept.gp, .sse = x.kept.sse };
+    for (b.insts) |*i| {
+        if (i.op == .call and i.aux != none and i.block != none and try host.find(i.aux) != null) break;
+    } else return;
+    const n: u32 = @intCast(b.insts.len);
+    const more = 4000;
+    var f: ir.Func = try .init(s, .{ .insts = 2 * n + more, .blocks = @intCast(b.blocks.len + more / 4), .extra = @intCast(2 * b.extra.len + more), .slots = @intCast(b.slots.len + more / 4) });
+    @memcpy(f.insts[0..n], b.insts);
+    @memcpy(f.blocks[0..b.blocks.len], b.blocks);
+    @memcpy(f.extra[0..b.extra.len], b.extra);
+    @memcpy(f.slots[0..b.slots.len], b.slots);
+    f.n = n;
+    f.nb = @intCast(b.blocks.len);
+    f.ne = @intCast(b.extra.len);
+    f.ns = @intCast(b.slots.len);
+    f.ptr = .int(m.wordSize());
+    f.big = m.u.target.isBig();
+    f.strict = m.o.strict_align;
+    f.apart = false;
+    f.has_call = true;
+    f.cheap_div = m.arch.isBpf();
+    try whole.run(&f, s, x.kept.id, .{ .small = m.o.small, .growth = more / 2 }, &host);
+    if (f.n == n) return;
+    if (m.o.builtins and !m.arch.isWasm()) f.copiers = try m.copiers();
+    if (!try opt.compact.run(&f, s)) return;
+    const small = try opt.compact.body(&f, s);
+    if (small.insts.len > whole.max_insts) return;
+    try opt.optimize(&f, s, .{});
+    const cost = whole.cost(&f);
+    if (cost > x.kept.cost) return;
+    const room = &m.inl.room;
+    const mark = room.pos;
+    errdefer room.pos = mark;
+    x.kept.body = .{
+        .insts = try copy(&m.inl, ir.Inst, small.insts),
+        .blocks = try copy(&m.inl, ir.Block, small.blocks),
+        .extra = try copy(&m.inl, u32, small.extra),
+        .slots = try copy(&m.inl, ir.Slot, small.slots),
+    };
+    x.kept.cost = cost;
+    x.kept.gp = host.gp;
+    x.kept.sse = host.sse;
+    x.never = whole.neverReturns(&f);
+}
+
+/// For `shrinkOne`: the functions of this file without text of their own.
+const Within = struct {
+    m: *Module,
+    of: *const Fn,
+    gp: u32,
+    sse: u32,
+
+    pub fn find(h: *Within, sym: u32) ir.Error!?*const whole.Kept {
+        const m = h.m;
+        const g = globalOf(m, sym) orelse return null;
+        if (!g.defined or g.kept == none) return null;
+        const x = m.inl.fns.at(g.kept);
+        if (x.kept.body.insts.len == 0 or x.blobs.len != 0 or x.leaves_out != h.of.leaves_out) return null;
+        return if (h.of.x86.lacks(x.x86) != null) null else &x.kept;
+    }
+    pub fn isQuiet(h: *Within, sym: u32) bool {
+        return isSilent(h.m, sym, 0);
+    }
+    pub fn symbols(h: *Within, _: *const whole.Kept) ir.Error![]const u32 {
+        return numbersOfAll(h.m);
+    }
+    pub fn took(h: *Within, k: *const whole.Kept) void {
+        h.gp |= k.gp;
+        h.sse |= k.sse;
+    }
+};
 
 /// Keeps the function in `l`, which is as it was built, if a caller may want it.
 pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
@@ -178,7 +301,7 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
     const f = l.f;
     const g = m.globals.at(m.indexOf(l.g));
     // What an exception does in it depends on where it is.
-    if (l.foreign != null or l.guards != 0 or l.strict or l.dynamic or l.va.on or l.volatile_locals) return;
+    if (l.foreign != null or (l.guards != 0 and !canMove(l)) or l.strict or l.dynamic or l.va.on or l.volatile_locals) return;
     if (x.throwing.len == x.throwing.items.len) return;
     var wish: whole.Wish = .plain;
     if (g.what == .function) {
@@ -188,6 +311,11 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
     if (f.n > @as(u32, if (wish == .always) whole.max_always else whole.max_insts)) return;
     const mark = x.room.pos;
     errdefer x.room.pos = mark;
+    const undo = try x.room.take(gen_unwind.Undo, if (l.guards != 0) m.actions.len else 0);
+    for (undo, 0..) |*y, k| {
+        const from = m.actions.at(@intCast(k));
+        y.* = .{ .all = from.n, .cleanup = from.cleanup };
+    }
     var blobs: u32 = 0;
     for (f.insts[0..f.n]) |*i| {
         if (i.op == .frame) return;
@@ -196,19 +324,24 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
             blobs += 1;
         }
     }
+    // Those it calls may come along with it.
+    try want(l);
+    // Copies of something small are cheap, and the caller has room for more of them.
+    const mark2 = s.pos;
+    const small = if (wish != .always and try opt.compact.run(f, s)) try opt.compact.body(f, s) else opt.inliner.body(f);
     const list = try x.room.take(Blob, blobs);
     var n: usize = 0;
-    for (f.insts[0..f.n]) |*i| if (i.op == .call and i.aux != none and m.syms.at(i.aux).kind == .blob) {
+    for (small.insts) |*i| if (i.op == .call and i.aux != none and m.syms.at(i.aux).kind == .blob) {
         list[n] = .{ .sym = i.aux, .text = try copy(x, u8, m.syms.at(i.aux).text) };
         n += 1;
     };
     var r: Fn = .{
         .kept = .{
             .body = .{
-                .insts = try copy(x, ir.Inst, f.insts[0..f.n]),
-                .blocks = try copy(x, ir.Block, f.blocks[0..f.nb]),
-                .extra = try copy(x, u32, f.extra[0..f.ne]),
-                .slots = try copy(x, ir.Slot, f.slots[0..f.ns]),
+                .insts = try copy(x, ir.Inst, small.insts),
+                .blocks = try copy(x, ir.Block, small.blocks),
+                .extra = try copy(x, u32, small.extra),
+                .slots = try copy(x, ir.Slot, small.slots),
             },
             .cost = 0,
             .id = m.indexOf(g),
@@ -216,13 +349,13 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
             .gp = l.touched_gp,
             .sse = l.touched_sse,
         },
-        .blobs = list,
+        .blobs = list[0..n],
+        .undo = undo,
         .leaves_out = leavesOut(m, g),
         .x86 = m.x86,
         .throwing = try copy(x, u32, x.throwing.slice()),
     };
-    // Those it calls may come along with it.
-    try want(l);
+    s.pos = mark2;
     if (wish != .always) {
         try opt.optimize(f, s, .{});
         r.kept.cost = whole.cost(f);
@@ -232,10 +365,17 @@ pub fn keep(l: *Lower, s: *ir.Scratch) Error!void {
             x.room.pos = mark;
             r.kept.body = .{ .insts = &.{}, .blocks = &.{}, .extra = &.{}, .slots = &.{} };
             r.blobs = &.{};
+            r.undo = &.{};
             r.throwing = try copy(x, u32, x.throwing.slice());
         }
     }
     g.kept = try x.fns.add(r);
+}
+/// Its landing pads may be in another function: no handler asks for a type by this function's numbers.
+fn canMove(l: *const Lower) bool {
+    if (!gen_unwind.mayMove(l)) return false;
+    for (l.m.filters.slice()) |x| if (x.link.len != 0) return false;
+    return true;
 }
 fn copy(x: *State, comptime T: type, from: []const T) Error![]const T {
     const to = try x.room.take(T, from.len);
@@ -246,7 +386,7 @@ fn copy(x: *State, comptime T: type, from: []const T) Error![]const T {
 /// Puts copies in place of the calls in `l` that are worth it.
 pub fn run(l: *Lower, s: *ir.Scratch) Error!void {
     var host: Host = .{ .l = l, .leaves_out = leavesOut(l.m, l.g) };
-    return whole.run(l.f, s, l.m.indexOf(l.g), .{ .small = l.m.o.small }, &host);
+    return whole.run(l.f, s, l.m.indexOf(l.g), .{ .small = l.m.o.small, .growth = 2000 }, &host);
 }
 
 const Host = struct {
@@ -291,6 +431,17 @@ const Host = struct {
         x.changed = list;
         for (list) |y| x.same[y.sym] = m.blob(y.text) catch return error.NoSpace;
         return x.same[0..known];
+    }
+    /// The copy of `k` is what begins at `first`.
+    pub fn moved(h: *Host, k: *const whole.Kept, first: u32) ir.Error!void {
+        const m = h.l.m;
+        if (lto_.isForeign(m, k)) return;
+        const undo = m.inl.fns.at(m.globals.at(k.id).kept).undo;
+        if (undo.len == 0) return;
+        for (h.l.f.insts[first..h.l.f.n]) |*i| if (i.op == .invoke and i.block != none) {
+            i.aux = gen_unwind.sameAction(h.l, undo[i.aux]) catch return error.NoSpace;
+            h.l.guards += 1;
+        };
     }
     pub fn took(h: *Host, k: *const whole.Kept) void {
         h.l.touched_gp |= k.gp;

@@ -679,6 +679,18 @@ pub const Module = struct {
         if (m.links.get(try m.u.symbols.intern(link))) |g| try m.need(m.globals.at(g));
         return m.symNamed(link, m.callsByTable());
     }
+    /// The symbols of what copies and fills memory, where the file has named them.
+    pub fn copiers(m: *Module) Error!opt.ir.Copiers {
+        var r: opt.ir.Copiers = .{};
+        for ([_][]const u8{ "memcpy", "memmove", "memset" }, 0..) |name, k| {
+            const y: u64 = try m.u.symbols.intern(try m.linkName(name));
+            for (0..2) |indirect| {
+                const s = m.sym_index.get((y << 1) | indirect) orelse continue;
+                if (k < 2) r.copy[2 * k + indirect] = s else r.fill[indirect] = s;
+            }
+        }
+        return r;
+    }
     /// Instructions; they live as long as the function.
     pub fn blob(m: *Module, text: []const u8) Error!u32 {
         const at = try m.blobs.addAll(text);

@@ -12,6 +12,7 @@ pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const whole = @import("whole.sig");
 pub const compact = @import("compact.sig");
+pub const copies = @import("copies.sig");
 pub const known = @import("known.sig");
 pub const slices = @import("slices.sig");
 pub const jumps = @import("jumps.sig");
@@ -101,6 +102,13 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         var changed = try simplify.run(f, s);
         try cfg.analyze(f, s);
         try watch.after("simplify");
+        if (n < 3 and try copies.run(f)) {
+            changed = true;
+            try watch.after("copies");
+            _ = try simplify.run(f, s);
+            try cfg.analyze(f, s);
+            try watch.after("simplify after copies");
+        }
         // Addresses are simpler now: more of the slots are only loaded and stored.
         if (n < 2 and changed) {
             try mem2reg.run(f, s);
@@ -215,6 +223,7 @@ test {
     _ = ir;
     _ = cfg;
     _ = inliner;
+    _ = copies;
     _ = whole;
     _ = lto;
     _ = mem2reg;

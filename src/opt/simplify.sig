@@ -822,6 +822,18 @@ fn step(p: *Pass, v: V) Error!bool {
                             if (d.op == .shl and d.b == none and d.imm == y) {
                                 if (~knownZero(f, d.a, 0) & all & ~up == 0) return become(p, v, d.a);
                             }
+                            // A small bit field: a mask, which fits an instruction everywhere, takes it out.
+                            if (d.op == .shl and d.b == none and d.imm > 0 and d.imm <= y and up <= 2047) {
+                                const from = d.a;
+                                const less = y - d.imm;
+                                const low = if (less == 0) from else try f.before(v, .{ .op = .shr, .ty = i.ty, .a = from, .imm = less });
+                                const j = &f.insts[v];
+                                j.op = .@"and";
+                                j.a = low;
+                                j.imm = ir.signExtend(@bitCast(up), bits);
+                                j.flags = .{};
+                                return true;
+                            }
                             if (d.op == .@"or") {
                                 const high = all & ~(@as(u64, @bitCast(ir.zeroExtend(-1, bits))) >> @intCast(bits - @as(u32, @intCast(y))));
                                 if (~knownZero(f, d.a, 0) & high == 0) {
@@ -864,6 +876,10 @@ fn step(p: *Pass, v: V) Error!bool {
                     },
                     else => {},
                 };
+            } else if (i.op == .sub and apart(f, i.a, i.b) != null) {
+                return becomeConst(p, v, apart(f, i.a, i.b).?);
+            } else if (i.op == .sub and addend(f, i.a, i.b) != none) {
+                return become(p, v, addend(f, i.a, i.b));
             } else if (i.a == i.b) switch (i.op) {
                 .sub, .xor => return becomeConst(p, v, 0),
                 .@"and", .@"or" => return become(p, v, i.a),
@@ -936,6 +952,11 @@ fn step(p: *Pass, v: V) Error!bool {
                         return true;
                     }
                     const d = f.insts[i.a];
+                    if (zero and (i.cc == .eq or i.cc == .ne) and d.op == .@"or") if (rhs(f, &d)) |k| if (ir.zeroExtend(k, bits) != 0) {
+                        const r = i.cc == .ne;
+                        i.ty = .i8;
+                        return becomeConst(p, v, @intFromBool(r));
+                    };
                     // One of two constants against a third.
                     if (d.op == .select) if (f.constOf(d.b)) |x1| if (f.constOf(d.c)) |x2| {
                         const r1 = i.cc.eval(x1, y, bits);
@@ -986,6 +1007,10 @@ fn step(p: *Pass, v: V) Error!bool {
                         }
                     }
                 }
+            } else if ((i.cc == .eq or i.cc == .ne) and i.a != i.b and apart(f, i.a, i.b) != null) {
+                const r = (ir.zeroExtend(apart(f, i.a, i.b).?, bits) == 0) == (i.cc == .eq);
+                i.ty = .i8;
+                return becomeConst(p, v, @intFromBool(r));
             } else if (i.a == i.b) {
                 const r = i.cc.eval(0, 0, 8);
                 i.ty = .i8;
@@ -1193,6 +1218,66 @@ fn extreme(f: *const Func, cond: V, x: V, y: V) ?Op {
     if (x == c.a and y == c.b) return if (c.cc == .ugt) .fmax else .fmin;
     if (x == c.b and y == c.a) return if (c.cc == .ugt) .fmin else .fmax;
     return null;
+}
+
+/// A number as others and a constant: `a` + (`b` << `scale`) + `off`.
+const Sum = struct {
+    a: V,
+    b: V = none,
+    scale: u8 = 0,
+    off: i64 = 0,
+
+    fn of(f: *const Func, v: V) Sum {
+        var x: Sum = .{ .a = v };
+        for (0..8) |_| {
+            const d = &f.insts[x.a];
+            switch (d.op) {
+                .add => if (d.b == none) {
+                    x.off +%= d.imm;
+                    x.a = d.a;
+                    continue;
+                } else if (x.b == none) {
+                    x.a = d.a;
+                    x.b = d.b;
+                    continue;
+                },
+                .lea => if (d.b == none or x.b == none) {
+                    x.off +%= d.imm;
+                    x.a = d.a;
+                    if (d.b != none) {
+                        x.b = d.b;
+                        x.scale = d.scale;
+                    }
+                    continue;
+                },
+                else => {},
+            }
+            break;
+        }
+        return x;
+    }
+};
+/// What was added to `b` to make `a`; none: it was not made so.
+fn addend(f: *const Func, a: V, b: V) V {
+    const d = &f.insts[a];
+    if (d.b == none or (d.op != .add and (d.op != .lea or d.scale != 0 or d.imm != 0))) return none;
+    return if (d.a == b) d.b else if (d.b == b) d.a else none;
+}
+/// `a` - `b`, where both are the same but for a constant.
+fn apart(f: *const Func, a: V, b: V) ?i64 {
+    const ty = f.insts[a].ty;
+    if (!ty.isInt() or f.insts[b].ty != ty) return null;
+    const x: Sum = .of(f, a);
+    const y: Sum = .of(f, b);
+    const p = &f.insts[x.a];
+    const q = &f.insts[y.a];
+    const off = x.off -% y.off;
+    if (x.b == y.b and x.scale == y.scale) {
+        if (x.a == y.a) return off;
+        // Two places in the same object.
+        if (((p.op == .slot and q.op == .slot) or (p.op == .sym and q.op == .sym)) and p.aux == q.aux) return off +% p.imm -% q.imm;
+    }
+    return if (x.scale == 0 and y.scale == 0 and x.b != none and x.b == y.a and x.a == y.b) off else null;
 }
 
 fn fits(x: i64) bool {

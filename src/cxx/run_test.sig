@@ -3279,6 +3279,17 @@ test "initializers for members of unnamed unions" {
         \\int main() { int one = 1; A a(one + 1), b(one + 0.5), c((short)one, (short)(one + 6)); return a.n == 2 && b.d == 1.5 && c.a == 1 && c.b == 7 && c.k == 3 ? 0 : 1; }
     , &.{});
     try refused("struct A { union { int a, b; }; A() : a(1), b(2) {} }; int main() { A a; return 0; }", "another member");
+    try refused("struct A { struct { int a, b; }; A() : a(1), b(2), a(3) {} }; int main() { A a; return 0; }", "initialized twice");
+    // A "..." somewhere behind the list: the last of it is read more than once.
+    try runs(
+        \\template <class T> struct A {
+        \\  int k; struct { int a; T b; }; struct { int c; T d; };
+        \\  A(int n); A(int n, int m) : k(n), a(m), b(n + m), c(7), d(8) {}
+        \\};
+        \\template <class T> A<T>::A(int n) : k(n), b(n + 1), c(n + 2), d(n + 3) { a = 4; }
+        \\template <class... Ts> int sum(Ts... x) { return (0 + ... + x); }
+        \\int main() { A<long> a(1), b(2, 3); return a.k + a.a + a.b + a.c + a.d == 14 && b.a == 3 && b.b == 5 && b.c == 7 && b.d == 8 && sum(1, 2) == 3 ? 0 : 1; }
+    , &.{});
 }
 
 test "constraints that say more" {

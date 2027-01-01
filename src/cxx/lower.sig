@@ -572,6 +572,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         threads.accesses = !asked.no_tsan;
         f.threads = &threads;
     }
+    if (m.o.builtins and !m.arch.isWasm()) f.copiers = try m.copiers();
     if (keeping) {
         // Its variables count in the frame they end up in, and the caller announces what it does.
         f.canary = null;

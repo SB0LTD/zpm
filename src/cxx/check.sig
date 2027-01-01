@@ -2558,7 +2558,26 @@ pub fn memberInitializers(p: *Parser, f: u32, end: u32) Error!u32 {
         try p.element(&c, memberInit, memberInitOpen);
         if (!p.eat(.comma)) break;
     };
-    const written = u.stack.len;
+    // Members of the same unnamed union or class become one. Only now: an element may be read more than once.
+    var written = mark;
+    var at = mark;
+    while (at < u.stack.len) : (at += 2) {
+        const d = u.stack.items[at];
+        const e = u.stack.items[at + 1];
+        const before: ?u32 = if (u.decl(d).kind == .field and u.decl(d).flags.anonymous) blk: {
+            var i = mark;
+            while (i < written) : (i += 2) if (u.stack.items[i] == d) break :blk u.stack.items[i + 1];
+            break :blk null;
+        } else null;
+        if (before) |all| {
+            try join(p, all, e, d, u.tree(e).loc);
+            continue;
+        }
+        u.stack.items[written] = d;
+        u.stack.items[written + 1] = e;
+        written += 2;
+    }
+    u.stack.len = written;
     if (c.delegates) {
         if (written - mark != 2) return p.failAt(where, "a constructor that calls another initializes nothing itself", none);
         return u.popList(mark);
@@ -2729,9 +2748,6 @@ fn memberInit(c: *Written, p: *Parser) Error!void {
         for (0..u.classOf(own).nfields) |i| _ = try u.stack.add(if (u.fieldsOf(own)[i] == target) e else none);
         e = try p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = u.decl(outer).ty.bare(), .loc = where, .value = site_.written(p, where), .flags = .{ .braces = true, .checked = true } });
         target = outer;
-        // Another member of the same unnamed one may have been before.
-        var i = c.mark;
-        while (i < u.stack.len) : (i += 2) if (u.stack.items[i] == target) return join(p, u.stack.items[i + 1], e, target, where);
     };
     // Pairs, also when an element is read once for every base of a pack.
     try pushInit(p, target, e);

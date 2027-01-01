@@ -8,6 +8,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
+const copies = @import("copies.sig");
 const loops = @import("loops.sig");
 const mem2reg = @import("mem2reg.sig");
 const simplify = @import("simplify.sig");
@@ -30,6 +31,10 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
     try mem2reg.run(f, s);
     for (0..3) |n| {
         var changed = try simplify.run(f, s);
+        if (try copies.run(f)) {
+            _ = try simplify.run(f, s);
+            changed = true;
+        }
         try cfg.analyze(f, s);
         if (n == 0 and changed) try mem2reg.run(f, s);
         if (cfg.tidy(f)) {
