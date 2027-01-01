@@ -2,7 +2,7 @@
 the chip. The likeliest token each time; two ways of calculating may choose
 differently where two tokens are as good as alike, so what counts is that both
 answers are right and begin alike."""
-import glob, json, os, struct, subprocess, sys, tempfile, threading, time, zlib
+import glob, json, os, platform, struct, subprocess, sys, tempfile, threading, time, zlib
 
 LONG = "The lighthouse stands on a rock in the north. Its keeper is called Edda, and her cat is called Bosun. " + "".join(f"On day {i} the wind came from the {['north', 'east', 'south', 'west'][i % 4]} and {i * 3 % 17} ships went by. " for i in range(1, 60))
 ASKED = [("What is the capital of France? Answer in one word.", "paris", 12), ("Write the numbers from 1 to 20, separated by commas.", "14, 15, 16", 80), (LONG + "\n\nWhat is the name of the keeper's cat? Answer in one word.", "bosun", 12)]
@@ -52,7 +52,8 @@ def main(engine, model):
     bad, seen, asked = 0, {}, list(ASKED)
     if glob.glob(os.path.join(os.path.dirname(model), "mmproj*.gguf")):
         asked.append(([{"type": "image", "path": picture()}, {"type": "text", "text": "Which two colors are in this picture? Name only the colors."}], "red", 20))
-    for where, more in (("processor", ["--card", "0", "--card-layers", "0"]), ("chip", [])):
+    # (without an Apple chip only the processor computes)
+    for where, more in (("processor", ["--card", "0", "--card-layers", "0"]), ("chip", []))[:1 if platform.machine() == "x86_64" else 2]:
         e = Engine(engine, "--model", model, "--context", "4096", *more)
         if e.ready["ev"] != "ready":
             print(f"FAIL {os.path.basename(model)} on the {where}: {e.ready}")
@@ -71,7 +72,7 @@ def main(engine, model):
             n, m = last.get("prompt_tokens", 0) - last.get("reused_tokens", 0), last.get("output_tokens", 0)
             print(f"  {'ok  ' if good else 'FAIL'} {text[:110]!r}  prompt {n} tokens at {n * 1000 / max(1, last.get('prefill_ms', 0)):.0f}/s, answer {m} at {m * 1000 / max(1, last.get('decode_ms', 0)):.0f}/s", "" if last["ev"] == "done" else last)
         e.p.kill()
-    for i in range(len(asked)):
+    for i in range(len(asked) if ("chip", 0) in seen else 0):
         a, b = seen.get(("processor", i)), seen.get(("chip", i))
         if a != b:
             print(f"  question {i + 1} differs: {a!r} / {b!r}")
