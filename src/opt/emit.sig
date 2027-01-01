@@ -870,7 +870,8 @@ pub const Layout = struct {
 pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
     var need: u32 = 1;
     var has_call = false;
-    var max_moves: usize = 4;
+    // What a call returns moves as well.
+    var max_moves: usize = ir.Call.max_results;
     for (f.rpo[0..f.nr]) |b| {
         var np: usize = 0;
         var v = f.blocks[b].first;
