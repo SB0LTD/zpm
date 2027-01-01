@@ -430,7 +430,9 @@ test "folders: ignore rules" {
         .{ "doc/a", "doc\\a", false, true },
     }) |t| {
         errdefer std.debug.print("{s} {s}\n", .{ t[0], t[1] });
-        try testing.expectEqual(t[3], rule(t[0], t[1], t[2]));
+        var own: [32]u8 = undefined;
+        for (t[1], own[0..t[1].len]) |c, *o| o.* = if (c == '\\') sys.separator else c;
+        try testing.expectEqual(t[3], rule(t[0], own[0..t[1].len], t[2]));
     }
     // Many stars take no longer.
     try testing.expect(!glob("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", &@as([1000]u8, @splat('a'))));

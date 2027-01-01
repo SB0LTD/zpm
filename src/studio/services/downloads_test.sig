@@ -473,5 +473,6 @@ test "downloads: existing files, replacing, shared files, speed limit" {
     }
     const took = sys.monotonicMs() - t0;
     try testing.expect(took > 900 and took < 4000);
+    errdefer std.debug.print("{d} bytes a second seen, done in {d} ms\n", .{ seen, took });
     try testing.expect(seen > 1_500_000 and seen < 5_000_000);
 }

@@ -349,14 +349,23 @@ const MacBell = struct {
     pub fn wait(self: *MacBell, s: *Stream, write: bool, ms: u32) Ready {
         const now = s.look(write);
         if (now.read or now.write) return now;
-        var both = [2]c.pollfd{
-            .{ .fd = self.hear, .events = c.POLL.IN, .revents = 0 },
-            .{ .fd = std.math.cast(c_int, s.fd) orelse -1, .events = if (write) c.POLL.IN | c.POLL.OUT else c.POLL.IN, .revents = 0 },
-        };
-        _ = c.poll(&both, 2, @intCast(@min(ms, 0x7fffffff)));
-        if (both[0].revents != 0) {
-            var heard: [64]u8 = undefined;
-            while (c.read(self.hear, &heard, heard.len) == heard.len) {}
+        const start = sys.monotonicMs();
+        // (a poll may end with nothing there; waiting is not over then)
+        while (true) {
+            const spent = sys.monotonicMs() - start;
+            if (spent >= ms and ms > 0) return now;
+            var both = [2]c.pollfd{
+                .{ .fd = self.hear, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = std.math.cast(c_int, s.fd) orelse -1, .events = if (write) c.POLL.IN | c.POLL.OUT else c.POLL.IN, .revents = 0 },
+            };
+            _ = c.poll(&both, 2, @intCast(@min(ms - spent, 0x7fffffff)));
+            if (both[0].revents != 0) {
+                var heard: [64]u8 = undefined;
+                while (c.read(self.hear, &heard, heard.len) == heard.len) {}
+                break;
+            }
+            const then = s.look(write);
+            if (then.read or then.write or ms == 0) return then;
         }
         return s.look(write);
     }
