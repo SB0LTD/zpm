@@ -272,12 +272,18 @@ fn release(b: *Buffer) c_int {
 /// The products of matrices in Apple's own instructions; null: there are none
 /// for this kernel, and it runs as it was translated.
 fn byHand(name: []const u8, out: []u8) ?[]const u8 {
-    const Head = struct { part: u8, kind: ?usize = null, many: u8 = 1, x_down: bool = false, w_down: bool = false };
+    const Head = struct { part: u8, kind: ?usize = null, many: u8 = 1, lanes: u8 = 128, kept: u8 = 0, x_down: bool = false, w_down: bool = false };
     var found: ?Head = null;
     for ([_]struct { []const u8, Head }{
         .{ "sbai_multiply_half", .{ .part = 4, .kind = 0 } },
         .{ "sbai_multiply_brain", .{ .part = 4, .kind = 1 } },
         .{ "sbai_convolve_half", .{ .part = 5, .kind = 0 } },
+        .{ "sbai_attend_half", .{ .part = 8, .kind = 0 } },
+        .{ "sbai_attend_half_64", .{ .part = 8, .kind = 0, .lanes = 64 } },
+        .{ "sbai_attend_brain", .{ .part = 8, .kind = 1 } },
+        .{ "decoder_attend_f16", .{ .part = 7 } },
+        .{ "decoder_attend_q8", .{ .part = 7, .kept = 1 } },
+        .{ "decoder_attend_q4", .{ .part = 7, .kept = 2 } },
         .{ "train_product", .{ .part = 6 } },
         .{ "train_product_back", .{ .part = 6, .w_down = true } },
         .{ "train_product_grad", .{ .part = 6, .x_down = true, .w_down = true } },
@@ -298,12 +304,22 @@ fn byHand(name: []const u8, out: []u8) ?[]const u8 {
     }
     const head = found orelse return null;
     const text = @embedFile("products.metal");
-    const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n", .{ head.part, head.many, head.x_down, head.w_down }) catch return null;
+    const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n#define LANES {d}\n#define KEPT {d}\n", .{ head.part, head.many, head.x_down, head.w_down, head.lanes, head.kept }) catch return null;
     var n = start_text.len;
     if (head.kind) |kind| n += (std.fmt.bufPrint(out[n..], "#define KIND {d}\n", .{kind}) catch return null).len;
     if (text.len > out.len - n) return null;
     @memcpy(out[n..][0..text.len], text);
     return out[0 .. n + text.len];
+}
+
+/// Memory of the computer that programs can still have, as macOS counts it.
+fn left() usize {
+    var percent: c_int = 0;
+    var all: u64 = 0;
+    var n: usize = @sizeOf(c_int);
+    var m: usize = @sizeOf(u64);
+    if (std.c.sysctlbyname("kern.memorystatus_level", &percent, &n, null, 0) != 0 or std.c.sysctlbyname("hw.memsize", &all, &m, null, 0) != 0) return std.math.maxInt(usize);
+    return @intCast(all / 100 * @as(u64, @intCast(std.math.clamp(percent, 0, 100))));
 }
 
 /// Makes a kernel ready to start.
@@ -516,7 +532,9 @@ pub const calls = struct {
         const all = send(u64, s.device, "recommendedMaxWorkingSetSize", .{});
         const used = send(usize, s.device, "currentAllocatedSize", .{});
         total.* = @intCast(all);
-        free.* = @min(@as(usize, @intCast(all)) -| used, send(usize, s.device, "maxBufferLength", .{}));
+        // One allocation is one buffer, and the chip's memory is the computer's:
+        // no more than what that has left.
+        free.* = @min(@as(usize, @intCast(all)) -| used, send(usize, s.device, "maxBufferLength", .{}), left());
         return ok;
     }
     pub fn cuMemAlloc_v2(to: *u64, bytes: usize) callconv(.c) c_int {

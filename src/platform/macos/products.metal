@@ -11,6 +11,8 @@
 //          5 Q5_K, 6 Q6_K
 //   MANY   rows of x that one launch of a vector kernel takes at most
 //   X_DOWN, W_DOWN  the matrix lies the other way
+//   LANES  numbers of a head that a block of attention makes
+//   KEPT   how the decoder keeps keys and values: 0 f16, 1 Q8, 2 Q4
 #include <metal_stdlib>
 using namespace metal;
 
@@ -354,6 +356,179 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
       }
     }
     WAIT;
+  }
+}
+#endif
+
+// ── Attention: decoder_attend_*, sbai_attend_* ──────────────────────────────
+
+// A block makes LANES numbers for 64 queries of one head and goes along the
+// keys, 32 at a time. Each SIMD group has 16 of the queries. Who looks at whom
+// is never written down: the results are kept as sums that are weighed anew
+// when a larger score comes.
+#if PART == 7 || PART == 8
+#if PART == 7
+struct Args { ulong p[10]; uint n[12]; float f[2]; uint items; };
+static inline ulong whole(uint size, uint places) { return ulong(places) * (KEPT == 0 ? 2 * size : KEPT == 1 ? size + size / 16 : size / 2 + size / 16); }
+static inline half4 kept(ulong group, uint size, uint places, uint place, uint lane) {
+#if KEPT == 0
+  return *(device const half4*)(group + 2 * (ulong(place) * size + lane));
+#elif KEPT == 1
+  const float scale = half_at(group + ulong(places) * size + ulong(place) * (size / 16) + lane / 32 * 2);
+  return half4(float4(*(device const char4*)(group + ulong(place) * size + lane)) * scale);
+#else
+  const float scale = half_at(group + ulong(places) * (size / 2) + ulong(place) * (size / 16) + lane / 32 * 2);
+  const uint x = *(device const ushort*)(group + ulong(place) * (size / 2) + lane / 2);
+  return half4((float4((uint4(x) >> uint4(0, 4, 8, 12)) & 15) - 8) * scale);
+#endif
+}
+#else
+struct Args { ulong p[6]; uint n[10]; float f[2]; uint items; };
+static inline half4 number(ulong at) {
+#if KIND == 0
+  return *(device const half4*)at;
+#else
+  return half4(brain(*(device const ushort4*)at));
+#endif
+}
+#endif
+constant float least = -3.0e38f;
+
+kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer(1)]], uint t [[thread_position_in_threadgroup]], uint inner_group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], threadgroup half* s [[threadgroup(0)]]) {
+  const uint group = inner_group + launch.first;
+  const uint tiles = (a.n[0] + 63) / 64, query = group % tiles * 64;
+#if PART == 7
+  const uint size = a.n[2], numbers = a.n[6], parts = (numbers + LANES - 1) / LANES;
+  const uint head = group / tiles / parts, first = group / tiles % parts * LANES, rows = min(64u, a.n[0] - query);
+  const ulong beside = ulong(a.n[11] * a.n[10] + head / a.n[4]) * whole(size, a.n[7]), k_from = a.p[1] + beside, v_from = a.p[2] + beside;
+  const ulong q_from = a.p[0] + 2 * (ulong(head) * a.n[0] + query) * size;
+  const uint within = uint(a.p[5]), last = a.n[1] + query, end = ((last + rows - 1) | within) + 1;
+  uint key = last + 1 - min(last + 1, a.n[9]);
+#else
+  const uint size = a.n[2], numbers = size, parts = size / LANES;
+  const uint head = group / tiles / parts, first = group / tiles % parts * LANES, rows = min(64u, a.n[0] - min(a.n[0], query));
+  if (rows == 0 || head >= a.n[3]) return;
+  const ulong beside = 2 * ulong(head / a.n[4]) * a.n[1] * size, k_from = a.p[1] + beside, v_from = a.p[2] + beside;
+  const ulong q_from = a.p[0] + 2 * (ulong(head) * a.n[0] + query) * size;
+  const uint end = a.n[1];
+  uint key = 0;
+#endif
+  const uint wide = LANES / 4;
+  threadgroup half4* q = (threadgroup half4*)s;
+  threadgroup half4* k = q + 64 * wide;
+  threadgroup half4* v = k + 32 * wide;
+  // The keys have been used when the scores are written down.
+  threadgroup float* p = LANES == 128 ? (threadgroup float*)k : (threadgroup float*)(v + 32 * wide);
+  p += simd * 16 * 32;
+  threadgroup const half* my_q = s + simd * 16 * LANES;
+
+  simdgroup_float8x8 out[2][LANES / 8];
+  for (uint m = 0; m < 2; m++) for (uint n = 0; n < LANES / 8; n++) out[m][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  float most[16], sum[16];
+  for (uint r = 0; r < 16; r++) { most[r] = least; sum[r] = 0; }
+
+  for (bool start = true; key < end; key += 32, start = false) {
+    simdgroup_float8x8 c[2][4];
+    for (uint m = 0; m < 2; m++) for (uint n = 0; n < 4; n++) c[m][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint from = 0; from < size; from += LANES) {
+      if (start || size > LANES) for (uint i = t; i < 64 * wide; i += 128) {
+        const uint row = i / wide, at = from + i % wide * 4;
+        const bool good = row < rows && at < size;
+#if PART == 7
+        q[i] = good ? *(device const half4*)(q_from + 2 * (ulong(row) * size + at)) : half4(0);
+#else
+        q[i] = good ? number(q_from + 2 * (ulong(row) * size + at)) : half4(0);
+#endif
+      }
+      for (uint i = t; i < 32 * wide; i += 128) {
+        const uint row = key + i / wide, at = from + i % wide * 4, own = first + i % wide * 4;
+#if PART == 7
+        k[i] = row < end && at < size ? kept(k_from, size, a.n[7], row, at) : half4(0);
+        if (from == 0) v[i] = row < end && own < size ? kept(v_from, size, a.n[7], row, own) : half4(0);
+#else
+        k[i] = row < end ? number(k_from + 2 * (ulong(row) * size + at)) : half4(0);
+        if (from == 0) v[i] = row < end ? number(v_from + 2 * (ulong(row) * size + own)) : half4(0);
+#endif
+      }
+      WAIT;
+      for (uint l = 0; l < LANES && from + l < size; l += 8) {
+        simdgroup_half8x8 x[2], y[4];
+        for (uint m = 0; m < 2; m++) simdgroup_load(x[m], my_q + m * 8 * LANES + l, LANES);
+        for (uint n = 0; n < 4; n++) simdgroup_load(y[n], (threadgroup const half*)k + n * 8 * LANES + l, LANES, ulong2(0), true);
+        for (uint m = 0; m < 2; m++) for (uint n = 0; n < 4; n++) simdgroup_multiply_accumulate(c[m][n], x[m], y[n], c[m][n]);
+      }
+      WAIT;
+    }
+    for (uint m = 0; m < 2; m++) for (uint n = 0; n < 4; n++) simdgroup_store(c[m][n], p + m * 8 * 32 + n * 8, 32);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // A thread has the scores of one key with the 16 queries.
+    float score[16], by[16];
+    bool same = true;
+    const uint column = key + lane;
+    for (uint r = 0; r < 16; r++) {
+      const uint own = query + simd * 16 + r;
+#if PART == 7
+      const uint place = a.n[1] + own;
+      const bool seen = column <= (place | within) && column < end && place < column + a.n[9];
+      float x = p[r * 32 + lane] * a.f[0];
+      if (a.f[1] != 0) x = a.f[1] * (2 / (1 + exp(-2 * x / a.f[1])) - 1);
+#else
+      const bool seen = column < end && (a.n[6] == 0 || column <= own);
+      const float x = p[r * 32 + lane] * a.f[0];
+#endif
+      score[r] = seen ? x : least;
+      const float top = max(most[r], simd_max(score[r]));
+      by[r] = exp(most[r] - top);
+      same = same && (by[r] == 1 || most[r] == least);
+      most[r] = top;
+      sum[r] *= by[r];
+    }
+    // (What was summed before the first score is nothing and stays so.)
+    if (!same) {
+      for (uint i = lane; i < 2 * 64; i += 32) p[i / 64 * 8 * 32 + i % 64 / 8 * 32 + i % 8] = i % 64 / 8 == i % 8 ? by[i / 64 * 8 + i % 8] : 0.0f;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint m = 0; m < 2; m++) {
+        simdgroup_float8x8 d;
+        simdgroup_load(d, p + m * 8 * 32, 32);
+        for (uint n = 0; n < LANES / 8; n++) out[m][n] = d * out[m][n];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 16; r++) {
+      const float share = score[r] == least ? 0.0f : exp(score[r] - most[r]);
+      sum[r] += simd_sum(share);
+      p[r * 32 + lane] = share;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < 4; h++) {
+      simdgroup_float8x8 x[2];
+      for (uint m = 0; m < 2; m++) simdgroup_load(x[m], p + m * 8 * 32 + h * 8, 32);
+      for (uint n = 0; n < LANES / 8; n++) {
+        simdgroup_half8x8 y;
+        simdgroup_load(y, (threadgroup const half*)v + h * 8 * LANES + n * 8, LANES);
+        for (uint m = 0; m < 2; m++) simdgroup_multiply_accumulate(out[m][n], x[m], y, out[m][n]);
+      }
+    }
+    WAIT;
+  }
+  WAIT;
+  // Now all of the memory is free for the results.
+  threadgroup float* to = (threadgroup float*)s + simd * 16 * LANES;
+  for (uint m = 0; m < 2; m++) for (uint n = 0; n < LANES / 8; n++) simdgroup_store(out[m][n], to + m * 8 * LANES + n * 8, LANES);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = lane; i < 16 * LANES; i += 32) {
+    const uint r = i / LANES, own = query + simd * 16 + r, l = first + i % LANES;
+    if (own >= a.n[0] || l >= numbers) continue;
+    const float x = to[i] / sum[r];
+#if PART == 7
+    const ulong place = ulong(own) * a.n[5] + head * numbers + l;
+    if (a.n[8] == 0) ((device float*)a.p[3])[place] = x;
+    else if (a.n[8] == 1) { const uint b = as_type<uint>(x); ((device ushort*)a.p[3])[place] = ushort((b + 0x7fff + ((b >> 16) & 1)) >> 16); }
+    else ((device half*)a.p[3])[place] = half(x);
+#else
+    ((device float*)a.p[3])[ulong(own) * a.n[5] + head * size + l] = x;
+#endif
   }
 }
 #endif

@@ -314,6 +314,142 @@ fn speed(module: ?*anyopaque) !void {
         print("{s}: many rows {d:.0} GFLOPS, one row {d:.1} GB/s\n", .{ @tagName(kind), 2.0 * in * out * 512 / many / 1e9, @as(f64, @floatFromInt(out * line)) / few / 1e9 });
     }
 }
+const M = struct {
+    const room = 1 << 20;
+    var raw: [3][room]u8 align(64) = undefined;
+    var q: [room]f32 = undefined;
+    var k: [room]f32 = undefined;
+    var v: [room]f32 = undefined;
+};
+/// Attention against its plain definition. One query sees the places up to
+/// `place` and not more than `back` of them.
+const Seen = struct { first: usize, end: usize };
+fn mixed(q: []const f32, k: []const f32, v: []const f32, size: usize, part: usize, seen: Seen, factor: f64, limit: f64, out: []f64) void {
+    var most: f64 = -std.math.inf(f64);
+    for (0..2) |round| {
+        var sum: f64 = 0;
+        if (round == 1) @memset(out, 0);
+        for (seen.first..seen.end) |key| {
+            var x: f64 = 0;
+            for (q[0..size], k[key * size ..][0..size]) |a, b| x += @as(f64, a) * b;
+            x *= factor;
+            if (limit != 0) x = limit * std.math.tanh(x / limit);
+            if (round == 0) {
+                most = @max(most, x);
+                continue;
+            }
+            const share = @exp(x - most);
+            sum += share;
+            for (out, v[key * size ..][0..part]) |*o, b| o.* += share * b;
+        }
+        if (round == 1) for (out) |*o| {
+            o.* /= sum;
+        };
+    }
+}
+fn attentions(dec: ?*anyopaque, pic: ?*anyopaque, r: std.Random) !void {
+    const places: [3]Place = .{ try .of(M.room), try .of(M.room), try .of(M.room) };
+    defer for (places) |p| p.free();
+    const y = try Place.of(M.room * 4);
+    defer y.free();
+    var want: [256]f64 = undefined;
+    const heads = 4;
+    const shared = 2;
+    // The pictures': half kinds, 128 and 64 numbers, with and without an order.
+    inline for (.{ .{ "sbai_attend_half", false, 128 }, .{ "sbai_attend_half", false, 256 }, .{ "sbai_attend_half_64", false, 64 }, .{ "sbai_attend_brain", true, 128 } }) |c| for ([_]u32{ 0, 1 }) |order| {
+        const queries = 77;
+        const keys = 109;
+        const size = c[2];
+        inline for (.{ &M.q, &M.k, &M.v }, 0..) |to, i| {
+            const n = size * (if (i == 0) queries * heads else keys * heads / shared);
+            const raw: [*]u16 = @ptrCast(&M.raw[i]);
+            for (to[0..n], raw[0..n]) |*x, *w| {
+                w.* = short(c[1], r.floatNorm(f32));
+                x.* = long(c[1], w.*);
+            }
+            try places[i].put(M.raw[i][0 .. n * 2]);
+        }
+        var a: pictures.Args = .{ .f = .{ 0.3, 0 } };
+        a.p[0..4].* = .{ places[0].at, places[1].at, places[2].at, y.at };
+        a.n[0..7].* = .{ queries, keys, size, heads, shared, heads * size, order };
+        _ = try launch(pic, c[0], heads * (if (size == 256) 2 else 1) * 2, a, 0);
+        try y.take(std.mem.sliceAsBytes(B.got[0 .. queries * heads * size]));
+        var worst: f64 = 0;
+        for (0..heads) |h| for (0..queries) |q| {
+            const group = h / shared * keys * size;
+            mixed(M.q[(h * queries + q) * size ..], M.k[group..], M.v[group..], size, size, .{ .first = 0, .end = if (order == 1) q + 1 else keys }, 0.3, 0, want[0..size]);
+            for (want[0..size], B.got[(q * heads + h) * size ..][0..size]) |w, g| worst = @max(worst, if (g == g) @abs(w - g) else std.math.inf(f64));
+        };
+        judge(c[0], worst, 2e-3);
+    };
+    // The decoder's: kept in three ways, a window, a limit, a place to start from.
+    inline for (.{ .{ "decoder_attend_f16", 0 }, .{ "decoder_attend_q8", 1 }, .{ "decoder_attend_q4", 2 } }) |c| for ([_]u32{ 160, 96 }) |size| for ([_]f32{ 0, 5 }) |limit| {
+        const queries = 70;
+        const all = 200;
+        const start = 100;
+        const back: u32 = if (size == 96) 40 else 1000;
+        const slot = 1;
+        const groups = heads / shared;
+        const rows: [*]u16 = @ptrCast(&M.raw[0]);
+        for (M.q[0 .. queries * heads * size], rows[0 .. queries * heads * size]) |*x, *w| {
+            w.* = short(false, r.floatNorm(f32));
+            x.* = long(false, w.*);
+        }
+        try places[0].put(M.raw[0][0 .. queries * heads * size * 2]);
+        const line = ([3]usize{ 2 * size, size, size / 2 })[c[1]];
+        const each = all * (line + if (c[1] == 0) 0 else size / 16);
+        inline for (.{ &M.k, &M.v }, 1..) |to, i| {
+            r.bytes(M.raw[i][0 .. 2 * groups * each]);
+            for (0..groups) |g| {
+                const at = M.raw[i][(slot * groups + g) * each ..][0..each];
+                for (0..all) |p| for (0..size) |l| {
+                    const scale: *[2]u8 = if (c[1] == 0) at[(p * size + l) * 2 ..][0..2] else at[all * line + p * (size / 16) + l / 32 * 2 ..][0..2];
+                    if (c[1] == 0 or l % 32 == 0) scale.* = @bitCast(@as(f16, @floatCast(r.floatNorm(f32) * ([3]f32{ 1, 0.01, 0.15 })[c[1]])));
+                    const by: f32 = @as(f16, @bitCast(scale.*));
+                    to[(g * all + p) * size + l] = switch (c[1]) {
+                        0 => by,
+                        1 => by * @as(f32, @floatFromInt(@as(i8, @bitCast(at[p * size + l])))),
+                        else => by * (@as(f32, @floatFromInt((at[p * (size / 2) + l / 2] >> @intCast((l % 2) * 4)) & 15)) - 8),
+                    };
+                };
+            }
+            try places[i].put(M.raw[i][0 .. 2 * groups * each]);
+        }
+        var a: decoder.Args = .{ .f = .{ 0.3, limit } };
+        a.p[0..4].* = .{ places[0].at, places[1].at, places[2].at, y.at };
+        a.n = .{ queries, start, size, heads, shared, heads * size, size, all, 0, back, groups, slot };
+        _ = try launch(dec, c[0], decoder.teams.attend_f16.blocks(a), a, 0);
+        try y.take(std.mem.sliceAsBytes(B.got[0 .. queries * heads * size]));
+        var worst: f64 = 0;
+        for (0..heads) |h| for (0..queries) |q| {
+            const group = h / shared * all * size;
+            const place = start + q;
+            mixed(M.q[(h * queries + q) * size ..], M.k[group..], M.v[group..], size, size, .{ .first = place + 1 - @min(place + 1, back), .end = place + 1 }, 0.3, limit, want[0..size]);
+            for (want[0..size], B.got[(q * heads + h) * size ..][0..size]) |w, g| worst = @max(worst, if (g == g) @abs(w - g) else std.math.inf(f64));
+        };
+        judge(c[0], worst, 2e-3);
+    };
+}
+/// 512 queries of 8 heads over 2048 places, 128 numbers each.
+fn attention(module: ?*anyopaque) !void {
+    const places = 2048;
+    const heads = 8;
+    const size = 128;
+    const q = try Place.of(512 * heads * size * 2);
+    defer q.free();
+    const k = try Place.of(places * heads * size * 2);
+    defer k.free();
+    const v = try Place.of(places * heads * size * 2);
+    defer v.free();
+    const y = try Place.of(512 * heads * size * 4);
+    defer y.free();
+    for ([_]Place{ q, k, v }, [_]usize{ 512, places, places }) |p, n| try good(metal.calls.cuMemsetD8_v2(p.at, 0, n * heads * size * 2));
+    var a: decoder.Args = .{ .f = .{ 0.09, 0 } };
+    a.p[0..4].* = .{ q.at, k.at, v.at, y.at };
+    a.n = .{ 512, places - 512, size, heads, 1, heads * size, size, places, 0, places, heads, 0 };
+    const t = try launch(module, "decoder_attend_f16", decoder.teams.attend_f16.blocks(a), a, 2);
+    print("attention: {d:.0} GFLOPS\n", .{4.0 * 512 * (places - 256) * size * heads / t / 1e9});
+}
 pub fn main(init: std.process.Init) !void {
     var buf: [4096]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buf);
@@ -325,6 +461,8 @@ pub fn main(init: std.process.Init) !void {
     var random: std.Random.DefaultPrng = .init(11);
     inline for (comptime std.enums.values(decoder.Kind)) |kind| try packed_(a, kind, random.random());
     try halves(b, random.random());
+    try attentions(a, b, random.random());
     try speed(a);
+    try attention(a);
     if (bad > 0) return error.NotTheSame;
 }
