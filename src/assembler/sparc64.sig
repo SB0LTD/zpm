@@ -656,7 +656,7 @@ fn one(i: *Inst, r: Found) Error!void {
 fn other(i: *Inst, w: []const u8) Error!bool {
     const a = i.a;
     const l = i.l;
-    const G = enum { ld, ldd, ldx, ldq, st, std, stx, stq, save, restore, jmp, jmpl, @"return", call, sethi, set, setuw, setsw, setx, mov, clr, clrb, clrh, clrx, cmp, tst, neg, not, inc, dec, inccc, deccc, btst, bset, bclr, btog, signx, clruw, rd, wr, membar, prefetch, prefetcha, flush, illtrap, unimp, t };
+    const G = enum { ld, ldd, ldx, ldq, st, std, stx, stq, save, restore, jmp, jmpl, @"return", call, sethi, set, setuw, setsw, setx, mov, clr, clrb, clrh, clrx, cmp, tst, neg, not, inc, dec, inccc, deccc, btst, bset, bclr, btog, signx, clruw, rd, wr, membar, prefetch, prefetcha, flush, iflush, illtrap, unimp, t };
     const g = std.meta.stringToEnum(G, w) orelse return false;
     switch (g) {
         .ld, .ldd, .ldx, .ldq => {
@@ -887,7 +887,8 @@ fn other(i: *Inst, w: []const u8) Error!bool {
             if (n < 0 or n > 31) return a.fail("prefetch has 5 bits", .{});
             try i.emit(mem(if (g == .prefetch) 0x2d else 0x3d) | (@as(u32, @intCast(n)) << 25) | x);
         },
-        .flush => {
+        // `iflush` is its older name.
+        .flush, .iflush => {
             i.first = false;
             const bracket = l.eat('[');
             const x = try i.address();

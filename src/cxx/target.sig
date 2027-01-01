@@ -247,6 +247,18 @@ fn intType(w: *W, name: []const u8, spelled: []const u8, size: u32, signed: bool
     try w.print("#define __{s}_WIDTH__ {d}\n", .{ name, size * 8 });
     const all: u64 = ~@as(u64, 0) >> @intCast(64 - 8 * size + @intFromBool(signed));
     try w.print("#define __{s}_MAX__ {d}{s}\n", .{ name, all, suffix });
+    const has = std.mem.startsWith;
+    if (has(u8, name, "WCHAR") or has(u8, name, "WINT") or has(u8, name, "SIG_ATOMIC")) {
+        if (signed) try w.print("#define __{s}_MIN__ (-__{s}_MAX__ - 1)\n", .{ name, name }) else try w.print("#define __{s}_MIN__ 0{s}\n", .{ name, suffix });
+        return;
+    }
+    // How `printf` writes it, for headers that have no name of their own for the type.
+    const kind = if (std.mem.indexOf(u8, spelled, "long long") != null) "ll" else if (std.mem.indexOf(u8, spelled, "long") != null) "l" else if (std.mem.indexOf(u8, spelled, "short") != null) "h" else if (std.mem.indexOf(u8, spelled, "char") != null) "hh" else "";
+    for (@as([]const u8, if (signed) "di" else "ouxX")) |c| try w.print("#define __{s}_FMT{c}__ \"{s}{c}\"\n", .{ name, c, kind, c });
+}
+/// `__INT64_C(5)`: a number of that type.
+fn constant(w: *W, name: []const u8, suffix: []const u8) W.Error!void {
+    try w.print("#define __{s}_C_SUFFIX__ {s}\n#define __{s}_C(c) c{s}{s}\n", .{ name, suffix, name, if (suffix.len == 0) "" else "##", suffix });
 }
 
 fn floatType(w: *W, name: []const u8, suffix: []const u8, bits: u32) W.Error!void {
@@ -299,7 +311,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __CONSTANT_CFSTRINGS__ 1
         \\#define __NO_INLINE__ 1
         \\#define __CHAR_BIT__ 8
-        \\#define __BOOL_WIDTH__ 8
+        \\#define __BOOL_WIDTH__ 1
         \\#define __ORDER_LITTLE_ENDIAN__ 1234
         \\#define __ORDER_BIG_ENDIAN__ 4321
         \\#define __ORDER_PDP_ENDIAN__ 3412
@@ -312,8 +324,23 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __BITINT_MAXWIDTH__ 128
         \\#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
         \\#define __GCC_HAVE_DWARF2_CFI_ASM 1
-        \\#define __GCC_DESTRUCTIVE_SIZE 64
-        \\#define __GCC_CONSTRUCTIVE_SIZE 64
+        \\#define __PRAGMA_REDEFINE_EXTNAME 1
+        \\#define __FPCLASS_SNAN 0x0001
+        \\#define __FPCLASS_QNAN 0x0002
+        \\#define __FPCLASS_NEGINF 0x0004
+        \\#define __FPCLASS_NEGNORMAL 0x0008
+        \\#define __FPCLASS_NEGSUBNORMAL 0x0010
+        \\#define __FPCLASS_NEGZERO 0x0020
+        \\#define __FPCLASS_POSZERO 0x0040
+        \\#define __FPCLASS_POSSUBNORMAL 0x0080
+        \\#define __FPCLASS_POSNORMAL 0x0100
+        \\#define __FPCLASS_POSINF 0x0200
+        \\#define __MEMORY_SCOPE_SYSTEM 0
+        \\#define __MEMORY_SCOPE_DEVICE 1
+        \\#define __MEMORY_SCOPE_WRKGRP 2
+        \\#define __MEMORY_SCOPE_WVFRNT 3
+        \\#define __MEMORY_SCOPE_SINGLE 4
+        \\#define __MEMORY_SCOPE_CLUSTR 5
         \\#define __llvm__ 1
         \\#define __ATOMIC_RELAXED 0
         \\#define __ATOMIC_CONSUME 1
@@ -337,6 +364,9 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define __STDC__ 1
         \\
     ) else if (t.system == .uefi) try w.writeAll("#define __STDC__ 1\n");
+    const lines = more.cacheLines(t);
+    try defineInt(w, "__GCC_DESTRUCTIVE_SIZE", lines[0]);
+    try defineInt(w, "__GCC_CONSTRUCTIVE_SIZE", lines[1]);
     try defineInt(w, "__SIZEOF_INT__", t.intSize());
     try defineInt(w, "__SIZEOF_DOUBLE__", t.doubleSize());
     if (t.arch != .m68k and t.arch != .avr and !t.arch.isWasm()) try w.writeAll("#define __REGISTER_PREFIX__\n");
@@ -389,10 +419,10 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     try intType(w, "UINTPTR", uword[0], p_size, false, uword[1]);
     try intType(w, "INTMAX", if (wide_long) "long int" else "long long int", 8, true, l);
     try intType(w, "UINTMAX", if (wide_long) "long unsigned int" else "long long unsigned int", 8, false, ul);
-    try define(w, "__INTMAX_C_SUFFIX__", l);
-    try define(w, "__UINTMAX_C_SUFFIX__", ul);
+    try constant(w, "INTMAX", l);
+    try constant(w, "UINTMAX", ul);
     const wide_sign = t.wcharSigned();
-    try intType(w, "WCHAR", if (wide_sign) "int" else if (t.wcharSize() == 2) "unsigned short" else "unsigned int", t.wcharSize(), wide_sign, "");
+    try intType(w, "WCHAR", if (wide_sign) "int" else if (t.wcharSize() == 2) "unsigned short" else "unsigned int", t.wcharSize(), wide_sign, if (wide_sign or t.wcharSize() == 2) "" else "U");
     const has_sign = !win and systems.wintSigned(t);
     if (win) {
         try intType(w, "WINT", "unsigned short", 2, false, "");
@@ -421,7 +451,9 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
             const unsigned = std.fmt.bufPrint(&buf, "UINT" ++ kind ++ "{s}", .{x[0]}) catch unreachable;
             try intType(w, unsigned, x[3], x[1], false, x[5]);
         }
-        try w.print("#define __INT{s}_C_SUFFIX__ {s}\n#define __UINT{s}_C_SUFFIX__ {s}\n", .{ x[0], x[4], x[0], x[5] });
+        var buf: [8]u8 = undefined;
+        try constant(w, std.fmt.bufPrint(&buf, "INT{s}", .{x[0]}) catch unreachable, x[4]);
+        try constant(w, std.fmt.bufPrint(&buf, "UINT{s}", .{x[0]}) catch unreachable, x[5]);
     }
 
     try floatType(w, "FLT", "F", 32);
@@ -439,15 +471,15 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         .x86_64 => {
             for ([_][]const u8{ "__x86_64", "__x86_64__", "__amd64", "__amd64__", "__k8", "__k8__", "__MMX__", "__SSE__", "__SSE2__", "__FXSR__", "__SSE_MATH__", "__SSE2_MATH__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" }) |n| try defineInt(w, n, 1);
             if (!mac and !t.msvc()) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
-            if (!win) try w.writeAll("#define __code_model_small__ 1\n");
+            try w.writeAll("#define __code_model_small__ 1\n#define __NO_MATH_INLINES 1\n#define __tune_k8__ 1\n");
         },
         .aarch64 => {
-            for ([_][]const u8{ "__aarch64__", "__ARM_64BIT_STATE", "__ARM_ARCH_ISA_A64", "__ARM_FEATURE_FMA", "__ARM_FEATURE_IDIV", "__ARM_FEATURE_UNALIGNED", "__ARM_PCS_AAPCS64" }) |n| try defineInt(w, n, 1);
+            for ([_][]const u8{ "__aarch64__", "__ARM_64BIT_STATE", "__ARM_ARCH_ISA_A64", "__ARM_FEATURE_FMA", "__ARM_FEATURE_IDIV", "__ARM_FEATURE_UNALIGNED", "__ARM_PCS_AAPCS64", "__AARCH64_CMODEL_SMALL__", "__ARM_FEATURE_CLZ", "__ARM_FEATURE_DIV", "__ARM_FP16_ARGS", "__ARM_FP16_FORMAT_IEEE", "__ARM_PREFETCH_RANGE", "__FP_FAST_FMA", "__FP_FAST_FMAF", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" }) |n| try defineInt(w, n, 1);
             // The order of the lanes would be another one: there are no intrinsics for vectors then.
             for (if (t.big) [_][]const u8{ "__AARCH64EB__", "__ARM_BIG_ENDIAN" } else [_][]const u8{ "__AARCH64EL__", "__ARM_NEON" }) |n| try defineInt(w, n, 1);
-            try w.writeAll("#define __ARM_ARCH 8\n#define __ARM_ARCH_PROFILE 'A'\n#define __ARM_FP 0xE\n#define __ARM_SIZEOF_MINIMAL_ENUM 4\n");
+            try w.writeAll("#define __ARM_ARCH 8\n#define __ARM_ARCH_PROFILE 'A'\n#define __ARM_ACLE 202420\n#define __ARM_ALIGN_MAX_STACK_PWR 4\n#define __ARM_FEATURE_LDREX 0xF\n#define __ARM_FP 0xE\n#define __ARM_SIZEOF_MINIMAL_ENUM 4\n");
             try defineInt(w, "__ARM_SIZEOF_WCHAR_T", t.wcharSize());
-            if (mac) try w.writeAll("#define __arm64 1\n#define __arm64__ 1\n#define __ARM64_ARCH_8__ 1\n");
+            if (mac) try w.writeAll("#define __arm64 1\n#define __arm64__ 1\n#define __ARM64_ARCH_8__ 1\n#define __AARCH64_SIMD__ 1\n#define __ARM_NEON__ 1\n");
         },
         else => try more.predefined(t, w),
     }
@@ -460,7 +492,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         // An engine is no system: whoever knows one adds its macros.
         .linux => if (!t.arch.isWasm()) try systems.predefined(t, w),
         .macos => {
-            try w.writeAll("#define __APPLE__ 1\n#define __APPLE_CC__ 6000\n#define __MACH__ 1\n#define __apple_build_version__ 21000000\n#define __STDC_NO_THREADS__ 1\n#define __DYNAMIC__ 1\n#define __strong\n#define __unsafe_unretained\n#define __weak __attribute__((objc_gc(weak)))\n");
+            try w.writeAll("#define __APPLE__ 1\n#define __APPLE_CC__ 6000\n#define __MACH__ 1\n#define __apple_build_version__ 21000000\n#define __STDC_NO_THREADS__ 1\n#define __DYNAMIC__ 1\n#define __strong\n#define __unsafe_unretained\n#define __nonnull _Nonnull\n#define __nullable _Nullable\n#define __null_unspecified _Null_unspecified\n#define __weak __attribute__((objc_gc(weak)))\n");
         },
         .windows => if (t.msvc()) try @import("ms_target.sig").predefined(t, o, w) else {
             try w.writeAll("#define _WIN32 1\n#define __WIN32 1\n#define __WIN32__ 1\n#define WIN32 1\n#define __MINGW32__ 1\n#define __MSVCRT__ 1\n#define WINNT 1\n#define __WINNT 1\n#define __WINNT__ 1\n#define _GNU_SOURCE 1\n#define __declspec(a) __attribute__((a))\n");
@@ -473,7 +505,7 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
             }
         },
     }
-    if (!win and p_size != 2) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
+    if (p_size != 2) try w.writeAll("#define __pic__ 2\n#define __PIC__ 2\n");
     if (long == 8) try w.writeAll("#define _LP64 1\n#define __LP64__ 1\n");
     if (p_size == 4 and !t.msvc()) try w.writeAll("#define _ILP32 1\n#define __ILP32__ 1\n");
     try define(w, "__clang_wide_literal_encoding__", if (t.wcharSize() == 2) "\"UTF-16\"" else "\"UTF-32\"");

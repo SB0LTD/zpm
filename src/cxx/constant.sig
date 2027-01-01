@@ -9,6 +9,7 @@ const lex = @import("lex.sig");
 const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
 const decls = @import("decl.sig");
@@ -1568,8 +1569,17 @@ pub const Runner = struct {
         const p = r.p;
         const u = p.u;
         const t = &u.types;
-        const from = t.unatomic(from_);
-        const to = t.unatomic(to_);
+        const from = t.valueOf(from_);
+        const to = t.valueOf(to_);
+        const stored = t.unatomic(to_);
+        if (t.kind(stored) == .other_pointer) {
+            var x = try r.convert(i, v, from, to);
+            if (x != .address) return x;
+            if (!x.address.isNull()) return r.fail(i, "an address in a constant pointer of another width is not supported");
+            const low: u32 = @truncate(@as(u64, @bitCast(x.address.offset)));
+            x.address.offset = if (t.node(stored).flags.unsigned) low else @as(i32, @bitCast(low));
+            return x;
+        }
         if (from.sameBare(to)) return v;
         if (t.kind(to) == .void) return .nothing;
         if (vectors.isWide(t, from)) return wide.number(r, i, v, from, to);
@@ -1741,6 +1751,7 @@ pub const Runner = struct {
         const args = u.list(l);
         if (x.deleted) return r.fail(i, "a deleted function is called");
         // A lambda as a pointer to a function.
+        if (lambdas.wayOf(u, f)) |way| if (way != .usual and way != u.types.funcInfo(u.decl(u.decl(f).a).ty).convention) return r.fail(i, "this is no constant");
         if (x.synthesized and x.role == .conversion) return .{ .address = .{ .base = .decl, .x = u.decl(f).a } };
         const inherited = u.decl(f).a != none;
         if (x.synthesized and !inherited and classes.isCopyLike(u, f)) {

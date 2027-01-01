@@ -381,7 +381,7 @@ const Associated = struct {
     fn ofType(a: *Associated, u: *const Unit, t: types.Type) Error!void {
         const n = u.types.node(t);
         switch (n.kind) {
-            .pointer, .lref, .rref, .array, .atomic, .complex, .vector => try a.ofType(u, n.a),
+            .pointer, .lref, .rref, .array, .atomic, .other_pointer, .complex, .vector => try a.ofType(u, n.a),
             .member_ptr => {
                 try a.ofType(u, u.types.memberClass(t));
                 try a.ofType(u, n.a);

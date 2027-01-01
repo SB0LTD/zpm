@@ -125,6 +125,7 @@ pub const Out = struct {
     relocs: base.List(module.Reloc),
     n: usize = 0,
 
+    /// `words`: how many there are, of 32 bits or addresses.
     pub fn init(m: *Module, a: *base.Arena, words: usize) Error!Out {
         return .{ .m = m, .bytes = try a.fill(u8, words * m.wordSize(), 0), .relocs = try .init(a, words * m.wordSize() / 4) };
     }

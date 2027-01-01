@@ -83,6 +83,10 @@ pub const Kind = enum(u8) {
     vector,
     complex,
     atomic,
+    /// A pointer of Visual C++ of the other width, `T *__ptr32` with 64 bits and `T *__ptr64` with 32:
+    /// it is only kept, `a` is the pointer that it is when it is read. Widening one repeats its
+    /// highest bit, or not (`__uptr`: `unsigned`).
+    other_pointer,
     bitint,
     special,
 
@@ -362,6 +366,15 @@ pub const Types = struct {
     }
     pub fn atomic(s: *Types, of: Type) Error!Type {
         return s.wrap(.atomic, of.bare());
+    }
+    pub fn otherPointer(s: *Types, of: Type, unsigned: bool) Error!Type {
+        const n = s.node(of);
+        return s.intern(.{ .kind = .other_pointer, .a = of.bare(), .flags = .{ .unsigned = unsigned }, .dependent = n.dependent, .open_pack = n.open_pack });
+    }
+    /// The type of what is read from a scalar object, and of what is written to it.
+    pub fn valueOf(s: *const Types, t: Type) Type {
+        const x = s.unatomic(t);
+        return if (s.kind(x) == .other_pointer) s.node(x).a else x;
     }
     /// What an `_Atomic(T)` holds; other types are themselves.
     pub fn unatomic(s: *const Types, t: Type) Type {
@@ -716,7 +729,7 @@ pub const Types = struct {
     }
     pub fn isScalar(s: *const Types, t: Type) bool {
         return s.isArithmetic(t) or switch (s.kind(t)) {
-            .pointer, .member_ptr, .enum_, .nullptr, .bf16 => true,
+            .pointer, .other_pointer, .member_ptr, .enum_, .nullptr, .bf16 => true,
             else => false,
         };
     }
@@ -754,6 +767,7 @@ pub const Types = struct {
             .llong, .ullong => return .{ .size = 8, .alignment = s.target.wideAlign() },
             .double => return .{ .size = s.target.doubleSize(), .alignment = s.target.wideAlign() },
             .pointer, .lref, .rref, .nullptr => s.target.word(),
+            .other_pointer => return if (s.target.word() == 8) .{ .size = 4, .alignment = 4 } else .{ .size = 8, .alignment = s.target.wideAlign() },
             .int128, .uint128, .float128 => 16,
             .ldouble => {
                 const z = s.target.longDoubleSize();

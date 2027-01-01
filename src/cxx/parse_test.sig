@@ -543,6 +543,28 @@ test "concepts" {
     try bad("template<class T> concept I = __is_integral(T); template<I T> struct S {}; S<double> s;", "");
 }
 
+test "a template with the linkage of C++" {
+    try good(
+        \\extern "C++" template <class T, class U = T> struct Two; extern "C++" template <class T, class U> struct Two { T a; U b; };
+        \\static_assert(sizeof(Two<char>) == 2);
+    );
+}
+
+test "types without 'typename'" {
+    try good(
+        \\template<bool, class A, class B> struct Cond { using type = A; }; template<class T> struct In { using d = long; static const int v = 2; T t; };
+        \\template<bool C, class A, class B> using cond_t = typename Cond<C, A, B>::type;
+        \\template<class T> using id = T; template<class T> using a1 = cond_t<(sizeof(T) > 4), In<T>, In<T>>::d; template<class T> using a2 = id<In<T>>::d;
+        \\template<class T, class U = In<T>::d> struct Two { U u; T::d m; T::d f(T::d x, const T::d &y); operator T::d(); static constexpr T::d k = T::v; Two(T::d); enum E : T::d { e }; };
+        \\template<class T, class U> T::d Two<T, U>::f(T::d x, const T::d &y) { auto l = [](T::d z) -> T::d { return static_cast<T::d>(z); }; return l(x) + y + *new T::d(3); }
+        \\template<class T, class U> Two<T, U>::Two(T::d) {} template<class T, class U> Two<T, U>::operator T::d() { return m; }
+        \\template<class X> a1<X> f(X x) { return a1<id<X>>(x); } template<class X> a2<X> g(X x) noexcept(noexcept(a2<X>(x))); template<class T> T::d h();
+        \\template<class T> int old(T) { return T::v * 2; } int w = old(In<char>());
+        \\template<class T> auto back(T) -> T::d; static_assert(__is_same(decltype(back(In<int>())), long) && __is_same(decltype(f(1)), long) && __is_same(decltype(h<In<int>>()), long));
+        \\Two<In<int>> two(3); long z = two.f(1, 2) + long(two);
+    );
+}
+
 test "lambdas" {
     try good(
         \\constexpr auto twice = [](int x) { return 2 * x; };

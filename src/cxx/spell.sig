@@ -94,6 +94,10 @@ pub const Speller = struct {
                 try s.put("_Complex ");
                 return s.ofType(n.a);
             },
+            .other_pointer => {
+                try s.ofType(n.a);
+                return s.put(if (s.u.target.word() == 8) " __ptr32" else " __ptr64");
+            },
             .atomic => {
                 try s.put("_Atomic(");
                 try s.ofType(n.a);

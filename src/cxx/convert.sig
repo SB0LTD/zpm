@@ -12,6 +12,7 @@ const lex = @import("lex.sig");
 const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
@@ -149,15 +150,15 @@ fn standard(p: *Parser, e: u32, from: Type, to: Type, where: u32) Error!Conv {
     var c = try strict(p, e, from, to, where);
     if (c.good() or !p.u.options.c) return c;
     const t = &p.u.types;
-    c.loose = rules.loosely(p, t.unatomic(from).bare(), t.unatomic(to).bare()) orelse return c;
+    c.loose = rules.loosely(p, t.valueOf(from).bare(), t.valueOf(to).bare()) orelse return c;
     c.rank = .conversion;
     return c;
 }
 fn strict(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
     const t = &p.u.types;
     // An _Atomic object is read, and what is written to one becomes its value first.
-    const from = t.unatomic(from_).bare();
-    const to = t.unatomic(to_).bare();
+    const from = t.valueOf(from_).bare();
+    const to = t.valueOf(to_).bare();
     const f = t.kind(from);
     const k = t.kind(to);
     var c: Conv = .{ .to = to_ };
@@ -485,6 +486,10 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
                 const other = u.decl(best.by).from;
                 if (own != none and other != none and u.decl(own).kind == .template and u.decl(other).kind == .template) third = try deduce.moreSpecialized(p, own, other);
             }
+            // That of a lambda which goes without saying.
+            if (third == 0) if (lambdas.wayOf(u, f)) |mine| if (lambdas.wayOf(u, best.by)) |its| {
+                third = @as(i8, @intFromBool(mine == .usual)) - @as(i8, @intFromBool(its == .usual));
+            };
             const total = if (order != 0) order else if (second != 0) second else third;
             if (total > 0) {
                 best = c;
@@ -1208,7 +1213,7 @@ pub fn rvalue(p: *Parser, e: u32) Error!u32 {
     }
     if (k == .bound_member) return p.failAt(x.loc, "a member function can only be called", none);
     if (k == .array or k == .func) return implicit(p, e, try u.types.decay(x.ty));
-    if (k == .atomic) return implicit(p, e, u.types.unatomic(x.ty).bare());
+    if (k == .atomic or k == .other_pointer) return implicit(p, e, u.types.valueOf(x.ty).bare());
     if (x.category == .prvalue or k == .record or k == .void) return e;
     return implicit(p, e, x.ty.bare());
 }

@@ -720,6 +720,12 @@ pub const Mangler = struct {
                 try m.extended(ty, t.kind(n.a) == .func);
                 try m.typeName(n.a, .whole);
             },
+            .other_pointer => {
+                try m.pointerLetter(ty);
+                if (u.target.word() == 4) try m.put("E");
+                if (ty.is_restrict) try m.put("I");
+                try m.typeName(t.pointee(n.a), .whole);
+            },
             .lref, .rref => {
                 try m.put(if (k == .lref) "A" else "$$Q");
                 try m.extended(ty, t.kind(n.a) == .func);

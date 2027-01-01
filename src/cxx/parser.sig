@@ -122,6 +122,8 @@ pub const Parser = struct {
     list_type: Type = types.no_type,
     /// `>` ends what is being read: directly inside template arguments.
     greater_closes: bool = false,
+    /// What `decl.specifiers` reads next can only be a type: a dependent name needs no `typename` (C++20).
+    only_type: bool = false,
     /// Reading a template's parameters, signature or argument pattern with nothing bound; how deep.
     unbound: u32 = 0,
     c_linkage: bool = false,

@@ -54,6 +54,9 @@ const Range = unit.Range;
 
 pub const Attributes = struct {
     noreturn: bool = false,
+    /// `__ptr32`, `__ptr64`, `__uptr` of Visual C++.
+    pointer_size: u8 = 0,
+    uptr: bool = false,
     weak: bool = false,
     used: bool = false,
     deprecated: bool = false,
@@ -832,10 +835,30 @@ pub fn conceptOf(p: *Parser, n: *const Name) u32 {
     return if (p.u.templateOf(n.decl).concept) n.decl else none;
 }
 
+/// Whether a dependent name that begins a declaration here is a type without `typename` (C++20): for
+/// namespaces, classes and the parameters of their members. `only`: nothing else can stand here.
+fn impliesType(p: *const Parser, only: bool) bool {
+    const u = p.u;
+    if (u.options.c or u.options.standard < 20) return false;
+    if (only) return true;
+    var in_params = false;
+    var i = p.scope;
+    while (i != none) : (i = u.scope(i).parent) switch (u.scope(i).kind) {
+        .template => {},
+        .params => in_params = true,
+        .class => return true,
+        .global, .namespace => return !in_params,
+        .enumeration, .function, .block => return false,
+    };
+    return false;
+}
+
 /// decl-specifier-seq. `member`: directly inside a class, where its name begins a constructor.
 pub fn specifiers(p: *Parser, member: bool) Error!Spec {
     const u = p.u;
     var s: Spec = .{ .loc = p.loc() };
+    const only_type = p.only_type;
+    p.only_type = false;
     var b: Basic = .{};
     var is_const = false;
     var is_volatile = false;
@@ -1023,6 +1046,14 @@ pub fn specifiers(p: *Parser, member: bool) Error!Spec {
                         s.ty = try u.types.classOf(n.decl);
                         continue;
                     }
+                    if (n.dependent(u) and n.qualified and (only_type or !p.at(.l_paren)) and impliesType(p, only_type or member)) {
+                        p.back(m);
+                        const w = try p.name(.{ .want_type = true });
+                        if (try typeOfName(p, &w)) |x| {
+                            s.ty = x;
+                            continue;
+                        }
+                    }
                     // A constructor's template or a deduction guide: a class template's name and `(`.
                     if (p.at(.l_paren) and n.decl != none and u.decl(n.decl).kind == .template) s.no_type = true;
                     p.back(m);
@@ -1107,6 +1138,7 @@ pub fn decltypeSpecifier(p: *Parser) Error!Type {
 
 /// The type of `operator T`.
 pub fn conversionType(p: *Parser) Error!Type {
+    p.only_type = true;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a type is expected after 'operator'");
     var how: types.Convention = s.attributes.convention;
@@ -1115,6 +1147,11 @@ pub fn conversionType(p: *Parser) Error!Type {
     return t;
 }
 
+/// `typeId` where nothing but a type can stand.
+pub fn typeAlone(p: *Parser) Error!Type {
+    p.only_type = true;
+    return typeId(p);
+}
 pub fn typeId(p: *Parser) Error!Type {
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a type is expected here");
@@ -1233,6 +1270,8 @@ fn qualified(p: *Parser, from: Type, word: *types.Convention) Error!Type {
             if (a.convention != .usual) word.* = a.convention;
             p.marks.join(a.marks);
             t = objc_decl.withOwner(p, t, &a);
+            if (a.pointer_size != 0 and a.pointer_size != p.u.target.word() and p.u.types.kind(t) == .pointer)
+                t = try p.u.types.withCv(try p.u.types.otherPointer(t, a.uptr and a.pointer_size == 4), t.is_const, t.is_volatile);
         },
         else => return t,
     };
@@ -1420,6 +1459,7 @@ const ParamContext = struct {
     explicit_this: bool = false,
     /// `T...` where T is no pack: more arguments of any type.
     variadic: bool = false,
+    of_lambda: bool = false,
 };
 
 /// Reads one parameter and pushes its declaration on the stack.
@@ -1437,6 +1477,7 @@ fn parameter(c: *ParamContext, p: *Parser) Error!void {
     const around = p.strong_said;
     defer p.strong_said = around;
     p.strong_said = false;
+    p.only_type = c.of_lambda;
     const s = try specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("the type of a parameter is expected here");
     if (u.types.classToFind(s.ty)) |t| return p.failAt(s.loc, "the type of a parameter needs the arguments of the template '{s}'", u.decl(t).name);
@@ -1515,7 +1556,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     p.scope = scope;
     const missing = d.closure != null and !p.at(.l_paren);
     if (!missing) try p.expect(.l_paren);
-    var c: ParamContext = .{};
+    var c: ParamContext = .{ .of_lambda = d.closure != null };
     var f: types.Types.Func = .{};
     f.unsaid = !missing and p.at(.r_paren) and d.closure == null and old_c.isVague(&u.options);
     const names_only = !missing and d.closure == null and try old_c.atNames(p);
@@ -1614,7 +1655,7 @@ pub fn functionSuffix(p: *Parser, d: *Declarator) Error!void {
     if (p.eat(.arrow)) {
         // void: a deduction guide.
         if (u.types.kind(d.ty) != .auto and u.types.kind(d.ty) != .void) return p.fail("a function with '->' is declared with 'auto'");
-        result = try typeId(p);
+        result = try typeAlone(p);
     }
     if (p.at(.kw_requires)) {
         p.next();
@@ -1708,7 +1749,7 @@ fn enumSpecifier(p: *Parser, s: *Spec) Error!u32 {
     if (p.at(.colon) and p.peek(1) != .colon) {
         // `enum E : int`; in a class `enum E : 3` would be a bit-field without a type before it.
         p.next();
-        const t = try typeId(p);
+        const t = try typeAlone(p);
         under = t.bare();
         if (u.types.kind(under) == .enum_) under = .of(u.decl(u.types.node(under).b).a);
         if (!u.types.isInteger(under) and !u.types.isDependent(under)) return p.failAt(where, "an enumeration is made of integers", none);
@@ -1984,9 +2025,8 @@ pub fn plain(p: *Parser) Error!void {
                 const saved = p.c_linkage;
                 p.c_linkage = c;
                 defer p.c_linkage = saved;
-                if (!p.at(.l_brace)) {
-                    return simpleDeclaration(p, true);
-                }
+                if (p.at(.kw_template)) return declaration(p);
+                if (!p.at(.l_brace)) return simpleDeclaration(p, true);
                 p.next();
                 while (!p.at(.r_brace)) {
                     if (p.at(.eof)) return p.fail("'}' is missing");
@@ -2132,7 +2172,7 @@ pub fn using(p: *Parser, access: unit.Access) Error!void {
         p.next();
         var a = try aliasAttributes(p);
         try p.expect(.equal);
-        const t = try vectorType(p, &a, try typeId(p), where);
+        const t = try vectorType(p, &a, try typeAlone(p), where);
         try declareAlias(p, name, t, where, access, a.alignment, none);
         return p.expect(.semi);
     }

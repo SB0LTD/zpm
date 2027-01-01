@@ -331,7 +331,7 @@ fn autosAhead(p: *const Parser, out: *[max_params]u32) Error!usize {
     while (i < ts.len) : (i += 1) switch (ts[i].kind) {
         .l_paren => {
             const word = i > 0 and switch (ts[i - 1].kind) {
-                .kw_decltype, .kw_noexcept, .kw_explicit, .kw_alignas, .kw___attribute__, .kw_requires, .kw___typeof__ => true,
+                .kw_decltype, .kw_noexcept, .kw_explicit, .kw_alignas, .kw___attribute__, .kw___declspec, .kw_requires, .kw___typeof__ => true,
                 else => false,
             };
             if (word and skipped == none) skipped = depth;
@@ -465,7 +465,7 @@ fn classAhead(p: *Parser) ?u32 {
     defer p.back(m);
     p.next();
     while (true) switch (p.kind()) {
-        .kw___attribute__, .kw_alignas => {
+        .kw___attribute__, .kw___declspec, .kw_alignas => {
             p.next();
             p.skipBalanced() catch return null;
         },
@@ -512,7 +512,7 @@ fn outsideName(p: *Parser) bool {
             }
         },
         .kw_operator => return chain != none and isOutside(p, chain),
-        .kw_decltype, .kw___attribute__, .kw_alignas, .kw_noexcept, .kw___typeof__, .kw_explicit => {
+        .kw_decltype, .kw___attribute__, .kw___declspec, .kw_alignas, .kw_noexcept, .kw___typeof__, .kw_explicit => {
             chain = none;
             p.next();
             if (p.at(.l_paren)) p.skipBalanced() catch return false;
@@ -984,7 +984,7 @@ fn outside(p: *Parser, h: Header, outer: u32, start: u32) Error!void {
             name_at = candidate;
             break;
         },
-        .kw_decltype, .kw___attribute__, .kw_alignas, .kw___typeof__ => {
+        .kw_decltype, .kw___attribute__, .kw___declspec, .kw_alignas, .kw___typeof__ => {
             candidate = none;
             p.next();
             if (p.at(.l_paren)) try p.skipBalanced();
@@ -1466,7 +1466,7 @@ pub fn defaultArg(p: *Parser, t: u32, params: u32, i: u32, before: []const Arg, 
     p.depth += 1;
     defer p.depth -= 1;
     return switch (q.kind) {
-        .type => .{ .kind = .type, .ty = try decls.elsewhere(p, q.default, scope, Type, decls.typeId) },
+        .type => .{ .kind = .type, .ty = try decls.elsewhere(p, q.default, scope, Type, decls.typeAlone) },
         .value => try argFromExpr(p, try decls.elsewhere(p, q.default, scope, u32, defaultValue)),
         .template => .{ .kind = .template, .x = try decls.elsewhere(p, q.default, scope, u32, templateName) },
     };
@@ -1556,7 +1556,7 @@ pub fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
     const scope = try bind(p, t, x.params, args);
     p.depth += 1;
     defer p.depth -= 1;
-    const ty = try decls.elsewhere(p, x.tokens, scope, Type, decls.typeId);
+    const ty = try decls.elsewhere(p, x.tokens, scope, Type, decls.typeAlone);
     if (x.attributes.empty()) return ty;
     var a = try decls.elsewhere(p, x.attributes, scope, decls.Attributes, decls.aliasAttributes);
     return decls.vectorType(p, &a, ty, where);

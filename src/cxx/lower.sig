@@ -51,6 +51,7 @@ const inline_ = @import("inline.sig");
 const ms_member = @import("ms_member.sig");
 const ms_gen = @import("ms_gen.sig");
 const ms_eh = @import("ms_eh.sig");
+const landing = @import("landing.sig");
 const recipes = @import("recipes.sig");
 const mem_calls = @import("mem_calls.sig");
 const sve_ = @import("sve.sig");
@@ -263,7 +264,8 @@ pub const Out = struct { ty: Ty = .void, loc: u32 = none };
 pub const Target = union(enum) { sym: u32, ptr: V };
 /// `ty`: for the sign of what is widened; null: signed.
 /// `begins`: it is the first element of this vector, whose elements follow: vector_calls.sig.
-pub const Arg = struct { x: Value, ty: ?Type = null, t: cabi.Type, named: bool = true, begins: ?*const cabi.Type = null };
+/// `block`: the argument is at `place` of it already.
+pub const Arg = struct { x: Value, ty: ?Type = null, t: cabi.Type, named: bool = true, begins: ?*const cabi.Type = null, block: ?ms_member.Block = null, place: u32 = 0 };
 /// What a function gives back. `by_address`: an object made in memory of the caller.
 /// `hidden`: see ms_member.sig.
 pub const Result = struct { rep: Rep, t: cabi.Type, by_address: bool = false, hidden: ms_member.Hidden = .usual };
@@ -507,7 +509,12 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         .destroyer => try gen_object.destroyer(&l, g.decl, g.n, g.ty),
         .start => try gen_object.start(&l),
         .at_exit => try gen_object.registerEnd(&l, g.decl),
-        .invoker => try gen_object.invoker(&l, g.decl),
+        // The objects it is given cannot be passed on: it is the lambda's body once more.
+        .invoker => if (try ms_member.anyInPlace(&l, m.u.paramsOf(g.decl))) {
+            l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
+            try gen_unwind.keepExit(&l);
+            try l.wholeFunction(g.decl, .plain);
+        } else try gen_object.invoker(&l, g.decl),
         // Nobody can pass on arguments whose number is not known: such a thunk is the function once more.
         .thunk => if (m.u.target.msvc()) try ms_gen.thunk(&l) else if (m.u.types.node(m.u.decl(g.decl).ty).flags.variadic) {
             l.quiet = gen_unwind.on(&l) and try gen_unwind.isQuiet(&l, g.decl, .basic(.void));
@@ -539,13 +546,14 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
         i.flags.@"volatile" = true;
     };
     var last: u32 = none;
-    if (l.dynamic) if (m.cpu) |c| if (c.has_base) {
+    const moves = l.dynamic or landing.inList(&l);
+    if (moves) if (m.cpu) |c| if (c.has_base) {
         last = try l.endStacks(c.end_stack);
     };
     var canary: ir.Canary = undefined;
     if (m.protect) |*x| if (g.what != .function or !(if (m.u.linkageOf(g.decl)) |k| k.unprotected else false)) {
         canary = try x.canary(m);
-        canary.dynamic = l.dynamic;
+        canary.dynamic = moves;
         canary.last = last;
         // An exception that finds nobody in this function leaves it without a return.
         canary.noreturn_ = gen_unwind.on(&l);
@@ -676,6 +684,10 @@ pub const Lower = struct {
     va: struct { on: bool = false, gp: u32 = 0, sse: u32 = 0, stack: i64 = 0, area: u32 = none } = .{},
     volatile_locals: bool = false,
     dynamic: bool = false,
+    /// Calls with a `ms_member.Block` whose arguments are being computed, and a variable with the stack
+    /// pointer from before the outermost of them, or 0.
+    blocks_open: u32 = 0,
+    pending: u32 = none,
     /// The function is only made for `inline_.keep`, and never runs as it is.
     keeping: bool = false,
     /// Registers that blobs and calls with another convention write.
@@ -807,7 +819,11 @@ pub const Lower = struct {
             if (u.options.arc) return l.fail("coroutines are not supported yet with ARC");
             return gen_coroutine.start(l, d);
         }
-        try l.parameters(d);
+        if (l.g.what == .invoker) {
+            try l.parametersOf(d, false);
+            l.this_slot = try l.newSlot(8, 8);
+            try l.store(l.ptr, try l.slotRef(l.this_slot), try l.addr(try l.temp(1, 1)), false);
+        } else try l.parameters(d);
         if (l.g.what == .thunk and !u.target.msvc()) try gen_virtual.moveThis(l);
         if (u.target.msvc()) try ms_gen.ownParameters(l, d);
         try gen_arc.parameters(l, d);
@@ -1035,6 +1051,14 @@ pub const Lower = struct {
         return slot;
     }
     /// At the end of the block a function begins with.
+    /// A word in memory that is 0 when the function begins.
+    pub fn zeroedSlot(l: *Lower) Error!u32 {
+        const slot = try l.newSlot(8, 8);
+        const zero = try l.atEntry(.{ .op = .iconst, .ty = l.ptr });
+        const to = try l.atEntry(.{ .op = .slot, .ty = l.ptr, .aux = slot });
+        _ = try l.atEntry(.{ .op = .store, .ty = l.ptr, .a = to, .c = zero });
+        return slot;
+    }
     fn atEntry(l: *Lower, inst: ir.Inst) Error!V {
         if (l.cur == 0) return l.add(inst);
         const end = l.f.blocks[0].last;
@@ -1200,6 +1224,7 @@ pub const Lower = struct {
             .void => .none,
             .bool => .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } },
             .nullptr, .pointer, .lref, .rref, .func => l.ptrRep(),
+            .other_pointer => .{ .int = .{ .ty = if (l.ptr == .i64) .i32 else .i64, .bits = if (l.ptr == .i64) 32 else 64, .signed = !t.node(ty).flags.unsigned } },
             .member_ptr => if (l.u.target.msvc()) ms_member.repOf(l, ty) else if (t.kind(t.node(ty).a) == .func) .mem else .{ .int = l.ptrDiff() },
             .enum_ => l.repOf(l.m.valueType(ty)),
             .bf16, .fp16, .float16 => .half,
@@ -1672,6 +1697,8 @@ pub const Lower = struct {
         const ty = u.decl(d).ty;
         const variadic = u.types.node(ty).flags.variadic;
         try l.convention(ty, with_this);
+        // A lambda as a pointer: there may be more than one way to call that.
+        if (l.g.what == .invoker and l.g.n != 0) l.how = @fromBackingInt(@as(u8, @intCast(l.g.n)));
         try sve_.enter(l, ty, variadic);
         if (l.how.isForeign()) l.foreign = ms_member.abiFor(l.abi, l.how);
         var s = l.newState(variadic);
@@ -2185,9 +2212,16 @@ pub const Lower = struct {
         if (r.kind == .pointer) _ = try list.add(.{ try l.addr(dst), r.parts[0].loc });
         var vrs: [12]more_calls.Vr = undefined;
         var nvrs: usize = 0;
+        var inside: ?ms_member.Block = null;
         for (args) |a0| {
             var a = a0;
             if (a.begins) |t| s.begin(t.*);
+            if (a.block) |b| {
+                inside = b;
+                const p = s.arg(a.t, a.named);
+                if (p.kind != .stack or @as(Loc, @bitCast(p.parts[0].loc)).n != a.place) return l.fail("an object by value as an argument of such a function is not supported");
+                continue;
+            }
             switch (try scalable.add(l, &s, &a)) {
                 .no => {},
                 .done => continue,
@@ -2320,8 +2354,17 @@ pub const Lower = struct {
                 tgt = none;
             }
         }
+        if (inside) |*b| {
+            sym = try ms_member.callIn(l, b, &list, sym, tgt);
+            tgt = none;
+            o.gp |= (1 << 7) | (1 << 3);
+            l.touched_gp |= (1 << 7) | (1 << 3);
+            o.stack = 0;
+            o.pop = 0;
+        }
         const two = if (nvrs != 0) try more_calls.vectorsPpc(l, sym, tgt, list.slice(), o, vrs[0..nvrs]) else try l.rawCall(sym, tgt, list.slice(), o);
         v[0..2].* = two;
+        if (inside) |*b| try ms_member.endBlock(l, b);
         if (third) |part| _ = try l.blob("\tfstpl (%rcx)\n", &.{.{ try l.addr(at(dst, part.off)), Loc.gp(1) }}, .{});
         if (scalable.next.result != null) return .{ .at = dst };
         switch (r.kind) {
@@ -2487,6 +2530,7 @@ pub const Lower = struct {
         const gives = l.returnsThis(f, v);
         const rep: Rep = if (gives) l.ptrRep() else .none;
         l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
+        try l.convention(l.u.decl(f).ty, true);
         _ = try l.call(.{ .sym = try l.m.calleeOf(g) }, l.u.types.node(l.u.decl(f).ty).flags.variadic, rep, try l.abiRep(rep, 0), args, g.noreturn_, null);
     }
 

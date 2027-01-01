@@ -159,11 +159,16 @@ Windows. Functions that must not throw leave calls out of the table, which ends 
 **Visual C++** (`Target.libc = .msvc`: x86-64, ARM64 and 32-bit x86) has an ABI of its own, in the files `ms_*.sig`: names
 (`ms_mangle`), places in classes and pointers to members (`ms_layout`, `ms_member`), tables (`ms_vtable`, `ms_tables`), calls
 and code (`ms_gen`), exceptions (`ms_eh`), `__declspec` and other words (`ms_attr`, `ms_syntax`), macros (`ms_target`), the
-functions of `<intrin.h>` that are no functions (`ms_intrinsics`). Exceptions are thrown with `_CxxThrowException` and its
+functions of `<intrin.h>` that are no functions (`ms_intrinsics`), `__asm { }` (`ms_asm`). Exceptions are thrown with `_CxxThrowException` and its
 descriptions of types, so they pass to and from code of `cl`; the functions made here catch them with landing pads and a
 personality function of their own, `__sig_eh_personality`, which the header `__msvc_exceptions.h` of the caller has. On 32-bit
-x86 exceptions are refused, as are `__try`, by-value arguments of classes that cannot be copied as bytes there, and `__vectorcall`
-with more floats than fit.
+x86 an object that cannot be copied as bytes is made right among the arguments of the call: the top of `ms_member.sig` has the
+rules. `T *__ptr32` with 64 bits and `T *__ptr64` with 32 are types of their own (`types.Kind.other_pointer`) that are only kept:
+read, they are the usual pointer. `__asm` becomes an `asm` of GCC in the syntax of Intel; variables of the file are in its
+text, others get a register for their address, or a copy on the stack when there is none left.
+
+Refused: `__try`, `__vectorcall` with more floats than fit; on 32-bit x86 a `try` within an argument of a call with such an
+object, and covariant results of functions that take one.
 
 **thread_local variables** that need code are reached through a function that has them begin (`_ZTW...`), as the ABI
 says; `_ZTH...` exists where a file has something to do for them. All of a file begin when a thread first uses one of
@@ -310,7 +315,7 @@ Lines are estimates.
 | The refusals above | 1000 |
 | Coroutines: no memory where the caller could give it (needs their calls inlined, or Clang's `coro_await_elidable`) | 600 |
 | The tests of libc++ | 3000 changed |
-| Visual C++: exceptions on 32-bit x86, `__try` | 1000 |
+| Visual C++: `__try` in C++ | 700 |
 
 All sources of libunwind (3), libc++abi (18) and libc++ (62) are read, and programs with iostreams, exceptions, threads,
 containers, `std::format`, `<regex>`, `<filesystem>`, `<ranges>` and `std::async` print the same on 15 processors under Linux.

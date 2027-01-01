@@ -325,9 +325,112 @@ pub fn function(l: *Lower, o: V, ty: Type, v: Value) Error![2]V {
 /// Whether an argument of a class is passed by its address: it cannot be copied as bytes. One of a
 /// register's size can be, even when it has a destructor; the function called has the copy then.
 pub fn byAddress(l: *Lower, ty: Type) Error!bool {
-    if (!try isIndirect(l, ty)) return false;
-    if (l.m.arch == .x86) return l.fail("an object of a class with a copy constructor as an argument by value is not supported yet on 32-bit Windows");
-    return true;
+    return l.m.arch != .x86 and try isIndirect(l, ty);
+}
+/// 32-bit x86: an argument of such a class is made right where the function looks for it, among the
+/// arguments on the stack. Nobody can move it there.
+pub fn inPlace(l: *Lower, ty: Type) Error!bool {
+    return l.m.arch == .x86 and l.u.target.msvc() and !l.u.types.isRef(ty) and try isIndirect(l, ty);
+}
+pub fn anyInPlace(l: *Lower, params: []const u32) Error!bool {
+    for (params) |p| if (try inPlace(l, l.u.decl(p).ty)) return true;
+    return false;
+}
+
+/// The memory for the arguments of a call that has some of those. It is taken from the stack before
+/// the first argument is computed; the stack begins there when the function is called, and is what
+/// it was behind the call.
+pub const Block = struct {
+    p: V,
+    saved: V,
+    outermost: bool,
+};
+/// `offs`: for each argument in `tys` where it lies if it is made there.
+pub fn block(l: *Lower, fty: Type, is_method: bool, tys: []const Type, named: usize, offs: []?u32) Error!?Block {
+    const u = l.u;
+    for (tys) |ty| {
+        if (try inPlace(l, ty)) break;
+    } else return null;
+    try l.convention(fty, is_method);
+    var s = l.newState(u.types.node(fty).flags.variadic);
+    l.how = .usual;
+    const pointer = try l.abiRep(l.ptrRep(), 0);
+    const result = u.types.node(fty).a;
+    const r: lower.Result = if (u.types.kind(result) == .void) .{ .rep = .none, .t = try l.abiRep(.none, 0) } else try l.resultFor(result, is_method);
+    if (r.hidden == .usual) _ = s.ret(r.t) else if (r.hidden == .first) _ = s.arg(pointer, true);
+    if (is_method) _ = s.arg(pointer, true);
+    if (r.hidden == .second) _ = s.arg(pointer, true);
+    for (tys, offs, 0..) |ty, *off, i| {
+        const pass = s.arg(if (u.types.isRef(ty)) pointer else try l.abiType(ty, false), i < named);
+        off.* = null;
+        if (!try inPlace(l, ty)) continue;
+        if (pass.kind != .stack) return l.fail("an object by value as an argument of such a function is not supported");
+        off.* = @as(opt.ir.Loc, @bitCast(pass.parts[0].loc)).n;
+    }
+    const saved = try l.stackPointer();
+    const outermost = l.blocks_open == 0;
+    if (outermost) {
+        if (l.pending == base.none) l.pending = try l.zeroedSlot();
+        try l.store(l.ptr, try l.slotRef(l.pending), saved, false);
+    }
+    l.blocks_open += 1;
+    // Room for what a constructor is given behind the arguments.
+    return .{ .p = try l.allocate(try l.con(l.ptr, s.stack + 8), 4), .saved = saved, .outermost = outermost };
+}
+/// The stack is what it was before `b`.
+pub fn endBlock(l: *Lower, b: *const Block) Error!void {
+    l.blocks_open -= 1;
+    try l.setStack(b.saved);
+    if (b.outermost) try l.store(l.ptr, try l.slotRef(l.pending), try l.con(l.ptr, 0), false);
+}
+/// Where a handler begins: a call whose arguments were being computed will not be made any more.
+pub fn dropBlocks(l: *Lower) Error!void {
+    if (l.pending == base.none) return;
+    const to = try l.slotRef(l.pending);
+    const p = try l.load(l.ptr, to, false);
+    const some = try l.newBlock();
+    const go = try l.newBlock();
+    try l.branch(try l.cmpc(.ne, l.ptr, p, 0), some, go, 0);
+    l.cur = some;
+    try l.setStack(p);
+    try l.store(l.ptr, to, try l.con(l.ptr, 0), false);
+    try l.enter(go);
+}
+/// The call itself: what is on the stack is stored in `b`, and the stack begins there. Gives the
+/// text that calls `sym` or `target`.
+pub fn callIn(l: *Lower, b: *const Block, list: *base.List([2]u32), sym: u32, target: V) Error!u32 {
+    var n: u32 = 0;
+    for (list.slice()) |x| {
+        const loc: opt.ir.Loc = @bitCast(x[1]);
+        if (loc.kind == .stack) {
+            try l.store(l.f.typeOf(x[0]), .{ .p = b.p, .off = loc.n }, x[0], false);
+            continue;
+        }
+        if (loc.kind == .gp and loc.n != 1 and loc.n != 2) return error.Unsupported;
+        list.items[n] = x;
+        n += 1;
+    }
+    list.len = n;
+    _ = try list.add(.{ b.p, opt.ir.Loc.gp(0) });
+    // By its address, so that the function is seen to be used.
+    _ = try list.add(.{ if (sym != base.none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else target, opt.ir.Loc.gp(3) });
+    return l.m.blob("\tmovl %esp, %edi\n\tmovl %eax, %esp\n\tcalll *%ebx\n\tmovl %edi, %esp\n");
+}
+/// The function goes on at `g` by a jump, with its own arguments but another object.
+pub fn jumpTo(l: *Lower, g: *Global, self: V) Error!void {
+    var s = l.newState(false);
+    s = .init(abiFor(l.abi, l.u.types.conventionOf(l.u.decl(g.decl).ty, true)), false);
+    var loc = s.arg(try l.abiRep(l.ptrRep(), 0), true).parts[0].loc;
+    const x: opt.ir.Loc = @bitCast(loc);
+    if (x.kind == .stack) {
+        try l.store(l.ptr, .{ .p = try l.incoming(), .off = 8 + @as(i64, x.n) }, self, false);
+        loc = opt.ir.Loc.gp(1);
+    }
+    const to = try l.addr(try l.global(g));
+    const e = try l.f.newExtra(5);
+    l.f.extra[e..][0..5].* = .{ 2, self, loc, to, opt.x86_32.tail };
+    _ = try l.add(.{ .op = .ret, .aux = e, .imm = 2 });
+    l.cur = try l.newBlock();
 }
 fn isIndirect(l: *Lower, ty: Type) Error!bool {
     const u = l.u;

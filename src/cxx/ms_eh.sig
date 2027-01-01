@@ -1,4 +1,4 @@
-//! @zpm/cxx: exceptions of Visual C++ on processors with 64 bits: what describes a thrown type for
+//! @zpm/cxx: exceptions of Visual C++: what describes a thrown type for
 //! `_CxxThrowException`, what a handler wants, and the functions that stand for those of the
 //! Itanium ABI. They, and how it all works while the program runs, are in the header
 //! `__msvc_exceptions.h`, which whoever calls this front end puts in front of the source.
@@ -8,6 +8,9 @@
 //! our own; the exceptions themselves are those of Visual C++, so its library throws and catches
 //! them as well. A landing pad may run with the stack pointer further down than the function left
 //! it: slots have to be found from the frame pointer (`landing.byFrame`).
+//!
+//! 32-bit x86 has no tables that say where functions are. There each function that needs it puts
+//! itself into a list while it runs (`landing.inList`), and notes before a call where it is.
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -41,6 +44,8 @@ pub fn nameOf(l: *Lower, itanium: []const u8) Error![]const u8 {
         .{ "__cxa_end_catch", "__sig_eh_end", true },
         .{ "__cxa_get_exception_ptr", "__sig_eh_part", true },
         .{ "__cxa_rethrow", "__sig_eh_rethrow", true },
+        // That of the library has the convention of Windows, with a name of its own on 32-bit x86.
+        if (l.m.arch == .x86) .{ "__cxa_throw", "__sig_eh_throw", true } else .{ "__cxa_throw", "_CxxThrowException", false },
         .{ "_Unwind_Resume", "__sig_eh_resume", false },
         .{ "_ZSt9terminatev", "__std_terminate", false },
         .{ "__cxa_guard_abort", "_Init_thread_abort", false },
@@ -132,13 +137,13 @@ pub fn write(m: *Module, a: *base.Arena, g: *const Global) Error!ms_tables.Out {
     var o: ms_tables.Out = undefined;
     switch (g.what) {
         .handler => {
-            o = try .init(m, a, 2);
+            o = try .init(m, a, 3);
             o.int(g.n);
             o.int(0);
             try o.global(try ms_tables.descriptorOf(m, g.ty));
         },
         .throw_info => {
-            o = try .init(m, a, 2);
+            o = try .init(m, a, 4);
             o.int(g.n);
             if (u.classType(g.ty) != null and lower.needsDestroying(u, g.ty)) {
                 try o.short(try m.functionOf(try m.special(u.classType(g.ty).?, .destructor, 0), .complete));
@@ -154,7 +159,7 @@ pub fn write(m: *Module, a: *base.Arena, g: *const Global) Error!ms_tables.Out {
         },
         .catchable => {
             const way = (try waysOf(m, a, g.ty))[g.n];
-            o = try .init(m, a, 4);
+            o = try .init(m, a, 7);
             var flags: u32 = 1;
             var copy: ?*Global = null;
             if (u.classType(way.ty)) |c| {

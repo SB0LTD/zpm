@@ -33,6 +33,17 @@ pub fn newAlign(t: Target) u32 {
     return if (t.arch == .riscv32 and t.libc == .musl) 16 else 8;
 }
 
+/// How far apart two threads should have what each of them writes, and how much is surely together.
+pub fn cacheLines(t: Target) [2]u32 {
+    return switch (t.arch) {
+        .aarch64 => .{ if (t.os == .macos) 128 else 256, 64 },
+        .mips, .mipsel, .mips64, .mips64el, .m68k, .powerpc, .sparc, .sparc64 => .{ 32, 32 },
+        .powerpc64, .powerpc64le => .{ 128, 128 },
+        .s390x => .{ 256, 256 },
+        else => .{ 64, 64 },
+    };
+}
+
 fn ones(w: *W, names: []const []const u8) W.Error!void {
     for (names) |n| try w.print("#define {s} 1\n", .{n});
 }
@@ -44,7 +55,7 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
         .x86 => {
             try ones(w, &.{ "__i386", "__i386__", "i386", "__MMX__", "__SSE__", "__SSE2__", "__FXSR__", "__SSE_MATH__", "__SSE2_MATH__", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
             if (!t.msvc()) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n");
-            if (t.os != .windows) try w.writeAll("#define __code_model_small__ 1\n");
+            try ones(w, &.{ "__code_model_small__", "__NO_MATH_INLINES" });
         },
         .arm, .thumb => {
             try ones(w, &.{ "__arm__", "__arm", "__ARM_32BIT_STATE", "__APCS_32__", "__VFP_FP__", "__ARM_EABI__", "__ARM_PCS", "__ARM_FP16_ARGS", "__ARM_FP16_FORMAT_IEEE", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
@@ -55,6 +66,7 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
         },
         .riscv64, .riscv32 => {
             try w.print("#define __riscv 1\n#define __riscv_xlen {d}\n", .{t.word() * 8});
+            try ones(w, &.{"__riscv_arch_test"});
             try ones(w, &.{"__riscv_cmodel_medany"});
         },
         .loongarch64 => {
@@ -83,6 +95,7 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
             try ones(w, if (t.isBig()) &.{"_BIG_ENDIAN"} else &.{"_LITTLE_ENDIAN"});
             // As GCC: only there everything has the registers for it.
             if (t.arch == .powerpc64le) try w.writeAll("#define __SIZEOF_FLOAT128__ 16\n#define __FLOAT128__ 1\n#define __ieee128 __float128\n");
+            try ones(w, &.{ "__HAVE_BSWAP__", "__NATURAL_ALIGNMENT__" });
             if (t.twoDoubles()) try w.writeAll("#define __SIZEOF_IBM128__ 16\n#define __ibm128 long double\n");
         },
         .s390x => try ones(w, &.{ "__s390__", "__s390x__", "__zarch__" }),

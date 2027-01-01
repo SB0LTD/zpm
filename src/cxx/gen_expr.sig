@@ -12,6 +12,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const layout = @import("layout.sig");
 const features = @import("features.sig");
 const classes = @import("class.sig");
@@ -944,6 +945,16 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     const a = t.kind(from);
     const b = t.kind(to);
     if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
+    if (a == .other_pointer) {
+        if (from.sameBare(to)) return x;
+        if (t.isInteger(to)) return l.convert(x, l.repOf(from), l.repOf(to));
+        return convertTo(l, i, try l.convert(x, l.repOf(from), l.ptrRep()), t.node(from).a, to, kind);
+    }
+    if (b == .other_pointer) {
+        var rep = l.ptrInt();
+        rep.signed = !t.node(to).flags.unsigned;
+        return l.convert(try convertTo(l, i, x, from, t.node(to).a, kind), .{ .int = rep }, l.repOf(to));
+    }
     if (vectors.isWide(t, from) or vectors.isWide(t, to)) return vectors.convert(l, x, from, to, kind);
     if (b == .member_ptr and u.target.msvc()) return if (a != .member_ptr) ms_member.make(l, to, none) else ms_member.convert(l, x, from, to, kind == .reinterpret);
     if (b == .member_ptr) {
@@ -987,19 +998,30 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
 // ---- calls ----
 
 /// The arguments of a function with these parameters, from `first` in the result on.
-pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize) Error![]Arg {
-    return argumentsIn(l, fty, list, first, false);
+pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize, is_method: bool) Error![]Arg {
+    return argumentsIn(l, fty, list, first, is_method, false);
 }
 /// `backwards`: the last one is computed first.
-fn argumentsIn(l: *Lower, fty: Type, list: u32, first: usize, backwards: bool) Error![]Arg {
+fn argumentsIn(l: *Lower, fty: Type, list: u32, first: usize, is_method: bool, backwards: bool) Error![]Arg {
     const u = l.u;
     const params = u.types.params_of(fty);
     const xs = u.list(list);
     const args = try l.m.work.take(Arg, first + xs.len);
+    const offs = try l.m.work.take(?u32, xs.len);
+    const tys = try l.m.work.take(Type, xs.len);
+    for (tys, 0..) |*t, k| t.* = if (k < params.len) params[k] else u.tree(xs[k]).ty.bare();
+    const block = try ms_member.block(l, fty, is_method, tys, params.len, offs);
     for (0..xs.len) |i| {
         const k = if (backwards) xs.len - 1 - i else i;
-        const ty = if (k < params.len) params[k] else u.tree(xs[k]).ty.bare();
+        const ty = tys[k];
         const a = &args[first + k];
+        if (block) |b| if (offs[k]) |off| {
+            const to: Ref = .{ .p = b.p, .off = off };
+            try l.make(xs[k], to, ty.bare());
+            try gen_unwind.keepPlace(l, to, ty, .complete, 0);
+            a.* = .{ .x = .none, .ty = ty, .t = try l.abiType(ty, false), .named = k < params.len, .block = b, .place = off };
+            continue;
+        };
         a.* = try argument(l, xs[k], ty);
         a.named = k < params.len;
     }
@@ -1023,6 +1045,7 @@ fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
 /// The object, reference or value of type `ty` at `r` as an argument.
 pub fn passed(l: *Lower, ty: Type, r: Ref) Error!Arg {
     if (l.u.types.isRef(ty) or try l.byAddress(ty)) return .{ .x = .{ .v = try l.addr(r) }, .t = try l.abiRep(l.ptrRep(), 0) };
+    if (try ms_member.inPlace(l, ty)) return l.fail("an object of a class with a copy constructor that is passed on is not supported here on 32-bit Windows");
     const t = try l.abiType(ty, false);
     if (t.size == 0) return .{ .x = .none, .t = t };
     // An empty class that takes a register is a byte of any value.
@@ -1122,7 +1145,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         } else {
             const plain = x.flags.alt and copiesPlainly(u, f);
             const from = if (plain) try addressed(l, u.list(x.b)[0]) else null;
-            if (x.flags.alt and !plain) before = try arguments(l, u.decl(f).ty, x.b, 1);
+            if (x.flags.alt and !plain) before = try arguments(l, u.decl(f).ty, x.b, 1, true);
             self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
             try ubsan.object(l, c.a, c.flags.arrow, .member_call, self.?);
             if (from) |r| {
@@ -1184,7 +1207,7 @@ fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
         }
     }
     if (before == null) depth = l.m.cleanups.len;
-    const args = before orelse try argumentsIn(l, fty, x.b, if (self != null) 1 else 0, x.flags.alt);
+    const args = before orelse try argumentsIn(l, fty, x.b, if (self != null) 1 else 0, self != null, x.flags.alt);
     // From here on objects given by value are the function's.
     if (u.target.msvc()) gen_unwind.finish(l, depth);
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
@@ -1203,7 +1226,7 @@ fn libraryCall(l: *Lower, x: *const Tree, c: *const Tree, into: ?Ref) Error!Valu
     const u = l.u;
     const rec = u.records.at(c.a).*;
     const fty = u.types.pointee(c.ty);
-    const args = try arguments(l, fty, x.b, 0);
+    const args = try arguments(l, fty, x.b, 0, false);
     if (x.loc != 0) l.loc = x.loc;
     const result = u.types.node(fty).a;
     const r = try l.resultOf(result);
@@ -1261,7 +1284,7 @@ fn special(l: *Lower, f: u32, o: V, args: u32, qualified: bool) Error!?Value {
         if (!u.classOf(class).trivial_destructor) try l.callMember(f, .complete, o, &.{});
         return .none;
     }
-    if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a))) };
+    if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a, lambdas.wayOf(u, f).?))) };
     if (copiesPlainly(u, f)) {
         const from = try addressed(l, u.list(args)[0]);
         try gen_object.copyObject(l, .{ .p = o }, from, u.decl(class).ty, true);

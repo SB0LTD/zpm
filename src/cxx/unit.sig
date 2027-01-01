@@ -251,6 +251,8 @@ pub const Func = struct {
     returns_inside: bool = false,
     /// The body's result is not known yet: `auto`.
     deduce_result: bool = false,
+    /// The variable that has what an `__asm` of Visual C++ left as the result (ms_asm.sig), or none.
+    asm_result: u32 = none,
     /// `auto` or `decltype_auto` when that was written for the result: a part of the names of Visual C++.
     auto_result: types.Kind = .void,
     /// Parameters: declarations, `nparams` from `params` in `extra`.

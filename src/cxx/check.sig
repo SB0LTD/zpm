@@ -181,6 +181,14 @@ pub fn toSwitch(p: *Parser, e: u32) Error!u32 {
 const Wanted = enum { integral, arithmetic, pointer };
 
 /// The value a class converts to for a built-in operator; null when there is not exactly one.
+/// Whether a lambda has no other conversion than `d`.
+fn onlyWay(u: *const unit.Unit, d: u32) bool {
+    var k = u.scope(u.decl(d).scope).first;
+    while (k != none) : (k = u.decl(k).sibling) {
+        if (k != d and u.decl(k).kind == .function and lambdas.wayOf(u, k) != null) return false;
+    }
+    return true;
+}
 fn classTo(p: *Parser, e: u32, wanted: Wanted) Error!?u32 {
     const u = p.u;
     const t = &u.types;
@@ -191,6 +199,7 @@ fn classTo(p: *Parser, e: u32, wanted: Wanted) Error!?u32 {
     for (0..f.items(u).len) |i| {
         const d = u.stack.items[f.mark + i];
         if (u.decl(d).kind != .function or u.funcOf(d).explicit) continue;
+        if (lambdas.wayOf(u, d)) |way| if (way == .thiscall or way == .stdcall or way == .fastcall) if (!onlyWay(u, d)) continue;
         const r = t.deref(t.node(u.decl(d).ty).a).bare();
         const fits = switch (wanted) {
             .integral => t.isInteger(r) or t.kind(r) == .enum_,
@@ -324,7 +333,12 @@ fn typed(p: *Parser, x: *const Tree) Error!Tree {
         .delete => return delete(p, x),
         .type_id => {
             const s = u.std_scope;
-            const d = if (s == none) none else u.named(s, u.known.type_info);
+            var d = if (s == none) none else u.named(s, u.known.type_info);
+            // Visual C++ has the class itself outside, and `std` names it.
+            if (d == none or u.decl(d).kind != .class) if (u.target.msvc()) {
+                const outer = u.named(unit.Unit.global, u.known.type_info);
+                if (outer != none) d = outer;
+            };
             if (d == none or u.decl(d).kind != .class) return p.failAt(x.loc, "typeid needs <typeinfo>", none);
             y.ty = try t.withCv(u.decl(d).ty, true, false);
             y.category = .lvalue;
@@ -1499,7 +1513,20 @@ fn cast(p: *Parser, x: *const Tree) Error!Tree {
     const kind: unit.CastKind = @fromBackingInt(x.sub);
     if (x.value != 0 and u.options.arc) return objc_expr.bridge(p, x);
     var y = x.*;
+    if (t.kind(x.ty) == .other_pointer and kind != .implicit and kind != .bit) {
+        y.ty = t.valueOf(x.ty);
+        return u.tree(try convert_.implicit(p, try p.make(y), x.ty.bare())).*;
+    }
     const target = x.ty;
+    if (u.target.word() == 4 and t.isInteger(target) and (kind == .c_style or kind == .reinterpret)) {
+        // As a number it has all its 64 bits.
+        const from = t.unatomic(u.tree(x.a).ty).bare();
+        if (t.kind(from) == .other_pointer) {
+            y.a = try convert_.implicit(p, x.a, from);
+            castTo(p, &y, target);
+            return y;
+        }
+    }
     const e = if (t.isRef(target) or t.kind(target) == .pointer or t.kind(target) == .member_ptr) x.a else try single(p, x.a);
     y.a = e;
     castTo(p, &y, target);

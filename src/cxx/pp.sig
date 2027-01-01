@@ -568,9 +568,11 @@ pub const Preprocessor = struct {
                 .raw_string => "the raw string is not closed",
                 .none => unreachable,
             };
+            // It may be in a comment of `__asm { }` (ms_asm.sig); nothing else takes such a token.
+            const comment = o.lexer.problem == .char and t.kind == .other and p.options.features.msvc;
             o.lexer.problem = .none;
             // An apostrophe in #error text is fine.
-            if (!p.in_directive) return p.log.fail(t.loc, text, none);
+            if (!p.in_directive and !comment) return p.log.fail(t.loc, text, none);
         }
         return t;
     }
@@ -2145,7 +2147,8 @@ pub const Preprocessor = struct {
             },
             .number => {
                 const n = literal.number(p.symbols.text(p.args.at(at).sym), 64) catch return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
-                const precise = if (p.options.features.c) literal.bitPrecise(n.suffix) else null;
+                const bits = if (p.options.features.msvc) literal.withBits(n.suffix) else null;
+                const precise = if (bits) |x| x.unsigned else if (p.options.features.c) literal.bitPrecise(n.suffix) else null;
                 if (n.float or (n.suffix.len != 0 and precise == null) or n.int > std.math.maxInt(u64)) return p.log.fail(loc, "bad number '{s}' in the condition", p.args.at(at).sym);
                 const v: u64 = @intCast(n.int);
                 return .{ .v = v, .unsigned = n.unsigned or (precise orelse false) or (v >> 63) != 0 };

@@ -70,13 +70,14 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
         // `__FreeBSD__` is the version.
         .freebsd, .playstation, .haiku, .fuchsia, .none, .uefi => "",
         .netbsd => "#define __NetBSD__ 1\n",
-        .openbsd => "#define __OpenBSD__ 1\n",
+        .openbsd => "#define __OpenBSD__ 1\n#define __STDC_NO_THREADS__ 1\n",
         .dragonfly => "#define __DragonFly__ 1\n#define __DragonFly_cc_version 100001\n",
         .hurd => "#define __GNU__ 1\n#define __gnu_hurd__ 1\n#define __MACH__ 1\n",
         .illumos => "#define __sun 1\n#define __sun__ 1\n#define sun 1\n#define __illumos__ 1\n#define __svr4__ 1\n#define __SVR4 1\n",
         .serenity => "#define __serenity__ 1\n",
     };
     try w.writeAll(own);
+    if (t.system == .freebsd) try w.writeAll("#define __KPRINTF_ATTRIBUTE__ 1\n#define __STDC_MB_MIGHT_NEQ_WC__ 1\n");
     if (t.system == .haiku) try w.writeAll("#define __HAIKU__ 1\n");
     if (t.system == .fuchsia) try w.writeAll("#define __Fuchsia__ 1\n");
     if (isUnix(t)) try w.writeAll("#define __unix 1\n#define __unix__ 1\n#define unix 1\n");

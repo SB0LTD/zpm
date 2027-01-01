@@ -684,15 +684,27 @@ fn capture(p: *Parser, c: u32, f: u32, d: u32, where: u32) Error!void {
 }
 
 /// Without captures it becomes a pointer to a function. `a` of the conversion is the call operator:
-/// the function pointed to calls it with no object.
+/// the function pointed to calls it with no object. On 32-bit Windows there is one for each way to
+/// call a function, as Clang and Visual C++ have it.
 fn pointerConversion(p: *Parser, c: u32) Error!void {
+    const u = p.u;
+    const ty = u.decl(u.classOf(c).call).ty;
+    var info = u.types.funcInfo(ty);
+    // What goes without saying for a function is not the same as for a member.
+    if (info.convention == .cdecl) info.convention = .usual;
+    if (info.convention == .usual and !info.variadic and u.target.hasConventions() and u.target.os == .windows) {
+        try pointerWith(p, c, .thiscall);
+        if (u.target.msvc()) for ([_]types.Convention{ .stdcall, .fastcall }) |way| try pointerWith(p, c, way);
+    }
+    return pointerWith(p, c, info.convention);
+}
+fn pointerWith(p: *Parser, c: u32, convention: types.Convention) Error!void {
     const u = p.u;
     const call = u.classOf(c).call;
     const ty = u.decl(call).ty;
     var info = u.types.funcInfo(ty);
     info.cv = 0;
-    // What goes without saying for a function is not the same as for a member.
-    if (info.convention == .cdecl) info.convention = .usual;
+    info.convention = convention;
     const plain = try u.types.func(u.types.node(ty).a, u.types.params_of(ty), info);
     const pointer = try u.types.pointer(plain);
     const scope = try u.newScope(.function, u.decl(c).inner, none);
@@ -707,4 +719,9 @@ fn pointerConversion(p: *Parser, c: u32) Error!void {
         .a = call,
     }, .{ .role = .conversion, .synthesized = true, .params = u.extra.len });
     u.scope(scope).decl = f;
+}
+/// How the function that conversion `f` of a lambda gives wants to be called; null: `f` is none.
+pub fn wayOf(u: *const unit.Unit, f: u32) ?types.Convention {
+    if (u.funcOf(f).role != .conversion or !u.funcOf(f).synthesized) return null;
+    return u.types.node(u.types.pointee(u.types.node(u.decl(f).ty).a)).convention;
 }

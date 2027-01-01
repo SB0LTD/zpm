@@ -10,6 +10,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const lookup = @import("lookup.sig");
 const site_ = @import("site.sig");
 const dealloc = @import("dealloc.sig");
@@ -256,7 +257,7 @@ fn construct(l: *Lower, f: u32, to: Ref, list: u32, v: mangle.Variant) Error!voi
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const backs = l.nbacks;
-    const args = try gen_expr.arguments(l, u.decl(f).ty, list, 0);
+    const args = try gen_expr.arguments(l, u.decl(f).ty, list, 0, true);
     try l.callMember(f, v, try l.addr(to), args);
     if (l.nbacks != backs) try gen_arc.writeBack(l, backs);
 }
@@ -599,7 +600,7 @@ pub fn copyObject(l: *Lower, to: Ref, from: Ref, ty: Type, part: bool) Error!voi
 pub fn copier(l: *Lower, d: u32, v: mangle.Variant) Error!void {
     const u = l.u;
     const x = u.funcOf(d).*;
-    if (x.role == .conversion) return l.returnValue(.{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(d).a))) });
+    if (x.role == .conversion) return l.returnValue(.{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(d).a, lambdas.wayOf(u, d).?))) });
     if (!classes.isCopyLike(u, d)) return l.fail("this function made by the compiler is not supported yet");
     const class = u.memberOf(d).?;
     const ty = u.decl(class).ty;
@@ -1011,7 +1012,7 @@ pub fn new(l: *Lower, i: u32, x: *const Tree) Error!Value {
     } else {
         const c = u.tree(x.b).*;
         const fty = u.decl(f).ty;
-        const args = try gen_expr.arguments(l, fty, c.b, 0);
+        const args = try gen_expr.arguments(l, fty, c.b, 0, false);
         if (placed) {
             // The function does nothing else.
             raw = args[1].x.v;

@@ -273,6 +273,22 @@ test "names with 32 bits" {
     });
 }
 
+test "attributes of templates of classes" {
+    try names(x64,
+        \\template<class... T> struct __declspec(empty_bases) Tup {}; template<> struct __declspec(empty_bases) Tup<> { int a; };
+        \\template<class T> struct __declspec(empty_bases)
+        \\    Tup<T> { T a; }; template<class... T> Tup(T...) -> Tup<T...>;
+        \\void f(Tup<>); void g(Tup<int>); int h = Tup<int>{}.a + Tup<>{}.a;
+    , &.{ "?f@@YAXU?$Tup@$$V@@@Z", "?g@@YAXU?$Tup@H@@@Z" });
+}
+
+test "a lambda for every way to call a function" {
+    try names(x86,
+        \\void a(int (__stdcall *)(int)); void b(int (__cdecl *)(int)); void c(int (__fastcall *)(int)); void d(int (__thiscall *)(int));
+        \\void all() { auto f = [](int x) { return x; }; a(f); b(f); c(f); d(f); int (*p)(int) = +f; if (f) p(1); }
+    , &.{ "?a@@YAXP6GHH@Z@Z", "?b@@YAXP6AHH@Z@Z" });
+}
+
 test "strings, tables and type information" {
     const ms = @import("ms_mangle.sig");
     var x: Program = undefined;

@@ -185,7 +185,7 @@ fn unify(d: *Deduced, pattern: Type, given: Type, more: bool) Error!bool {
     if (n.kind == .template_id) return unifyTemplate(d, &n, given);
     if (n.kind != g.kind) return false;
     switch (n.kind) {
-        .pointer, .lref, .rref, .complex, .atomic => return unify(d, n.a, g.a, more and n.kind == .pointer),
+        .pointer, .lref, .rref, .complex, .atomic, .other_pointer => return unify(d, n.a, g.a, more and n.kind == .pointer),
         .member_ptr => return try unify(d, .of(n.b), .of(g.b), false) and try unify(d, n.a, g.a, false),
         .array => {
             if (!try unify(d, n.a, g.a, more)) return false;

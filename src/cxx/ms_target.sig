@@ -17,9 +17,6 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define _MSC_EXTENSIONS 1
         \\#define _MSC_BUILD 1
         \\#define _INTEGRAL_MAX_BITS 64
-        \\#define _NATIVE_WCHAR_T_DEFINED 1
-        \\#define _WCHAR_T_DEFINED 1
-        \\#define _HAS_CHAR16_T_LANGUAGE_SUPPORT 1
         \\#define _CRT_USE_BUILTIN_OFFSETOF 1
         \\#define _MSVC_EXECUTION_CHARACTER_SET 65001
         \\#define _MT 1
@@ -32,8 +29,15 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\#define _int32 int
         \\#define __int64 long long
         \\#define _int64 long long
-        \\#define __wchar_t wchar_t
         \\#define __nullptr nullptr
+        \\#define __ptr32 __attribute__((__ptr32__))
+        \\#define _ptr32 __attribute__((__ptr32__))
+        \\#define __ptr64 __attribute__((__ptr64__))
+        \\#define _ptr64 __attribute__((__ptr64__))
+        \\#define __sptr __attribute__((__sptr__))
+        \\#define _sptr __attribute__((__sptr__))
+        \\#define __uptr __attribute__((__uptr__))
+        \\#define _uptr __attribute__((__uptr__))
         \\#define __w64
         \\#define _w64
         \\#define __unaligned
@@ -49,7 +53,11 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
         \\
     );
     try w.print("#define _MSC_VER {d}\n#define _MSC_FULL_VER {d}00000\n", .{ o.msc_version, o.msc_version });
-    try w.print("#define _MSVC_LANG {s}\n", .{target.standardValue(o)});
+    // The headers of C make a type `wchar_t` if nobody has it.
+    if (o.c) try w.writeAll("#define __wchar_t unsigned short\n") else {
+        try w.writeAll("#define _NATIVE_WCHAR_T_DEFINED 1\n#define _WCHAR_T_DEFINED 1\n#define _HAS_CHAR16_T_LANGUAGE_SUPPORT 1\n#define __wchar_t wchar_t\n");
+        try w.print("#define _MSVC_LANG {s}\n", .{target.standardValue(o)});
+    }
     if (o.rtti) try w.writeAll("#define _CPPRTTI 1\n");
     // The headers have a way without `try`, but do not take it on their own.
     try w.writeAll(if (o.exceptions) "#define _CPPUNWIND 1\n" else "#define _HAS_EXCEPTIONS 0\n");
@@ -58,10 +66,10 @@ pub fn predefined(t: Target, o: features.Options, w: *W) W.Error!void {
     switch (t.arch) {
         .x86_64 => try w.writeAll("#define _M_X64 100\n#define _M_AMD64 100\n"),
         .aarch64 => try w.writeAll("#define _M_ARM64 1\n"),
-        .x86 => try w.writeAll("#define _M_IX86 600\n#define _M_IX86_FP 2\n#define __ptr32\n#define _ptr32\n"),
+        .x86 => try w.writeAll("#define _M_IX86 600\n#define _M_IX86_FP 2\n"),
         else => {},
     }
-    if (t.word() == 8) try w.writeAll("#define _WIN64 1\n#define __ptr64\n#define _ptr64\n");
+    if (t.word() == 8) try w.writeAll("#define _WIN64 1\n");
     return ways(t, w);
 }
 /// UEFI: the same types and calls, but neither Windows nor its headers.

@@ -548,7 +548,7 @@ pub fn isData(p: *Parser, e: u32) Error!bool {
         .nothing => false,
     };
 }
-fn isStatic(u: *const unit.Unit, d: u32) bool {
+pub fn isStatic(u: *const unit.Unit, d: u32) bool {
     const x = u.decl(d);
     if (x.flags.static or x.flags.@"extern") return true;
     return switch (u.scope(x.scope).kind) {

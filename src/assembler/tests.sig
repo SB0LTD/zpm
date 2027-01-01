@@ -1009,6 +1009,7 @@ test "SPARC" {
         .{ "membar #StoreLoad", "\x81\x43\xe0\x02" },
         .{ "membar #StoreLoad|#StoreStore", "\x81\x43\xe0\x0a" },
         .{ "flushw", "\x81\x58\x00\x00" },
+        .{ "iflush %g2+0", "\x81\xd8\xa0\x00" },
         .{ "jmp %g4", "\x81\xc1\x00\x00" },
         .{ "call %g2", "\x9f\xc0\x80\x00" },
         .{ "illtrap 0", "\x00\x00\x00\x00" },

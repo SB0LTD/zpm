@@ -4,7 +4,8 @@
 //!
 //! The tree `asm_stmt`: `a` the text, `b` a list: how many outputs, inputs and clobbers, then
 //! name, constraint and expression of each operand, then the clobbers, then the labels of `asm goto`.
-//! `alt`: without operands, where `%` means nothing.
+//! `alt`: without operands, where `%` means nothing. `sub` 1 and 2: in the syntax of Intel (ms_asm.sig);
+//! 2: the text uses the frame pointer.
 //!
 //! `asm goto`: its labels are numbers behind the text (`7700:`); each puts its place in the list into a
 //! register, and the code after the `asm` looks at that. So what the text writes is there on all ways,
@@ -215,6 +216,8 @@ const Item = struct {
     mem: bool = false,
     /// Its value is that far above the stack pointer: no register was left for an address.
     pushed: ?u32 = null,
+    /// It is a copy, and there is the address to bring it back to.
+    home: ?u32 = null,
     imm: ?expansion.Operand.Value = null,
 
     /// It is on the x87 stack.
@@ -594,6 +597,24 @@ fn frameText(l: *Lower, store: bool, off: u32) lower.Error![]const u8 {
 }
 
 /// A register that has the same meaning everywhere in the program, besides the pointer to the frame.
+/// Brings a copy back, for a text of Visual C++: nothing is in ecx behind it.
+fn homeText(l: *Lower, size: u32, off: u32, home: u32) lower.Error![]const u8 {
+    const long = l.word() == 8;
+    const r: []const u8 = if (long) "r" else "e";
+    const s: []const u8 = if (long) "q" else "l";
+    var text = try l.format("\tmov{s} {d}(%{s}sp), %{s}cx\n", .{ s, home, r, r });
+    if (size < l.word()) return l.format("{s}\tpush{s} %{s}ax\n\tmov{s} {d}(%{s}sp), %{s}ax\n\tmov %{s}, (%{s}cx)\n\tpop{s} %{s}ax\n", .{
+        text, s, r, s, off + l.word(), r, r, switch (size) {
+            1 => "al",
+            2 => "ax",
+            else => "eax",
+        }, r, s, r,
+    });
+    var k: u32 = 0;
+    while (k < size) : (k += l.word()) text = try l.format("{s}\tpush{s} {d}(%{s}sp)\n\tpop{s} {d}(%{s}cx)\n", .{ text, s, off + k, r, s, k, r });
+    return text;
+}
+
 fn isKept(l: *const Lower, loc: u32) bool {
     const r: Loc = @bitCast(loc);
     // Only some systems keep x18.
@@ -1088,6 +1109,10 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         if (!it.out or it.want.both) s.in[k] |= own;
     };
 
+    // Says which label it was. Variables of a text of Visual C++ can do without a register, this cannot.
+    const way: ?u32 = if (x.sub != 0 and labels.len != 0) s.pick(.{ general(l), 0 }) orelse return l.no(i, too_many) else null;
+    if (way) |loc| s.out[0] |= State.bit(loc);
+
     // What goes in.
     var args: [2 * max_operands][2]u32 = undefined;
     var n: usize = 0;
@@ -1138,6 +1163,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             const loc = s.pickPointer(l) orelse {
                 // On an x86 the text can name memory without a register.
                 const chunk = @min(it.size, l.word());
+                if (x.sub == 2) return l.no(it.tree, "this __asm uses the frame pointer, and has too many variables for the registers it leaves");
                 if (it.out or (l.m.arch != .x86 and l.m.arch != .x86_64) or it.size == 0 or it.size > 16 or !std.math.isPowerOfTwo(it.size)) return l.no(it.tree, too_many);
                 it.pushed = above;
                 var done: u32 = 0;
@@ -1148,6 +1174,13 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
                     above += l.word();
                 }
                 it.mem = false;
+                if (x.sub != 0) {
+                    framed = true;
+                    it.home = above;
+                    args[n] = .{ try l.addr(r), Loc.stack(above) };
+                    n += 1;
+                    above += l.word();
+                }
                 continue;
             };
             s.in[0] |= State.span(l.m.arch, loc, 2);
@@ -1227,6 +1260,8 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         before = try l.format("{s}{s}", .{ try frameText(l, true, above), before });
         restore = try frameText(l, false, above);
         above += l.word();
+        // The text may push something: its copies are found from the frame pointer.
+        if (x.sub != 0) before = try l.format("{s}\tmov{s}\n", .{ before, if (l.word() == 8) "q %rsp, %rbp" else "l %esp, %ebp" });
     }
     // What comes out: two in registers the code generator knows, the others through memory.
     var o: lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] | filled_sse, .stack = std.mem.alignForward(u32, above, 16) };
@@ -1234,7 +1269,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
     var nret: usize = 0;
     var ways: []const u8 = "";
     if (labels.len != 0) {
-        const loc = (switch (l.m.arch) {
+        const loc = way orelse (switch (l.m.arch) {
             // `ldi` and `move.l #` are not for every register.
             .avr => s.pickSpan(general(l) & 0xffff_0000, 1),
             .m68k => s.pick(.{ general(l) & 0xff, 0 }),
@@ -1309,6 +1344,10 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         after = try l.format("{s}\tfstp %st(0)\n", .{after});
     };
 
+    for (items) |*it| if (it.home) |home| {
+        after = try l.format("{s}{s}", .{ try homeText(l, it.size, it.pushed.?, home), after });
+    };
+
     var ops: [2 * max_operands + max_labels]expansion.Operand = undefined;
     for (ops[0..count], items) |*to, *it| to.* = .{
         .name = it.name,
@@ -1318,7 +1357,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
         else if (tiedTo(items, it).wide) |w|
             .{ .reg = try wideName(l, w) }
         else if (it.pushed) |off|
-            .{ .mem = .{ .base = try regName(l, Loc.gp(more.pointers(l.m.arch).stack)), .disp = off } }
+            .{ .mem = .{ .base = try regName(l, Loc.gp(if (it.home != null) special.frame else special.stack)), .disp = off } }
         else if (it.mem)
             .{ .mem = .{ .base = try regName(l, it.reg.?) } }
         else if (tiedTo(items, it).want.half)
@@ -1341,7 +1380,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
             total += 1;
         }
     }
-    const text = try expanded(l, x.loc, template, ops[0..total]);
+    const text = try expanded(l, x.loc, template, ops[0..total], x.sub != 0);
     const own = l.m.marks();
     const r = try l.blob(try l.format("{s}{s}{s}{s}\n{s}{s}{s}{s}{s}", .{ pushes, before, own[0], text, own[1], ways, conditions, after, restore }), args[0..n], o);
 
@@ -1365,7 +1404,7 @@ pub fn code(l: *Lower, i: u32) lower.Error!V {
 }
 
 /// The template with its operands.
-fn expanded(l: *Lower, loc: u32, template: []const u8, ops: []const expansion.Operand) lower.Error![]const u8 {
+fn expanded(l: *Lower, loc: u32, template: []const u8, ops: []const expansion.Operand, intel: bool) lower.Error![]const u8 {
     l.m.number += 1;
     var diag: assembler.Diag = .{};
     const w = &l.m.work;
@@ -1380,12 +1419,13 @@ fn expanded(l: *Lower, loc: u32, template: []const u8, ops: []const expansion.Op
             },
         },
         .unique = l.m.number,
+        .intel = intel,
     }, w.mem[w.pos..], &diag) catch |e| switch (e) {
         error.NoSpace => return error.NoSpace,
         else => return l.m.fail(if (loc != 0) loc else l.loc, "asm: {s}", l.u.symbols.intern(diag.message()) catch none),
     };
     w.pos += text.len;
-    return text;
+    return if (intel) l.format("\t.intel_syntax noprefix\n{s}\n\t.att_syntax prefix\n", .{text}) else text;
 }
 
 /// The text of an `asm` in a function that has nothing else: its operands may only be constants.
@@ -1407,7 +1447,7 @@ pub fn naked(l: *Lower, i: u32) lower.Error![]const u8 {
             .value = v orelse return l.no(o[2], "an operand that is not constant in a naked function"),
         };
     }
-    return expanded(l, x.loc, template, ops[0..list[1]]);
+    return expanded(l, x.loc, template, ops[0..list[1]], x.sub != 0);
 }
 
 /// The labels at the end of the list of an `asm_stmt`.

@@ -562,6 +562,7 @@ fn readNew(p: *Parser, is_global: bool) Error!u32 {
         }
     } else {
         if (try withoutArguments(p)) |x| t = x else {
+            p.only_type = true;
             const s = try decls.specifiers(p, false);
             if (s.ty == types.no_type) return p.fail("a type is expected after 'new'");
             t = s.ty;
@@ -811,7 +812,7 @@ fn readPrimary(p: *Parser) Error!u32 {
             try p.expect(.less);
             const saved = p.greater_closes;
             p.greater_closes = true;
-            const t = try decls.typeId(p);
+            const t = try decls.typeAlone(p);
             p.greater_closes = saved;
             try p.expect(.greater);
             try p.expect(.l_paren);
@@ -962,6 +963,25 @@ fn construct(p: *Parser, t: Type, where: u32) Error!u32 {
 }
 
 // ---- names ----
+
+/// Whether a name means anything here.
+pub fn isKnown(p: *Parser, s: base.Sym) Error!bool {
+    const f = try lookup.unqualified(p.u, p.scope, s, p.limit, .any);
+    defer p.u.stack.len = f.mark;
+    return f.items(p.u).len != 0;
+}
+/// A name in `__asm { }`, with members behind it: `x`, `x.y`.
+pub fn nameForAsm(p: *Parser) Error!u32 {
+    const where = p.loc();
+    var e = if (p.at(.kw_this)) try readPrimary(p) else try readName(p, false);
+    if (p.u.tree(e).op == .nothing) return p.failAt(where, "a type is not supported in __asm", none);
+    while (p.at(.dot)) {
+        p.next();
+        e = try readMember(p, e, false, where);
+    }
+    if (!p.isDependentTree(e)) try check.settle(p, e);
+    return e;
+}
 
 /// A name as an expression. When it is a type: a tree `nothing` with the type in `a`.
 fn readName(p: *Parser, address: bool) Error!u32 {
@@ -1257,6 +1277,17 @@ pub fn numberFrom(p: *Parser, text: []const u8, where: u32) Error!u32 {
         const bits = @max(1, 128 - @as(u32, @clz(n.int))) + @intFromBool(!unsigned);
         if (bits > 128) return p.failAt(where, "_BitInt of more than 128 bits is not supported", none);
         return integer(p, where, n.int, try u.types.bitInt(bits, unsigned));
+    };
+    if (u.target.msvc() and !n.float) if (literal.withBits(n.suffix)) |x| {
+        // A number that is too large is cut off.
+        const k: types.Kind = switch (x.bits) {
+            8 => if (x.unsigned) .uchar else .char,
+            16 => if (x.unsigned) .ushort else .short,
+            32 => if (x.unsigned) .uint else .int,
+            64 => if (x.unsigned) .ullong else .llong,
+            else => if (x.unsigned) .uint128 else .int128,
+        };
+        return integer(p, where, n.int & maskOf(x.bits), .basic(k));
     };
     // `1.0i`: imaginary unless the program has such an operator.
     var imaginary = false;

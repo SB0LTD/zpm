@@ -662,6 +662,11 @@ pub const Debug = struct {
                 e.add(.byte_size, .{ .byte = @intCast(m.wordSize()) });
                 try d.typed(m, &e, .type, n.a);
             },
+            .other_pointer => {
+                e.tag = .pointer;
+                e.add(.byte_size, .{ .byte = @intCast(12 - m.wordSize()) });
+                try d.typed(m, &e, .type, t.pointee(n.a));
+            },
             .atomic => {
                 e.tag = .atomic;
                 try d.typed(m, &e, .type, n.a);

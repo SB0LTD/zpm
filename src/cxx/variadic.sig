@@ -63,8 +63,12 @@ pub fn declare(p: *Parser) base.Error!void {
     if (u.target.arch == .x86_64) if (u.symbols.find("__builtin_ms_va_list")) |ms| {
         _ = try u.declare(.{ .kind = .alias, .name = ms, .loc = 0, .scope = unit.Unit.global, .ty = try u.types.pointer(.basic(.char)) });
     };
-    const name = u.symbols.find("__builtin_va_list") orelse return;
     const t = &u.types;
+    const name = u.symbols.find("__builtin_va_list") orelse {
+        // The headers of Visual C++ write the type themselves.
+        if (u.target.msvc() and kindOf(u.target) == .pointer) u.va_list = try t.pointer(pointee(u.target));
+        return;
+    };
     const global = unit.Unit.global;
     const any = try t.pointer(.basic(.void));
     const int = Type.basic(.int);

@@ -10,6 +10,7 @@ const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const inline_asm = @import("inline_asm.sig");
+const ms_asm = @import("ms_asm.sig");
 const template = @import("template.sig");
 const classes = @import("class.sig");
 const check = @import("check.sig");
@@ -125,6 +126,13 @@ pub fn functionBody(p: *Parser, f: u32) Error!void {
     var d = u.scope(u.decl(f).inner).first;
     while (d != none) : (d = u.decl(d).sibling) {
         if (u.decl(d).kind == .label and !u.decl(d).flags.defined) return p.failAt(u.decl(d).loc, "there is no label with this name in the function", none);
+    }
+    const left = u.funcOf(f).asm_result;
+    if (left != none) {
+        const where = u.decl(f).loc;
+        const made_ = try p.make(.{ .op = .decl_stmt, .b = try u.makeList(&.{left}), .loc = where });
+        const e = try check.returned(p, try check.nameOf(p, left, where), where);
+        body = try p.make(.{ .op = .compound, .b = try u.makeList(&.{ made_, body, try p.make(.{ .op = .@"return", .a = e, .loc = where }) }), .loc = where });
     }
     if (u.options.c) body = try old_c.withVariables(p, f, before, body);
     if (u.funcOf(f).method != none) body = try objc_stmt.wholeBody(p, f, body);
@@ -496,7 +504,7 @@ pub fn statement(p: *Parser) Error!u32 {
         },
         .kw_try => return tryStatement(p),
         .at => if (try objc_stmt.statement(p)) |s| return s,
-        .kw_asm => return inline_asm.statement(p),
+        .kw_asm => return if (ms_asm.isHere(p)) ms_asm.statement(p) else inline_asm.statement(p),
         .kw_co_return => {
             p.next();
             const e = if (p.at(.semi)) none else if (p.at(.l_brace)) try exprs.bracedList(p) else try exprs.assignmentOrComma(p);

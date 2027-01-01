@@ -31,6 +31,7 @@ const tables = @import("tables.sig");
 const ms_eh = @import("ms_eh.sig");
 const objc = @import("objc.sig");
 const lower = @import("lower.sig");
+const ms_member = @import("ms_member.sig");
 const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
 const gen_arc = @import("gen_arc.sig");
@@ -77,7 +78,7 @@ pub fn on(l: *const Lower) bool {
 pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
     for ([_][]const u8{ "??2@", "??_U@" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
-    for ([_][]const u8{ "_CxxThrowException", "__sig_eh_rethrow", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
+    for ([_][]const u8{ "_CxxThrowException", "__sig_eh_throw", "__sig_eh_rethrow", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
     if (std.mem.eql(u8, name, "objc_exception_throw") or std.mem.eql(u8, name, "objc_exception_rethrow")) return true;
     for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
@@ -90,9 +91,7 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
-    // On 32-bit x86 a function puts itself into a list for them; nothing here writes that yet.
-    if (withoutTables(l)) return if (under(l, m.cleanups.len) == 0 and !l.quiet) null else l.fail(not_yet);
-    const gaps = l.quiet and m.format != .coff and !m.arch.isWasm();
+    const gaps = l.quiet and (m.format != .coff or (m.arch == .x86 and !l.u.target.msvc())) and !m.arch.isWasm();
     const first = m.chain.len;
     if (l.unwinding) {
         if (gaps) {
@@ -135,12 +134,6 @@ pub fn guard(l: *Lower) Error!?Guard {
     const action = try actionOf(l, first, cleanup);
     return .{ .action = action, .pad = try landing(l, try way(l, top), if (some) action else null) };
 }
-
-/// Visual C++ on 32-bit x86.
-fn withoutTables(l: *const Lower) bool {
-    return l.u.target.msvc() and l.ptr != .i64;
-}
-const not_yet = "exceptions of Visual C++ on 32-bit x86 are not supported yet; switch them off with -fno-exceptions";
 
 /// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
 fn under(l: *const Lower, n: u32) u32 {
@@ -423,18 +416,17 @@ pub fn forget(l: *Lower, ty: Type) void {
 
 pub fn throw(l: *Lower, x: *const Tree) Error!void {
     const m = l.m;
-    if (withoutTables(l)) return l.fail(not_yet);
     const ms = l.u.target.msvc();
     if (x.a == none) return raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     const ty = l.u.tree(x.a).ty.bare();
     const z = try l.measure(ty);
-    if (ms and z.alignment > 16) return l.fail("throwing an object with an alignment of more than 16 bytes is not supported for Visual C++");
+    if (ms and z.alignment > 2 * m.wordSize()) return l.fail("throwing an object with an alignment of more than two addresses is not supported for Visual C++");
     const p = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_allocate_exception"), l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
     const mark = m.cleanups.len;
     try push(l, .{ .kind = .exception, .p = p });
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
     finish(l, mark);
-    if (ms) return raise(l, "_CxxThrowException", &.{ p, try l.addr(try l.global(try ms_eh.thrown(m, ty))) });
+    if (ms) return raise(l, try ms_eh.nameOf(l, "__cxa_throw"), &.{ p, try l.addr(try l.global(try ms_eh.thrown(m, ty))) });
     const info = try gen_virtual.infoOf(l, ty);
     var undoer: V = none;
     if (lower.hasDestructor(l.u, ty)) {
@@ -465,9 +457,9 @@ pub const Open = struct { tree: u32, end: B, depth: u32, first: u32 };
 /// What follows, until `end`, is guarded by the `try` of tree `i`.
 pub fn begin(l: *Lower, i: u32) Error!Open {
     const u = l.u;
-    if (withoutTables(l)) return l.fail(not_yet);
     const m = l.m;
     const list = u.list(u.tree(i).b);
+    if (l.blocks_open != 0) return l.no(i, "a 'try' within an argument of a function that is given objects by value is not supported on 32-bit Windows");
     const after = try l.newBlock();
     const depth = m.cleanups.len;
     const first = m.catches.len;
@@ -503,7 +495,7 @@ pub fn end(l: *Lower, t: *const Open) Error!void {
 /// Bytes in front of a thrown object that belong to the unwinder.
 fn headerSize(l: *const Lower) i64 {
     if (l.u.target.msvc()) return ms_eh.front;
-    if (l.m.format == .coff) return 64;
+    if (l.m.format == .coff and l.m.arch != .x86) return 64;
     // ARM's has room for the unwinder's own notes.
     if (l.u.target.eabi()) return 88;
     // LLVM's unwinder fills it up to that with words of 32 bits as well.
@@ -526,6 +518,7 @@ fn handler(l: *Lower, h: u32, again: bool) Error!void {
     l.scope = h;
     l.child = 0;
     const depth = l.m.cleanups.len;
+    try ms_member.dropBlocks(l);
     const e = try exception(l);
     if (x.a == none) {
         _ = try beginCatch(l, e, true);

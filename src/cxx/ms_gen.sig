@@ -355,7 +355,8 @@ pub fn thunk(l: *Lower) Error!void {
     const d = g.decl;
     const s = l.m.ms_slots.at(g.n).*;
     const fty = u.decl(d).ty;
-    if (u.types.node(fty).flags.variadic) return l.fail("a virtual function with '...' that is called for a base at another place is not supported yet");
+    const jumps = l.m.arch == .x86 and (u.types.node(fty).flags.variadic or try ms_member.anyInPlace(l, u.paramsOf(d)));
+    if (u.types.node(fty).flags.variadic and !jumps) return l.fail("a virtual function with '...' that is called for a base at another place is not supported yet");
     try l.parametersOf(d, true);
     const params = u.paramsOf(d);
     const ordered = l.order_slot != none;
@@ -366,6 +367,10 @@ pub fn thunk(l: *Lower) Error!void {
         if (s.this.vbptr != 0) o = try viaTable(l, try l.binc(.sub, l.ptr, o, s.this.vbptr), s.this.entry);
     }
     if (s.this.fixed != 0) o = try l.binc(.add, l.ptr, o, s.this.fixed);
+    if (jumps) {
+        if (!s.result.isNothing()) return l.fail("a virtual function that is given objects by value and gives back a pointer to another class than the one it overrides is not supported yet on 32-bit Windows");
+        return ms_member.jumpTo(l, try l.m.functionOf(d, g.variant), o);
+    }
     args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     for (params, args[1..][0..params.len]) |p, *a| {
         const r = try l.localRef(p) orelse return error.Unsupported;

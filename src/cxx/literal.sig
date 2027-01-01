@@ -160,6 +160,15 @@ pub fn number(text: []const u8, long_double: u32) Error!Number {
     return n;
 }
 
+/// `i64`, `ui32`: suffixes of Visual C++, with the bits of the type. null: another suffix.
+pub fn withBits(suffix: []const u8) ?struct { bits: u32, unsigned: bool } {
+    const unsigned = suffix.len != 0 and (suffix[0] == 'u' or suffix[0] == 'U');
+    const s = suffix[@intFromBool(unsigned)..];
+    if (s.len < 2 or (s[0] != 'i' and s[0] != 'I')) return null;
+    for ([_]u32{ 8, 16, 32, 64, 128 }, [_][]const u8{ "8", "16", "32", "64", "128" }) |bits, text| if (std.mem.eql(u8, s[1..], text)) return .{ .bits = bits, .unsigned = unsigned };
+    return null;
+}
+
 /// `wb`, `uwb`, `wbu` of C23: a _BitInt just large enough; whether it is unsigned. null: another suffix.
 pub fn bitPrecise(suffix: []const u8) ?bool {
     var s = suffix;

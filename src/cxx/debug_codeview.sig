@@ -273,6 +273,7 @@ const Builder = struct {
                 .of = try b.num(n.a),
                 .size = b.m.wordSize(),
             },
+            .other_pointer => return .{ .kind = .pointer, .of = try b.num(t.pointee(n.a)), .size = size },
             .atomic => return .{ .kind = .atomic, .of = try b.num(n.a), .size = size },
             .member_ptr => return .{ .kind = .member_pointer, .of = try b.num(n.a), .class = try b.num(t.memberClass(ty)), .size = size },
             .array => {

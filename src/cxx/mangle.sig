@@ -956,6 +956,15 @@ pub const Mangler = struct {
                 try m.inner(n.a);
             },
             .func => {
+                // As Clang has it: nothing for the others.
+                const windows = u.target.os == .windows;
+                try m.put(switch (n.convention) {
+                    .stdcall => "U7stdcall",
+                    .fastcall => "U8fastcall",
+                    .ms_abi => if (windows) "" else "U6ms_abi",
+                    .sysv_abi => if (windows) "U8sysv_abi" else "",
+                    else => "",
+                });
                 if (n.cv & 2 != 0) try m.put("V");
                 if (n.cv & 1 != 0) try m.put("K");
                 if (n.hi != none) {

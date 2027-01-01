@@ -52,6 +52,7 @@ pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
     const rep: Rep = if (l.returnsThis(f, if (free) .deleting else .complete)) l.ptrRep() else .none;
     const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) }};
     l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
+    try l.convention(l.u.decl(f).ty, true);
     _ = try l.call(.{ .ptr = to }, false, rep, try l.abiRep(rep, 0), &args, false, null);
 }
 
@@ -300,6 +301,7 @@ pub fn thunk(l: *Lower) Error!void {
         a.* = try gen_expr.passed(l, u.decl(p).ty, r);
     }
     const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) } else null;
+    try l.convention(u.decl(d).ty, true);
     const x = try l.call(.{ .sym = try l.m.calleeOf(f) }, false, l.result.rep, l.result.t, args, f.noreturn_, into);
     if (g.result == null) return l.returnValue(if (into != null) .none else x);
     if (x != .v) return error.Unsupported;

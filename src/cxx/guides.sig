@@ -608,7 +608,7 @@ fn members(p: *Parser, t: u32, self: Type, scope: u32) Error!u32 {
 fn aliased(p: *Parser, a: *decls.Attributes) Error!Type {
     try decls.attributes(p, a);
     if (!p.eat(.equal)) return types.no_type;
-    return decls.typeId(p);
+    return decls.typeAlone(p);
 }
 
 fn typedefs(p: *Parser, scope: u32) Error!void {

@@ -1144,10 +1144,11 @@ pub const Module = struct {
         return m.add(key, .{ .link = try m.own("__tls_guard"), .name = "", .kind = .variable, .what = .thread_guard, .ty = .basic(.uchar), .defined = true, .thread_local = true });
     }
 
-    pub fn invokerOf(m: *Module, d: u32) Error!*Global {
-        const key = keyOf(.invoker, d, 0);
+    /// `way`: how that function is called.
+    pub fn invokerOf(m: *Module, d: u32, way: types.Convention) Error!*Global {
+        const key = keyOf(.invoker, d, @backingInt(way));
         if (m.known.get(key)) |g| return m.globals.at(g);
-        return m.add(key, .{ .link = try m.own("lambda"), .name = "", .kind = .function, .what = .invoker, .decl = d, .defined = true });
+        return m.add(key, .{ .link = try m.own("lambda"), .name = "", .kind = .function, .what = .invoker, .decl = d, .n = @backingInt(way), .defined = true });
     }
 
     /// The body of coroutine `d`: gen_coroutine.sig makes it before the function itself.
@@ -1836,6 +1837,7 @@ pub const Module = struct {
             .address => |a| {
                 const to = bytes[first..];
                 const n = m.wordSize();
+                if (u.types.kind(ty) == .other_pointer) return m.writeWord(to[0 .. c.bits / 8], a.offset);
                 if (u.types.kind(ty) == .member_ptr and u.target.msvc()) return ms_member.write(m, bytes, relocs, first, ty, if (a.isNull()) none else a.x, loc);
                 if (u.types.kind(ty) == .member_ptr) {
                     const w = try m.memberPointer(ty, if (a.isNull()) none else a.x, loc);
@@ -1900,7 +1902,7 @@ pub const Module = struct {
         const u = m.u;
         switch (a.base) {
             .decl => {
-                const g = if (u.decl(a.x).kind == .function) (if (m.isLambdaCall(a.x)) try m.invokerOf(a.x) else try m.functionOf(a.x, .plain)) else try m.staticOf(a.x);
+                const g = if (u.decl(a.x).kind == .function) (if (m.isLambdaCall(a.x)) try m.invokerOf(a.x, m.usualWay(a.x)) else try m.functionOf(a.x, .plain)) else try m.staticOf(a.x);
                 if (g.thread_local) return m.fail(loc, "the address of a thread_local variable is no constant", none);
                 if (m.isImported(g)) return m.fail(loc, "the address of a variable of a DLL is no constant", none);
                 try m.need(g);
@@ -1929,6 +1931,10 @@ pub const Module = struct {
     fn staticOf(m: *Module, d: u32) Error!*Global {
         if (lower.isAutomatic(m.u, d)) return m.objectOf(try constant_.object(m.p, d));
         return m.variableOf(d);
+    }
+    fn usualWay(m: *const Module, d: u32) types.Convention {
+        const way = m.u.types.funcInfo(m.u.decl(d).ty).convention;
+        return if (way == .cdecl) .usual else way;
     }
     fn isLambdaCall(m: *const Module, d: u32) bool {
         const c = m.u.memberOf(d) orelse return false;
@@ -2087,6 +2093,10 @@ pub const Module = struct {
                     const ms = m.u.target.msvc();
                     const whole = if (!ms) try m.fmtText("{s}${s}", .{ of, link }) else if (name.len == 0 and kind == .text) ".text$mn" else of;
                     try m.print("\t.section {s},\"{s}\",{s},{s}\n", .{ try m.quoted(whole), flags, if (m.now.?.what == .vftable) "largest" else "discard", try m.quoted(link) });
+                } else if (separate and name.len == 0 and kind != .tdata and kind != .tbss) {
+                    // Only a section with a name that decides over it can be left out or merged by a linker.
+                    const whole = if (m.u.target.msvc()) of else try m.fmtText("{s}${s}", .{ of, link });
+                    try m.print("\t.section {s},\"{s}\",one_only,{s}\n", .{ try m.quoted(whole), flags, try m.quoted(link) });
                 } else try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(of), flags });
             },
         }

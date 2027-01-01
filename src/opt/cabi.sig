@@ -1750,7 +1750,8 @@ pub const State = struct {
                 else => {},
             };
         }
-        if (x.how == .fastcall and !s.variadic) {
+        // With MinGW the first of all arguments of `thiscall` goes in the register, and that is this one.
+        if ((x.how == .fastcall or (x.how == .thiscall and x.system == .mingw)) and !s.variadic) {
             s.gp = 1;
             return .one(.pointer, 4, Loc.gp(1));
         }
@@ -2425,6 +2426,11 @@ test "x86 of 32 bits" {
     try testing.expectEqual(Loc.stack(0), f.arg(int(4), true).parts[0].loc);
     try testing.expectEqual(@as(u32, 4), f.pops());
     try testing.expectEqual(Abi.msvc32_stdcall, Abi.msvc32_cdecl.with(.stdcall));
+    // What comes back in memory: with MinGW its address is the first argument of `thiscall`.
+    var m: State = .init(.mingw32_thiscall, false);
+    const large: Type = .{ .size = 20, .alignment = 4, .aggregate = true, .leaves = &.{.{ .off = 0, .size = 4, .kind = .int }} };
+    try testing.expectEqual(Loc.gp(1), m.ret(large).parts[0].loc);
+    try testing.expectEqual(Loc.stack(0), m.arg(int(4), true).parts[0].loc);
 
     // Structs of 8 bytes, of one float and of 12 bytes on FreeBSD; the callee takes the address away.
     var b: State = .init(.bsd32_cdecl, false);

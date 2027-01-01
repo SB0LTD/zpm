@@ -60,8 +60,15 @@ pub fn declspec(p: *Parser, a: *Attributes) Error!bool {
         @field(a, f[1]) = true;
         return true;
     };
+    if (eql(u8, n, "naked")) {
+        p.next();
+        a.linkage.naked = true;
+        a.links = true;
+        a.no_inline = true;
+        return true;
+    }
     // They change what the program does, and are not carried out.
-    for ([_][]const u8{ "property", "naked", "appdomain", "process", "dynamicbase" }) |x| {
+    for ([_][]const u8{ "property", "appdomain", "process", "dynamicbase" }) |x| {
         if (eql(u8, n, x)) return p.failAt(where, "__declspec({s}) is not supported", p.token().sym);
     }
     return false;
@@ -100,6 +107,14 @@ pub fn word(p: *Parser, a: *Attributes, scope: []const u8, n: []const u8) Error!
         a.selectany = true;
         return true;
     }
+    if (t.msvc()) if (std.meta.stringToEnum(enum { ptr32, ptr64, sptr, uptr }, n)) |w| {
+        switch (w) {
+            .ptr32 => a.pointer_size = 4,
+            .ptr64 => a.pointer_size = 8,
+            .sptr, .uptr => a.uptr = w == .uptr,
+        }
+        return true;
+    };
     if (try others(p, a, n)) return true;
     if (!t.hasConventions() and !(t.msvc() and eql(u8, n, "vectorcall"))) return false;
     const c = std.meta.stringToEnum(types.Convention, n) orelse return false;
