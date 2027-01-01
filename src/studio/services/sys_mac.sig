@@ -114,20 +114,17 @@ pub fn dirName(path: []const u8) []const u8 {
     return if (at == 0 and path.len > 1) path[0..1] else path[0..at];
 }
 
-/// As on Windows, a link is told as one, with no size of its own;
-/// `directory` is what it leads to.
+/// A link is told as one; `directory` and `size` are of what it leads to (the
+/// programs of Homebrew are all links), and nothing for a link to nowhere.
 fn look(dir: c_int, name: [*:0]const u8) Error!struct { sys.Stat, c.Stat } {
     var s: c.Stat = undefined;
     if (c.fstatat(dir, name, &s, c.AT.SYMLINK_NOFOLLOW) != 0) return lastError();
     const link = c.S.ISLNK(s.mode);
-    var directory = c.S.ISDIR(s.mode);
-    if (link) {
-        var behind: c.Stat = undefined;
-        directory = c.fstatat(dir, name, &behind, 0) == 0 and c.S.ISDIR(behind.mode);
-    }
+    var there = s;
+    const found = !link or c.fstatat(dir, name, &there, 0) == 0;
     return .{ .{
-        .size = if (c.S.ISREG(s.mode)) @intCast(s.size) else 0,
-        .directory = directory,
+        .size = if (found and c.S.ISREG(there.mode)) @intCast(there.size) else 0,
+        .directory = found and c.S.ISDIR(there.mode),
         .reparse = link,
         .modified_ms = ms(s.mtimespec),
     }, s };
@@ -444,6 +441,14 @@ test "sys on macOS: links, rights and replacing" {
     try testing.expectEqual(2, n);
     try sys.removeEmptyDir(link);
     try testing.expect(!sys.exists(link) and sys.exists(run));
+    // A program of Homebrew: a link to the file. And one to nowhere.
+    try testing.expectEqual(0, c.symlink("real/run.sh", (try terminated(link, &zb)).ptr));
+    const program = try sys.stat(link);
+    try testing.expect(program.reparse and !program.directory and program.size == 4);
+    try testing.expectEqual(0, c.unlink((try terminated(link, &zb)).ptr));
+    try testing.expectEqual(0, c.symlink("nowhere", (try terminated(link, &zb)).ptr));
+    const lost = try sys.stat(link);
+    try testing.expect(lost.reparse and !lost.directory and lost.size == 0);
     try testing.expectError(error.FileOpenFailed, sys.openRead(temp.path()));
     try testing.expectError(error.NotFound, sys.openRead(link));
     try testing.expect(try sys.freeSpace(link) > 0);
