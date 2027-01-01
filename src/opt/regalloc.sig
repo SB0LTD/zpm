@@ -116,7 +116,17 @@ pub const Ra = struct {
             var t = r.tie[m];
             while (t != none) : (t = r.ties[t].next) {
                 const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
-                if (g != no_reg) score[g] += r.ties[t].weight;
+                if (g != no_reg) {
+                    score[g] += r.ties[t].weight;
+                    continue;
+                }
+                // None yet: where that one wants to go.
+                var u = r.tie[r.ties[t].with];
+                for (0..8) |_| {
+                    if (u == none) break;
+                    if (r.ties[u].with == none) score[r.ties[u].reg] += 0.5 * @min(r.ties[t].weight, r.ties[u].weight);
+                    u = r.ties[u].next;
+                }
             }
             // Where one kind of general register suits the value better than another.
             if (comptime @hasDecl(T, "bias")) for (score[0..T.vec], 0..) |*x, g| {

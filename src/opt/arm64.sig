@@ -1016,8 +1016,8 @@ fn E(comptime Sink: type) type {
             }
             try e.saves(true);
             var size: i64 = e.size;
-            if (e.conf.probe and !e.conf.adjacent and size >= 3 * 4096) {
-                // Windows, which has to be told how to undo it, does not come here.
+            if (e.conf.probe and size >= 3 * 4096) {
+                // Windows too finds the registers from x29 then, wherever the stack pointer is.
                 try e.movImm(t0, .i64, size >> 12);
                 try e.put(.{ .op = .sub_imm, .d = sp, .a = sp, .imm = 1, .shift = 12 });
                 try e.put(.{ .op = .ldr, .ty = .i64, .d = 31, .a = sp });
@@ -1518,7 +1518,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     };
     if (conf.dynamic and lay.need > 16) return error.Unsupported;
     // `enter` has a loop then: in there only x29 can tell unwinders where the frame is.
-    const probes = conf.probe and !conf.adjacent and lay.size >= 2 * 4096;
+    const probes = conf.probe and lay.size >= 2 * 4096;
     var record = conf.frame or conf.varargs or conf.dynamic or lay.has_call or lay.need > 16 or probes;
     var count: usize = 0;
     for (f.rpo[0..f.nr]) |b| {
@@ -1552,7 +1552,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         .realign = if (lay.need > 16) lay.need else 0,
         .small = count < 1500,
     };
-    if (e.size >= @as(u32, if (conf.probe and conf.adjacent) 1 << 16 else 1 << 24)) return error.Unsupported;
+    if (e.size >= 1 << 24) return error.Unsupported;
     const fwd = try emit.forward(f, s, &e);
     f.slots_at = if (conf.dynamic) .{ .reg = fp, .off = -@as(i64, e.size) - e.saved_size } else .{ .reg = sp };
     f.frame_at = if (record) .{ .reg = fp } else .{};
