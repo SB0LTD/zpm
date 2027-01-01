@@ -3,7 +3,7 @@
 # Every step runs, whatever the one before said; the end says how many failed.
 cd "$(dirname "$0")/../.." || exit 1
 out=$1; mkdir -p "$out"; bad=0
-step() { local name=$1; shift; echo "== $name"; if "$@" > "$out/$name.txt" 2>&1; then tail -4 "$out/$name.txt"; else echo "FAILED"; tail -40 "$out/$name.txt"; bad=$((bad + 1)); fi; }
+step() { local name=$1; shift; echo "== $name"; if "$@" > "$out/$name.txt" 2>&1; then tail -4 "$out/$name.txt"; else echo "FAILED"; grep -n "FAIL\|panic\|error:" -A14 "$out/$name.txt" | head -80; tail -12 "$out/$name.txt"; bad=$((bad + 1)); fi; }
 # limit SECONDS COMMAND...: what takes longer is ended, after a look at what it does.
 limit() {
   local most=$1; shift; "$@" & local p=$! n=0
@@ -31,6 +31,9 @@ sw_vers
 step objc sig test -lc $Z/platform/macos/objc.sig
 step demo-build demo
 step demo-run limit 100 "$out/demo" "$out/page"
+# What the tests of the tools start: the sandbox's probe and a server of tools.
+sig build-exe -lc -femit-bin="$out/probe" -Mroot=$Z/studio/tools/sandbox_probe.sig && export STUDIO_PROBE="$out/probe"
+sig build-exe -lc -femit-bin="$out/fake_mcp" -Mroot=$Z/studio/tools/mcp_fake.sig && export STUDIO_FAKE_MCP="$out/fake_mcp"
 # The parts side by side: each in its own process, its output whole.
 while read -r name args; do
   case "$name" in "#"*|"") continue;; esac
