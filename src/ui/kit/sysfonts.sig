@@ -46,9 +46,8 @@ const windows_fonts = [_]Entry{
 };
 
 /// Below /System/Library/Fonts. A file that this macOS lacks is skipped.
-/// Apple's picture font is one of bitmaps in an Apple form.
+/// Apple's emoji are bitmaps in a form of its own: the bundled ones stand in.
 const mac_fonts = [_]Entry{
-    .{ .file = "Apple Color Emoji.ttc", .role = .emoji },
     .{ .file = "SFNS.ttf" }, // more Latin, Greek, Cyrillic, the keys' signs
     .{ .file = "HelveticaNeue.ttc" },
     .{ .file = "Apple Symbols.ttf" }, // symbols, arrows, mathematics

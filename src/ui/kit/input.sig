@@ -7,6 +7,10 @@
 //! is asked for: copy what is kept. All text is valid UTF-8.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Keys are written as on the keyboard of a Mac.
+const mac = builtin.os.tag == .macos;
 
 pub const Mods = packed struct(u8) {
     ctrl: bool = false,
@@ -60,8 +64,31 @@ pub const Key = enum(u8) {
     pad_enter, pad_add, pad_subtract, pad_multiply, pad_divide,
     shift, control, alt, super, caps_lock, menu, print_screen, pause,
 
-    /// "Ctrl+Shift+P" style names.
+    /// What to show for it: on a Mac the signs of its keyboard.
     pub fn name(key: Key) []const u8 {
+        return if (mac) key.sign() orelse key.plain() else key.plain();
+    }
+    /// Null: a Mac keyboard shows the letter or the word.
+    fn sign(key: Key) ?[]const u8 {
+        return switch (key) {
+            .enter, .pad_enter => "\u{23CE}",
+            .escape => "\u{238B}",
+            .backspace => "\u{232B}",
+            .delete => "\u{2326}",
+            .tab => "\u{21E5}",
+            .left => "\u{2190}",
+            .right => "\u{2192}",
+            .up => "\u{2191}",
+            .down => "\u{2193}",
+            .home => "\u{2196}",
+            .end => "\u{2198}",
+            .page_up => "\u{21DE}",
+            .page_down => "\u{21DF}",
+            else => null,
+        };
+    }
+    /// "Ctrl+Shift+P" style names, the same on every system: for files.
+    pub fn plain(key: Key) []const u8 {
         return switch (key) {
             .enter, .pad_enter => "Enter",
             .escape => "Esc",
@@ -208,16 +235,33 @@ pub const Shortcut = struct {
         };
     }
 
-    /// "Ctrl+Shift+P" into `buf` (32 bytes always do).
+    const Part = struct { on: bool, name: []const u8 };
+
+    /// To show: "Ctrl+Shift+P" into `buf` (32 bytes always do). On a Mac the
+    /// signs in its own order and without a plus; Command arrives as `ctrl`
+    /// there and the Control key as `super`.
     pub fn text(s: Shortcut, buf: []u8) error{NoSpaceLeft}![]const u8 {
-        var n: usize = 0;
-        const parts = [_]struct { on: bool, name: []const u8 }{
+        if (!mac) return s.stored(buf);
+        return join(buf, &.{
+            .{ .on = s.mods.super, .name = "\u{2303}" },
+            .{ .on = s.mods.alt, .name = "\u{2325}" },
+            .{ .on = s.mods.shift, .name = "\u{21E7}" },
+            .{ .on = s.mods.ctrl, .name = "\u{2318}" },
+            .{ .on = true, .name = s.key.name() },
+        });
+    }
+    /// To keep in a file: "Ctrl+Shift+P" on every system.
+    pub fn stored(s: Shortcut, buf: []u8) error{NoSpaceLeft}![]const u8 {
+        return join(buf, &.{
             .{ .on = s.mods.ctrl, .name = "Ctrl+" },
             .{ .on = s.mods.alt, .name = "Alt+" },
             .{ .on = s.mods.shift, .name = "Shift+" },
             .{ .on = s.mods.super, .name = "Win+" },
-            .{ .on = true, .name = s.key.name() },
-        };
+            .{ .on = true, .name = s.key.plain() },
+        });
+    }
+    fn join(buf: []u8, parts: []const Part) error{NoSpaceLeft}![]const u8 {
+        var n: usize = 0;
         for (parts) |p| {
             if (!p.on) continue;
             if (buf.len - n < p.name.len) return error.NoSpaceLeft;
@@ -234,7 +278,10 @@ test "shortcuts match exactly and name themselves" {
     try std.testing.expect(!s.matches(.{ .key_down = .{ .key = .p, .mods = .{ .ctrl = true } } }));
     try std.testing.expect(!s.matches(.{ .key_up = .{ .key = .p, .mods = .{ .ctrl = true, .shift = true } } }));
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("Ctrl+Shift+P", try s.text(&buf));
+    try std.testing.expectEqualStrings("Ctrl+Shift+P", try s.stored(&buf));
+    try std.testing.expectEqualStrings(if (mac) "\u{21E7}\u{2318}P" else "Ctrl+Shift+P", try s.text(&buf));
+    try std.testing.expectEqualStrings("Enter", Key.enter.plain());
+    try std.testing.expectEqualStrings(if (mac) "\u{23CE}" else "Enter", Key.enter.name());
     try std.testing.expectEqualStrings("F5", Key.f5.name());
     try std.testing.expectError(error.NoSpaceLeft, s.text(buf[0..6]));
 }

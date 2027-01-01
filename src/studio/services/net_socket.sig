@@ -4,8 +4,10 @@
 //! the clocks, so another thread stops a transfer by setting a flag. No thread
 //! ever closes a socket another one is using.
 const std = @import("std");
-const w32 = @import("win32");
+const mac = @import("builtin").os.tag == .macos;
 const tlsc = @import("tls_client");
+/// The system's sockets; on macOS under the same names.
+const w32 = if (mac) tlsc.sockets_mac else @import("win32");
 const sys = @import("sys.sig");
 const tls_serve = @import("tls_serve.sig");
 
@@ -28,7 +30,12 @@ pub const Cancel = struct {
 
 const slice_ms: u64 = 50;
 
+/// A connection or listener of the system, and none.
+pub const Socket = w32.SOCKET;
+pub const no_socket: Socket = w32.INVALID_SOCKET;
+
 pub fn startup() bool {
+    if (mac) return true;
     // Winsock counts these; the process keeps it loaded until it exits.
     const once = struct {
         var done = std.atomic.Value(bool).init(false);
@@ -42,13 +49,14 @@ pub fn startup() bool {
 
 extern "kernel32" fn SetHandleInformation(usize, u32, u32) callconv(.winapi) c_int;
 
-/// Non-blocking, no Nagle delay, never inherited by engine processes.
+/// Non-blocking, no Nagle delay, never inherited by engine processes (on
+/// macOS no socket is, from its first moment on).
 pub fn configure(fd: w32.SOCKET) bool {
     var on: c_ulong = 1;
     if (w32.ioctlsocket(fd, w32.FIONBIO, &on) != 0) return false;
     const one: c_int = 1;
     _ = w32.setsockopt(fd, w32.IPPROTO_TCP, w32.TCP_NODELAY, @ptrCast(&one), @sizeOf(c_int));
-    _ = SetHandleInformation(fd, 1, 0);
+    if (!mac) _ = SetHandleInformation(fd, 1, 0);
     return true;
 }
 
@@ -117,6 +125,12 @@ pub const Stream = struct {
                 const now = sys.monotonicMs();
                 if (now >= until) return false;
                 const ms: u64 = @min(slice_ms, until - now);
+                if (mac) {
+                    var pending = false;
+                    if (w32.connected(fd, @intCast(ms), &pending)) break;
+                    if (pending) continue;
+                    return false;
+                }
                 // select, not WSAPoll: older Windows never reports a refused
                 // connection through WSAPoll.
                 var ready: w32.fd_set = .{ .fd_count = 1 };
@@ -231,7 +245,7 @@ pub const Stream = struct {
     pub fn readable(self: *Stream) bool {
         return self.buffered() > 0 or self.look(false).read;
     }
-    fn look(self: *Stream, write: bool) Bell.Ready {
+    fn look(self: *Stream, write: bool) Found {
         var item: [1]w32.WSAPOLLFD = .{.{ .fd = self.fd, .events = w32.SOCKET_POLL.IN | (if (write) w32.SOCKET_POLL.OUT else 0), .revents = 0 }};
         const n = w32.WSAPoll(&item, 1, 0);
         const got = if (n > 0) item[0].revents else 0;
@@ -299,13 +313,62 @@ pub const Stream = struct {
     }
 };
 
+const Found = struct { read: bool, write: bool };
+
+/// A pipe to itself: a byte in it is the word.
+const MacBell = struct {
+    hear: c_int = -1,
+    say: c_int = -1,
+
+    const c = std.c;
+    pub const Ready = Found;
+
+    pub fn open(self: *MacBell) bool {
+        if (self.hear >= 0) return true;
+        var ends: [2]c_int = undefined;
+        if (c.pipe(&ends) != 0) return false;
+        self.hear = ends[0];
+        self.say = ends[1];
+        const at_once: c_int = @bitCast(@as(c.O, .{ .NONBLOCK = true }));
+        for (ends) |fd| if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0 or c.fcntl(fd, c.F.SETFL, at_once) < 0) {
+            self.close();
+            return false;
+        };
+        return true;
+    }
+    pub fn close(self: *MacBell) void {
+        for ([_]*c_int{ &self.hear, &self.say }) |fd| {
+            if (fd.* >= 0) _ = c.close(fd.*);
+            fd.* = -1;
+        }
+    }
+    /// (a full pipe has word enough; both ends are ours, so no signal)
+    pub fn ring(self: *const MacBell) void {
+        if (self.say >= 0) _ = c.write(self.say, "!", 1);
+    }
+    pub fn wait(self: *MacBell, s: *Stream, write: bool, ms: u32) Ready {
+        const now = s.look(write);
+        if (now.read or now.write) return now;
+        var both = [2]c.pollfd{
+            .{ .fd = self.hear, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = std.math.cast(c_int, s.fd) orelse -1, .events = if (write) c.POLL.IN | c.POLL.OUT else c.POLL.IN, .revents = 0 },
+        };
+        _ = c.poll(&both, 2, @intCast(@min(ms, 0x7fffffff)));
+        if (both[0].revents != 0) {
+            var heard: [64]u8 = undefined;
+            while (c.read(self.hear, &heard, heard.len) == heard.len) {}
+        }
+        return s.look(write);
+    }
+};
+
 /// For a thread that waits for bytes and for a word from other threads at
 /// once, without looking again and again.
-pub const Bell = struct {
+pub const Bell = if (mac) MacBell else struct {
     word: ?*anyopaque = null,
     bytes: ?*anyopaque = null,
 
-    pub const Ready = struct { read: bool, write: bool };
+    pub const Ready = Found;
 
     /// False: Windows has nothing left for it.
     pub fn open(self: *Bell) bool {
@@ -354,6 +417,7 @@ pub const Listener = struct {
 
     pub fn open(self: *Listener, address_be: u32, port: u16) error{ BindFailed, PortBusy }!void {
         if (!startup()) return error.BindFailed;
+        if (mac) return self.openMac(address_be, port);
         const fd = w32.socket(w32.AF_INET, w32.SOCK_STREAM, w32.IPPROTO_TCP);
         if (fd == w32.INVALID_SOCKET) return error.BindFailed;
         errdefer _ = w32.closesocket(fd);
@@ -370,6 +434,42 @@ pub const Listener = struct {
         var len: c_int = @sizeOf(w32.sockaddr_in);
         if (w32.getsockname(fd, &addr, &len) != 0) return error.BindFailed;
         self.* = .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.sin_port) };
+    }
+
+    /// Without SO_REUSEADDR a port stays taken for half a minute after the
+    /// last program on it ended; with it, the port of a living one could be
+    /// bound too. So it is only used when nobody answers there.
+    fn openMac(self: *Listener, address_be: u32, port: u16) error{ BindFailed, PortBusy }!void {
+        const fd = w32.socket(w32.AF_INET, w32.SOCK_STREAM, w32.IPPROTO_TCP);
+        if (fd == w32.INVALID_SOCKET) return error.BindFailed;
+        errdefer _ = w32.closesocket(fd);
+        if (!configure(fd)) return error.BindFailed;
+        var addr: w32.sockaddr_in = .{ .sin_port = std.mem.nativeToBig(u16, port), .sin_addr = address_be };
+        if (w32.bind(fd, &addr, @sizeOf(w32.sockaddr_in)) != 0) {
+            const code = w32.WSAGetLastError();
+            if (code == w32.EACCES) return error.PortBusy;
+            if (code != w32.EADDRINUSE) return error.BindFailed;
+            if (!nobodyAt(if (address_be == 0) loopback_be else address_be, port)) return error.PortBusy;
+            const one: c_int = 1;
+            if (w32.setsockopt(fd, w32.SOL_SOCKET, w32.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.BindFailed;
+            if (w32.bind(fd, &addr, @sizeOf(w32.sockaddr_in)) != 0) return error.PortBusy;
+        }
+        if (w32.listen(fd, 64) != 0) return error.BindFailed;
+        var len: c_int = @sizeOf(w32.sockaddr_in);
+        if (w32.getsockname(fd, &addr, &len) != 0) return error.BindFailed;
+        self.* = .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.sin_port) };
+    }
+    fn nobodyAt(address_be: u32, port: u16) bool {
+        const fd = w32.socket(w32.AF_INET, w32.SOCK_STREAM, w32.IPPROTO_TCP);
+        if (fd == w32.INVALID_SOCKET) return false;
+        defer _ = w32.closesocket(fd);
+        if (!configure(fd)) return false;
+        const addr: w32.sockaddr_in = .{ .sin_port = std.mem.nativeToBig(u16, port), .sin_addr = address_be };
+        if (w32.connect(fd, &addr, @sizeOf(w32.sockaddr_in)) == 0) return false;
+        const code = w32.WSAGetLastError();
+        if (code != w32.WSAEINPROGRESS) return code == w32.ECONNREFUSED;
+        var item: [1]w32.WSAPOLLFD = .{.{ .fd = fd, .events = w32.SOCKET_POLL.OUT, .revents = 0 }};
+        return w32.WSAPoll(&item, 1, 500) > 0 and w32.pendingError(fd) == w32.ECONNREFUSED;
     }
 
     pub const Accepted = struct { fd: w32.SOCKET, address_be: u32 };
@@ -401,3 +501,59 @@ pub const Listener = struct {
 
 /// 127.0.0.1 in network byte order.
 pub const loopback_be: u32 = std.mem.nativeToBig(u32, 0x7f000001);
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+const testing = std.testing;
+
+/// One connection through a listener on this computer.
+fn testPair(listener: *Listener, near: *Stream, far: *Stream) !void {
+    try near.connect("127.0.0.1", listener.port, 2000);
+    try testing.expect(listener.waitReady(2000));
+    far.fd = (listener.accept() orelse return error.NothingCame).fd;
+}
+
+test "net_socket on macOS: a bell, a peer that left, a port used again" {
+    if (!mac) return error.SkipZigTest;
+    const S = struct {
+        var near: Stream = .{};
+        var far: Stream = .{};
+    };
+    var listener: Listener = .{};
+    try listener.open(loopback_be, 0);
+    const port = listener.port;
+    var second: Listener = .{};
+    try testing.expectError(error.PortBusy, second.open(loopback_be, port));
+    try testPair(&listener, &S.near, &S.far);
+    defer S.near.close();
+    defer S.far.close();
+
+    var bell: Bell = .{};
+    try testing.expect(bell.open());
+    defer bell.close();
+    bell.ring();
+    var t = sys.monotonicMs();
+    try testing.expect(!bell.wait(&S.near, false, 5000).read);
+    try testing.expect(sys.monotonicMs() - t < 2000);
+    t = sys.monotonicMs(); // it was heard: the next wait waits
+    try testing.expect(!bell.wait(&S.near, false, 100).read);
+    try testing.expect(sys.monotonicMs() - t >= 90);
+    try testing.expect(bell.wait(&S.near, true, 1000).write);
+    try S.far.writeAll("hello");
+    try testing.expect(bell.wait(&S.near, false, 1000).read);
+    var got: [8]u8 = undefined;
+    try testing.expectEqualStrings("hello", got[0..try S.near.read(&got)]);
+
+    // Writing to a side that is gone is an error, not the end of the program.
+    S.far.close();
+    try testing.expectEqual(0, try S.near.read(&got));
+    try testing.expect(S.near.peerGone());
+    const until = sys.monotonicMs() + 2000;
+    while (S.near.writeAll("into the void")) |_| {
+        try testing.expect(sys.monotonicMs() < until);
+    } else |err| try testing.expectEqual(error.SendFailed, err);
+
+    // Our side closed first, so the port is still remembered; it is free.
+    listener.close();
+    try second.open(loopback_be, port);
+    second.close();
+}

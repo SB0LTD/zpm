@@ -8,17 +8,18 @@
 //     giving the X25519 client key and ClientHello.random real randomness
 //     (forward secrecy). Call once before handshakes.
 //
-// connectHost/available describe the Windows resolver convenience API. Linux
+// connectHost/available describe the resolver convenience API of Windows and
+// macOS (whose sockets sockets_mac.sig gives Winsock's names). Linux
 // consumers can supply an already-connected fd or their own tls.Transport;
-// buffered reads/writes, close and OS entropy are native on both hosts.
+// buffered reads/writes, close and OS entropy are native on all three.
 
-const w32 = @import("win32");
+const w32 = if (builtin.os.tag == .macos) @import("sockets_mac.sig") else @import("win32");
 const tls = @import("tls.sig");
 const builtin = @import("builtin");
 const std = @import("std");
 
-pub const Error = if (builtin.os.tag == .windows) tls.Error else tls.Error || error{UnsupportedPlatform};
-pub const available = builtin.os.tag == .windows;
+pub const Error = if (available) tls.Error else tls.Error || error{UnsupportedPlatform};
+pub const available = builtin.os.tag == .windows or builtin.os.tag == .macos;
 
 /// A live TCP socket bound to the tls.Transport interface.
 ///
@@ -30,7 +31,7 @@ pub const available = builtin.os.tag == .windows;
 /// Socket is stored inline in a pinned owner (wss.WssClient), so `ctx = self`
 /// in the vtable stays valid.
 pub const Socket = struct {
-    /// Native Winsock handle on Windows, widened connected descriptor on Linux.
+    /// Native Winsock handle on Windows, widened connected descriptor elsewhere.
     fd: w32.SOCKET = w32.INVALID_SOCKET,
     rbuf: [16384]u8 = undefined,
     r_off: usize = 0,
@@ -42,7 +43,7 @@ pub const Socket = struct {
 
     pub fn close(self: *Socket) void {
         if (self.fd != w32.INVALID_SOCKET) {
-            if (builtin.os.tag == .windows) {
+            if (available) {
                 _ = w32.shutdown(self.fd, w32.SD_BOTH);
                 _ = w32.closesocket(self.fd);
             } else if (builtin.os.tag == .linux) {
@@ -87,7 +88,7 @@ pub const Socket = struct {
 var g_wsa_started: bool = false;
 
 fn readSocket(fd: w32.SOCKET, output: []u8) tls.Error!usize {
-    if (builtin.os.tag == .windows) {
+    if (available) {
         const n = w32.recv(fd, output.ptr, @intCast(@min(output.len, 0x7fffffff)), 0);
         if (n < 0) return error.Io;
         return @intCast(n);
@@ -107,7 +108,7 @@ fn readSocket(fd: w32.SOCKET, output: []u8) tls.Error!usize {
 }
 
 fn writeSocket(fd: w32.SOCKET, input: []const u8) tls.Error!usize {
-    if (builtin.os.tag == .windows) {
+    if (available) {
         const n = w32.send(fd, input.ptr, @intCast(@min(input.len, 0x7fffffff)), 0);
         if (n < 0) return error.Io;
         return @intCast(n);
@@ -127,6 +128,7 @@ fn writeSocket(fd: w32.SOCKET, input: []const u8) tls.Error!usize {
 }
 
 fn ensureWsa() void {
+    if (builtin.os.tag != .windows) return;
     if (g_wsa_started) return;
     var data: w32.WSADATA = .{};
     _ = w32.WSAStartup(0x0202, &data); // request Winsock 2.2
@@ -136,7 +138,7 @@ fn ensureWsa() void {
 /// Resolve `host` and open a blocking TCP connection to host:port.
 /// `host` must be null-terminated-able (we copy into a small buffer).
 pub fn connectHost(host: []const u8, port: u16) Error!Socket {
-    // Only this convenience adapter is Windows-specific. TLS over an injected
+    // Only this convenience adapter needs a resolver. TLS over an injected
     // Transport and OS entropy remain available to native Linux consumers.
     if (!available) return error.UnsupportedPlatform;
     ensureWsa();
@@ -198,6 +200,11 @@ pub fn fillEntropy() void {
         tls.setEntropy(&e);
         return;
     }
+    if (builtin.os.tag == .macos) {
+        std.c.arc4random_buf(&e, e.len); // never fails
+        tls.setEntropy(&e);
+        return;
+    }
     if (!available) @panic("TLS OS entropy backend unavailable");
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002; alg handle may be null then.
     const status = w32.BCryptGenRandom(null, &e, 64, 0x00000002);
@@ -223,8 +230,8 @@ fn fmtPort(buf: *[8]u8, port: u16) usize {
 }
 
 test "TLS host adapter keeps unsupported sockets explicit and native entropy available" {
-    if (builtin.os.tag != .windows) try std.testing.expectError(error.UnsupportedPlatform, connectHost("localhost", 443));
-    if (builtin.os.tag == .windows or builtin.os.tag == .linux) fillEntropy();
+    if (!available) try std.testing.expectError(error.UnsupportedPlatform, connectHost("localhost", 443));
+    if (available or builtin.os.tag == .linux) fillEntropy();
     var closed: Socket = .{};
     closed.close();
     try std.testing.expectEqual(w32.INVALID_SOCKET, closed.fd);
@@ -254,8 +261,8 @@ test "TLS transport buffers native Linux socket IO without a Winsock shim" {
     try std.testing.expectEqual(w32.INVALID_SOCKET, oversized.fd);
 }
 
-test "TLS transport buffers a native Windows loopback TCP exchange" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
+test "TLS transport buffers a native loopback TCP exchange" {
+    if (!available) return error.SkipZigTest;
     ensureWsa();
     const listener = w32.socket(w32.AF_INET, w32.SOCK_STREAM, w32.IPPROTO_TCP);
     try std.testing.expect(listener != w32.INVALID_SOCKET);

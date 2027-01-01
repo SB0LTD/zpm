@@ -85,7 +85,7 @@ const max_depth = 8;
 pub fn defaultRoots(rows: *[6]Root, arena: *text.Arena, person: ?[]const u8) error{TextFull}![]Root {
     var n: usize = 0;
     var home_buf: [sys.path_max]u8 = undefined;
-    const home = person orelse sys.env("USERPROFILE", &home_buf);
+    const home = person orelse (if (@import("builtin").os.tag == .macos) sys.env("HOME", &home_buf) else sys.env("USERPROFILE", &home_buf));
     var a: [sys.path_max]u8 = undefined;
     var b: [sys.path_max]u8 = undefined;
     const hub: ?[]const u8 = if (person != null) null else sys.env("HF_HUB_CACHE", &a) orelse if (sys.env("HF_HOME", &b)) |h| sys.join(&a, h, "hub") catch null else null;
@@ -93,10 +93,10 @@ pub fn defaultRoots(rows: *[6]Root, arena: *text.Arena, person: ?[]const u8) err
     if (person == null) if (sys.env("OLLAMA_MODELS", &a)) |o| try addRoot(rows, &n, arena, o, .ollama);
     if (home) |h| {
         for ([_]struct { []const u8, Source }{
-            .{ ".cache\\huggingface\\hub", .hugging_face },
-            .{ ".lmstudio\\models", .lm_studio },
-            .{ ".cache\\lm-studio\\models", .lm_studio },
-            .{ ".ollama\\models", .ollama },
+            .{ sys.local(".cache\\huggingface\\hub"), .hugging_face },
+            .{ sys.local(".lmstudio\\models"), .lm_studio },
+            .{ sys.local(".cache\\lm-studio\\models"), .lm_studio },
+            .{ sys.local(".ollama\\models"), .ollama },
         }) |known| try addRoot(rows, &n, arena, sys.join(&a, h, known[0]) catch continue, known[1]);
     }
     return rows[0..n];
@@ -191,7 +191,7 @@ pub const Scanner = struct {
             self.trouble(error.PathTooLong);
             return null;
         }
-        self.path_buf[len] = '\\';
+        self.path_buf[len] = sys.separator;
         @memcpy(self.path_buf[len + 1 ..][0..name.len], name);
         return len + 1 + name.len;
     }
@@ -278,12 +278,12 @@ pub const Scanner = struct {
     /// "owner/name" from the folders below the root, else `fallback`.
     fn identify(self: *Scanner, dir_len: usize, fallback: []const u8) Error![]const u8 {
         if (self.repo.len > 0) return self.repo;
-        const below = std.mem.trimStart(u8, self.path_buf[@min(self.base_len, dir_len)..dir_len], "\\");
+        const below = std.mem.trimStart(u8, self.path_buf[@min(self.base_len, dir_len)..dir_len], &.{sys.separator});
         if (below.len == 0) return self.arena.add(fallback);
-        var end = std.mem.findScalar(u8, below, '\\') orelse return self.arena.add(below);
-        end = std.mem.findScalarPos(u8, below, end + 1, '\\') orelse below.len;
+        var end = std.mem.findScalar(u8, below, sys.separator) orelse return self.arena.add(below);
+        end = std.mem.findScalarPos(u8, below, end + 1, sys.separator) orelse below.len;
         const id = try self.arena.add(below[0..end]);
-        std.mem.replaceScalar(u8, @constCast(id), '\\', '/');
+        std.mem.replaceScalar(u8, @constCast(id), sys.separator, '/');
         return id;
     }
 
@@ -547,7 +547,7 @@ pub const Scanner = struct {
         // still usable and follow.
         var ref: [128]u8 = undefined;
         var main: []const u8 = "";
-        if (self.down(len, "refs\\main")) |p| {
+        if (self.down(len, sys.local("refs\\main"))) |p| {
             main = std.mem.trim(u8, sys.readFile(self.path_buf[0..p], &ref) catch "", " \r\n");
             for (main) |c| if (!std.ascii.isAlphanumeric(c)) {
                 main = "";
@@ -630,14 +630,14 @@ pub const Scanner = struct {
         // "registry.ollama.ai/library/llama3" + "8b" reads "llama3:8b".
         var id_buf: [sys.path_max]u8 = undefined;
         var model = self.path_buf[top + 1 .. dir_len];
-        for ([_][]const u8{ "registry.ollama.ai\\library\\", "registry.ollama.ai\\" }) |usual| {
+        for ([_][]const u8{ sys.local("registry.ollama.ai\\library\\"), sys.local("registry.ollama.ai\\") }) |usual| {
             if (std.mem.startsWith(u8, model, usual)) {
                 model = model[usual.len..];
                 break;
             }
         }
         const id = std.fmt.bufPrint(&id_buf, "{s}:{s}", .{ model, e.name }) catch return;
-        std.mem.replaceScalar(u8, id, '\\', '/');
+        std.mem.replaceScalar(u8, id, sys.separator, '/');
         const body = sys.readFile(self.path_buf[0..len], &self.scratch) catch |err| return self.trouble(err);
         var m: Model = .{ .root = self.root_index, .source = .ollama, .format = .gguf, .id = "", .path = "", .modified_ms = e.modified_ms, .parts_present = 1 };
         var r = json.Reader.init(body);
@@ -662,7 +662,7 @@ pub const Scanner = struct {
             if (!@import("hashing.sig").parseHex(hex, &hash)) continue;
             var name: [80]u8 = undefined;
             var path: [sys.path_max]u8 = undefined;
-            const blob = sys.join(&path, self.path_buf[0..root_len], std.fmt.bufPrint(&name, "blobs\\sha256-{s}", .{hex}) catch continue) catch continue;
+            const blob = sys.join(&path, self.path_buf[0..root_len], std.fmt.bufPrint(&name, sys.local("blobs\\sha256-{s}"), .{hex}) catch continue) catch continue;
             const here = if (sys.stat(blob)) |s| s.size == size else |_| false;
             if (is_model) {
                 m.size = size;

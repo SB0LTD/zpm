@@ -1,13 +1,14 @@
-//! SHA-256 and SHA-1 through Windows CNG, which uses the processor's SHA
+//! SHA-256 and SHA-1 through the system (Windows CNG, macOS CommonCrypto), which uses the processor's SHA
 //! instructions when it has them: a 50 GB model is checked in about half a
 //! minute, where portable code needs several.
 const std = @import("std");
 const w32 = @import("win32");
+const mac = @import("builtin").os.tag == .macos;
 
 pub const Algorithm = enum { sha256, sha1 };
 
 /// Streaming hash. Call `deinit` when abandoned before `final`.
-pub const Hasher = struct {
+pub const Hasher = if (mac) MacHasher else struct {
     handle: w32.BCRYPT_HASH_HANDLE = null,
     algorithm: Algorithm = .sha256,
 
@@ -40,6 +41,52 @@ pub const Hasher = struct {
         if (self.handle != null) _ = w32.BCryptDestroyHash(self.handle);
         self.handle = null;
     }
+};
+
+/// CommonCrypto, a part of libSystem. Its state is ours: nothing to release.
+/// <CommonCrypto/CommonDigest.h>: CC_SHA256_CTX is 26 words, CC_SHA1_CTX 24.
+const MacHasher = struct {
+    state: [26]u32 align(8) = undefined,
+    algorithm: Algorithm = .sha256,
+
+    const C = struct {
+        extern "c" fn CC_SHA256_Init(*anyopaque) c_int;
+        extern "c" fn CC_SHA256_Update(*anyopaque, [*]const u8, u32) c_int;
+        extern "c" fn CC_SHA256_Final([*]u8, *anyopaque) c_int;
+        extern "c" fn CC_SHA1_Init(*anyopaque) c_int;
+        extern "c" fn CC_SHA1_Update(*anyopaque, [*]const u8, u32) c_int;
+        extern "c" fn CC_SHA1_Final([*]u8, *anyopaque) c_int;
+    };
+
+    pub fn init(algorithm: Algorithm) error{HashFailed}!MacHasher {
+        var self: MacHasher = .{ .algorithm = algorithm };
+        const ok = switch (algorithm) {
+            .sha256 => C.CC_SHA256_Init(&self.state),
+            .sha1 => C.CC_SHA1_Init(&self.state),
+        };
+        return if (ok == 1) self else error.HashFailed;
+    }
+    pub fn update(self: *MacHasher, bytes: []const u8) error{HashFailed}!void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, 1 << 30);
+            const ok = switch (self.algorithm) {
+                .sha256 => C.CC_SHA256_Update(&self.state, rest.ptr, @intCast(n)),
+                .sha1 => C.CC_SHA1_Update(&self.state, rest.ptr, @intCast(n)),
+            };
+            if (ok != 1) return error.HashFailed;
+            rest = rest[n..];
+        }
+    }
+    pub fn final(self: *MacHasher, out: *[32]u8) error{HashFailed}![]const u8 {
+        const ok = switch (self.algorithm) {
+            .sha256 => C.CC_SHA256_Final(out, &self.state),
+            .sha1 => C.CC_SHA1_Final(out, &self.state),
+        };
+        if (ok != 1) return error.HashFailed;
+        return out[0..if (self.algorithm == .sha256) 32 else 20];
+    }
+    pub fn deinit(_: *MacHasher) void {}
 };
 
 /// Parse `out.len * 2` hexadecimal digits.

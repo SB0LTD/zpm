@@ -1,10 +1,13 @@
-//! Windows file system, clock and random helpers for the studio services.
+//! File system, clock and random helpers for the studio services: Windows
+//! here, macOS in sys_mac.sig.
 //! No heap: every result goes into caller storage. Paths are UTF-8; long
 //! absolute paths take the \\?\ form so the 260-character limit never cuts a
 //! model cache path short.
 const std = @import("std");
 const w32 = @import("win32");
 const db_file = @import("db_file");
+const on_mac = @import("sys_mac.sig");
+const mac = @import("builtin").os.tag == .macos;
 
 /// Longest UTF-8 path the services accept.
 pub const path_max: usize = 1024;
@@ -35,13 +38,30 @@ const attr_directory: u32 = 0x10;
 const attr_reparse: u32 = 0x400;
 const attr_hidden: u32 = 0x2;
 
+/// What stands between the parts of a path, and a path written down in the
+/// program with backslashes, as this system wants it.
+pub const separator: u8 = if (mac) '/' else '\\';
+pub fn local(comptime path: []const u8) *const [path.len]u8 {
+    return comptime own: {
+        @setEvalBranchQuota(10_000);
+        var out: [path.len]u8 = path[0..path.len].*;
+        for (&out) |*c| if (c.* == '\\') {
+            c.* = separator;
+        };
+        const done = out;
+        break :own &done;
+    };
+}
+
 /// Milliseconds since boot; never steps backwards.
 pub fn monotonicMs() u64 {
+    if (mac) return on_mac.monotonicMs();
     return Win.GetTickCount64();
 }
 
 /// Milliseconds since 1970 (UTC).
 pub fn unixMs() i64 {
+    if (mac) return on_mac.unixMs();
     var ft: w32.FILETIME = .{};
     w32.GetSystemTimeAsFileTime(&ft);
     return fileTimeMs(ft);
@@ -59,6 +79,7 @@ fn fileTimeMs(ft: w32.FILETIME) i64 {
 /// Fill `out` from the system generator. A failure stops the program: no key
 /// or file identity may ever be made from predictable bytes.
 pub fn random(out: []u8) void {
+    if (mac) return on_mac.random(out);
     if (out.len == 0) return;
     if (w32.BCryptGenRandom(null, out.ptr, @intCast(out.len), 2) != 0) @panic("system random generator failed");
 }
@@ -72,9 +93,10 @@ pub fn randomU64() u64 {
 pub const PathBuf = [path_max + 8]u8;
 const WideBuf = [path_max + 16]u16;
 
-/// The path the system calls take: backslashes only, and the \\?\ prefix for
+/// The path the system calls take. Windows: backslashes only, and the \\?\ prefix for
 /// long drive paths. Also what to hand to db_file.
 pub fn native(path: []const u8, out: *PathBuf) Error![]const u8 {
+    if (mac) return on_mac.native(path, out);
     if (path.len == 0) return error.InvalidPath;
     if (path.len > path_max) return error.PathTooLong;
     for (path) |c| if (c == 0) return error.InvalidPath;
@@ -95,8 +117,9 @@ fn wide(path: []const u8, out: *WideBuf) Error![:0]const u16 {
     return out[0..len :0];
 }
 
-/// `parent`\`child` into `out`.
+/// `child` within the folder `parent`, into `out`.
 pub fn join(out: []u8, parent: []const u8, child: []const u8) Error![]const u8 {
+    if (mac) return on_mac.join(out, parent, child);
     const bare = std.mem.trimEnd(u8, parent, "\\/");
     if (bare.len == 0 or bare.len + 1 + child.len > @min(out.len, path_max)) return error.PathTooLong;
     std.mem.copyForwards(u8, out[0..bare.len], bare);
@@ -114,11 +137,12 @@ pub fn suffixed(out: []u8, base: []const u8, suffix: []const u8) Error![]const u
 }
 
 pub fn baseName(path: []const u8) []const u8 {
-    const at = std.mem.findLastAny(u8, path, "\\/") orelse return path;
+    const at = std.mem.findLastAny(u8, path, if (mac) "/" else "\\/") orelse return path;
     return path[at + 1 ..];
 }
 
 pub fn dirName(path: []const u8) []const u8 {
+    if (mac) return on_mac.dirName(path);
     const at = std.mem.findLastAny(u8, path, "\\/") orelse return "";
     return path[0..at];
 }
@@ -132,6 +156,7 @@ pub const Stat = struct {
 };
 
 pub fn stat(path: []const u8) Error!Stat {
+    if (mac) return on_mac.stat(path);
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     var data: FileAttributeData = .{};
@@ -161,6 +186,7 @@ pub fn exists(path: []const u8) bool {
 /// Free bytes for this user on the volume that holds `path`; the path itself
 /// need not exist yet.
 pub fn freeSpace(path: []const u8) Error!u64 {
+    if (mac) return on_mac.freeSpace(path);
     var at = std.mem.trimEnd(u8, path, "\\/");
     while (at.len > 0) {
         if (stat(at)) |info| {
@@ -183,6 +209,7 @@ pub fn freeSpace(path: []const u8) Error!u64 {
 
 /// Create `path` and every missing parent.
 pub fn makeDirs(path: []const u8) Error!void {
+    if (mac) return on_mac.makeDirs(path);
     if (stat(path)) |info| {
         if (!info.directory) return error.AccessDenied;
         return;
@@ -199,6 +226,7 @@ pub fn makeDirs(path: []const u8) Error!void {
 
 /// Delete one file. Already gone counts as done.
 pub fn removeFile(path: []const u8) Error!void {
+    if (mac) return on_mac.removeFile(path);
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     if (Win.DeleteFileW(z.ptr) == 0) {
@@ -209,6 +237,7 @@ pub fn removeFile(path: []const u8) Error!void {
 
 /// Delete one empty directory.
 pub fn removeEmptyDir(path: []const u8) Error!void {
+    if (mac) return on_mac.removeEmptyDir(path);
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     if (Win.RemoveDirectoryW(z.ptr) == 0) return lastError();
@@ -216,6 +245,7 @@ pub fn removeEmptyDir(path: []const u8) Error!void {
 
 /// An environment variable as UTF-8, or null when unset or too long.
 pub fn env(comptime name: []const u8, out: []u8) ?[]const u8 {
+    if (mac) return on_mac.env("" ++ name, out);
     var buf: [path_max]u16 = undefined;
     const n = Win.GetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(name), &buf, buf.len);
     if (n == 0 or n >= buf.len) return null;
@@ -227,6 +257,7 @@ pub fn env(comptime name: []const u8, out: []u8) ?[]const u8 {
 }
 
 pub fn tempDir(out: []u8) Error![]const u8 {
+    if (mac) return on_mac.tempDir(out);
     var buf: [path_max]u16 = undefined;
     const n = Win.GetTempPathW(buf.len, &buf);
     if (n == 0 or n >= buf.len or @as(usize, n) * 3 > out.len) return error.PathTooLong;
@@ -236,6 +267,7 @@ pub fn tempDir(out: []u8) Error![]const u8 {
 
 /// The absolute form of `path` ("." and ".." resolved), without touching disk.
 pub fn fullPath(path: []const u8, out: []u8) Error![]const u8 {
+    if (mac) return on_mac.fullPath(path, out);
     var buf: WideBuf = undefined;
     const z = try wide(path, &buf);
     var full: WideBuf = undefined;
@@ -247,7 +279,7 @@ pub fn fullPath(path: []const u8, out: []u8) Error![]const u8 {
 }
 
 /// Directory listing. The entry's name is valid until the next call.
-pub const Dir = struct {
+pub const Dir = if (mac) on_mac.Dir else struct {
     handle: ?w32.HANDLE = null,
     data: w32.WIN32_FIND_DATAW = .{},
     pending: bool = false,
@@ -305,6 +337,7 @@ pub const FileError = db_file.Error || Error;
 
 /// Read-only shared handle; the owner may rename or delete the file meanwhile.
 pub fn openRead(path: []const u8) FileError!db_file.File {
+    if (mac) return on_mac.openRead(path);
     var buf: PathBuf = undefined;
     return db_file.File.openReadShared(try native(path, &buf)) catch |err| {
         if (err == error.FileOpenFailed and !exists(path)) return error.NotFound;
@@ -331,6 +364,7 @@ pub fn readFile(path: []const u8, out: []u8) FileError![]u8 {
 /// Replace `path` with `bytes` in one step: after a crash the file holds
 /// either the old content or the new, never a mixture.
 pub fn writeFileAtomic(path: []const u8, bytes: []const u8) FileError!void {
+    if (mac) return on_mac.writeFileAtomic(path, bytes);
     var temp_buf: [path_max]u8 = undefined;
     const temp = try suffixed(&temp_buf, path, ".new");
     var a: PathBuf = undefined;
@@ -348,6 +382,7 @@ pub fn writeFileAtomic(path: []const u8, bytes: []const u8) FileError!void {
 
 /// Give a file another name on the same disk, in place of what is there.
 pub fn moveFile(from: []const u8, to: []const u8) FileError!void {
+    if (mac) return on_mac.moveFile(from, to);
     var a: PathBuf = undefined;
     var b: PathBuf = undefined;
     try db_file.replaceAtomic(try native(from, &a), try native(to, &b));
@@ -357,6 +392,7 @@ pub fn moveFile(from: []const u8, to: []const u8) FileError!void {
 const testing = std.testing;
 
 test "sys: native paths" {
+    if (mac) return error.SkipZigTest;
     var buf: PathBuf = undefined;
     try testing.expectEqualStrings("C:\\a\\b", try native("C:/a/b", &buf));
     var long: [300]u8 = @splat('x');
@@ -366,7 +402,12 @@ test "sys: native paths" {
     try testing.expectError(error.InvalidPath, native("", &buf));
 }
 
+test {
+    if (mac) _ = on_mac;
+}
+
 test "sys: join, base and dir names" {
+    if (mac) return error.SkipZigTest;
     var buf: [path_max]u8 = undefined;
     try testing.expectEqualStrings("C:\\m\\a.gguf", try join(&buf, "C:\\m\\", "a.gguf"));
     try testing.expectEqualStrings("a.gguf", baseName("C:\\m/a.gguf"));

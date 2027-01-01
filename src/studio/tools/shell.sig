@@ -5,7 +5,14 @@
 //! What is kept: the whole tree of programs ends with the command, at a stop
 //! and at the time limit; no window opens; there is no input to wait for; and
 //! the environment holds nothing of the app's own.
+//!
+//! On macOS there is one shell, the system's zsh. It goes by the name `.bash`
+//! here, in the rules and in the settings: the two read a command alike but
+//! for what risk_real.sig knows of zsh. It starts as a login shell, with the
+//! PATH that a window of Terminal would have.
 const std = @import("std");
+const builtin = @import("builtin");
+const mac = builtin.os.tag == .macos;
 const services = @import("studio_services");
 const child = @import("child.sig");
 const sandbox = @import("sandbox.sig");
@@ -23,12 +30,12 @@ pub const Error = child.Error || error{ NoShell, OneLine };
 
 pub fn explain(err: Error) []const u8 {
     return switch (err) {
-        error.NoShell => "This shell was not found on this computer. bash needs Git for Windows.",
+        error.NoShell => if (mac) "This shell is not on this Mac. Commands run in zsh." else "This shell was not found on this computer. bash needs Git for Windows.",
         error.OneLine => "cmd takes one line. Join the commands with &&, or use powershell.",
         error.CommandTooLong => "The command is too long.",
         error.EnvironmentTooLong => "The environment of this user is too large to pass on.",
         error.NotFound, error.BadPath => "The folder or the shell was not found.",
-        error.NotAllowed => "Windows did not allow it.",
+        error.NotAllowed => if (mac) "macOS did not allow it." else "Windows did not allow it.",
         error.StartFailed => "The command could not be started.",
     };
 }
@@ -94,12 +101,12 @@ pub const Shell = struct {
         if (r.kind == .cmd and std.mem.findAny(u8, std.mem.trim(u8, r.command, " \r\n"), "\r\n") != null) return error.OneLine;
         self.environment.take(r.hidden, r.hidden_values);
         const program = find(r.kind, &self.environment, &self.program) orelse return error.NoShell;
-        self.environment.set("NoDefaultCurrentDirectoryInExePath", "1");
+        if (!mac) self.environment.set("NoDefaultCurrentDirectoryInExePath", "1");
         // Nothing can answer, so nothing should wait for an answer.
         self.environment.set("GIT_TERMINAL_PROMPT", "0");
         self.environment.set("GCM_INTERACTIVE", "never");
         if (self.environment.get("PYTHONIOENCODING") == null) self.environment.set("PYTHONIOENCODING", "utf-8");
-        if (r.kind == .bash) self.environment.set(line_var, r.command);
+        if (r.kind == .bash and !mac) self.environment.set(line_var, r.command);
         self.cleaner = .{};
         self.store.begin(r.keep);
         try self.start(program, r);
@@ -113,6 +120,11 @@ pub const Shell = struct {
         const command = std.mem.trim(u8, r.command, " \r\n");
         switch (r.kind) {
             .bash => {
+                if (mac) {
+                    // One argument stays one here, so it goes as it is.
+                    launch.args = &.{ "-lc", command };
+                    return self.child.start(launch);
+                }
                 launch.args = &.{ "-c", "__line=$" ++ line_var ++ "; unset " ++ line_var ++ "; eval \"$__line\"" };
                 return self.child.start(launch);
             },
@@ -217,6 +229,11 @@ pub fn outcome(r: *const Result, limit_ms: u32, out: []u8) []const u8 {
 
 /// Where the shell is, null when there is none.
 pub fn find(kind: Kind, environment: *const Environment, out: *[sys.path_max]u8) ?[]const u8 {
+    if (mac) {
+        if (kind != .bash) return null;
+        const path = std.fmt.bufPrint(out, "/bin/zsh", .{}) catch return null;
+        return if (sys.exists(path)) path else null;
+    }
     const root = environment.get("SystemRoot") orelse "C:\\Windows";
     switch (kind) {
         .cmd => return there(out, root, "System32\\cmd.exe"),
@@ -281,15 +298,16 @@ pub const Environment = struct {
     pub fn list(self: *const Environment) []const Var {
         return self.vars[0..self.n];
     }
-    /// Any case, as Windows has it.
+    /// Any case on Windows, as Windows has it.
     pub fn get(self: *const Environment, name: []const u8) ?[]const u8 {
-        for (self.vars[0..self.n]) |v| if (std.ascii.eqlIgnoreCase(v.name, name)) return v.value;
+        for (self.vars[0..self.n]) |v| if (sameVar(v.name, name)) return v.value;
         return null;
     }
 
     pub fn take(self: *Environment, hidden: []const []const u8, hidden_values: []const []const u8) void {
         self.used = 0;
         self.n = 0;
+        if (mac) return self.takeMac(hidden, hidden_values);
         const block = GetEnvironmentStringsW() orelse return;
         defer _ = FreeEnvironmentStringsW(block);
         var at: usize = 0;
@@ -300,10 +318,30 @@ pub const Environment = struct {
             at = end + 1;
         }
     }
+    /// The same on a Mac, where a program started from the Dock knows little:
+    /// the PATH comes from the login shell, and text is UTF-8.
+    fn takeMac(self: *Environment, hidden: []const []const u8, hidden_values: []const []const u8) void {
+        const all = _NSGetEnviron().*;
+        var i: usize = 0;
+        while (all[i]) |entry| : (i += 1) self.addText(std.mem.span(entry), hidden, hidden_values);
+        self.set("PATH", child.loginPath());
+        if (self.get("LANG") == null and self.get("LC_ALL") == null) self.set("LANG", "en_US.UTF-8");
+        // No window, no colours, nobody at the keys.
+        self.set("TERM", "dumb");
+    }
+    fn addText(self: *Environment, entry: []const u8, hidden: []const []const u8, hidden_values: []const []const u8) void {
+        if (self.n == self.vars.len or entry.len > self.buf.len - self.used or !std.unicode.utf8ValidateSlice(entry)) return;
+        @memcpy(self.buf[self.used..][0..entry.len], entry);
+        self.keep(entry.len, hidden, hidden_values);
+    }
     /// One "NAME=value". What does not fit, or is no text, is left out.
     fn add(self: *Environment, entry: []const u16, hidden: []const []const u8, hidden_values: []const []const u8) void {
         if (self.n == self.vars.len or entry.len * 3 > self.buf.len - self.used) return;
         const len = std.unicode.utf16LeToUtf8(self.buf[self.used..], entry) catch return;
+        self.keep(len, hidden, hidden_values);
+    }
+    /// The next `len` bytes of the buffer are an entry.
+    fn keep(self: *Environment, len: usize, hidden: []const []const u8, hidden_values: []const []const u8) void {
         const both = self.buf[self.used..][0..len];
         // "=C:=C:\x" is how cmd.exe remembers the folder of a drive.
         const cut = std.mem.findScalar(u8, both, '=') orelse return;
@@ -318,7 +356,7 @@ pub const Environment = struct {
     }
     /// `value` must stay valid as long as the list is used.
     pub fn set(self: *Environment, name: []const u8, value: []const u8) void {
-        for (self.vars[0..self.n]) |*v| if (std.ascii.eqlIgnoreCase(v.name, name)) {
+        for (self.vars[0..self.n]) |*v| if (sameVar(v.name, name)) {
             v.value = value;
             return;
         };
@@ -327,6 +365,10 @@ pub const Environment = struct {
         self.n += 1;
     }
 };
+
+fn sameVar(a: []const u8, b: []const u8) bool {
+    return if (mac) std.mem.eql(u8, a, b) else std.ascii.eqlIgnoreCase(a, b);
+}
 
 // ── The output ──────────────────────────────────────────────────────────────
 
@@ -366,11 +408,28 @@ const Cleaner = struct {
         return self.out[0..self.n];
     }
     fn translate(self: *Cleaner, line: []const u8) []const u8 {
+        if (mac) return self.mend(line);
         // 1: the code page of consoles.
         const units = MultiByteToWideChar(1, 0, line.ptr, @intCast(line.len), &self.wide, self.wide.len);
         if (units <= 0) return "";
         const len = std.unicode.utf16LeToUtf8(&self.line, self.wide[0..@intCast(units)]) catch return "";
         return self.line[0..len];
+    }
+    /// What is no UTF-8 becomes the sign for that, a byte each: a Mac has no
+    /// other code page that programs write in.
+    fn mend(self: *Cleaner, line: []const u8) []const u8 {
+        var n: usize = 0;
+        var at: usize = 0;
+        while (at < line.len) {
+            const len = std.unicode.utf8ByteSequenceLength(line[at]) catch 0;
+            const good = len != 0 and at + len <= line.len and std.unicode.utf8ValidateSlice(line[at..][0..len]);
+            const part: []const u8 = if (good) line[at..][0..len] else "\u{fffd}";
+            if (part.len > self.line.len - n) break;
+            @memcpy(self.line[n..][0..part.len], part);
+            n += part.len;
+            at += if (good) len else 1;
+        }
+        return self.line[0..n];
     }
     fn keep(self: *Cleaner, line: []const u8) void {
         for (line) |c| switch (self.state) {
@@ -456,6 +515,7 @@ const Store = struct {
     }
 };
 
+extern "c" fn _NSGetEnviron() *[*:null]?[*:0]u8;
 extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]const u16;
 extern "kernel32" fn FreeEnvironmentStringsW(block: [*]const u16) callconv(.winapi) i32;
 extern "kernel32" fn MultiByteToWideChar(page: u32, flags: u32, from: [*]const u8, from_len: i32, to: ?[*]u16, to_len: i32) callconv(.winapi) i32;
@@ -521,6 +581,7 @@ test "shell: output becomes plain text" {
 }
 
 test "shell: the app's own variables stay here" {
+    if (mac) return error.SkipZigTest;
     const e = &T.shell.environment;
     e.used = 0;
     e.n = 0;
@@ -537,6 +598,7 @@ test "shell: the app's own variables stay here" {
 }
 
 test "shell: only folders of the person's may name a shell" {
+    if (mac) return error.SkipZigTest;
     try testing.expect(usable("C:\\Windows\\System32", "C:\\WINDOWS") == null);
     try testing.expect(usable("C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\", "C:\\Windows") == null);
     try testing.expect(usable("tools", "C:\\Windows") == null and usable("", "C:\\Windows") == null and usable("\\\\server\\x", "C:\\Windows") == null);
@@ -549,7 +611,52 @@ test "shell: only folders of the person's may name a shell" {
     try testing.expect(find(.cmd, &T.shell.environment, &out) != null and find(.powershell, &T.shell.environment, &out) != null);
 }
 
+test "shell: bytes that are no text, on a Mac" {
+    const c = &T.shell.cleaner;
+    c.* = .{};
+    try testing.expectEqualStrings("a\u{fffd}b\u{5d0}\u{fffd}", c.mend("a\x81b\u{5d0}\xe2"));
+}
+
+test "shell: on a Mac, zsh runs it in the folder" {
+    if (!mac) return error.SkipZigTest;
+    const e = &T.shell.environment;
+    e.used = 0;
+    e.n = 0;
+    for ([_][]const u8{ "PATH=/a:/b", "SBAI_API_KEY=x", "studio_probe=x", "SECRET=x", "DATA=/Users/me/Library/x/y", "EMPTY=", "path=/c" }) |entry|
+        e.addText(entry, &.{"secret"}, &.{"/users/me/library/x"});
+    try testing.expectEqual(@as(usize, 3), e.n);
+    try testing.expectEqualStrings("/a:/b", e.get("PATH").?);
+
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    try temp.write("here.txt", "");
+    _ = setenv("SBAI_TEST_SECRET", "hidden-value", 1);
+    defer _ = unsetenv("SBAI_TEST_SECRET");
+    T.seen_len = 0;
+    var r = try T.shell.run(.{ .kind = .bash, .command = "x='a \"b\" \\ c'; echo \"$x\"; echo two >&2; ls\necho \"[$SBAI_TEST_SECRET]\"; [[ -n $ZSH_VERSION ]] && echo zsh; exit 7", .folder = temp.path(), .observer = .{ .ctx = &T.shell, .on_output = T.hear } });
+    try testing.expect(r.end == .exited and r.code == 7);
+    try testing.expect(std.mem.endsWith(u8, r.output, "a \"b\" \\ c\ntwo\nhere.txt\n[]\nzsh\n"));
+    // Empty input: what asks gets nothing and goes on.
+    r = try T.shell.run(.{ .kind = .bash, .command = "sort", .folder = temp.path(), .time_ms = 20_000 });
+    try testing.expect(r.end == .exited and r.code == 0);
+    try testing.expectError(error.NotFound, T.shell.run(.{ .kind = .bash, .command = "echo a", .folder = "/no/such/folder" }));
+    try testing.expectError(error.NoShell, T.shell.run(.{ .kind = .powershell, .command = "1", .folder = temp.path() }));
+    r = try T.shell.run(.{ .kind = .bash, .command = "echo begun; sleep 60", .folder = temp.path(), .time_ms = 3000 });
+    try testing.expect(r.end == .time_limit and r.ms < 20_000);
+    T.cancel.reset();
+    r = try T.shell.run(.{ .kind = .bash, .command = "echo begun; sleep 60", .folder = temp.path(), .cancel = &T.cancel, .observer = .{ .ctx = &T.shell, .on_output = T.stop } });
+    try testing.expect(r.end == .cancelled and r.ms < 20_000);
+    // What it leaves behind ends with it, and does not hold it up.
+    r = try T.shell.run(.{ .kind = .bash, .command = "sleep 60 & echo done", .folder = temp.path(), .time_ms = 60_000 });
+    try testing.expect(r.end == .exited and r.ms < 30_000);
+    try testing.expectEqual(@as(u32, 0), T.shell.child.usage().active);
+}
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 test "shell: runs in the folder, joins both streams, and tells the code" {
+    if (mac) return error.SkipZigTest;
     var temp: support.Temp = .{};
     try temp.init();
     defer temp.deinit();
@@ -580,6 +687,7 @@ test "shell: runs in the folder, joins both streams, and tells the code" {
 }
 
 test "shell: the time limit and a stop end the whole tree" {
+    if (mac) return error.SkipZigTest;
     var temp: support.Temp = .{};
     try temp.init();
     defer temp.deinit();

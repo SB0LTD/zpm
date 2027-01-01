@@ -10,6 +10,7 @@
 //! a .gitignore names and what programs fill, unless it is asked for. A
 //! folder that is named itself is always looked into.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const paths = @import("paths.sig");
 const risk = @import("risk.sig");
@@ -26,7 +27,7 @@ extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn GetFileInformationByHandleEx(Handle, u32, *anyopaque, u32) callconv(.winapi) c_int;
 
 /// Reads an open folder by its handle.
-pub const Folder = struct {
+pub const Folder = if (builtin.os.tag == .macos) @import("walk_mac.sig").Folder else struct {
     handle: Handle,
     buf: [16 << 10]u8 align(8) = undefined,
     at: ?usize = null,
@@ -35,7 +36,7 @@ pub const Folder = struct {
 
     pub const Entry = struct { name: []const u8, folder: bool, link: bool, size: u64, written: i64 };
 
-    pub fn next(self: *Folder) Error!?Entry {
+    pub fn next(self: *@This()) Error!?Entry {
         while (true) {
             const at = self.at orelse {
                 if (GetFileInformationByHandleEx(self.handle, if (self.started) 10 else 11, &self.buf, self.buf.len) == 0)
@@ -109,7 +110,7 @@ const no_repo = std.math.maxInt(u16);
 /// is right below the start is five.
 const repo_depth = 6;
 
-/// About 480 KB: static storage. It uses the rules and the path buffers of
+/// About 480 KB, on a Mac 1.7 MB: static storage. It uses the rules and the path buffers of
 /// `files`, so there is one walk at a time.
 pub const Walk = struct {
     files: *Files,
@@ -187,7 +188,7 @@ pub const Walk = struct {
         var at: usize = 0;
         while (at < rest.len) {
             self.readRules(self.root, rest[0..at], if (at == 0) 0 else at + 1);
-            at = std.mem.findScalarPos(u8, rest, at + 1, '\\') orelse rest.len;
+            at = std.mem.findScalarPos(u8, rest, at + 1, paths.sep) orelse rest.len;
         }
         self.readRules(h, "", len - self.share);
     }
@@ -200,7 +201,7 @@ pub const Walk = struct {
     fn readRules(self: *Walk, root: Handle, below_root: []const u8, at: usize) void {
         const rules = &self.files.rules;
         var name: [sys.path_max]u8 = undefined;
-        const p = std.fmt.bufPrint(&name, "{s}{s}.gitignore", .{ below_root, if (below_root.len == 0) "" else "\\" }) catch return rules.enter(at, 0);
+        const p = std.fmt.bufPrint(&name, "{s}{s}.gitignore", .{ below_root, if (below_root.len == 0) "" else paths.sep_text }) catch return rules.enter(at, 0);
         const h = paths.openBelow(root, p, .file, .existing) catch return rules.enter(at, 0);
         defer paths.close(h);
         const body = files.loadInto(h, rules.room()) catch {
@@ -262,7 +263,7 @@ pub const Walk = struct {
                 self.counts.skipped += 1;
                 continue;
             }
-            f.real[top.len] = '\\';
+            f.real[top.len] = paths.sep;
             @memcpy(f.real[top.len + 1 .. len], e.name);
             const full = f.real[0..len];
             if (e.link or text.eqlFold(e.name, ".git") or risk.ofPath(full) != .none or std.meta.isError(f.shares.notGuarded(full))) {
@@ -369,7 +370,7 @@ pub const Walk = struct {
                 self.turn = i;
                 // (the start of the path is still there)
                 const len = self.base + 1 + one.len;
-                f.real[self.base] = '\\';
+                f.real[self.base] = paths.sep;
                 @memcpy(f.real[self.base + 1 .. len], self.nameOf(one.*));
                 const h = paths.openBelow(self.root, f.real[self.share + 1 .. len], .folder, .existing) catch {
                     self.counts.skipped += 1;
@@ -426,7 +427,7 @@ pub const Walk = struct {
         self.flat = true;
         self.open(self.files, chat, path, self.all, limits) catch return;
         defer self.end();
-        const top = last[0 .. std.mem.findScalar(u8, last, '\\') orelse last.len];
+        const top = last[0 .. std.mem.findScalar(u8, last, paths.sep) orelse last.len];
         var passed = last.len == 0;
         while (self.next() catch null) |e| {
             if (!passed) {

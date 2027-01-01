@@ -1,5 +1,5 @@
 //! Network and storage services for a native studio: one build module, no
-//! heap, Windows. See each file for its own rules.
+//! heap, Windows and macOS. See each file for its own rules.
 pub const sys = @import("sys.sig");
 pub const big = @import("big.sig");
 pub const text = @import("text.sig");

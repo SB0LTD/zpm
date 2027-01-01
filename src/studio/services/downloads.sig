@@ -187,7 +187,7 @@ pub const Options = struct {
     roots_fn: @FieldType(http.Options, "roots_fn") = null,
 };
 
-/// A relative path that stays inside its folder on Windows whatever a server
+/// A relative path that stays inside its folder on every system whatever a server
 /// calls its files.
 pub fn safePath(path: []const u8) bool {
     if (path.len == 0 or path.len > max_path or !std.unicode.utf8ValidateSlice(path)) return false;
@@ -582,7 +582,7 @@ pub fn Manager(comptime config: Config, comptime StoreT: type) type {
                 const a = j.folder();
                 const n = @min(a.len, folder.len);
                 if (!text.eqlFold(a[0..n], folder[0..n])) continue;
-                if (a.len == folder.len or (if (a.len > n) a[n] == '\\' else folder[n] == '\\')) return true;
+                if (a.len == folder.len or (if (a.len > n) a[n] else folder[n]) == sys.separator) return true;
             }
             return false;
         }

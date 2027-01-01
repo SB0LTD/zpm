@@ -19,6 +19,7 @@
 //!     30 41: return x;
 //!     [The same lines in copy\src\a.sig]
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const worker = @import("worker_thread");
 const paths = @import("paths.sig");
@@ -30,9 +31,15 @@ const Files = files.Files;
 const Error = files.Error;
 const Out = files.Out;
 const Regex = files.Regex;
+const mac = builtin.os.tag == .macos;
 
 extern "kernel32" fn ReadFile(paths.Handle, [*]u8, u32, *u32, ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn GetActiveProcessorCount(u16) callconv(.winapi) u32;
+fn processors() usize {
+    // _SC_NPROCESSORS_ONLN of the Mac's unistd.h
+    if (mac) return @intCast(@max(1, std.c.sysconf(58)));
+    return @max(1, GetActiveProcessorCount(0xffff));
+}
 
 pub const most_threads = 8;
 /// Files on their way; a power of two.
@@ -356,7 +363,7 @@ pub fn run(f: *Files, chat: u64, path: []const u8, needle: []const u8, pattern: 
     const s = f.work.get();
     try s.walk.start(f, chat, path, how.all, how.limits);
     s.prepare(f, needle, how);
-    const wanted: usize = if (how.threads > 0) how.threads else @max(1, GetActiveProcessorCount(0xffff));
+    const wanted: usize = if (how.threads > 0) how.threads else processors();
     // The first of the hands is this thread. With fewer it only takes longer.
     var threads: usize = 1;
     while (threads < @min(wanted, most_threads)) : (threads += 1) s.hands[threads].thread.start(serve, &s.hands[threads]) catch break;
@@ -466,7 +473,9 @@ const Hand = struct {
             const most: usize = if (at == 0) 64 << 10 else 1 << 20;
             const ask: u32 = @intCast(@min(h.body.len - at, most));
             var n: u32 = 0;
-            if (ReadFile(file, h.body[at..].ptr, ask, &n, null) == 0) return error.IoFailed;
+            if (mac) {
+                n = @intCast(paths.read(file, h.body[at..][0..ask]) catch return error.IoFailed);
+            } else if (ReadFile(file, h.body[at..].ptr, ask, &n, null) == 0) return error.IoFailed;
             if (at == 0 and std.mem.findScalar(u8, h.body[0..@min(n, 8192)], 0) != null) return error.Binary;
             at += n;
             if (at > h.work.limits.file_bytes) return error.TooBig;

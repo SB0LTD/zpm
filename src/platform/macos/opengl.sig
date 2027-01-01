@@ -7,6 +7,8 @@ extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 /// Any function by name; null when this macOS has none.
 pub fn find(comptime F: type, comptime name: [:0]const u8) ?F {
     const S = struct {
+        // (named here, or all names would share one place)
+        const of = name;
         var at: usize = 0;
     };
     if (S.at == 0) {

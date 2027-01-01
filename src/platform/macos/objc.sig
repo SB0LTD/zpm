@@ -34,6 +34,8 @@ const RTLD_DEFAULT: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)
 /// has none of that name.
 pub fn framework(comptime name: []const u8) bool {
     const S = struct {
+        // (named here, or all names would share one place)
+        const of = name;
         var got = std.atomic.Value(u8).init(0);
     };
     const v = S.got.load(.acquire);
@@ -46,6 +48,8 @@ pub fn framework(comptime name: []const u8) bool {
 /// A function or a constant's address out of a loaded framework or library.
 pub fn symbol(comptime T: type, comptime name: [:0]const u8) ?T {
     const S = struct {
+        // (named here, or all names would share one place)
+        const of = name;
         var at = std.atomic.Value(usize).init(0);
     };
     var v = S.at.load(.acquire);
@@ -76,6 +80,8 @@ fn runtime(comptime T: type, comptime name: [:0]const u8) T {
 /// A class, kept after the first look. Load its framework before.
 pub fn class(comptime name: [:0]const u8) Id {
     const S = struct {
+        // (named here, or all names would share one place)
+        const of = name;
         var at = std.atomic.Value(usize).init(0);
     };
     const v = S.at.load(.acquire);
@@ -87,6 +93,8 @@ pub fn class(comptime name: [:0]const u8) Id {
 
 pub fn selector(comptime name: [:0]const u8) Sel {
     const S = struct {
+        // (named here, or all names would share one place)
+        const of = name;
         var at = std.atomic.Value(usize).init(0);
     };
     const v = S.at.load(.acquire);
@@ -214,6 +222,13 @@ test "strings there and back" {
     try std.testing.expectEqualStrings("Grüße, 世界 👋", utf8(string("Grüße, 世界 👋"), &out).?);
     try std.testing.expectEqual(null, utf8(string("longer than four"), out[0..4]));
     try std.testing.expectEqual(0, send(usize, null, "length", .{}));
+}
+
+test "every name has its own place" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    _ = framework("Foundation");
+    try std.testing.expect(class("NSString") != class("NSValue"));
+    try std.testing.expect(selector("length") != selector("count"));
 }
 
 test "structs come back whole" {
