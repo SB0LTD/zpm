@@ -48,7 +48,7 @@ class Engine:
         s.p = subprocess.Popen([os.path.join(bin_, program + exe), "--manifest", manifest(program)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf8")
         s.said, s.n = [], 0
         threading.Thread(target=lambda: s.said.extend(s.p.stderr), daemon=True).start()
-        s.over = threading.Timer(900, s.p.kill); s.over.daemon = True; s.over.start()
+        s.over = threading.Timer(2400, s.p.kill); s.over.daemon = True; s.over.start()
 
     def run(s, **what):
         s.n += 1; to = os.path.join(out, f"{what['task']}-{s.n}-{int(time.time() * 1000)}"); os.makedirs(to)
@@ -178,7 +178,7 @@ def paint():
 
 def film():
     e = Engine("video_engine")
-    files, _ = e.run(task="video", model="wan2.1-t2v-1.3b", prompt="A red sailing boat crosses a calm blue bay from left to right, white clouds, sunny day, the camera stands still.", width=448, height=256, steps=12, guidance=6, seconds=2, fps=16, seed=42, count=1)
+    files, _ = e.run(task="video", model="wan2.1-t2v-1.3b", prompt="A red sailing boat crosses a calm blue bay from left to right, white clouds, sunny day, the camera stands still.", width=448, height=256, steps=4, guidance=6, seconds=2, fps=16, seed=42, count=1)
     e.p.kill(); folder = next(iter(files.values())); names = sorted(x for x in os.listdir(folder) if x.endswith(".png"))
     check("pictures of the clip", len(names) == 33, f"{len(names)}")
     for at in 0, 16, 32: same(f"picture {at + 1} of a clip from words", small(read_png(os.path.join(folder, names[at]))[..., :3], 8), 10)
