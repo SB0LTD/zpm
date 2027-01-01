@@ -15,8 +15,8 @@ pub fn main(init: std.process.Init) !void {
     const text = try std.Io.Dir.cwd().readFile(init.io, args.next() orelse return error.NoFile, room[0 .. room.len - 1]);
     room[text.len] = 0;
     const library = metal.loadLibrary("nvcuda.dll", null, 0) orelse return error.NoChip;
-    const load: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int = @ptrCast(metal.find(library, "cuModuleLoadDataEx").?);
-    const function: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int = @ptrCast(metal.find(library, "cuModuleGetFunction").?);
+    const load: *const fn (*?*anyopaque, *const anyopaque, u32, [*]const c_int, [*]const ?*anyopaque) callconv(.c) c_int = @ptrCast(@alignCast(metal.find(library, "cuModuleLoadDataEx").?));
+    const function: *const fn (*?*anyopaque, ?*anyopaque, [*:0]const u8) callconv(.c) c_int = @ptrCast(@alignCast(metal.find(library, "cuModuleGetFunction").?));
     var module: ?*anyopaque = null;
     if (load(&module, text.ptr, 0, &.{}, &.{}) != 0) return error.NoModule;
     var it: ptx_msl.Entries = .{ .rest = text };

@@ -149,8 +149,10 @@ fn ready() bool {
 // ── Work in parts ───────────────────────────────────────────────────────────
 
 fn endCoder() void {
-    if (s.coder) |c| send(void, c, "endEncoding", .{});
-    if (s.blit) |c| send(void, c, "endEncoding", .{});
+    for ([_]Id{ s.coder, s.blit }) |c| if (c != null) {
+        send(void, c, "endEncoding", .{});
+        send(void, c, "release", .{});
+    };
     s.coder = null;
     s.blit = null;
     s.pipe = null;
@@ -237,7 +239,7 @@ fn bufferOf(host: *const anyopaque, bytes: u64) ?struct { *Buffer, usize } {
 fn blitter() Id {
     if (s.blit == null) {
         endCoder();
-        s.blit = send(Id, part(), "blitCommandEncoder", .{});
+        s.blit = send(Id, send(Id, part(), "blitCommandEncoder", .{}), "retain", .{});
     }
     return s.blit;
 }
@@ -336,7 +338,7 @@ fn start(f: *Function, groups: u32, threads: u32, list: [*]const ?*const anyopaq
     }
     if (s.coder == null) {
         endCoder();
-        s.coder = send(Id, part(), "computeCommandEncoder", .{}) orelse return launch_failed;
+        s.coder = send(Id, send(Id, part(), "computeCommandEncoder", .{}), "retain", .{}) orelse return launch_failed;
         for (&s.buffers) |b| if (b.id != null) send(void, s.coder, "useResource:usage:", .{ b.id, @as(usize, 3) });
         for (&s.modules) |m| if (m.constants != null) send(void, s.coder, "useResource:usage:", .{ m.constants, @as(usize, 1) });
         if (s.spill != null) send(void, s.coder, "useResource:usage:", .{ s.spill, @as(usize, 3) });
