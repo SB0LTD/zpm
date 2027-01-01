@@ -8,6 +8,7 @@ kernel void peak(device float* out [[buffer(0)]], uint t [[thread_position_in_gr
   for (uint n = 0; n < 2000; n++) for (uint i = 0; i < 8; i++) simdgroup_multiply_accumulate(c[i], a, b, c[i]);
   threadgroup_barrier(mem_flags::mem_none);
   simdgroup_float8x8 s = c[0];
-  for (uint i = 1; i < 8; i++) s = s + c[i];
+  const simdgroup_float8x8 one = make_diagonal_simdgroup_matrix<float, 8, 8>(1.0f);
+  for (uint i = 1; i < 8; i++) simdgroup_multiply_accumulate(s, c[i], one, s);
   simdgroup_store(s, out + t / 32 * 64, 8);
 }

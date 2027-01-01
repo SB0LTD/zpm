@@ -172,8 +172,11 @@ threadlocal var taskbar_created: u32 = 0;
 pub const system_buttons: Rect = if (on_mac) mac.BUTTONS else .{};
 
 /// The user asked the system to end the program; a `close` came with it.
+/// Says so once: who then stays may close a window later and mean only that.
 pub fn quitAsked() bool {
-    return on_mac and mac.quit_asked;
+    if (!on_mac) return false;
+    defer mac.quit_asked = false;
+    return mac.quit_asked;
 }
 
 pub const Window = if (on_mac) mac.Window else Win;
