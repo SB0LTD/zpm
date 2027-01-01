@@ -438,7 +438,9 @@ pub fn For(comptime T: type) type {
             var live: variables.Live = .{};
             var round: u32 = 0;
             while (true) : (round += 1) {
-                if (round == 12) return error.Unsupported;
+                // Every round puts at least one more value into memory, so it ends. Few functions need
+                // more than three; one full of vectors in 32-bit registers needs over twelve.
+                if (round == 200) return error.Unsupported;
                 s.pos = mark;
                 @memset(reg, no_reg);
                 var used: u64 = 0;
