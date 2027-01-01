@@ -1,6 +1,6 @@
 """media.py BIN MODELS OUT [fetch] [write] PART...: real models of sound and pictures in their engines. Parts: speech
 (a text is spoken, then another model writes down what it hears), parts (a voice is taken out of a mix), looks (what is
-in front, and where the thing is that the words name), paint (a picture from words). The pictures are compared with
+in front, and where the thing is that the words name), paint (a picture from words), film (a clip from words). The pictures are compared with
 those of an NVIDIA card (media.json, which `write` makes): the same noise has to give the same picture."""
 import difflib, json, math, os, re, struct, subprocess, sys, threading, time, urllib.request, wave, zlib
 import numpy as np
@@ -14,21 +14,26 @@ HUB = {
     "mini-bs-roformer": ("HiDolen/Mini-BS-RoFormer-18M", ["model.safetensors"]),
     "clipseg-rd64-refined": ("CIDAS/clipseg-rd64-refined", ["model.safetensors", "merges.txt"]),
     "birefnet": ("ZhengPeng7/BiRefNet", ["model.safetensors"]),
+    "wan2.1-t2v-1.3b": ("", ["samuelchristlie/Wan2.1-T2V-1.3B-GGUF:Wan2.1-T2V-1.3B-Q8_0.gguf>transformer.gguf", "Comfy-Org/Wan_2.1_ComfyUI_repackaged:split_files/vae/wan_2.1_vae.safetensors>vae.safetensors", "Wan-AI/Wan2.1-VACE-1.3B-diffusers:vae/config.json>vae.json"]),
+    "wan2.2-ti2v-5b": ("", ["city96/umt5-xxl-encoder-gguf:umt5-xxl-encoder-Q6_K.gguf>text_encoder.gguf", "google/umt5-xxl:spiece.model>spiece.model"]),
     "sdxl-base-1.0": ("stabilityai/stable-diffusion-xl-base-1.0", ["sd_xl_base_1.0_0.9vae.safetensors", "tokenizer/merges.txt"]),
 }
-NEEDS = {"speech": ["chatterbox", "whisper-small"], "parts": ["chatterbox", "mini-bs-roformer"], "looks": ["clipseg-rd64-refined", "birefnet"], "paint": ["sdxl-base-1.0"]}
+NEEDS = {"speech": ["chatterbox", "whisper-small"], "parts": ["chatterbox", "mini-bs-roformer"], "looks": ["clipseg-rd64-refined", "birefnet"], "paint": ["sdxl-base-1.0"], "film": ["wan2.1-t2v-1.3b", "wan2.2-ti2v-5b"]}
 
 
 def fetch(name):
     repo, files = HUB[name]
     for f in files:
-        to = os.path.join(models, name, *f.split("/")); os.makedirs(os.path.dirname(to), exist_ok=True)
+        # MAKER/NAME:FILE>AS, or only FILE of `repo`.
+        if ":" in f: repo, f = f.split(":"); f, to = f.split(">")
+        else: to = f
+        to = os.path.join(models, name, *to.split("/")); os.makedirs(os.path.dirname(to), exist_ok=True)
         if not os.path.exists(to): subprocess.run(["curl", "-sfL", "--retry", "3", "-o", to, f"https://huggingface.co/{repo}/resolve/main/{f}"], check=True)
 
 
 def manifest(program):
     """The description that the studio gives the engine, with the places of the models here."""
-    where = {"image_engine": "image_gen/image_engine.media.json", "sound_engine": "sound/sound_engine.media.json"}.get(program)
+    where = {"image_engine": "image_gen/image_engine.media.json", "sound_engine": "sound/sound_engine.media.json", "video_engine": "video_gen/video_engine.media.json"}.get(program)
     if where:
         text = open(os.path.join(src, where), encoding="utf8").read().replace("C:\\\\Just-Things\\\\Projects\\\\Models\\\\", "@@")
         text = re.sub(r'"@@([^"]*)"', lambda m: json.dumps(os.path.join(models, *m[1].split("\\\\"))), text)
@@ -171,11 +176,20 @@ def paint():
     os.replace(files["1"], os.path.join(out, "painted.png"))
 
 
+def film():
+    e = Engine("video_engine")
+    files, _ = e.run(task="video", model="wan2.1-t2v-1.3b", prompt="A red sailing boat crosses a calm blue bay from left to right, white clouds, sunny day, the camera stands still.", width=448, height=256, steps=12, guidance=6, seconds=2, fps=16, seed=42, count=1)
+    e.p.kill(); folder = next(iter(files.values())); names = sorted(x for x in os.listdir(folder) if x.endswith(".png"))
+    check("pictures of the clip", len(names) == 33, f"{len(names)}")
+    for at in 0, 16, 32: same(f"picture {at + 1} of a clip from words", small(read_png(os.path.join(folder, names[at]))[..., :3], 8), 10)
+    os.replace(os.path.join(folder, names[16]), os.path.join(out, "film.png"))
+
+
 os.makedirs(out, exist_ok=True)
 for part in [f for f in flags if f in NEEDS]:
     print("==", part, flush=True)
     if "fetch" in flags:
         for name in NEEDS[part]: fetch(name)
-    try: {"speech": speech, "parts": parts, "looks": looks, "paint": paint}[part]()
+    try: {"speech": speech, "parts": parts, "looks": looks, "paint": paint, "film": film}[part]()
     except SystemExit as e: print(e); bad = 1
 print("FAIL" if bad else "PASS"); sys.exit(bad)

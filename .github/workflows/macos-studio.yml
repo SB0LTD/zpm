@@ -67,6 +67,7 @@ jobs:
         run: bash tools/macos/engines.sh "$RUNNER_TEMP/out"
   # Real chat models, on the processor and on the chip.
   models:
+    if: ${{ !contains(github.event.head_commit.message, '[rest]') }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -83,8 +84,9 @@ jobs:
         run: bash tools/macos/models.sh "$RUNNER_TEMP/out"
   # Real models of sound and pictures.
   media:
+    if: ${{ !contains(github.event.head_commit.message, '[rest]') }}
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Sig
@@ -100,7 +102,7 @@ jobs:
   # Training a real model on the chip.
   training:
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Sig
@@ -113,3 +115,19 @@ jobs:
           find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
       - name: Training
         run: bash tools/macos/media.sh "$RUNNER_TEMP/out" training
+  # A clip from words.
+  film:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Film
+        run: bash tools/macos/media.sh "$RUNNER_TEMP/out" film

@@ -724,7 +724,8 @@ pub const Window = struct {
             send(void, panel, "setAllowsOtherFileTypes:", .{@as(objc.Bool, 1)});
             all = false;
         }
-        if (what != .folder and !all) send(void, panel, "setAllowedFileTypes:", .{kinds});
+        // (an empty list would allow no file at all)
+        if (what != .folder and !all and send(usize, kinds, "count", .{}) > 0) send(void, panel, "setAllowedFileTypes:", .{kinds});
         const drawn = w.frames();
         defer stopFrames(drawn);
         defer if (!w.options.behind) send(void, w.window, "makeKeyWindow", .{});
