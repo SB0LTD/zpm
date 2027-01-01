@@ -94,6 +94,9 @@ test "watch: a change is told once, after it is quiet" {
     try testing.expect(w.add(1, 2, temp.path()));
     try testing.expect(w.add(1, 2, temp.path()));
     try testing.expect(!w.add(1, 3, "C:\\no such folder at all"));
+    // (macOS may still tell of the file that was there before)
+    if (mac) _ = w.next(1000, 500);
+    if (mac) while (w.next(1000, 500) != null) {};
     try testing.expect(w.next(1000, 0) == null);
     try temp.write("sub\\a.txt", "two!");
     // The system tells it with a short delay.
