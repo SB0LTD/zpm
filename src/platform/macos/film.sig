@@ -65,6 +65,11 @@ fn say(what: []const u8, of: Id) void {
     const why = objc.utf8(objc.send(Id, objc.send(Id, of, "error", .{}), "description", .{}), &words) orelse "";
     trouble = std.fmt.bufPrint(&trouble_room, "{s} {s}", .{ what, why }) catch what;
 }
+pub fn nowMs() u64 {
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+}
 /// Milliseconds.
 fn sleep(ms: c_int) void {
     var none: [1]std.c.pollfd = .{.{ .fd = -1, .events = 0, .revents = 0 }};
@@ -168,6 +173,9 @@ pub const Writer = struct {
             trouble = "the writer does not take " ++ kind;
             return error.NoCodec;
         }
+        // Without this the writer holds one kind back until it has enough of
+        // the other, and both would wait for ever.
+        if (std.c.getenv("FILM_AS_BEFORE") == null) objc.send(void, in, "setExpectsMediaDataInRealTime:", .{@as(objc.Bool, 1)});
         objc.send(void, f.writer, "addInput:", .{in});
         return in;
     }

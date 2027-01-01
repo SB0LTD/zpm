@@ -287,3 +287,50 @@ test "mp4: a film with sound" {
     try f.finish();
     try t.expectEqual(20, f.frames);
 }
+
+/// Milliseconds for one film of `frames` pictures, all sound side by side.
+fn spoken(f: *Film, px: []u8, frames: usize, fps: f64, rate: u32) !u64 {
+    const S = struct {
+        var wave: [4096 * 2]i16 = undefined;
+    };
+    const now = @import("objc").film.nowMs;
+    const began = now();
+    const path = std.unicode.utf8ToUtf16LeStringLiteral("mp4-long.mp4");
+    try f.open(path, 320, 240, fps, .{ .rate = rate, .channels = 2 });
+    var at: usize = 0;
+    for (0..frames) |k| {
+        for (px, 0..) |*v, i| v.* = @truncate(i * 7 / 64 + k * 9);
+        try f.frame(px, 320 * 4);
+        const until: usize = @intFromFloat(@as(f64, @floatFromInt(k + 1)) * @as(f64, @floatFromInt(rate)) / fps);
+        while (at < until) {
+            const some = @min(4096, until - at);
+            for (S.wave[0 .. some * 2], 0..) |*v, i| v.* = @intFromFloat(@sin(@as(f32, @floatFromInt(at + i / 2)) * 0.06) * 8000);
+            try f.sound(S.wave[0 .. some * 2]);
+            at += some;
+        }
+    }
+    try f.finish();
+    return now() - began;
+}
+test "mp4: on a Mac pictures and sound do not wait for each other" {
+    if (!on_mac) return error.SkipZigTest;
+    const film = @import("objc").film;
+    const S = struct {
+        var px: [320 * 240 * 4]u8 = undefined;
+        var f: Film = .{};
+    };
+    for ([_]struct { usize, f64, u32 }{ .{ 24, 12, 48000 }, .{ 49, 24, 48000 }, .{ 24, 12, 44100 }, .{ 7, 24, 48000 }, .{ 720, 24, 48000 } }) |x| {
+        const ms = spoken(&S.f, &S.px, x[0], x[1], x[2]) catch |err| {
+            std.debug.print("  {d} pictures at {d}: {s} {s}\n", .{ x[0], x[1], @errorName(err), film.trouble });
+            return err;
+        };
+        var r: film.Reader = .{};
+        try r.open("mp4-long.mp4");
+        defer r.close();
+        var n: usize = 0;
+        while (try r.next()) |p| : (n += 1) p.drop();
+        std.debug.print("  {d} pictures at {d}: {d} ms, {d} come back\n", .{ x[0], x[1], ms, n });
+        try std.testing.expectEqual(x[0], n);
+        try std.testing.expect(ms < 20_000);
+    }
+}

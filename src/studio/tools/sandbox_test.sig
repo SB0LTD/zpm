@@ -80,6 +80,7 @@ test "sandbox: on a Mac every limit holds, then code runs" {
         box.python_choices = &.{};
         const found = box.findPython(&space);
         std.debug.print("  python: {s} {s}\n", .{ @tagName(found), box.python_buf[0..box.python_len] });
+        if (found == .not_readable) std.debug.print("  it said: {s}\n", .{std.mem.sliceTo(&box.err_buf, 0)[0..@min(800, std.mem.sliceTo(&box.err_buf, 0).len)]});
         if (found == .ready) {
             r = try box.run(&space, .{ .language = .python, .code = "import json\nprint(json.dumps({'x': 2**10}))\nopen('p.txt','w').write('ok')" });
             try has(r, "{\"x\": 1024}");
