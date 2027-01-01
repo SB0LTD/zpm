@@ -487,7 +487,10 @@ pub fn parse(text: []const u8, versions: []const []const u8, symbols: []Symbol) 
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        if (line[0] != '.') {
+        // A name may start with a dot as well: FreeBSD has `.mcount`.
+        const labels = !defined and line.len > label.len and line[label.len] == ':' and
+            std.mem.startsWith(u8, line, label);
+        if (labels or line[0] != '.') {
             const colon = std.mem.indexOf(u8, line, ": ") orelse return error.InvalidStub;
             if (defined or !std.mem.eql(u8, line[0..colon], label)) return error.InvalidStub;
             defined = true;
@@ -626,6 +629,8 @@ test "parse stub directives" {
 
     try std.testing.expectError(error.NoSpaceLeft, parse(test_text, &test_versions, storage[0..3]));
     try std.testing.expectError(error.UnknownVersion, parse(test_text, test_versions[0..1], &storage));
+    const dotted = try parse(".globl .mcount\n.type .mcount, %function\n.mcount: .quad 0\n", &.{}, &storage);
+    try std.testing.expect(std.mem.eql(u8, dotted[0].name, ".mcount") and dotted[0].kind == .function);
     try std.testing.expectError(error.InvalidStub, parse("foo: .quad 0\n", &.{}, &storage));
     try std.testing.expectError(error.InvalidStub, parse(".globl foo\nfoo: nop\n", &.{}, &storage));
 }
