@@ -620,6 +620,8 @@ pub const Part = struct {
     ready: u64 = 0,
     /// The next rows are for NVFP4.
     four_next: bool = false,
+    /// What the next products give is stored as bf16.
+    halves: bool = false,
     /// A drafter that is given what goes into some of the layers.
     drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
@@ -1283,7 +1285,7 @@ pub const Part = struct {
             const apart = m.experts > 0 and p.plan.experts_here > p.first;
             if (apart) {
                 for (p.first..p.first + p.layers.len) |layer| {
-                    try c.get(look.of(layer)[0 .. if (decoder.expertsHere(m, p.plan, layer)) 4 * look.form.at(.chosen, look.n) else each], p.lookAt(look, layer, .squares));
+                    try c.get(look.of(layer)[0..if (decoder.expertsHere(m, p.plan, layer)) 4 * look.form.at(.chosen, look.n) else each], p.lookAt(look, layer, .squares));
                 }
             } else try c.get(look.data[p.first * each ..][0 .. p.layers.len * each], w.memory);
             for (m.layers[p.first..][0..p.layers.len], p.first..) |*l, layer| if (l.shared_router.out > 0 and !decoder.expertsHere(m, p.plan, layer)) for (0..look.n) |row| {
@@ -1342,6 +1344,7 @@ pub const Part = struct {
         p.owed = 0;
         p.ready = 0;
         p.four_next = false;
+        p.halves = false;
         p.smooth = p.plain and ask.look == null and ask.pieces.len > 0;
         if (c.times) |t| try t.turn(c, n);
         // All that goes over does so before the first kernel: a copy to the
@@ -1420,11 +1423,11 @@ pub const Part = struct {
         // Of all heads, when all had to be made, its own.
         const q = p.q + 4 * m.head * if (q_size > heads * m.head) p.cut.first_head else 0;
         const k = p.k + 4 * m.head * if (k_size > groups * m.head) p.cut.first_group else 0;
-        if (ask.pieces.len == 0) try c.each(.turn, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
+        if (ask.pieces.len == 0) try p.rounds.turn(c, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
         if (p.plan.kind == .f16) {
-            try c.each(.turn, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, shape.places, both, size, turning }, 0));
+            try p.rounds.turn(c, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, shape.places, both, size, turning }, 0));
         } else {
-            try c.each(.turn, pairs * groups, argsOf(.{ k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, groups, k_line, together, n, 0, size, turning }, 0));
+            try p.rounds.turn(c, pairs * groups, argsOf(.{ k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, groups, k_line, together, n, 0, size, turning }, 0));
             for (p.loose, [2]u64{ l.memory, values }) |from, held| try c.each(.keep, size / kept.block * groups * n, argsOf(.{ from, held, p.rows }, .{ size, groups, n, shape.places, both, @backingInt(p.plan.kind) }, 0));
         }
         // What a gate stands behind stays whole until then.
@@ -1437,7 +1440,7 @@ pub const Part = struct {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
         if (gated and p.smooth) {
-            try p.rounds.gate(c, p.gate, p.up, wide, n, 2, l.o.four);
+            try p.rounds.gate(c, p.gate, p.up, wide, n, 2, l.o.four, false);
             p.ready = p.mixed[s.how];
         } else if (gated) {
             try p.times(&s.work, p.normed[s.how], width, &.{.{ .h = &l.attention_gate, .to = p.gate, .line = wide }});
@@ -1456,7 +1459,7 @@ pub const Part = struct {
         const bytes: usize = if (a.n[8] == @backingInt(kernels.Store.f32)) 4 else 2;
         for (ask.pieces) |piece| {
             const at = p.heads + 2 * piece.from * heads * size;
-            try c.each(.turn, piece.count * m.head / 2 * heads, argsOf(.{ q + 4 * piece.from * q_line, at, table + 8 * piece.from * turning }, .{ m.head, heads, q_line, together, piece.count, 0, size, turning }, 0));
+            try p.rounds.turn(c, piece.count * m.head / 2 * heads, argsOf(.{ q + 4 * piece.from * q_line, at, table + 8 * piece.from * turning }, .{ m.head, heads, q_line, together, piece.count, 0, size, turning }, 0));
             const rows = ask.rows[piece.from..][0..piece.count];
             var b = a;
             b.p[0] = at;
@@ -1502,9 +1505,11 @@ pub const Part = struct {
         p.four_next = l.gate.four;
         try p.join(p.x, p.fresh, l.forward_norm, p.normed[s.how], s.n, s.kind);
         if (l.router.out > 0) return p.experts(&s.work, l, layer, s.ask);
+        p.halves = p.smooth and l.gate.four and l.down.four;
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
+        p.halves = false;
         if (p.smooth) {
-            try p.rounds.gate(&p.card, p.gate, p.up, inner, s.n, @backingInt(m.family.bend), l.down.four);
+            try p.rounds.gate(&p.card, p.gate, p.up, inner, s.n, @backingInt(m.family.bend), l.down.four, l.gate.four and l.down.four);
             p.ready = p.bent[s.how];
         } else try p.card.each(.gated, s.n * inner, argsOf(.{ p.gate, p.up, p.bent[s.how] }, .{ s.kind, @as(u32, @backingInt(m.family.bend)) }, 0));
         try p.times(&s.work, p.bent[s.how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
@@ -1691,7 +1696,7 @@ pub const Part = struct {
                 var some: [4]Rounds.Job = undefined;
                 var count: usize = 0;
                 for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind and j.h.even == first.h.even and j.h.four == first.h.four) {
-                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even, .four = j.h.four, .scale = j.h.scale };
+                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even, .four = j.h.four, .scale = j.h.scale, .halves = p.halves and j.h.four };
                     count += 1;
                     t.* = true;
                 };

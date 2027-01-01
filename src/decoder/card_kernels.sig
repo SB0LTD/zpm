@@ -284,7 +284,7 @@ pub inline fn placeGroup(table: u64, row: u32, groups: u32, head: u32) u32 {
 }
 /// The same for the row's place, counted in rows. A group may have fewer
 /// places than the text: then they are a ring.
-inline fn placeOf(table: u64, row: u32, groups: u32, head: u32, places: u32) u64 {
+pub inline fn placeOf(table: u64, row: u32, groups: u32, head: u32, places: u32) u64 {
     return @as(u64, placeGroup(table, row, groups, head)) * places + at(u32, table + 8 * @as(u64, row))[1] % places;
 }
 /// A spot of a ring that may be past its end, by less than a round.

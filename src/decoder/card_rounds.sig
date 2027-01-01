@@ -110,7 +110,7 @@ pub const Rounds = struct {
     }
 
     /// One of the matrices that the same rows are multiplied with.
-    pub const Job = struct { w: u64, line: usize, in: usize, out: usize, bias: u64, to: u64, to_line: usize, even: bool = false, four: bool = false, scale: f32 = 1 };
+    pub const Job = struct { w: u64, line: usize, in: usize, out: usize, bias: u64, to: u64, to_line: usize, even: bool = false, four: bool = false, scale: f32 = 1, halves: bool = false };
     /// The products of the `rows` rows at `x` (bf16, `x_line` numbers apart)
     /// with up to three matrices of one kind and inner size, in blocks that
     /// suit the number of rows.
@@ -165,13 +165,19 @@ pub const Rounds = struct {
         }
     }
 
+    /// The kernel `turn` of card_kernels.sig, by eights when that can be;
+    /// `items` are those of that.
+    pub fn turn(r: *const Rounds, c: *Card, items: usize, a: Args) card.Error!void {
+        if (!r.on() or a.n[3] != 1 or a.n[0] % 8 != 0 or a.n[6] % 8 != 0 or a.n[2] % 8 != 0 or (a.n[7] != 0 and a.n[7] != a.n[0] / 2)) return c.each(.turn, items, a);
+        try c.start("turn_eight", r.each[@backingInt(more.Kernel.turn_eight)], (items / 4 + kernels.block - 1) / kernels.block, kernels.block, items / 4, a);
+    }
     /// Where rows lie as `level` leaves them.
     fn leveled(r: *const Rounds) u64 {
         return r.parts + parts_room;
     }
     /// Whether so many rows fit there at once.
     pub fn holds(in: usize, rows: usize) bool {
-        return in % 256 == 0 and rows * more.evenLine(@intCast(in)) <= packed_room;
+        return in % 256 == 0 and std.mem.alignForward(usize, rows, more.even_group) * more.evenLine(@intCast(in)) <= packed_room;
     }
     /// What a part of a layer gave (`given` or 0, by its norm `before` or 0) is
     /// added to the rows at `x`, and the norm of the sum is ready for
@@ -184,10 +190,11 @@ pub const Rounds = struct {
     }
     pub const widest = more.teams.settle.widest;
     /// bent(gate) * up of `rows` lines of `in` numbers is ready in the same way.
-    pub fn gate(r: *const Rounds, c: *Card, from: u64, up: u64, in: usize, rows: usize, how: u32, four_bits: bool) card.Error!void {
+    pub fn gate(r: *const Rounds, c: *Card, from: u64, up: u64, in: usize, rows: usize, how: u32, four_bits: bool, halves: bool) card.Error!void {
+        std.debug.assert(four_bits or !halves);
         var a: Args = .{};
         a.p[0..3].* = .{ from, r.leveled(), up };
-        a.n[0..4].* = .{ @intCast(in), @intCast(in), @intCast(rows), how };
+        a.n[0..5].* = .{ @intCast(in), @intCast(in), @intCast(rows), how, @intFromBool(halves) };
         try if (four_bits) r.startFour(c, .gate, a) else r.start(c, .gate, a);
     }
     /// The same for up to four matrices that are all `even`. x = 0: the rows
@@ -273,7 +280,9 @@ pub const Rounds = struct {
             var places: usize = 0;
             for (jobs, 0..) |j, i| {
                 std.debug.assert(j.bias == 0 and j.four);
-                a.p[1 + 2 * i ..][0..2].* = .{ j.w, j.to + 4 * done * j.to_line };
+                const size: u64 = if (j.halves) 2 else 4;
+                a.n[5] = @backingInt(@as(kernels.Store, if (j.halves) .bf16 else .f32));
+                a.p[1 + 2 * i ..][0..2].* = .{ j.w, j.to + size * done * j.to_line };
                 a.n[2 + i] = @intCast(j.out);
                 a.n[6 + i] = @intCast(j.to_line);
                 if (i == 0) a.n[10] = @bitCast(j.scale) else a.f[0] = j.scale;
@@ -613,7 +622,7 @@ test "what lies between two products gives in one kernel what it gives in severa
         var given: [rows * width]f32 = undefined;
         var gains: [2][width]f32 = undefined;
         var sums: [2][rows * width]f32 = undefined;
-        var bytes: [2][rows * more.evenLine(width)]u8 align(4) = undefined;
+        var bytes: [2][more.even_group * more.evenLine(width)]u8 align(4) = undefined;
     };
     for (&S.x, &S.given) |*a, *b| {
         a.* = Tried.number() * 3;
@@ -657,7 +666,7 @@ test "what lies between two products gives in one kernel what it gives in severa
         try c.each(.gated, rows * width, card.argsOf(.{ x, given, normed }, .{ @backingInt(kernels.Store.bf16), how }, 0));
         try r.start(c, .level, card.argsOf(.{ normed, S_bytes }, .{ width, width, rows }, 0));
         try c.get(&S.bytes[0], S_bytes);
-        try r.gate(c, x, given, width, rows, how, false);
+        try r.gate(c, x, given, width, rows, how, false, false);
         try c.get(&S.bytes[1], S_bytes);
         try alike(&S.bytes[0], &S.bytes[1], width, rows);
     }
@@ -757,17 +766,62 @@ test "products in 4 bits" {
     }
 }
 const quantize = @import("model_export").quantize;
+test "the kernel that turns eight numbers gives what the one for two gives" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const rows = 21;
+    const heads = 6;
+    const S = struct {
+        var x: [2 * rows * heads * 128]f32 = undefined;
+        var table: [rows * 64][2]f32 = undefined;
+        var got: [2][8 * 30 * heads * 128]u16 = undefined;
+        var places: [rows][2]u32 = undefined;
+    };
+    for (&S.x) |*a| a.* = Tried.number() * 2;
+    for (&S.table, 0..) |*t, i| t.* = .{ @cos(@as(f32, @floatFromInt(i))), @sin(@as(f32, @floatFromInt(i))) };
+    for (&S.places, 0..) |*a, i| a.* = .{ @intCast(i % 2), @intCast(i) };
+    const c = &tried.card;
+    const r = &tried.rounds;
+    const x = c.memory;
+    const v = x + 4 * rows * heads * 128;
+    const table = x + (1 << 20);
+    const places = table + (1 << 20);
+    const to = places + (1 << 20);
+    try c.put(x, std.mem.sliceAsBytes(&S.x));
+    try c.put(table, std.mem.sliceAsBytes(&S.table));
+    try c.put(places, std.mem.sliceAsBytes(&S.places));
+    const size = std.mem.sliceAsBytes(&S.got[0]).len;
+    for ([_]usize{ 64, 0 }) |pairs| for ([_]bool{ false, true }) |kept| {
+        for (0..2) |turn| {
+            try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, size));
+            const a = card.argsOf(.{ x, to, table, if (kept) v else 0, to + size / 2, if (kept) places else 0 }, .{ 128, heads, heads * 128, 1, 30, @as(usize, if (kept) 2 * heads else 0), 128, pairs }, 0);
+            if (turn == 0) try c.each(.turn, rows * heads * 64, a) else try r.turn(c, rows * heads * 64, a);
+            try c.get(std.mem.sliceAsBytes(&S.got[turn]), to);
+        }
+        for (S.got[0], S.got[1]) |a, b| {
+            const one: f32 = @as(f16, @bitCast(a));
+            try std.testing.expectApproxEqAbs(one, @as(f32, @as(f16, @bitCast(b))), 2e-3 * (1 + @abs(one)));
+        }
+    };
+}
 /// Lines of `level`: no number further apart than what bf16 cuts off.
 fn alike(one: []align(4) const u8, other: []align(4) const u8, width: usize, rows: usize) !void {
-    const line = more.evenLine(@intCast(width));
-    for (0..rows) |row| for (0..width / 256) |i| {
-        const a: [2]f32 = @bitCast(one[row * line + width + i * 8 ..][0..8].*);
-        const b: [2]f32 = @bitCast(other[row * line + width + i * 8 ..][0..8].*);
+    const wide: u32 = @intCast(width);
+    for (0..rows) |y| for (0..width / 256) |x| {
+        const row: u32 = @intCast(y);
+        const i: u32 = @intCast(x * 256);
+        const levels: usize = @intCast(more.levelsAt(0, row, wide, i));
+        const a: [2]f32 = @bitCast(one[levels..][0..8].*);
+        const b: [2]f32 = @bitCast(other[levels..][0..8].*);
         try std.testing.expectApproxEqRel(a[0], b[0], 0.005);
         try std.testing.expectApproxEqAbs(a[1], b[1], 256 * a[0]);
-        for (one[row * line + i * 256 ..][0..256], other[row * line + i * 256 ..][0..256]) |p, q| {
-            const far = @as(i32, @as(i8, @bitCast(p))) - @as(i8, @bitCast(q));
-            try std.testing.expect(@abs(far) <= 1);
+        for (0..2) |half| {
+            const at: usize = @intCast(more.bytesAt(0, row, wide, i + @as(u32, @intCast(half)) * 128));
+            for (one[at..][0..128], other[at..][0..128]) |p, q| {
+                const far = @as(i32, @as(i8, @bitCast(p))) - @as(i8, @bitCast(q));
+                try std.testing.expect(@abs(far) <= 1);
+            }
         }
     };
 }

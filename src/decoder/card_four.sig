@@ -211,7 +211,8 @@ pub const teams = struct {
     /// Makes rows of x (bf16) 4 bits, a block for each row. p and n as for
     /// `level` of card_serve.sig.
     pub const level = Level(false);
-    /// And of what a gate lets through, as `gate` there.
+    /// And of what a gate lets through, as `gate` there; n4: 1 when both are
+    /// bf16.
     pub const gate = Level(true);
     fn Level(comptime gated: bool) type {
         return struct {
@@ -227,7 +228,15 @@ pub const teams = struct {
                 var most: f32 = 1e-12;
                 var i = t * 16;
                 while (i < in) : (i += k.threads * 16) {
-                    if (gated) From.bend(a, row, i, &y) else From.open(a.p[0] + 2 * (@as(u64, row) * a.n[1] + i), &y);
+                    if (gated) {
+                        if (a.n[4] != 0) {
+                            var up: [16]f32 = undefined;
+                            const start = 2 * (@as(u64, row) * a.n[1] + i);
+                            serve.teams.level.open(a.p[0] + start, &y);
+                            serve.teams.level.open(a.p[2] + start, &up);
+                            inline for (UpTo(16).all) |j| y[j] = k.bent(a.n[3], y[j]) * up[j];
+                        } else From.bend(a, row, i, &y);
+                    } else From.open(a.p[0] + 2 * (@as(u64, row) * a.n[1] + i), &y);
                     inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
                     inline for (UpTo(4).all) |j| k.putEight(s, i / 2 + j * 2, [2]u32{ k.twoBrains(y[j * 4], y[j * 4 + 1]), k.twoBrains(y[j * 4 + 2], y[j * 4 + 3]) });
                 }
@@ -260,7 +269,7 @@ pub const teams = struct {
 
     /// Up to two matrices. p: x as of `line`, then of each the weights as
     /// `weave` leaves them, and out (f32). n: inner size, rows, outer sizes,
-    /// the first row of x, one free, lengths of the lines of out, n10: the scale of the first
+    /// the first row of x, `k.Store` of out, lengths of the lines of out, n10: the scale of the first
     /// matrix, n11: the numbers of a span, a multiple of 256. f: the scale of the
     /// second; f1: as for `Even` of card_serve.sig.
     fn Four(comptime side: u32) type {
@@ -361,7 +370,7 @@ pub const teams = struct {
                         const scale = m.scale * at(f32, scaleAt(a.p[0], a.n[4] + to, a.n[0]))[0];
                         inline for (UpTo(acrosses).all) |n| inline for (UpTo(2).all) |i| {
                             const x = m.column + right + n * 8 + (lane % 4) * 2 + i;
-                            if (x < m.count) at(f32, m.out + 4 * (@as(u64, to) * m.out_line + x))[0] = c[y][n][half * 2 + i] * scale;
+                            if (x < m.count) k.store(a.n[5], m.out, @as(u64, to) * m.out_line + x, c[y][n][half * 2 + i] * scale);
                         };
                     }
                 };
