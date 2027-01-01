@@ -165,7 +165,16 @@ fn list(path: []const u8, out: []Name) Error![]Name {
         var n: usize = 0;
         while (true) {
             std.c._errno().* = 0;
-            const e = std.c.readdir(dir) orelse return if (std.c._errno().* == 0) out[0..n] else failed("listing", path, error.FolderProblem);
+            const e = std.c.readdir(dir) orelse {
+                if (std.c._errno().* != 0) return failed("listing", path, error.FolderProblem);
+                // (in the order of the names, as Windows gives them)
+                std.mem.sort(Name, out[0..n], {}, struct {
+                    fn before(_: void, x: Name, y: Name) bool {
+                        return std.ascii.lessThanIgnoreCase(x.text[0..x.len], y.text[0..y.len]);
+                    }
+                }.before);
+                return out[0..n];
+            };
             const s = e.name[0..e.namlen];
             if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) continue;
             if (s.len == 0 or s.len > 60 or n == out.len) return error.FolderProblem;
