@@ -445,7 +445,10 @@ fn member(p: *Parser, m: *Members) Error!void {
             const inner = u.classType(s.ty) orelse none;
             // `struct { T; }`: with -fms-extensions the members of T are found here too.
             if (u.options.ms_extensions and inner != none and inner != p.class and u.classOf(inner).complete) {
-                _ = try u.stack.add(try namedMember(p, inner, s.ty, s.loc));
+                const at = u.stack.len - m.fields;
+                const f = try namedMember(p, inner, s.ty, s.loc);
+                u.fieldOf(f).index = at;
+                _ = try u.stack.add(f);
             } else if (s.tag == none or u.decl(s.tag).kind != .enumeration) u.log.note(.warning, s.loc, "this declares nothing", none);
             return;
         }
@@ -457,7 +460,10 @@ fn member(p: *Parser, m: *Members) Error!void {
             if (t.name == none and u.classOf(s.tag).complete) {
                 var flags = decls.flagsOf(p, &s);
                 flags.access = m.access;
-                _ = try u.stack.add(try anonymousUnion(p, s.tag, flags, s.loc));
+                const at = u.stack.len - m.fields;
+                const f = try anonymousUnion(p, s.tag, flags, s.loc);
+                u.fieldOf(f).index = at;
+                _ = try u.stack.add(f);
             }
         }
         return;
