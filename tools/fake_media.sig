@@ -28,6 +28,8 @@
 //! "universe" in its id begins with a picture and makes the sound along with
 //! it, as the studio's own does. "--card N" is the card it names there.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
+const sep = if (mac) "/" else "\\";
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
 const png = @import("png_encode");
@@ -229,7 +231,7 @@ fn run(r: *const media.Run) !void {
         // A video goes on from a folder of pictures, too.
         const clip = r.task == .video and std.mem.eql(u8, path, r.source) and !std.ascii.endsWithIgnoreCase(path, ".png") and !std.ascii.endsWithIgnoreCase(path, ".jpg");
         var fifth: [1200]u8 = undefined;
-        const file = if (clip) try std.fmt.bufPrint(&fifth, "{s}\\000005.png", .{path}) else path;
+        const file = if (clip) try std.fmt.bufPrint(&fifth, "{s}" ++ sep ++ "000005.png", .{path}) else path;
         if (clip and r.workflow != .transform) try say(.{ .note = .{ .id = r.id, .text = if (std.mem.startsWith(u8, option(r, "keep"), "Redo")) "Begins with the first five pictures." else "Goes on from the last five pictures." } });
         var f = files.File.openReadOnly(file) catch return refuse(r, .input_invalid, "An input file can not be read.");
         f.close();
@@ -268,7 +270,7 @@ fn run(r: *const media.Run) !void {
                 if (asked(r, .note)) try say(.{ .note = .{ .id = r.id, .text = "A note from the engine: this is a test." } });
             }
             if (r.preview and (r.task == .image or r.task == .video) and step % 3 == 0 and step < steps) {
-                const p = try std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>4}.png", .{ r.out, item, step });
+                const p = try std.fmt.bufPrint(&path, "{s}" ++ sep ++ "preview-{d}-{d:0>4}.png", .{ r.out, item, step });
                 try pattern(p, 256, @max(16, 256 * @max(1, r.height) / @max(1, r.width)), r.prompt, r.seed + item - 1, @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(steps)), 0);
                 try say(.{ .preview = .{ .id = r.id, .item = @intCast(item), .path = p } });
             }
@@ -281,7 +283,7 @@ fn pictures(folder: []const u8) u32 {
     var buf: [1200]u8 = undefined;
     var n: u32 = 0;
     while (n < 1000) : (n += 1) {
-        const p = std.fmt.bufPrint(&buf, "{s}\\{d:0>6}.png", .{ folder, n + 1 }) catch return n;
+        const p = std.fmt.bufPrint(&buf, "{s}" ++ sep ++ "{d:0>6}.png", .{ folder, n + 1 }) catch return n;
         var f = files.File.openReadOnly(p) catch return n;
         f.close();
     }
@@ -289,7 +291,7 @@ fn pictures(folder: []const u8) u32 {
 }
 fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
     const seed = r.seed + item - 1;
-    const out = if (asked(r, .stray)) "C:\\sbai-stray" else r.out;
+    const out = if (asked(r, .stray)) if (mac) "/tmp/sbai-stray" else "C:\\sbai-stray" else r.out;
     switch (r.task) {
         .image => {
             var w: u32 = if (r.width == 0) 512 else r.width;
@@ -298,7 +300,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
                 w = 1024;
                 h = 768;
             }
-            const p = try std.fmt.bufPrint(path, "{s}\\{d}.png", .{ out, item });
+            const p = try std.fmt.bufPrint(path, "{s}" ++ sep ++ "{d}.png", .{ out, item });
             if (r.workflow == .cutout or r.workflow == .mask) {
                 var said_: [1200]u8 = undefined;
                 var said: std.Io.Writer = .fixed(&said_);
@@ -319,11 +321,11 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
             const high: u32 = if (follows) @max(16, wide * r.height / @max(1, r.width)) else @min(240, @max(64, r.height));
             for (0..n) |i| {
                 if (i % 4 == 0 and try stopped(r.id)) return error.Stopped;
-                const p = try std.fmt.bufPrint(path, "{s}\\{d:0>6}.png", .{ out, i + 1 });
+                const p = try std.fmt.bufPrint(path, "{s}" ++ sep ++ "{d:0>6}.png", .{ out, i + 1 });
                 try pattern(p, wide, high, r.prompt, seed, 1, @as(f32, @floatFromInt(i)) * 0.12);
             }
             // Some engines make the sound along with the pictures.
-            if (asked(r, .audible) or hears(r)) try tone(try std.fmt.bufPrint(path, "{s}\\audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
+            if (asked(r, .audible) or hears(r)) try tone(try std.fmt.bufPrint(path, "{s}" ++ sep ++ "audio.wav", .{out}), n * 1000 / @as(u64, @intFromFloat(fps)), r.prompt, seed);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .frames, .path = out, .seed = seed, .fps = fps, .frames = n } });
         },
         .transcribe => {
@@ -338,7 +340,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
             if (r.hint.len != 0) try say(.{ .note = .{ .id = r.id, .text = r.hint } });
         },
         .separate => for ([_][]const u8{ "vocals", "rest" }, 1..) |name, i| {
-            const p = try std.fmt.bufPrint(path, "{s}\\{s}.wav", .{ out, name });
+            const p = try std.fmt.bufPrint(path, "{s}" ++ sep ++ "{s}.wav", .{ out, name });
             try tone(p, 3000, name, seed);
             try say(.{ .result = .{ .id = r.id, .item = @intCast(i), .kind = .audio, .path = p, .seed = seed, .name = name } });
         },
@@ -347,7 +349,7 @@ fn one(r: *const media.Run, item: u32, path: *[1200]u8) !void {
             for (r.prompt) |ch| n += @intFromBool(ch == ' ');
             const speed = r.speed orelse 1;
             const ms: u64 = if (r.seconds) |s| @intFromFloat(@min(60, s) * 1000) else @intFromFloat(@as(f64, @floatFromInt(@as(u64, @min(n, 100)) * 300)) / speed);
-            const p = try std.fmt.bufPrint(path, "{s}\\{d}.wav", .{ out, item });
+            const p = try std.fmt.bufPrint(path, "{s}" ++ sep ++ "{d}.wav", .{ out, item });
             try tone(p, ms, r.prompt, seed);
             try say(.{ .result = .{ .id = r.id, .item = item, .kind = .audio, .path = p, .seed = seed, .cut = n > 100 } });
             // (for the app's tests to see what came)
