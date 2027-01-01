@@ -15,6 +15,8 @@
 //!
 //! Layer 1. Windows only. No allocator.
 const std = @import("std");
+/// The engine runs on Windows only. Elsewhere a client never starts.
+const here = @import("builtin").os.tag == .windows;
 pub const wire = @import("web_wire");
 const Handle = wire.Handle;
 
@@ -118,6 +120,7 @@ pub const Client = struct {
     ping_at: u64 = 0,
 
     pub fn start(c: *Client, o: Options) StartError!void {
+        if (!here) return error.StartFailed;
         if (c.running) return error.AlreadyRunning;
         c.* = .{ .options = o };
         errdefer c.release();
@@ -223,6 +226,7 @@ pub const Client = struct {
     }
     /// Ends the page, whatever it does.
     pub fn stop(c: *Client) void {
+        if (!here) return;
         if (!c.running) return;
         c.running = false;
         _ = Win.TerminateJobObject(c.job.?, 1);
@@ -286,6 +290,7 @@ pub const Client = struct {
     /// The next event; null: none now. Texts in it are good until the next
     /// call. After the page ended there is none; see `exited`.
     pub fn poll(c: *Client) ?Event {
+        if (!here) return null;
         if (!c.running) return null;
         var again = true;
         while (true) {
@@ -332,10 +337,12 @@ pub const Client = struct {
     /// stop a script after `script_ms` by itself; when this grows far past
     /// that, only `stop` helps.
     pub fn silent(c: *const Client) u64 {
+        if (!here) return 0;
         return if (c.ping_n == c.pong_n) 0 else wire.GetTickCount64() - c.ping_at;
     }
     /// How it ended; null while it runs.
     pub fn exited(c: *Client) ?Exit {
+        if (!here) return null;
         const p = c.process orelse return null;
         if (wire.WaitForSingleObject(p, 0) != 0) return null;
         var code: u32 = 0;
@@ -347,10 +354,12 @@ pub const Client = struct {
 
     /// False: the page is not there or far behind.
     pub fn send(c: *Client, m: wire.Down) bool {
+        if (!here) return false;
         return c.running and c.down.put(m);
     }
     /// Lets the page's process read a section of memory; its handle there.
     pub fn share(c: *Client, section: *anyopaque, size: usize) ?u64 {
+        if (!here) return null;
         if (!c.running or size == 0) return null;
         var h: ?Handle = null;
         if (Win.DuplicateHandle(Win.GetCurrentProcess(), section, c.process orelse return null, &h, 4, 0, 0) == 0) return null;
