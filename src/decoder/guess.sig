@@ -206,6 +206,37 @@ pub const Cost = struct {
         }
         return count;
     }
+    /// How many guesses of each answer go into a pass, so that all answers
+    /// together win the most tokens in its time: always the one that is most
+    /// likely to be reached and right goes first, whoever it belongs to.
+    /// `counts`: what there is of each, and then what is taken. `beside`: what
+    /// the round takes besides, in units: prompts, and the drafter.
+    pub fn choose(c: *const Cost, answers: usize, beside: f32, counts: []usize, chances: []const []const f32, room: usize) void {
+        if (c.always) return fit(counts, chances, room);
+        const most_answers = 64;
+        var taken: [most_answers]usize = @splat(0);
+        var next: [most_answers]f32 = undefined;
+        for (counts, chances, next[0..counts.len]) |n, its, *x| x.* = if (n > 0) its[0] else 0;
+        var won: f32 = @floatFromInt(answers);
+        // (a longer pass is never taken for the shorter one)
+        var time = c.of[@min(most_rows, answers)];
+        var most_won = won / (time + beside);
+        var kept = taken;
+        for (1..@min(room, most_rows - @min(most_rows, answers)) + 1) |n| {
+            const i = std.mem.findMax(f32, next[0..counts.len]);
+            if (!(next[i] > 0)) break;
+            won += next[i];
+            taken[i] += 1;
+            next[i] = if (taken[i] < counts[i]) next[i] * chances[i][taken[i]] else 0;
+            time = @max(time, c.of[answers + n]);
+            const rate = won / (time + beside);
+            if (rate > most_won) {
+                most_won = rate;
+                kept = taken;
+            }
+        }
+        @memcpy(counts, kept[0..counts.len]);
+    }
     /// Takes guesses back until no more than `room` are left, always the one
     /// that is least likely to be reached and right.
     pub fn fit(counts: []usize, chances: []const []const f32, room: usize) void {
@@ -280,6 +311,34 @@ test "a pass for several answers costs each of them less" {
     try t.expect(!c.another(1, 1, 8, 0.95));
     c.small = p.each(4) / 32;
     try t.expect(c.another(1, 1, 8, 0.95));
+}
+
+test "guesses are chosen for all answers together" {
+    const t = std.testing;
+    var c: Cost = .{};
+    // Up to 8 rows take alike, 9 to 64 a little longer.
+    c.set(&.{ .{ .rows = 1, .ns = 1000 }, .{ .rows = 8, .ns = 1000 }, .{ .rows = 9, .ns = 1200 }, .{ .rows = 64, .ns = 1400 } });
+    const sure: [7]f32 = @splat(0.8);
+    const poor: [7]f32 = @splat(0.01);
+    const all = [_][]const f32{ &sure, &sure, &sure, &sure, &sure, &sure, &sure, &poor };
+    // One answer alone would not find the step to 9 rows worth it: they do.
+    try t.expectEqual(0, c.best(8, 8, sure[0..1]));
+    var counts: [8]usize = @splat(7);
+    c.choose(8, 0, &counts, &all, 100);
+    for (counts[0..7]) |n| try t.expect(n >= 4);
+    try t.expect(counts[7] == 0);
+    // No more than there is room for, and shared alike.
+    counts = @splat(7);
+    c.choose(8, 0, &counts, &all, 14);
+    try t.expectEqualSlices(usize, &.{ 2, 2, 2, 2, 2, 2, 2, 0 }, &counts);
+    // A pass that is long anyway has more of them.
+    var few = [_]usize{7};
+    c.set(&.{ .{ .rows = 1, .ns = 1000 }, .{ .rows = 8, .ns = 5000 } });
+    c.choose(1, 0, &few, &.{&sure}, 100);
+    const before = few[0];
+    few = .{7};
+    c.choose(1, 20, &few, &.{&sure}, 100);
+    try t.expect(few[0] > before);
 }
 
 test "guesses that have no room go, the least likely first" {

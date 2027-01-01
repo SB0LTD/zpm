@@ -982,6 +982,135 @@ pub const teams = struct {
         }
     };
 
+    /// `Gaze` for answers with guesses, whose heads have 128 numbers, halves
+    /// only: a token and the guesses after it see the same keys, so that up to
+    /// 8 of them, a run, go along these together, a warp for each, and the keys
+    /// are brought once. What it leaves, and where, is as for `Gaze`.
+    /// p and n as there; p6: the runs, first row and number of rows of each;
+    /// n11: how many. The rows of a run follow each other in one conversation.
+    pub const watch = struct {
+        pub const crew = 256;
+        const keys = 64;
+        const size = 128;
+        const pitch = size / 2 + 4;
+        const stage = 2 * keys * pitch;
+        pub const words = 2 * stage;
+
+        inline fn packsOf(a: Args) u32 {
+            return a.n[3] / a.n[4] * ((a.n[4] + gaze_heads - 1) / gaze_heads);
+        }
+        pub fn blocks(a: Args) u32 {
+            return a.n[11] * packsOf(a) * a.n[1];
+        }
+        inline fn run(t: u32, index: u32, a: Args, both: Shared) void {
+            const packs = packsOf(a);
+            const span = index % a.n[1];
+            const pack = (index / a.n[1]) % packs;
+            const its = at(u32, a.p[6] + 8 * @as(u64, index / a.n[1] / packs));
+            const query = its[0];
+            const count = its[1];
+            const each = (a.n[4] + gaze_heads - 1) / gaze_heads;
+            const first = pack / each * a.n[4] + (pack % each) * gaze_heads;
+            const heads = @min(gaze_heads, a.n[4] - (pack % each) * gaze_heads);
+            const kept = @as(u64, k.placeGroup(a.p[4], query, a.n[10], pack / each)) * k.teams.Cell(.f16).whole(size, a.n[7]);
+            const place = at(u32, a.p[4] + 8 * @as(u64, query))[1];
+            const lane = t % 32;
+            const warp = t / 32;
+            // All that any row of the run sees, and the part of this block.
+            const begin = place + 1 - @min(place + 1, a.n[9]);
+            const sees = place + count - begin;
+            const some = (sees + a.n[1] * keys - 1) / (a.n[1] * keys) * keys;
+            var key = begin + @min(span * some, sees);
+            const end = begin + @min((span + 1) * some, sees);
+
+            inline for (UpTo(8).all) |i| {
+                const piece = t + i * crew;
+                const line = piece / 16;
+                const from = a.p[0] + 2 * ((@as(u64, first + @min(line % 16, heads - 1)) * a.n[0] + query + @min(line / 16, count - 1)) * size + (piece % 16) * 8);
+                k.putEight(both, line * pitch + (piece % 16) * 4, k.eight(from));
+            }
+            wait();
+            var q: [8][4]u32 = undefined;
+            inline for (UpTo(8).all) |step| inline for (UpTo(4).all) |i| {
+                const h = Hold.a(lane, i);
+                q[step][i] = @bitCast(both[(warp * 16 + h[0]) * pitch + step * 8 + h[1] / 2]);
+            };
+            wait();
+            var out: [16][4]f32 = @splat(@splat(0));
+            // For the two heads that a thread knows of.
+            var most: [2]f32 = .{ -3.0e38, -3.0e38 };
+            var sum: [2]f32 = .{ 0, 0 };
+            var turn: u32 = 0;
+            if (key < end) several.bring(t, both, a, kept, key, end);
+            while (key < end) : (key += keys) {
+                const s = both + turn;
+                turn = stage - turn;
+                if (key + keys < end) {
+                    several.bring(t, both + turn, a, kept, key + keys, end);
+                    arrived(1);
+                } else arrived(0);
+                wait();
+                if (warp < count) {
+                    var c: [8][4]f32 = @splat(@splat(0));
+                    inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |two| {
+                        const y = gather(false, s + (n * 8 + lane % 8) * pitch + two * 16 + lane / 8 * 4);
+                        k.tensor("f16", q[two * 2], .{ y[0], y[1] }, &c[n]);
+                        k.tensor("f16", q[two * 2 + 1], .{ y[2], y[3] }, &c[n]);
+                    };
+                    var m = most;
+                    inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |i| {
+                        const column = key + n * 8 + Hold.c(lane, i)[1];
+                        const own = place + warp;
+                        c[n][i] = if (column <= own and column < end and own < column + a.n[9]) k.capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
+                        m[i >> 1] = @max(m[i >> 1], c[n][i]);
+                    };
+                    var by: [2]f32 = undefined;
+                    inline for (UpTo(2).all) |l| {
+                        m[l] = @max(m[l], k.other(m[l], 1));
+                        m[l] = @max(m[l], k.other(m[l], 2));
+                        by[l] = k.exp(most[l] - m[l]);
+                        most[l] = m[l];
+                        sum[l] *= by[l];
+                    }
+                    inline for (UpTo(16).all) |n| inline for (UpTo(4).all) |i| {
+                        out[n][i] *= by[i >> 1];
+                    };
+                    inline for (UpTo(4).all) |h2| {
+                        var p: [4]u32 = undefined;
+                        inline for (UpTo(4).all) |i| {
+                            const l = i & 1;
+                            const from = c[h2 * 2 + (i >> 1)];
+                            const x = k.exp(from[l * 2] - most[l]);
+                            const y = k.exp(from[l * 2 + 1] - most[l]);
+                            sum[l] += x + y;
+                            p[i] = k.toHalf(x) | (k.toHalf(y) << 16);
+                        }
+                        inline for (UpTo(8).all) |n| {
+                            const v = gather(true, s + (keys + h2 * 16 + ((lane / 8) % 2) * 8 + lane % 8) * pitch + n * 8 + lane / 16 * 4);
+                            k.tensor("f16", p, .{ v[0], v[1] }, &out[n * 2]);
+                            k.tensor("f16", p, .{ v[2], v[3] }, &out[n * 2 + 1]);
+                        }
+                    }
+                }
+                wait();
+            }
+            if (warp >= count) return;
+            const to = at(f32, a.p[3] + 4 * @as(u64, ((query + warp) * packs + pack) * a.n[1] + span) * gaze_room);
+            inline for (UpTo(2).all) |l| {
+                const all = sum[l] + k.other(sum[l], 1);
+                const whole = all + k.other(all, 2);
+                const row = (lane / 4 + l * 8) * gaze_line;
+                inline for (UpTo(16).all) |n| inline for (UpTo(2).all) |i| {
+                    to[row + n * 8 + (lane % 4) * 2 + i] = out[n][l * 2 + i];
+                };
+                if (lane % 4 == 0) {
+                    to[row + 128] = most[l];
+                    to[row + 129] = whole;
+                }
+            }
+        }
+    };
+
     /// Attention of single queries, each of any slot, in models whose heads
     /// share their keys and values: up to 16 heads of a group go along the
     /// keys together, on the tensor cores, so that these are read once and
@@ -1273,7 +1402,7 @@ pub const teams = struct {
         }
     };
 };
-pub const Team = enum { several, level, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
+pub const Team = enum { several, watch, level, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {

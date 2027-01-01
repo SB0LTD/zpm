@@ -653,6 +653,7 @@ pub const Part = struct {
             .{ &p.rounds.few, beside.few },
             .{ &p.rounds.heat, beside.heat },
             .{ &p.rounds.spans, beside.spans },
+            .{ &p.rounds.runs, beside.runs },
             .{ &p.rounds.parts, beside.parts },
             .{ &p.x, 4 * n * width },
             .{ &p.fresh, 4 * n * width },
@@ -1200,6 +1201,7 @@ pub const Part = struct {
         if (c.times) |t| try t.turn(c, n);
         // All that goes over does so before the first kernel: a copy to the
         // card waits for those that were started.
+        if (p.rounds.on()) for (ask.pieces) |piece| if (!piece.prompt) try p.rounds.lay(c, ask.rows[piece.from..][0..piece.count]);
         if (ask.few) |few| if (p.last and few.heat.len > 0) try c.put(p.rounds.heat, std.mem.sliceAsBytes(few.heat));
         try p.bring(p.x, x);
         try c.put(p.rows, std.mem.sliceAsBytes(ask.rows));

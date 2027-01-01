@@ -1208,18 +1208,18 @@ pub const Server = struct {
             if (slot.talk.on and !slot.talk.answering()) {
                 slot.found = slot.talk.fitting(slot.guesses[0..slot.found]);
             } else if (slot.held.mode != .none and !slot.thinking()) slot.found = slot.held.fitting(slot.guesses[0..slot.found]);
-            slot.guess_count = s.cost.best(answers, rows, slot.chances[0..slot.found]);
+            slot.guess_count = if (s.rounds.on) slot.found else s.cost.best(answers, rows, slot.chances[0..slot.found]);
             rows += slot.guess_count;
         };
         const room = decoder.decoder.Decoder.linesOf(s.e.decoder.plan);
-        if (rows <= room) return;
+        if (rows == answers or (rows <= room and !s.rounds.on)) return;
         var counts: [engine.most_slots]usize = undefined;
         var chances: [engine.most_slots][]const f32 = undefined;
         for (s.slots, counts[0..s.slots.len], chances[0..s.slots.len]) |*slot, *count, *its| {
             count.* = slot.guess_count;
             its.* = slot.chances[0..slot.found];
         }
-        guess.Cost.fit(counts[0..s.slots.len], chances[0..s.slots.len], room - answers);
+        if (s.rounds.on) s.cost.choose(answers, (s.rounds.besides() + if (s.e.drafter != null) s.passes.of[answers] else 0) / s.cost.unit, counts[0..s.slots.len], chances[0..s.slots.len], room - answers) else guess.Cost.fit(counts[0..s.slots.len], chances[0..s.slots.len], room - answers);
         for (s.slots, counts[0..s.slots.len]) |*slot, count| slot.guess_count = count;
     }
     /// The drafter guesses for all of these answers at once. What it takes is

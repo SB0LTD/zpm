@@ -62,6 +62,9 @@ pub const Rounds = struct {
     /// Rows of prompts.
     read: usize = 0,
 
+    /// What a row of a prompt adds to a pass, in nanoseconds.
+    each: f32 = 150e3,
+
     /// The pass on the card.
     flying: bool = false,
     began: u64 = 0,
@@ -192,6 +195,10 @@ pub const Rounds = struct {
             // Its last token goes with those of the answers, in this pass.
             if (slot.state == .reading and slot.read == s.toRead(slot)) try start(s, slot);
         };
+    }
+    /// What the prompts in the next pass take.
+    pub fn besides(r: *const Rounds) f32 {
+        return r.each * @as(f32, @floatFromInt(r.read));
     }
     fn leftOf(s: *const Server, slot: *const Slot) usize {
         return (if (slot.state == .writing) slot.len - 1 else s.toRead(slot)) - slot.read;
@@ -379,6 +386,10 @@ pub const Rounds = struct {
         var made_all: usize = 0;
         for (r.singles[0..r.single_count]) |x| made_all += x.guesses;
         if (r.said > 0) r.pace.saw(r.beside, took);
+        if (r.beside >= 128) {
+            const more = (took - if (r.said > 0) s.cost.of[@min(guess.Cost.most_rows, r.said)] * s.cost.unit else 0) / @as(f32, @floatFromInt(r.beside));
+            r.each += (std.math.clamp(more, r.each / 2, 2 * r.each) - r.each) / 8;
+        }
         if (r.beside == 0 and r.said > 0) s.cost.saw(r.said, made_all, took);
         const answers = r.single_count;
         for (r.singles[0..answers]) |x| {
@@ -407,7 +418,9 @@ pub const Rounds = struct {
             slot.found = 0;
             if (slot.asked_small) {
                 slot.asked_small = false;
-                slot.trust.asked(@as(f32, @floatFromInt(right)) * s.cost.worth(answers) - slot.spent - s.cost.more(r.said - made, made));
+                // (what the guesses of all took, by how many were its own)
+                const part = s.cost.more(answers, made_all) * @as(f32, @floatFromInt(made)) / @as(f32, @floatFromInt(@max(1, made_all)));
+                slot.trust.asked(@as(f32, @floatFromInt(right)) * s.cost.worth(answers) - slot.spent - part);
                 s.known = slot.trust;
             }
         }

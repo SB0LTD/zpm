@@ -11,9 +11,11 @@ const Args = kernels.Args;
 pub const Few = more.Few;
 
 /// Blocks of `Gaze` that have a room, for all queries of a pass.
-const most_spans = 1024;
+const most_spans = 2048;
 /// Keys below which a query is not cut any further.
-const least_span = 1024;
+const least_span = 128;
+/// Rows of answers in a pass.
+const most_answer_rows = 256;
 /// Blocks of a product for each processor of a card: some wait for memory
 /// while others work.
 const blocks_each = 6;
@@ -38,15 +40,19 @@ pub const Rounds = struct {
     few: u64 = 0,
     heat: u64 = 0,
     spans: u64 = 0,
+    /// The rows of answers that follow each other in one conversation, as
+    /// `watch` wants them, and how many such runs the pass has.
+    runs: u64 = 0,
+    run_count: u32 = 0,
     /// What the spans of products leave.
     parts: u64 = 0,
     /// Blocks of a product that keep the whole card busy.
     busy: usize = 0,
 
-    pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, parts: u64 = 0 };
+    pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, runs: u64 = 0, parts: u64 = 0 };
     pub fn sizes(plan: decoder.Plan, lines: usize, last: bool) Sizes {
         if (!plan.serve) return .{};
-        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) 4 * lines else 0, .spans = 4 * more.gaze_room * most_spans, .parts = parts_room + packed_room };
+        return .{ .few = if (last) lines * @sizeOf(Few) else 0, .heat = if (last) 4 * lines else 0, .spans = 4 * more.gaze_room * most_spans, .runs = 8 * lines, .parts = parts_room + packed_room };
     }
     pub fn open(r: *Rounds, c: *Card) card.Error!void {
         const d = &c.driver;
@@ -235,17 +241,43 @@ pub const Rounds = struct {
         try r.start(c, .several, b);
         return true;
     }
+    /// The rows of answers in the next pass, before its first kernel.
+    pub fn lay(r: *Rounds, c: *Card, rows: []const decoder.Row) card.Error!void {
+        var runs: [most_answer_rows][2]u32 = undefined;
+        r.run_count = 0;
+        if (rows.len > runs.len) return;
+        var n: usize = 0;
+        for (rows, 0..) |row, i| {
+            if (i > 0 and runs[n - 1][1] < 8 and row.slot == rows[i - 1].slot and row.place == rows[i - 1].place + 1) {
+                runs[n - 1][1] += 1;
+                continue;
+            }
+            runs[n] = .{ @intCast(i), 1 };
+            n += 1;
+        }
+        try c.put(r.runs, std.mem.sliceAsBytes(runs[0..n]));
+        r.run_count = @intCast(n);
+    }
     /// The attention of single queries (`a`: as for `Look`), when it is one
     /// that `Gaze` is made for; false: nothing was done. `longest`: the keys
     /// that the query with most of them sees.
     pub fn look(r: *const Rounds, c: *Card, kind: kernels.Kept, a: Args, longest: usize) card.Error!bool {
-        const spans = spansOf(a, longest) orelse return false;
         var b = a;
-        b.n[1] = @intCast(spans);
         b.p[3] = r.spans;
-        try r.start(c, switch (kind) {
-            inline else => |x| @field(more.Team, "gaze_" ++ @tagName(x)),
-        }, b);
+        const packs = if (a.n[4] < 4) 0 else a.n[3] / a.n[4] * ((a.n[4] + more.gaze_heads - 1) / more.gaze_heads);
+        if (kind == .f16 and packs > 0 and r.run_count > 0 and a.n[2] == 128 and a.n[6] == 128 and a.p[5] == 0 and a.n[0] * packs <= most_spans) {
+            // As many as keep the card busy, and none without keys.
+            const want = (r.busy / 2 + r.run_count * packs - 1) / (r.run_count * packs);
+            b.n[1] = @intCast(@max(1, @min(@min(want, (longest + 63) / 64), most_spans / (a.n[0] * packs))));
+            b.p[6] = r.runs;
+            b.n[11] = r.run_count;
+            try r.start(c, .watch, b);
+        } else {
+            b.n[1] = @intCast(spansOf(a, longest) orelse return false);
+            try r.start(c, switch (kind) {
+                inline else => |x| @field(more.Team, "gaze_" ++ @tagName(x)),
+            }, b);
+        }
         b.p[0] = r.spans;
         b.p[3] = a.p[3];
         const items = @as(usize, a.n[0]) * a.n[3] * a.n[6];
@@ -281,9 +313,9 @@ test "attention of single tokens is cut to what there is room for" {
     // Two groups of sixteen heads.
     a.n = .{ 1, 0, 128, 32, 16, 4096, 128, 131072, 0, 1 << 30, 4, 0 };
     try std.testing.expectEqual(1, Rounds.spansOf(a, 200).?);
-    try std.testing.expectEqual(97, Rounds.spansOf(a, 100_000).?);
+    try std.testing.expectEqual(781, Rounds.spansOf(a, 100_000).?);
     a.n[0] = 64;
-    try std.testing.expectEqual(8, Rounds.spansOf(a, 100_000).?);
+    try std.testing.expectEqual(16, Rounds.spansOf(a, 100_000).?);
     // Heads that share nothing, and blocks of a diffusion model.
     a.n[4] = 1;
     try std.testing.expect(Rounds.spansOf(a, 100_000) == null);
@@ -597,6 +629,55 @@ test "attention of several heads gives what one at a time gives" {
         const macs = @as(f64, @floatFromInt(all)) * 2 * @as(f64, @floatFromInt(@min(x.sees, x.place + x.rows)));
         std.debug.print("{d} rows from {d} on: {d:.1} and now {d:.1} T/s\n", .{ x.rows, x.place, macs / took[0] / 1e3, macs / took[1] / 1e3 });
         for (S.one[0..all], S.other[0..all]) |p, o| try std.testing.expectApproxEqAbs(p, o, 5e-3);
+    }
+}
+test "attention of answers with guesses gives what one query at a time gives" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const places = 4096;
+    const most = 90;
+    const S = struct {
+        var kept: [3 * 4 * places * 128]f16 = undefined;
+        var q: [most * 32 * 128]f16 = undefined;
+        var one: [most * 32 * 128]f32 = undefined;
+        var other: [most * 32 * 128]f32 = undefined;
+    };
+    for (&S.kept) |*to| to.* = @floatCast(Tried.number());
+    for (&S.q) |*to| to.* = @floatCast(Tried.number());
+    const c = &tried.card;
+    const q = c.memory + (20 << 20);
+    const out = c.memory + (30 << 20);
+    const table = c.memory + (60 << 20);
+    tried.rounds.runs = table + 4096;
+    tried.rounds.spans = c.memory + (64 << 20);
+    try c.put(c.memory, std.mem.sliceAsBytes(&S.kept));
+    try c.put(q, std.mem.sliceAsBytes(&S.q));
+    // Runs of 1, 16, 7 and 2 rows, and then more like these.
+    const starts = [_]struct { slot: u32, place: u32, count: usize }{ .{ .slot = 1, .place = 3000, .count = 1 }, .{ .slot = 0, .place = 4090, .count = 16 }, .{ .slot = 2, .place = 0, .count = 7 }, .{ .slot = 1, .place = 9000, .count = 2 }, .{ .slot = 2, .place = 2100, .count = 64 } };
+    for ([_]struct { upto: usize, sees: u32, shared: u32, cap: f32 = 0 }{ .{ .upto = 1, .sees = 1 << 30, .shared = 16 }, .{ .upto = 2, .sees = 4096 - 64, .shared = 16 }, .{ .upto = 5, .sees = 2048, .shared = 16 }, .{ .upto = 4, .sees = 300, .shared = 8, .cap = 20 } }) |x| {
+        var rows: [most]decoder.Row = undefined;
+        var n: usize = 0;
+        var longest: usize = 0;
+        for (starts[0..x.upto]) |s| for (0..s.count) |i| {
+            rows[n] = .{ .slot = @intCast(s.slot), .place = @intCast(s.place + i) };
+            longest = @max(longest, @min(s.place + i + 1, x.sees));
+            n += 1;
+        };
+        try c.put(table, std.mem.sliceAsBytes(rows[0..n]));
+        try tried.rounds.lay(c, rows[0..n]);
+        const groups = 32 / x.shared;
+        var a: Args = .{ .f = .{ 0.7, x.cap } };
+        a.p[0..5].* = .{ q, c.memory, c.memory + groups * places * 128 * 2, out, table };
+        a.n = .{ @intCast(n), 0, 128, 32, x.shared, 32 * 128, 128, places, 0, x.sees, 2 * groups, 0 };
+        // (more groups than the slots have room for reach into the next)
+        if (x.shared < 16) for (rows[0..n]) |row| try std.testing.expect(row.slot < 3);
+        try c.team(.look_f16, a);
+        try c.get(std.mem.sliceAsBytes(S.one[0 .. n * 32 * 128]), out);
+        a.p[3] = out + (12 << 20);
+        try std.testing.expect(try tried.rounds.look(c, .f16, a, longest));
+        try c.get(std.mem.sliceAsBytes(S.other[0 .. n * 32 * 128]), a.p[3]);
+        for (S.one[0 .. n * 32 * 128], S.other[0 .. n * 32 * 128]) |p, o| try std.testing.expectApproxEqAbs(p, o, 5e-3);
     }
 }
 test "the likeliest words are those of a plain search" {
