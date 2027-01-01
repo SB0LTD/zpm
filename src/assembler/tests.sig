@@ -193,6 +193,7 @@ test "ARM64 encodings" {
         .{ "ld1 {v0.16b-v3.16b}, [x0], #64", 0x4cdf2000 },
         .{ "aese v0.16b, v1.16b", 0x4e284820 },
         .{ "sha256h q0, q1, v2.4s", 0x5e024020 },
+        .{ "sha256h.4s v0, v1, v2", 0x5e024020 },
         .{ "pmull v0.1q, v1.1d, v2.1d", 0x0ee2e020 },
         .{ "bti c", 0xd503245f },
         .{ "hint #34", 0xd503245f },

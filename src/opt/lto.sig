@@ -601,8 +601,9 @@ pub fn isShaped(f: *const Func, v: V) bool {
         .bitcast => return ty != .void and A == i.from and ty.size() == i.from.size() and Y == null and C == null,
         .sitofp => return ty.isFloat() and !ty.isVec() and i.from.isInt() and i.from.size() >= 4 and A == i.from and Y == null and C == null,
         .fptosi => return ty.isInt() and ty.size() >= 4 and i.from.isFloat() and !i.from.isVec() and A == i.from and Y == null and C == null,
-        .fpext => return ty == .f64 and i.from == .f32 and A == .f32 and Y == null and C == null,
-        .fptrunc => return ty == .f32 and i.from == .f64 and A == .f64 and Y == null and C == null,
+        // An f16 is an `.i16`.
+        .fpext => return ((ty == .f64 and i.from == .f32) or (ty.isFloat() and !ty.isVec() and i.from == .i16)) and A == i.from and Y == null and C == null,
+        .fptrunc => return ((ty == .f32 and i.from == .f64) or (ty == .i16 and i.from.isFloat() and !i.from.isVec())) and A == i.from and Y == null and C == null,
         .splat => return ty.isVec() and A == ty.elem() and Y == null and C == null,
         .extract => return i.from.isVec() and A == i.from and ty == i.from.elem() and i.imm >= 0 and i.imm < i.from.lanes() and Y == null and C == null,
         .copy => return ty != .void and A == ty and Y == null and C == null,

@@ -1392,7 +1392,17 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .scvtf, .ty = ty, .from = i.from, .d = d, .a = try e.reg(i.a) });
                 },
                 .fptosi => try e.out(.{ .op = .fcvtzs, .ty = w32(ty), .from = i.from, .d = d, .a = try e.reg(i.a) }),
-                .fpext, .fptrunc => try e.out(.{ .op = .fcvt, .ty = ty, .from = i.from, .d = d, .a = try e.reg(i.a) }),
+                .fpext, .fptrunc => {
+                    const a = try e.reg(i.a);
+                    if (i.from == .i16) {
+                        try e.out(.{ .op = .fmov_to, .ty = .i32, .d = d, .a = a });
+                        return e.out(.{ .op = .fcvt, .ty = ty, .from = .i16, .d = d, .a = d });
+                    }
+                    if (ty != .i16) return e.out(.{ .op = .fcvt, .ty = ty, .from = i.from, .d = d, .a = a });
+                    const t: u8 = if (a >= v0) a else v1;
+                    try e.out(.{ .op = .fcvt, .ty = .i16, .from = i.from, .d = t, .a = a });
+                    try e.out(.{ .op = .fmov_from, .ty = .i32, .d = d, .a = t });
+                },
                 .splat => {
                     const a = try e.reg(i.a);
                     try e.out(.{ .op = if (a < vec) .dup else .dup_lane, .ty = ty, .d = d, .a = a });
@@ -1668,7 +1678,9 @@ pub const Words = struct {
     /// In front of the word `at`; `less`: one byte before.
     pub const Point = struct { at: u32, less: bool };
     pub const Line = struct { at: u32, loc: u32 };
-    pub const Jump = struct { at: u32, m: M };
+    /// `far`: the opposite condition jumps over a `b`, which reaches 128 MB. `before`: how many far ones
+    /// are in front of this one, each a word more.
+    pub const Jump = struct { at: u32, m: M, far: bool = false, before: u32 = 0 };
     pub const Ref = struct { at: u32, m: M };
 
     fn word(p: *Words, x: u32) Error!void {
@@ -1719,6 +1731,78 @@ pub const Words = struct {
         try p.word(try as.encode(m, m.imm));
     }
     pub fn finish(p: *Words) Error!void {
-        for (p.jumps[0..p.nj]) |j| p.w[j.at] = try as.encode(j.m, @as(i64, p.labels[j.m.aux]) - j.at);
+        const jumps = p.jumps[0..p.nj];
+        // A longer jump may put others out of reach.
+        var far: u32 = 0;
+        while (true) {
+            var more: u32 = 0;
+            for (jumps) |*j| {
+                if (j.far or j.m.op == .b) continue;
+                const to = p.labels[j.m.aux];
+                const away = @as(i64, to) + p.farBefore(to) - j.at - j.before;
+                // The offsets are signed: 14 bits after a test of one bit, 19 after the others.
+                const reach: i64 = if (j.m.op == .tbz or j.m.op == .tbnz) 1 << 13 else 1 << 18;
+                if (away >= -reach and away < reach) continue;
+                j.far = true;
+                more += 1;
+            }
+            if (more == 0) break;
+            far = 0;
+            for (jumps) |*j| {
+                j.before = far;
+                far += @intFromBool(j.far);
+            }
+        }
+        if (far != 0) {
+            if (p.w.len - p.n < far) return error.NoSpace;
+            for (p.refs[0..p.nr]) |*x| x.at += p.farBefore(x.at);
+            for (p.lines[0..p.nl]) |*x| x.at += p.farBefore(x.at);
+            for (p.points[0..@min(p.np, p.points.len)]) |*x| x.at += p.farBefore(x.at);
+            for (p.labels) |*x| if (x.* != none) {
+                x.* += p.farBefore(x.*);
+            };
+            var end = p.n;
+            var k = jumps.len;
+            while (k > 0) {
+                k -= 1;
+                const j = &jumps[k];
+                if (!j.far) continue;
+                // The words behind it.
+                const from = j.at + 1;
+                @memmove(p.w[from + j.before + 1 ..][0 .. end - from], p.w[from..end]);
+                end = from;
+            }
+            p.n += far;
+        }
+        for (jumps) |*j| {
+            j.at += j.before;
+            const to = @as(i64, p.labels[j.m.aux]) - j.at;
+            if (!j.far) {
+                p.w[j.at] = try as.encode(j.m, to);
+                continue;
+            }
+            var m = j.m;
+            m.op = switch (m.op) {
+                .cbz => .cbnz,
+                .cbnz => .cbz,
+                .tbz => .tbnz,
+                .tbnz => .tbz,
+                else => m.op,
+            };
+            if (m.op == .bcond) m.cc = as.invert(m.cc);
+            p.w[j.at] = try as.encode(m, 2);
+            p.w[j.at + 1] = try as.encode(.{ .op = .b, .aux = m.aux }, to - 1);
+        }
+    }
+    /// The words that the far jumps in front of the word `at` add.
+    fn farBefore(p: *const Words, at: u32) u32 {
+        var low: usize = 0;
+        var high = p.nj;
+        while (low < high) {
+            const mid = (low + high) / 2;
+            if (p.jumps[mid].at < at) low = mid + 1 else high = mid;
+        }
+        if (low == 0) return 0;
+        return p.jumps[low - 1].before + @intFromBool(p.jumps[low - 1].far);
     }
 };

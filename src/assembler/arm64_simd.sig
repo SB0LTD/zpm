@@ -1009,7 +1009,8 @@ fn exactly(i: *const Inst, k: usize, t: T) ?u32 {
         .sh => scalarOf(i, k, 1),
         .ss => scalarOf(i, k, 2),
         .sd => scalarOf(i, k, 3),
-        .sq => scalarOf(i, k, 4),
+        // Operands of inline assembly are v0 without a word about lanes, which Apple's names take too.
+        .sq => scalarOf(i, k, 4) orelse if (i.arr != .none and k < i.n and i.ops[k].kind == .vec and i.ops[k].index == arm64.no_index and !said(i, k)) i.ops[k].num else null,
         .none, .i6, .h2, .b4 => null,
     };
 }

@@ -662,7 +662,17 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .cvt_int_float, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } });
                 },
                 .fptosi => try e.out(.{ .op = .cvt_float_int, .ty = w32(i.ty), .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } }),
-                .fpext, .fptrunc => try e.out(.{ .op = .cvt_float, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } }),
+                .fpext, .fptrunc => {
+                    const a = try e.reg(i.a);
+                    // F16C: an f16 is an `.i16`, and an f32 on the other side.
+                    if (i.from == .i16) {
+                        try e.out(.{ .op = .gp_to_sse, .ty = .i32, .d = d, .b = .{ .reg = a } });
+                        return e.out(.{ .op = .cvt_float, .ty = i.ty, .from = .i16, .d = d, .b = .{ .reg = d } });
+                    }
+                    const t = if (i.ty == .i16) ra.scratch_mem else d;
+                    try e.out(.{ .op = .cvt_float, .ty = i.ty, .from = i.from, .d = t, .b = .{ .reg = a } });
+                    if (i.ty == .i16) try e.out(.{ .op = .sse_to_gp, .ty = .i32, .d = d, .a = t });
+                },
                 .splat => {
                     const a = try e.reg(i.a);
                     if (a < 16) {

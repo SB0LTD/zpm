@@ -448,7 +448,12 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .bsl => 0x6e601c00 | dab,
         .scvtf => (if (m.from == .i64) @as(u32, 1 << 31) else 0) | 0x1e220000 | dbl | a | d,
         .fcvtzs => sf | 0x1e380000 | (if (m.from == .f64) @as(u32, 1 << 22) else 0) | a | d,
-        .fcvt => (if (m.ty == .f64) @as(u32, 0x1e22c000) else 0x1e624000) | a | d,
+        // An f16 is an integer elsewhere: `.i16`.
+        .fcvt => @as(u32, if (m.from == .i16)
+            if (m.ty == .f64) 0x1ee2c000 else 0x1ee24000
+        else if (m.ty == .i16)
+            if (m.from == .f64) 0x1e63c000 else 0x1e23c000
+        else if (m.ty == .f64) 0x1e22c000 else 0x1e624000) | a | d,
         .vadd => 0x4e208400 | field(lg, 22) | dab,
         .vsub => 0x6e208400 | field(lg, 22) | dab,
         .vmul => if (lg == 3) error.Unsupported else 0x4e209c00 | field(lg, 22) | dab,

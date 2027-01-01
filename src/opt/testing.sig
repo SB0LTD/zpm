@@ -171,9 +171,14 @@ pub fn pairsOf(ty: Ty, a: Val, b: Val) Val {
     return r;
 }
 pub fn toF(ty: Ty, x: u64) f64 {
+    if (ty == .i16) return @as(f16, @bitCast(@as(u16, @truncate(x))));
     return if (ty == .f32) @as(f32, @bitCast(@as(u32, @truncate(x)))) else @bitCast(x);
 }
 pub fn fromF(ty: Ty, x: f64) u64 {
+    if (ty == .i16) {
+        const y: f16 = @floatCast(x);
+        return @as(u16, @bitCast(if (y != y) std.math.nan(f16) else y));
+    }
     if (ty == .f32) {
         const y: f32 = @floatCast(x);
         return @as(u32, @bitCast(if (y != y) std.math.nan(f32) else y));
@@ -923,6 +928,8 @@ pub const Gen = struct {
     fixed: usize = 0, // locals that only loops write
     big: bool,
     arm: bool = false,
+    /// The processor converts an f16, which is an integer here.
+    halves: bool = false,
     /// Comparisons of vectors, and what comes of them; vectors of small elements in memory.
     masks: bool = false,
     cmp64: bool = false,
@@ -1080,6 +1087,13 @@ pub const Gen = struct {
                 },
                 5 => {
                     const o: Ty = if (ty == .f32) .f64 else .f32;
+                    if (g.halves and g.r.boolean()) {
+                        // By way of an f16. On x86 only an f32 becomes one, and it an f32.
+                        const via: Ty = if (g.arm) o else .f32;
+                        const f16_ = try g.add(.{ .op = .fptrunc, .ty = .i16, .from = via, .a = try g.expr(via, n) });
+                        const wider = try g.add(.{ .op = .fpext, .ty = if (g.arm) ty else .f32, .from = .i16, .a = f16_ });
+                        return g.quiet(if (g.arm or ty == .f32) wider else try g.add(.{ .op = .fpext, .ty = .f64, .from = .f32, .a = wider }));
+                    }
                     return g.quiet(try g.add(.{ .op = if (ty == .f32) .fptrunc else .fpext, .ty = ty, .from = o, .a = try g.expr(o, n) }));
                 },
                 6 => return g.same(try g.add(.{ .op = ([_]ir.Op{ .fneg, .fabs, .fsqrt })[g.r.uintLessThan(usize, 3)], .ty = ty, .a = try g.expr(ty, n) })),
@@ -1590,7 +1604,7 @@ fn checkOrder(mem: []align(16) u8, seed: u64, stats: *Stats, verbose: ?*std.Io.W
     var f: ir.Func = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
     const avx = !arm and r.boolean();
     f.big = most;
-    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .masks = !most, .cmp64 = avx or (arm and !most), .wide = avx, .fused = true, .scalar = most };
+    var g: Gen = .{ .f = &f, .r = r, .big = seed % 3 == 0, .arm = arm, .halves = arm or avx, .masks = !most, .cmp64 = avx or (arm and !most), .wide = avx, .fused = true, .scalar = most };
     try g.run();
     try opt.cfg.analyze(&f, &s);
     if (verbose) |w| {
@@ -2257,7 +2271,7 @@ fn followed(mem: []align(16) u8, seed: u64, arm: bool) !u32 {
         const r = prng.random();
         const f = &(try s.take(ir.Func, 1))[0];
         f.* = try .init(&s, .{ .insts = 60000, .blocks = 2000, .extra = 60000, .slots = 4000 });
-        var g: Gen = .{ .f = f, .r = r, .big = seed % 3 == 0, .arm = arm };
+        var g: Gen = .{ .f = f, .r = r, .big = seed % 3 == 0, .arm = arm, .halves = arm };
         try g.run();
         try opt.cfg.analyze(f, &s);
         // Values that have a name but never were in memory.
@@ -2584,6 +2598,55 @@ test "a tail call gives its frame back and jumps on ARM64" {
         for (w.w[0..w.n]) |o| stores += @intFromBool(o & 0xffff_ffe0 == 0xf900_0ba0); // str x?, [x29, #16]
         try std.testing.expectEqual(1, stores);
     }
+}
+test "ARM64: jumps that do not reach their block go over a longer one" {
+    var s: ir.Scratch = .{ .mem = &test_mem };
+    const n = 9000;
+    var w: opt.arm64.Words = .{
+        .w = try s.take(u32, n + 20),
+        .labels = try s.fill(u32, 4, none),
+        .jumps = try s.take(opt.arm64.Words.Jump, 10),
+        .refs = try s.take(opt.arm64.Words.Ref, 10),
+        .lines = try s.take(opt.arm64.Words.Line, 20),
+        .sym_words = 2,
+    };
+    const nop: as.M = .{ .op = .hint, .imm = 0, .loc = 1 };
+    try w.label(0);
+    try w.inst(.{ .op = .tbz, .a = 3, .imm = 5, .aux = 2, .loc = 1 });
+    try w.inst(.{ .op = .bcond, .cc = .eq, .aux = 2, .loc = 2 });
+    // It reaches, until the one behind it grows.
+    while (w.n < n - 8191) try w.inst(nop);
+    try w.inst(.{ .op = .tbnz, .a = 4, .imm = 40, .aux = 2, .loc = 3 });
+    try w.inst(.{ .op = .tbz, .a = 4, .imm = 41, .aux = 3, .loc = 1 });
+    try w.label(1);
+    try w.inst(.{ .op = .sym, .aux = 7, .loc = 4 });
+    while (w.n < n) try w.inst(nop);
+    try w.label(2);
+    try w.inst(.{ .op = .tbnz, .a = 1, .imm = 0, .aux = 0, .loc = 5 });
+    try w.label(3);
+    try w.inst(.{ .op = .b, .aux = 1, .loc = 6 });
+    try w.finish();
+    const first = n - 8191 + 1;
+    try std.testing.expectEqual(n + 2 + 4, w.n);
+    try std.testing.expectEqual(first + 4, w.labels[1]);
+    try std.testing.expectEqual(n + 3, w.labels[2]);
+    try std.testing.expectEqual(w.labels[1], w.refs[0].at);
+    try std.testing.expectEqual(w.labels[2] + 2, w.labels[3]);
+    // tbnz w3, #5, over the next one, which goes all the way.
+    try std.testing.expectEqual(0x3728_0043, w.w[0]);
+    try std.testing.expectEqual(0x1400_0000 | (w.labels[2] - 1), w.w[1]);
+    // b.eq
+    try std.testing.expectEqual(0x5400_0000 | ((w.labels[2] - 2) << 5), w.w[2]);
+    // tbz x4, #40
+    try std.testing.expectEqual(0xb640_0044, w.w[first]);
+    try std.testing.expectEqual(0x1400_0000 | (w.labels[2] - first - 1), w.w[first + 1]);
+    try std.testing.expectEqual(0xb748_0044, w.w[first + 2]);
+    try std.testing.expectEqual(0x1400_0000 | (w.labels[3] - first - 3), w.w[first + 3]);
+    // tbz w1, #0, and back.
+    try std.testing.expectEqual(0x3600_0041, w.w[n + 3]);
+    try std.testing.expectEqual(0x17ff_ffff - (n + 3), w.w[n + 4]);
+    try std.testing.expectEqual(0x17ff_ffff - (n + 4 - first - 4), w.w[n + 5]);
+    for (w.lines[0..w.nl]) |x| if (x.loc == 4) try std.testing.expectEqual(w.labels[1], x.at);
 }
 test "a call has more constants on the stack than there are registers" {
     var s: ir.Scratch = .{ .mem = &test_mem };
