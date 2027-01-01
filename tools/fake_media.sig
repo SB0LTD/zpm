@@ -399,6 +399,18 @@ fn load(r: *const media.Run) !void {
 extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]const u16;
 /// The number behind "--card"; without one 0.
 fn card() u8 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        const C = struct {
+            extern "c" fn _NSGetArgc() *c_int;
+            extern "c" fn _NSGetArgv() *[*][*:0]u8;
+        };
+        const args = C._NSGetArgv().*[0..@intCast(C._NSGetArgc().*)];
+        for (args, 1..) |a, i| if (i < args.len and std.mem.eql(u8, std.mem.span(a), "--card")) {
+            const c = args[i][0];
+            return if (c >= '0' and c <= '9') c - '0' else 0;
+        };
+        return 0;
+    }
     const line = std.mem.span(GetCommandLineW());
     const name = std.unicode.utf8ToUtf16LeStringLiteral("--card ");
     const at = std.mem.find(u16, line, name) orelse return 0;

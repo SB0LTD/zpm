@@ -1,7 +1,9 @@
 //! Writes an MP4 file (H.264, and AAC when there is sound) with what Windows
 //! brings along: Media Foundation. It is loaded when it is needed, because
 //! some editions of Windows come without it. One film at a time and thread.
+//! On macOS the same names are mp4_mac.sig.
 const std = @import("std");
+const on_mac = @import("builtin").os.tag == .macos;
 
 pub const Error = error{ NoCodec, CannotWrite, TooLarge };
 const Hr = i32;
@@ -99,7 +101,29 @@ const Calls = struct {
     }
 };
 
-pub const Film = struct {
+/// RGBA to one plane of light and one of both colours in turns, a quarter as
+/// large: BT.709, 16 to 235. `stride` and the steps are bytes a line.
+pub fn planes(px: []const u8, stride: usize, w: usize, h: usize, light: [*]u8, light_step: usize, colour: [*]u8, colour_step: usize) void {
+    for (0..h) |y| for (0..w) |x| {
+        const p = px[y * stride + x * 4 ..][0..3];
+        light[y * light_step + x] = @intCast((@as(i32, p[0]) * 47 + @as(i32, p[1]) * 157 + @as(i32, p[2]) * 16 + 4224) >> 8);
+    };
+    var y: usize = 0;
+    while (y < h) : (y += 2) {
+        var x: usize = 0;
+        while (x < w) : (x += 2) {
+            var c: [3]i32 = @splat(0);
+            for ([_]usize{ y * stride + x * 4, y * stride + x * 4 + 4, (y + 1) * stride + x * 4, (y + 1) * stride + x * 4 + 4 }) |at| for (&c, px[at..][0..3]) |*v, q| {
+                v.* += q;
+            };
+            const to = colour + y / 2 * colour_step + x;
+            to[0] = @intCast(std.math.clamp(((c[0] * -26 + c[1] * -87 + c[2] * 112 + 512) >> 10) + 128, 16, 240));
+            to[1] = @intCast(std.math.clamp(((c[0] * 112 + c[1] * -102 + c[2] * -10 + 512) >> 10) + 128, 16, 240));
+        }
+    }
+}
+
+pub const Film = if (on_mac) @import("mp4_mac.sig").Film else struct {
     calls: Calls = undefined,
     writer: ?*Com = null,
     com: bool = false,
@@ -179,23 +203,7 @@ pub const Film = struct {
         {
             const out = try lock(b, n * 3 / 2);
             defer _ = b.call(4, .{});
-            for (0..f.h) |y| for (0..f.w) |x| {
-                const p = px[y * stride + x * 4 ..][0..3];
-                out[y * f.w + x] = @intCast((@as(i32, p[0]) * 47 + @as(i32, p[1]) * 157 + @as(i32, p[2]) * 16 + 4224) >> 8);
-            };
-            var y: usize = 0;
-            while (y < f.h) : (y += 2) {
-                var x: usize = 0;
-                while (x < f.w) : (x += 2) {
-                    var c: [3]i32 = @splat(0);
-                    for ([_]usize{ y * stride + x * 4, y * stride + x * 4 + 4, (y + 1) * stride + x * 4, (y + 1) * stride + x * 4 + 4 }) |at| for (&c, px[at..][0..3]) |*v, q| {
-                        v.* += q;
-                    };
-                    const to = out[n + y / 2 * f.w + x ..];
-                    to[0] = @intCast(std.math.clamp(((c[0] * -26 + c[1] * -87 + c[2] * 112 + 512) >> 10) + 128, 16, 240));
-                    to[1] = @intCast(std.math.clamp(((c[0] * 112 + c[1] * -102 + c[2] * -10 + 512) >> 10) + 128, 16, 240));
-                }
-            }
+            planes(px, stride, f.w, f.h, out.ptr, f.w, out.ptr + n, f.w);
         }
         const from = f.time(f.frames);
         f.frames += 1;
@@ -263,6 +271,7 @@ test "mp4: a film with sound" {
     };
     var f: Film = .{};
     const path = std.unicode.utf8ToUtf16LeStringLiteral("mp4-test.mp4");
+    if (on_mac) _ = @import("mp4_mac.sig");
     f.open(path, 320, 200, 10, .{ .rate = 48000, .channels = 2 }) catch |err| switch (err) {
         error.NoCodec => return error.SkipZigTest,
         else => return err,

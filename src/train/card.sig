@@ -142,13 +142,20 @@ pub const Device = struct {
     }
 };
 
-const Library = opaque {};
-extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
-extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+/// The driver, or what stands in for it on a Mac (metal_card.sig).
+const metal = @import("metal_card");
+const on_mac = @import("builtin").os.tag == .macos;
+const Library = metal.Library;
+const LoadLibraryExA = if (on_mac) metal.loadLibrary else windows_loader.LoadLibraryExA;
+const GetProcAddress = if (on_mac) metal.find else windows_loader.GetProcAddress;
+const windows_loader = struct {
+    extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
+    extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+};
 const system_folder_only = 0x800;
 
 fn resolve(library: *Library, table: anytype) bool {
-    inline for (@typeInfo(@TypeOf(table.*)).@"struct".field_names) |name| @field(table, name) = @ptrCast(GetProcAddress(library, name) orelse return false);
+    inline for (@typeInfo(@TypeOf(table.*)).@"struct".field_names) |name| @field(table, name) = @ptrCast(@alignCast(GetProcAddress(library, name) orelse return false));
     return true;
 }
 
@@ -553,6 +560,11 @@ extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) i32;
 extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) i32;
 /// Nanoseconds of a clock that never goes back.
 pub fn now() u64 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var s: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.UPTIME_RAW, &s);
+        return @as(u64, @intCast(s.sec)) * std.time.ns_per_s + @as(u64, @intCast(s.nsec));
+    }
     var count: i64 = 0;
     var second: i64 = 1;
     _ = QueryPerformanceCounter(&count);

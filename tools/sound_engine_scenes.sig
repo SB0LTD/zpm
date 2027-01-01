@@ -11,6 +11,8 @@
 //! For the music page the description is the prompt; for the speech page the
 //! prompt is what is said, and the options tell of the scene.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const sound = @import("sound_gen");
 const engine = @import("sound_engine.sig");
@@ -138,7 +140,7 @@ fn painterOf(folder: []const u8) []const u8 {
     const names = [_][]const u8{ "dit_Q8_0.gguf", "dit.gguf" };
     for (names) |name| {
         var room: [4200]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch continue;
         std.Io.Dir.cwd().access(engine.io, path, .{}) catch continue;
         return name;
     }

@@ -140,6 +140,14 @@ fn widen(isa: Isa, from: [*]const u16, to: [*]align(64) f32, depth: usize) void 
             : clobbers);
         return;
     }
+    if (comptime builtin.cpu.arch == .aarch64) {
+        // Two instructions for eight; every one of these processors has them.
+        for (0..depth * PANEL / 8) |i| {
+            const half: @Vector(8, f16) = @bitCast(@as(@Vector(8, u16), from[i * 8 ..][0..8].*));
+            to[i * 8 ..][0..8].* = @as(F8, @floatCast(half));
+        }
+        return;
+    }
     for (0..depth * PANEL) |i| to[i] = @as(f16, @bitCast(from[i]));
 }
 

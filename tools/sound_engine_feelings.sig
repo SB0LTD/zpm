@@ -17,6 +17,8 @@
 //! sound_engine.feelings.safetensors, or from that folder, as
 //! feelings.safetensors.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const wav = @import("wav");
 const sound = @import("sound_gen");
@@ -228,7 +230,7 @@ fn direct(job: *Job, which: usize) !void {
         if (engine.beside(&room, "." ++ name)) |path| {
             if (try another(job, path)) |x| break :search x;
         } else |_| {}
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ try engine.folderOf(job, which), name }) catch return job.refuse(.internal, "The folder's name is too long.");
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ try engine.folderOf(job, which), name }) catch return job.refuse(.internal, "The folder's name is too long.");
         break :search try another(job, path);
     };
     if (from) |x| {
@@ -259,13 +261,13 @@ fn understand(job: *Job, which: usize) !void {
         engine.loaded.map_count -= 1;
         engine.loaded.maps[engine.loaded.map_count].destroy(engine.io);
     };
-    try engine.openFiles(job, try engine.folderOf(job, which), &.{ "meaning\\model.safetensors", "meaning\\sentencepiece.bpe.model" }, &bytes);
+    try engine.openFiles(job, try engine.folderOf(job, which), &.{ "meaning" ++ sep ++ "model.safetensors", "meaning" ++ sep ++ "sentencepiece.bpe.model" }, &bytes);
     // (behind what the player uses)
     const all: []u8 = engine.loaded.memory.?;
     const rest = all[std.mem.alignForward(usize, actor.room_bytes, 64)..];
     meaning.model.init(bytes[0], bytes[1], @alignCast(rest)) catch |err| {
         std.debug.print("sound_engine: meaning: {t}\n", .{err});
-        return job.refuse(.model_invalid, print("The model's file {s} is damaged or of another kind. Download it again.", .{"meaning\\model.safetensors"}));
+        return job.refuse(.model_invalid, print("The model's file {s} is damaged or of another kind. Download it again.", .{"meaning" ++ sep ++ "model.safetensors"}));
     };
     for (&meaning.judge.examples, &feelings.examples, 0..) |*rows, *texts, k| {
         try job.progress("listening", k, kinds);
@@ -290,7 +292,7 @@ fn judge(job: *Job, text: []const u8, mix: *feelings.Mix) !void {
 }
 fn unread(job: *const Job, err: anyerror) anyerror {
     if (err == error.Cancelled) return err;
-    return job.refuse(.model_invalid, print("The model's file {s} is damaged or of another kind. Download it again.", .{"meaning\\model.safetensors"}));
+    return job.refuse(.model_invalid, print("The model's file {s} is damaged or of another kind. Download it again.", .{"meaning" ++ sep ++ "model.safetensors"}));
 }
 
 /// Loads the model, if it is not there.

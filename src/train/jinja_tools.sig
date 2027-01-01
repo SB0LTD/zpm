@@ -1708,6 +1708,26 @@ fn wheel(r: *Room, s: Span, sort: jinja.Head.Sort) Error!Value {
 }
 /// What day and hour it is here.
 fn today() ?jinja.Now {
+    if (comptime builtin.os.tag == .macos) {
+        // struct tm of time.h
+        const Parts = extern struct { second: c_int, minute: c_int, hour: c_int, day: c_int, month: c_int, year: c_int, weekday: c_int, day_of_year: c_int, summer: c_int, offset: c_long, zone: ?[*:0]const u8 };
+        const C = struct {
+            extern "c" fn localtime_r(*const std.c.time_t, *Parts) ?*Parts;
+        };
+        var s: std.c.timespec = undefined;
+        var p: Parts = undefined;
+        if (std.c.clock_gettime(.REALTIME, &s) != 0 or C.localtime_r(&s.sec, &p) == null) return null;
+        return .{
+            .year = @intCast(p.year + 1900),
+            .month = @intCast(p.month + 1),
+            .weekday = @intCast(p.weekday),
+            .day = @intCast(p.day),
+            .hour = @intCast(p.hour),
+            .minute = @intCast(p.minute),
+            .second = @intCast(p.second),
+            .thousandths = @intCast(@divTrunc(s.nsec, std.time.ns_per_ms)),
+        };
+    }
     if (builtin.os.tag != .windows) return null;
     var now: jinja.Now = undefined;
     GetLocalTime(&now);

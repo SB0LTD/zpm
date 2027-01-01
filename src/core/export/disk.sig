@@ -3,12 +3,25 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = builtin.os.tag == .windows;
+const mac = builtin.os.tag == .macos;
 const linux = std.os.linux;
 
 const Win = struct {
     extern "kernel32" fn GetDiskFreeSpaceExW([*:0]const u16, ?*u64, ?*u64, ?*u64) callconv(.winapi) c_int;
     extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*anyopaque) callconv(.winapi) c_int;
     extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+};
+
+/// (sys/mount.h: 2168 bytes on both processors; on Intel the function has
+/// another name)
+const Mac = struct {
+    const Statfs = extern struct { bsize: u32, iosize: i32, blocks: u64, free: u64, available: u64, rest: [2136]u8 align(8) };
+    comptime {
+        std.debug.assert(@sizeOf(Statfs) == 2168);
+    }
+    extern "c" fn statfs([*:0]const u8, *Statfs) c_int;
+    extern "c" fn @"statfs$INODE64"([*:0]const u8, *Statfs) c_int;
+    const room = if (builtin.cpu.arch == .x86_64) @"statfs$INODE64" else statfs;
 };
 
 const Wide = struct {
@@ -50,6 +63,12 @@ pub fn freeSpace(folder: []const u8) ?u64 {
         if (linux.errno(linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&info))) != .SUCCESS) return null;
         return std.math.mul(u64, info[1], info[4]) catch null;
     }
+    if (mac) {
+        var info: Mac.Statfs = undefined;
+        var buf: [4096]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{folder}, 0) catch return null;
+        return if (Mac.room(z.ptr, &info) == 0) info.available *| info.bsize else null;
+    }
     return null;
 }
 
@@ -67,6 +86,12 @@ pub fn isFolder(path: []const u8) bool {
         _ = linux.close(@intCast(rc));
         return true;
     }
+    if (mac) {
+        var buf: [4096]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return false;
+        var info: std.c.Stat = undefined;
+        return std.c.stat(z.ptr, &info) == 0 and std.c.S.ISDIR(info.mode);
+    }
     return false;
 }
 
@@ -81,6 +106,11 @@ pub fn makeFolder(path: []const u8) bool {
         var buf: [4096]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return false;
         return linux.errno(linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o755)) == .SUCCESS;
+    }
+    if (mac) {
+        var buf: [4096]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return false;
+        return std.c.mkdir(z.ptr, 0o755) == 0;
     }
     return false;
 }
@@ -107,6 +137,10 @@ test "disk: parents and path rules" {
         try std.testing.expectEqualStrings("C:\\", parent("C:\\c"));
         try std.testing.expect(freeSpace(".").? > 0);
         try std.testing.expect(isFolder("."));
+    }
+    if (mac) {
+        try std.testing.expect(freeSpace(".").? > 0);
+        try std.testing.expect(isFolder(".") and !isFolder("none of this name"));
     }
     try checkPath("C:/models/out..v2.gguf");
     try std.testing.expectError(error.PathGoesUp, checkPath("C:/models/../out.gguf"));

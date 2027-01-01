@@ -1329,9 +1329,16 @@ pub fn layRow(kind: kernels.Kind, t: model.Type, row: []const u8, in: usize, to:
     for (0..row.len / size) |b| for (pieces) |x| @memcpy(to[x[2] + b * x[1] ..][0..x[1]], row[b * size + x[0] ..][0..x[1]]);
 }
 
-const Library = opaque {};
-extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
-extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+/// The driver, or what stands in for it on a Mac (metal_card.sig).
+const metal = @import("metal_card");
+const on_mac = @import("builtin").os.tag == .macos;
+const Library = metal.Library;
+const LoadLibraryExA = if (on_mac) metal.loadLibrary else windows_loader.LoadLibraryExA;
+const GetProcAddress = if (on_mac) metal.find else windows_loader.GetProcAddress;
+const windows_loader = struct {
+    extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
+    extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+};
 
 /// Names and types from cuda.h; the versions are what its macros choose.
 pub const Driver = struct {
@@ -1371,7 +1378,7 @@ pub const Driver = struct {
         const system_folder_only = 0x800;
         const library = LoadLibraryExA("nvcuda.dll", null, system_folder_only) orelse return null;
         var d: Driver = undefined;
-        inline for (@typeInfo(Driver).@"struct".field_names) |name| @field(d, name) = @ptrCast(GetProcAddress(library, name) orelse return null);
+        inline for (@typeInfo(Driver).@"struct".field_names) |name| @field(d, name) = @ptrCast(@alignCast(GetProcAddress(library, name) orelse return null));
         return d;
     }
     pub fn devices(d: *const Driver) usize {

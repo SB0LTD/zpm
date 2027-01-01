@@ -240,7 +240,7 @@ fn speed(size: []const u8, context: usize, all_more: []const u8, only_size: bool
         // As hot as the card lets itself become: it may cool first.
         if (heat >= 87 and i + 1 < lines) {
             const hot = card.now();
-            while ((gauge.?.read().celsius orelse 0) >= 80 and card.now() - hot < 60 * std.time.ns_per_s) Sleep(500);
+            while ((gauge.?.read().celsius orelse 0) >= 80 and card.now() - hot < 60 * std.time.ns_per_s) if (comptime @import("builtin").os.tag == .windows) Sleep(500);
             from += card.now() - hot;
             paused += card.now() - hot;
         }

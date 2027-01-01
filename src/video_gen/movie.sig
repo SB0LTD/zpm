@@ -3,8 +3,9 @@
 //! them (the N editions) says so.
 //!
 //! GUIDs and the order of the calls are those of mfapi.h, mfobjects.h and
-//! mfreadwrite.h.
+//! mfreadwrite.h. On macOS the same names are movie_mac.sig.
 const std = @import("std");
+const on_mac = @import("builtin").os.tag == .macos;
 
 pub const Error = error{
     /// Windows has no encoder for this, or it does not take this size.
@@ -149,7 +150,7 @@ fn two(high: u32, low: u32) u64 {
     return (@as(u64, high) << 32) | low;
 }
 
-pub const Movie = struct {
+pub const Movie = if (on_mac) @import("movie_mac.sig").Movie else struct {
     f: *const Foundation = undefined,
     writer: ?*Object = null,
     stream: u32 = 0,
@@ -307,19 +308,24 @@ pub const Movie = struct {
 /// BT.709, 16 to 235.
 pub fn toNv12(rgb: []const u8, wide: usize, out: []u8) void {
     const high = rgb.len / 3 / wide;
-    const colour = out[wide * high ..];
+    toPlanes(rgb, wide, out.ptr, wide, out.ptr + wide * high, wide);
+}
+/// The same, where a line of light and one of colour begin so many bytes
+/// after the one before.
+pub fn toPlanes(rgb: []const u8, wide: usize, light: [*]u8, light_step: usize, colour: [*]u8, colour_step: usize) void {
+    const high = rgb.len / 3 / wide;
     // Whole numbers of 1 / 65536.
-    for (0..high * wide) |i| {
-        const p = rgb[i * 3 ..][0..3];
-        out[i] = @intCast((11966 * @as(u32, p[0]) + 40254 * @as(u32, p[1]) + 4064 * @as(u32, p[2]) + (16 << 16) + (1 << 15)) >> 16);
-    }
+    for (0..high) |y| for (light[y * light_step ..][0..wide], 0..) |*to, x| {
+        const p = rgb[(y * wide + x) * 3 ..][0..3];
+        to.* = @intCast((11966 * @as(u32, p[0]) + 40254 * @as(u32, p[1]) + 4064 * @as(u32, p[2]) + (16 << 16) + (1 << 15)) >> 16);
+    };
     for (0..high / 2) |y| for (0..wide / 2) |x| {
         var s: [3]i32 = @splat(0);
         for ([_]usize{ 0, 1, wide, wide + 1 }) |o| for (&s, rgb[(2 * y * wide + 2 * x + o) * 3 ..][0..3]) |*to, v| {
             to.* += v;
         };
-        colour[y * wide + 2 * x] = @intCast((-6596 * s[0] - 22189 * s[1] + 28785 * s[2] + (512 << 16) + (1 << 17)) >> 18);
-        colour[y * wide + 2 * x + 1] = @intCast((28785 * s[0] - 26145 * s[1] - 2640 * s[2] + (512 << 16) + (1 << 17)) >> 18);
+        colour[y * colour_step + 2 * x] = @intCast((-6596 * s[0] - 22189 * s[1] + 28785 * s[2] + (512 << 16) + (1 << 17)) >> 18);
+        colour[y * colour_step + 2 * x + 1] = @intCast((28785 * s[0] - 26145 * s[1] - 2640 * s[2] + (512 << 16) + (1 << 17)) >> 18);
     };
 }
 

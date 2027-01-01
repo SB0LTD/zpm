@@ -9,8 +9,8 @@
 //!   schedule     steps and solvers
 //!   files        the model's files, and changes to it (FastWan's LoRA)
 //!   lora         changes from the user's LoRA files
-//!   movie        MP4 files, by Windows' own encoder
-//!   reel         films to pictures, by Windows' own decoders
+//!   movie        MP4 files, by the encoder that Windows or macOS has
+//!   reel         films to pictures, by the decoders of Windows or macOS
 //!   convert      the files of UniVerse-1 made small
 //!   joint        its second row of layers, which makes the sound
 //!   lyrics       what is said in a clip

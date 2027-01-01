@@ -13,6 +13,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// Writing and reading films with AVFoundation.
+pub const film = @import("film.sig");
+
 pub const Id = ?*anyopaque;
 pub const Sel = *anyopaque;
 /// BOOL: a signed char on Intel, a real bool on Apple's processors; one byte
@@ -214,6 +217,40 @@ pub const Maker = struct {
     }
 };
 
+/// A block: a function of ours that a framework calls later, mostly on a
+/// thread of its own. `code` is `fn (b: *const Block, ...) callconv(.c) R`,
+/// `types` the runtime's spelling of its signature ("v24@?0@8@16"), `with` a
+/// number for it. Who keeps a block copies it, so this one may go as soon as
+/// the call that takes it is over; what `with` leads to may not.
+/// (Block_layout of the Blocks runtime, the same on both processors)
+pub const Block = extern struct {
+    isa: Id,
+    flags: c_int,
+    reserved: c_int = 0,
+    code: *const anyopaque,
+    about: *const About,
+    with: usize,
+
+    const About = extern struct { reserved: usize = 0, size: usize, types: [*:0]const u8 };
+
+    pub fn of(code: anytype, comptime types: [:0]const u8, with: usize) Block {
+        const S = struct {
+            const about: About = .{ .size = @sizeOf(Block), .types = types.ptr };
+        };
+        return .{
+            .isa = symbol(*anyopaque, "_NSConcreteStackBlock") orelse @panic("macOS has no blocks"),
+            .flags = 1 << 30, // (BLOCK_HAS_SIGNATURE)
+            .code = @ptrCast(code),
+            .about = &S.about,
+            .with = with,
+        };
+    }
+    /// As an argument of `send`.
+    pub fn id(b: *const Block) Id {
+        return @ptrCast(@constCast(b));
+    }
+};
+
 test "strings there and back" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const pool = Pool.open();
@@ -239,4 +276,22 @@ test "structs come back whole" {
     const r = Rect{ .x = 1, .y = 2, .w = 30, .h = 40 };
     const v = send(Id, class("NSValue"), "valueWithRect:", .{r});
     try std.testing.expectEqual(r, send(Rect, v, "rectValue", .{}));
+}
+
+test "a block is called, with its number" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const pool = Pool.open();
+    defer pool.close();
+    _ = framework("Foundation");
+    const S = struct {
+        var sum: usize = 0;
+        fn each(b: *const Block, _: Id, at: usize, _: *Bool) callconv(.c) void {
+            sum += b.with + at;
+        }
+    };
+    const one = string("one");
+    const list = send(Id, send(Id, class("NSArray"), "arrayWithObject:", .{one}), "arrayByAddingObject:", .{one});
+    const b: Block = .of(&S.each, "v32@?0@8Q16^B24", 20);
+    send(void, list, "enumerateObjectsUsingBlock:", .{b.id()});
+    try std.testing.expectEqual(41, S.sum);
 }

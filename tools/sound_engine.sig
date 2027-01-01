@@ -23,6 +23,8 @@
 //! --card takes another card than the first, counted from 0. --processor
 //! works without one; it is there for tests, a sentence takes many minutes.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const process = @import("sig_process");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -273,7 +275,7 @@ fn tail(path: []const u8) []const u8 {
 pub fn openFiles(job: *const Job, folder: []const u8, names: []const []const u8, bytes: [][]const u8) !void {
     for (names, bytes) |name, *b| {
         var room: [4200]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
         loaded.maps[loaded.map_count] = gen.mapFile(io, path) catch |err| {
             std.debug.print("sound_engine: {s}: {t}\n", .{ path, err });
             return if (err == error.FileNotFound) job.refuse(.model_missing, print("The model's file {s} is missing.", .{name})) else job.refuse(.model_invalid, print("The model's file {s} can not be read.", .{name}));
@@ -284,7 +286,7 @@ pub fn openFiles(job: *const Job, folder: []const u8, names: []const []const u8,
 }
 pub fn folderOf(job: *const Job, which: usize) ![]const u8 {
     const m = &Static.manifest.models.items[which];
-    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
 }
 /// Opens the card; `loaded` keeps it.
 pub fn openCard(job: *const Job) !void {
@@ -404,7 +406,7 @@ pub fn openLoras(job: *Job, all: []const u8, folder: []const u8, l: *sound.lora.
         const end = ".safetensors";
         if (std.ascii.endsWithIgnoreCase(name, end)) name = name[0 .. name.len - end.len];
         var room: [4200]u8 = undefined;
-        const base = (if (std.fs.path.isAbsolute(name)) std.fmt.bufPrint(&room, "{s}", .{name}) else std.fmt.bufPrint(&room, "{s}\\loras\\{s}", .{ folder, name })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
+        const base = (if (std.fs.path.isAbsolute(name)) std.fmt.bufPrint(&room, "{s}", .{name}) else std.fmt.bufPrint(&room, "{s}" ++ sep ++ "loras" ++ sep ++ "{s}", .{ folder, name })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
         const map = try openLora(job, base, name);
         loaded.loras[loaded.lora_count] = map;
         loaded.lora_count += 1;
@@ -427,7 +429,7 @@ pub fn keepLoras(text: []const u8) void {
 }
 /// NAME.safetensors, or NAME\lora_weights.safetensors, or a folder of PEFT's.
 fn openLora(job: *Job, base: []const u8, name: []const u8) !Map {
-    for ([_][]const u8{ ".safetensors", "\\lora_weights.safetensors", "\\adapter_model.safetensors" }) |end| {
+    for ([_][]const u8{ ".safetensors", sep ++ "lora_weights.safetensors", sep ++ "adapter_model.safetensors" }) |end| {
         var room: [4400]u8 = undefined;
         return gen.mapFile(io, std.fmt.bufPrint(&room, "{s}{s}", .{ base, end }) catch continue) catch continue;
     }
@@ -438,7 +440,7 @@ fn openLora(job: *Job, base: []const u8, name: []const u8) !Map {
 fn settingsOf(base: []const u8) []const u8 {
     for ([_][]const u8{ base, std.fs.path.dirname(base) orelse base }) |folder| for ([_][]const u8{ "lora_config.json", "adapter_config.json" }) |file| {
         var room: [4400]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, file }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, file }) catch continue;
         const got = std.Io.Dir.cwd().readFile(io, path, &Static.beside) catch continue;
         // Cut off: not all of it was read.
         if (got.len < Static.beside.len) return got;
@@ -910,7 +912,7 @@ pub const Output = struct {
     var pcm: [16 << 10]i16 = undefined;
 
     pub fn begin(self: *Output, job: *const Job, name: []const u8) !void {
-        const full = std.fmt.bufPrint(&self.path, "{s}\\{s}.wav", .{ job.run.out, name }) catch return job.refuse(.internal, "The folder's name is too long.");
+        const full = std.fmt.bufPrint(&self.path, "{s}" ++ sep ++ "{s}.wav", .{ job.run.out, name }) catch return job.refuse(.internal, "The folder's name is too long.");
         const file = std.Io.Dir.cwd().createFile(io, full, .{ .exclusive = true }) catch |err| {
             std.debug.print("sound_engine: {s}: {t}\n", .{ full, err });
             return job.refuse(.internal, "The recording can not be written.");
@@ -1011,6 +1013,10 @@ fn besideProgram(out: []u8) ![]const u8 {
 }
 /// The program's own path with another ending.
 pub fn beside(out: []u8, ending: []const u8) ![]const u8 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var own: [std.fs.max_path_bytes]u8 = undefined;
+        return std.fmt.bufPrint(out, "{s}{s}", .{own[0..try std.process.executablePath(io, &own)], ending});
+    }
     var wide: [1024]u16 = undefined;
     const n = GetModuleFileNameW(null, &wide, wide.len);
     if (n == 0 or n == wide.len) return error.NoPath;
@@ -1058,7 +1064,7 @@ pub fn main(init: std.process.Init) !u8 {
         try fail(null, .internal, "The engine's description can not be read.");
         return 1;
     };
-    const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const half = @import("task_pool").fast() orelse @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     try pool.start(@min(if (threads == 0) 8 else threads, half, 16));
     defer pool.stop();
     defer loaded.drop();

@@ -22,6 +22,7 @@ pub const inputs = @import("inputs.sig");
 pub const Storage = @import("model_export").Storage;
 pub const reserve = @import("page_region").reserve;
 pub const json = @import("train").json;
+pub const fast = @import("task_pool").fast;
 pub const Strengths = decoder.Strengths;
 pub const Row = decoder.Row;
 pub const engine = @import("engine.sig");

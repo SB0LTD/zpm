@@ -16,6 +16,8 @@
 //! pauses and melody are those of the voice. sound_engine_voices.sig keeps
 //! those of the recording.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const wav = @import("wav");
 const sound = @import("sound_gen");
@@ -255,7 +257,7 @@ fn newest(folder: []const u8) []const u8 {
     const names = [_][]const u8{ "t3_mtl23ls_v3.safetensors", second_name };
     for (names) |name| {
         var room: [4200]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch continue;
         std.Io.Dir.cwd().access(engine.io, path, .{}) catch continue;
         return name;
     }

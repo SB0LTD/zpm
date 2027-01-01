@@ -226,6 +226,13 @@ pub const Row = struct {
 };
 
 extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+/// The number of this thread; never 0.
+fn thisThread() u32 {
+    if (comptime @import("builtin").os.tag != .macos) return GetCurrentThreadId();
+    var n: u64 = 0;
+    _ = std.c.pthread_threadid_np(null, &n);
+    return @truncate(n);
+}
 
 pub const Cards = struct {
     layout: Layout = .{},
@@ -454,7 +461,7 @@ pub const Cards = struct {
         const c: *Cards = @ptrCast(@alignCast(raw));
         if (c.halt.load(.acquire)) return true;
         // The studio is asked by one thread only.
-        if (c.main != 0 and GetCurrentThreadId() != c.main) return false;
+        if (c.main != 0 and thisThread() != c.main) return false;
         const own = c.stop orelse return false;
         if (!own.ask(own.context)) return false;
         c.halt.store(true, .release);
@@ -475,7 +482,7 @@ pub const Cards = struct {
                 };
             }
         };
-        c.main = GetCurrentThreadId();
+        c.main = thisThread();
         c.halt.store(false, .release);
         c.results = @splat(null);
         c.hands.each(n, &Part{ .c = c, .job = job });
@@ -642,7 +649,7 @@ pub const Cards = struct {
         const f: Flow = .{ .c = c, .lines = lines, .hows = hows, .out = out };
         if (c.hands.helpers + 1 == c.count) return c.each(c.count, &f);
         c.halt.store(false, .release);
-        c.main = GetCurrentThreadId();
+        c.main = thisThread();
         try f.inTurn();
         try c.first();
     }

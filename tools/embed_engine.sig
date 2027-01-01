@@ -224,7 +224,7 @@ pub fn main(init: std.process.Init) !u8 {
             folder = Static.kept[0..value.len];
         } else threads = std.fmt.parseInt(usize, value, 10) catch return usage();
     }
-    const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const half = @import("task_pool").fast() orelse @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     threads = @min(if (threads == 0) 8 else threads, half, most_threads);
 
     const from = host.nowNs();

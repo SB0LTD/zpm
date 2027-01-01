@@ -128,6 +128,26 @@ pub const Product = struct {
     fn eights(p: *const Product, first: usize, rows: usize, from: usize, until: usize) void {
         const blocks = p.inputs / 32;
         const bytes = blocks * quantized.Q8_0_BLOCK_BYTES;
+        if (quantized.matrixProducts()) {
+            var o = from;
+            while (o < until) : (o += 2) {
+                // An odd one at the end stands beside itself.
+                const both = [2]usize{ o, @min(o + 1, until - 1) };
+                const w = [2][*]const u8{ p.w + both[0] * bytes, p.w + both[1] * bytes };
+                var r: usize = 0;
+                while (r + 4 <= rows) : (r += 4) {
+                    const x: [4][*]const quantized.Q80Block = .{ p.small(first + r), p.small(first + r + 1), p.small(first + r + 2), p.small(first + r + 3) };
+                    for (quantized.dotQ80Q80Pair(2, w, x, blocks), both) |got, to| for (got, 0..) |g, i| {
+                        p.out[(first + r + i) * p.line + to] = g;
+                    };
+                }
+                while (r < rows) : (r += 1) {
+                    const x = p.small(first + r);
+                    for (quantized.dotQ80Q80Pair(1, w, .{ x, x }, blocks), both) |got, to| p.out[(first + r) * p.line + to] = got[0];
+                }
+            }
+            return;
+        }
         for (from..until) |o| {
             const w = p.w[o * bytes ..][0..bytes];
             var r: usize = 0;

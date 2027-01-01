@@ -164,6 +164,23 @@ pub fn addProductRow(isa: Isa, depth: usize, a: [*]const f32, panels: [*]const f
             : avx_clobbers);
         return;
     }
+    if (arm) {
+        // Four additions in flight for each of the four units.
+        var sums: [16]F4 = undefined;
+        inline for (0..16) |v| sums[v] = c[v * 4 ..][0..4].*;
+        for (0..depth) |i| {
+            const x: F4 = @splat(a[i]);
+            inline for (0..4) |p| {
+                const from = panels + (p * depth + i) * PANEL;
+                inline for (0..4) |v| {
+                    const w: F4 = from[v * 4 ..][0..4].*;
+                    sums[p * 4 + v] = @mulAdd(F4, x, w, sums[p * 4 + v]);
+                }
+            }
+        }
+        inline for (0..16) |v| c[v * 4 ..][0..4].* = sums[v];
+        return;
+    }
     for (0..4) |p| addProduct(isa, 1, depth, a, 0, panels + p * depth * PANEL, c + p * PANEL, 0);
 }
 

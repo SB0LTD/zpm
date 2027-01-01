@@ -100,20 +100,20 @@ pub const Device = struct {
     /// the computer's: more would only be paged to the disk and back.
     pub fn reserving(pool: *Pool) Error!Device {
         const bytes = std.mem.alignBackward(u64, Main.total() / 4 * 3, 4096);
-        const p = Main.VirtualAlloc(null, @intCast(bytes), Main.reserve, Main.writable) orelse return error.OutOfMemory;
+        const p = Main.speakFor(@intCast(bytes)) orelse return error.OutOfMemory;
         return .{ .pool = pool, .isa = cpu.Isa.detect(), .operand = .f32, .base = @intFromPtr(p), .size = bytes, .stored = true, .grows = true };
     }
     /// Sees to it that a part of the block has memory.
     pub fn back(self: *Device, from: u64, bytes: u64) Error!void {
         if (!self.grows or bytes == 0) return;
-        _ = Main.VirtualAlloc(@ptrFromInt(self.base + from), @intCast(bytes), Main.commit, Main.writable) orelse return error.OutOfMemory;
+        if (!Main.back(@ptrFromInt(self.base + from), @intCast(bytes))) return error.OutOfMemory;
     }
     /// Gives the memory back that is not in use now.
     pub fn rest(self: *Device) void {
         if (!self.grows) return;
         const from = std.mem.alignForward(u64, self.used, 4096);
         if (from >= self.backed) return;
-        _ = Main.VirtualFree(@ptrFromInt(self.base + from), @intCast(self.backed - from), Main.decommit);
+        Main.rest(@ptrFromInt(self.base + from), @intCast(self.backed - from));
         self.backed = from;
     }
     /// The card, over `bytes` of its memory.
@@ -123,7 +123,7 @@ pub const Device = struct {
     }
     pub fn close(self: *Device) void {
         if (self.card) |c| if (self.base != 0) c.give(self.base);
-        if (self.grows and self.base != 0) _ = Main.VirtualFree(@ptrFromInt(self.base), 0, Main.release);
+        if (self.grows and self.base != 0) Main.give(@ptrFromInt(self.base), @intCast(self.size));
         self.grows = false;
         self.backed = 0;
         self.base = 0;
@@ -428,6 +428,11 @@ const tile_count = std.enums.values(kernels.Tile).len;
 extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) i32;
 extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) i32;
 pub fn now() u64 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var s: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.UPTIME_RAW, &s);
+        return @as(u64, @intCast(s.sec)) * std.time.ns_per_s + @as(u64, @intCast(s.nsec));
+    }
     var count: i64 = 0;
     var frequency: i64 = 1;
     _ = QueryPerformanceCounter(&count);
@@ -441,14 +446,24 @@ pub const Pages = struct {
     extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
     extern "kernel32" fn PrefetchVirtualMemory(*anyopaque, usize, [*]const Range, u32) callconv(.winapi) i32;
     extern "kernel32" fn VirtualUnlock(*const anyopaque, usize) callconv(.winapi) i32;
+    const mac = @import("builtin").os.tag == .macos;
+    /// Tells macOS what comes of the whole pages in `bytes`.
+    fn advise(bytes: []const u8, what: u32) void {
+        const page = std.heap.pageSize();
+        const from = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
+        const to = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+        if (to > from) _ = std.c.madvise(@ptrFromInt(from), to - from, what);
+    }
 
     /// Reads them from the disk in large pieces, many at a time.
     pub fn soon(bytes: []const u8) void {
+        if (comptime mac) return advise(bytes, 3); // (MADV_WILLNEED)
         if (bytes.len != 0) _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &.{.{ .start = bytes.ptr, .bytes = bytes.len }}, 0);
     }
     /// They no longer count as this program's memory; Windows keeps them as
     /// long as nobody needs the room.
     pub fn done(bytes: []const u8) void {
+        if (comptime mac) return advise(bytes, 4); // (MADV_DONTNEED)
         if (bytes.len != 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
     }
 };
@@ -465,7 +480,52 @@ const Main = struct {
     /// sysinfoapi.h, MEMORYSTATUSEX.
     const Status = extern struct { length: u32 = @sizeOf(Status), load: u32 = 0, total: u64 = 0, free: u64 = 0, rest: [5]u64 = @splat(0) };
     extern "kernel32" fn GlobalMemoryStatusEx(*Status) callconv(.winapi) i32;
+    const mac = @import("builtin").os.tag == .macos;
+
+    /// Room in the numbers of memory, without memory.
+    fn speakFor(bytes: usize) ?*anyopaque {
+        if (comptime mac) {
+            // (a page gets memory when it is written for the first time)
+            const p = std.c.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+            return if (p == std.c.MAP_FAILED) null else p;
+        }
+        return VirtualAlloc(null, bytes, reserve, writable);
+    }
+    fn back(at: *anyopaque, bytes: usize) bool {
+        if (comptime mac) return true;
+        return VirtualAlloc(at, bytes, commit, writable) != null;
+    }
+    /// The memory goes, its place stays; what comes there next is zero.
+    fn rest(at: *anyopaque, bytes: usize) void {
+        if (comptime mac) {
+            // `at` counts in pages of 4 KB, a Mac's may be four times as large.
+            const page = std.heap.pageSize();
+            const from = @intFromPtr(at);
+            const end = from + bytes;
+            const low = @min(end, std.mem.alignForward(usize, from, page));
+            const high = @max(low, std.mem.alignBackward(usize, end, page));
+            @memset(@as([*]u8, @ptrCast(at))[0 .. low - from], 0);
+            @memset(@as([*]u8, @ptrCast(at))[high - from .. bytes], 0);
+            if (high == low) return;
+            const p = std.c.mmap(@ptrFromInt(low), high - low, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true, .FIXED = true }, -1, 0);
+            if (p == std.c.MAP_FAILED) @memset(@as([*]u8, @ptrCast(at))[low - from .. high - from], 0);
+            return;
+        }
+        _ = VirtualFree(at, bytes, decommit);
+    }
+    fn give(at: *anyopaque, bytes: usize) void {
+        if (comptime mac) {
+            _ = std.c.munmap(@ptrCast(@alignCast(at)), bytes);
+            return;
+        }
+        _ = VirtualFree(at, 0, release);
+    }
     fn total() u64 {
+        if (comptime mac) {
+            var n: u64 = 0;
+            var size: usize = @sizeOf(u64);
+            return if (std.c.sysctlbyname("hw.memsize", &n, &size, null, 0) == 0 and n != 0) n else 8 << 30;
+        }
         var s: Status = .{};
         return if (GlobalMemoryStatusEx(&s) != 0) s.total else 8 << 30;
     }
@@ -538,9 +598,16 @@ inline fn read(kind: Type, address: u64, i: usize) f32 {
 
 // ── NVIDIA's driver ─────────────────────────────────────────────────────────
 
-const Library = opaque {};
-extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
-extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+/// The driver, or what stands in for it on a Mac (metal_card.sig).
+const metal = @import("metal_card");
+const on_mac = @import("builtin").os.tag == .macos;
+const Library = metal.Library;
+const LoadLibraryExA = if (on_mac) metal.loadLibrary else windows_loader.LoadLibraryExA;
+const GetProcAddress = if (on_mac) metal.find else windows_loader.GetProcAddress;
+const windows_loader = struct {
+    extern "kernel32" fn LoadLibraryExA([*:0]const u8, ?*anyopaque, u32) callconv(.winapi) ?*Library;
+    extern "kernel32" fn GetProcAddress(*Library, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+};
 extern "kernel32" fn GetEnvironmentVariableA([*:0]const u8, [*]u8, u32) callconv(.winapi) u32;
 
 /// NVIDIA's management library, which comes with the driver: how fast and how
@@ -575,7 +642,7 @@ pub const Gauge = struct {
 fn resolve(library: *Library, table: anytype) bool {
     const Table = @TypeOf(table.*);
     inline for (@typeInfo(Table).@"struct".field_names) |name| {
-        @field(table, name) = @ptrCast(GetProcAddress(library, name) orelse return false);
+        @field(table, name) = @ptrCast(@alignCast(GetProcAddress(library, name) orelse return false));
     }
     return true;
 }

@@ -6,6 +6,20 @@ const builtin = @import("builtin");
 const worker = @import("worker_thread");
 
 pub const max_threads = 32;
+const mac = builtin.os.tag == .macos;
+
+/// Of a Mac, how many of its fast cores there are: parts of equal size on a
+/// slow one would hold up all the others. Null elsewhere.
+pub fn fast() ?usize {
+    if (comptime !mac) return null;
+    // (processors of Intel have cores of one kind, and only the second name)
+    for ([_][*:0]const u8{ "hw.perflevel0.physicalcpu", "hw.physicalcpu" }) |name| {
+        var n: u32 = 0;
+        var size: usize = @sizeOf(u32);
+        if (std.c.sysctlbyname(name, &n, &size, null, 0) == 0 and size == @sizeOf(u32) and n > 0) return n;
+    }
+    return null;
+}
 
 /// `run(context, part)`; parts run in any order, on any thread.
 pub const Work = struct {
@@ -85,6 +99,8 @@ pub const Pool = struct {
 
     fn main(raw: ?*anyopaque) void {
         const self: *Pool = @ptrCast(@alignCast(raw.?));
+        // Somebody waits for the answer: the fast cores.
+        if (mac) _ = std.c.pthread_set_qos_class_self_np(.USER_INITIATED, 0);
         dropTiny();
         var seen: u32 = 0;
         while (true) {
@@ -101,6 +117,18 @@ pub const Pool = struct {
 };
 
 fn dropTiny() void {
+    if (comptime mac and builtin.cpu.arch == .aarch64) {
+        // FZ of the control register, and FZ16 for numbers of 16 bits stays
+        // off: half precision lives on small ones.
+        const now = asm ("mrs %[now], fpcr"
+            : [now] "=r" (-> u64),
+        );
+        asm volatile ("msr fpcr, %[new]"
+            :
+            : [new] "r" (now | (1 << 24)),
+        );
+        return;
+    }
     if (comptime builtin.cpu.arch != .x86_64) return;
     var state: u32 = 0;
     asm volatile ("stmxcsr (%[at])"

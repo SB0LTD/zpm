@@ -60,12 +60,23 @@ pub const System = struct {
     extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]align(4096) u8;
     extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
 
+    const mac = @import("builtin").os.tag == .macos;
+
     pub fn take(bytes: usize) error{OutOfMemory}![]align(4096) u8 {
+        if (comptime mac) {
+            const m = std.c.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            if (m == std.c.MAP_FAILED) return error.OutOfMemory;
+            return @as([*]align(4096) u8, @ptrCast(@alignCast(m)))[0..bytes];
+        }
         // Reserved and committed, for reading and writing.
         const p = VirtualAlloc(null, bytes, 0x3000, 4) orelse return error.OutOfMemory;
         return p[0..bytes];
     }
     pub fn give(memory: []align(4096) u8) void {
+        if (comptime mac) {
+            _ = std.c.munmap(@ptrCast(@alignCast(memory.ptr)), memory.len);
+            return;
+        }
         _ = VirtualFree(memory.ptr, 0, 0x8000);
     }
 };

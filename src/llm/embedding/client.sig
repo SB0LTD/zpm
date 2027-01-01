@@ -7,11 +7,16 @@
 //!     try client.start(.{ .program = "C:\\sbai\\embed_engine.exe", .model = "C:\\models\\multilingual-e5-small" });
 //!     try base.setEmbedder(client.embedder(search.Embedder), memory, present, buffers);
 //!
-//! Windows only. No allocator.
+//! Windows and macOS (client_mac.sig). No allocator.
 const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol.sig");
 const windows = builtin.os.tag == .windows;
+const mac = builtin.os.tag == .macos;
+const supported = windows or mac;
+const Mac = if (mac) @import("client_mac.sig") else struct {
+    const Child = struct {};
+};
 
 pub const Purpose = protocol.Purpose;
 
@@ -43,6 +48,7 @@ pub const Error = error{
 pub const Info = struct { tokens: u32 = 0, truncated: bool = false };
 
 pub const Client = struct {
+    child: Mac.Child,
     process: ?Handle,
     job: ?Handle,
     input: ?Handle,
@@ -71,6 +77,7 @@ pub const Client = struct {
     line: [protocol.max_line]u8,
 
     pub fn init(self: *Client) void {
+        self.child = .{};
         self.process = null;
         self.job = null;
         self.input = null;
@@ -90,7 +97,7 @@ pub const Client = struct {
 
     /// Starts the engine and waits until its model is loaded.
     pub fn start(self: *Client, launch: Launch) StartError!void {
-        if (!windows) return error.Unsupported;
+        if (!supported) return error.Unsupported;
         self.stop();
         self.lines.reset();
         self.said_len = 0;
@@ -134,32 +141,42 @@ pub const Client = struct {
     /// What the engine wrote on its error stream since the last call, the end
     /// of it when it is much. It lasts until the client is used again.
     pub fn takeErrors(self: *Client) []const u8 {
-        if (!windows) return "";
+        if (!supported) return "";
         self.drain();
         defer self.heard_len = 0;
         return self.heard[0..self.heard_len];
     }
     /// An engine whose error stream nobody reads would stop when it is full.
     fn drain(self: *Client) void {
+        if (comptime mac) {
+            while (true) {
+                self.makeRoom();
+                const n = Mac.Child.read(self.child.errors, self.heard[self.heard_len..]) orelse return;
+                if (n == 0) return;
+                self.heard_len += n;
+            }
+        }
         const pipe = self.errors orelse return;
         while (true) {
             var ready: u32 = 0;
             if (Win.PeekNamedPipe(pipe, null, 0, null, &ready, null) == 0 or ready == 0) return;
-            if (self.heard_len == self.heard.len) {
-                const half = self.heard.len / 2;
-                std.mem.copyForwards(u8, self.heard[0..half], self.heard[half..]);
-                self.heard_len = half;
-            }
+            self.makeRoom();
             var n: u32 = 0;
             if (Win.ReadFile(pipe, self.heard[self.heard_len..].ptr, @intCast(self.heard.len - self.heard_len), &n, null) == 0) return;
             self.heard_len += n;
         }
     }
+    fn makeRoom(self: *Client) void {
+        if (self.heard_len != self.heard.len) return;
+        const half = self.heard.len / 2;
+        std.mem.copyForwards(u8, self.heard[0..half], self.heard[half..]);
+        self.heard_len = half;
+    }
 
     /// Vectors of several texts, row by row in `out`; as many texts as there
     /// are, sent in groups the engine takes. `infos` is empty or one a text.
     pub fn embedMany(self: *Client, purpose: Purpose, texts: []const []const u8, out: []f32, infos: []Info) Error!void {
-        if (!windows or !self.running) return error.NotRunning;
+        if (!supported or !self.running) return error.NotRunning;
         std.debug.assert(out.len == texts.len * self.dimension);
         self.cancelled.store(false, .release);
         var at: usize = 0;
@@ -247,10 +264,10 @@ pub const Client = struct {
 
     /// Asks the engine to end, waits a moment, ends it.
     pub fn stop(self: *Client) void {
-        if (!windows) return;
+        if (!supported) return;
         if (self.running) {
             self.write(protocol.writeRequest(&self.line, .quit) catch unreachable) catch {};
-            if (self.process) |p| _ = Win.WaitForSingleObject(p, 1000);
+            if (mac) self.child.leave(1000) else if (self.process) |p| _ = Win.WaitForSingleObject(p, 1000);
         }
         self.close();
     }
@@ -266,8 +283,13 @@ pub const Client = struct {
 
     /// Whatever is left of the process ends with its job.
     fn close(self: *Client) void {
-        if (!windows) return;
+        if (!supported) return;
         self.drain();
+        if (comptime mac) {
+            self.child.end();
+            self.running = false;
+            return;
+        }
         for ([_]*?Handle{ &self.input, &self.output, &self.errors, &self.timer, &self.job, &self.process }) |slot| {
             if (slot.*) |h| _ = Win.CloseHandle(h);
             slot.* = null;
@@ -276,6 +298,12 @@ pub const Client = struct {
     }
 
     fn write(self: *Client, bytes: []const u8) Error!void {
+        if (comptime mac) {
+            if (self.child.input < 0) return error.NotRunning;
+            if (self.child.write(bytes)) return;
+            self.close();
+            return error.EngineEnded;
+        }
         var rest = bytes;
         while (rest.len > 0) {
             var n: u32 = 0;
@@ -289,7 +317,7 @@ pub const Client = struct {
 
     /// The next event; its texts last until the next call.
     fn wait(self: *Client, patience_ms: u32, may_cancel: bool) Error!protocol.Event {
-        const from = Win.GetTickCount64();
+        const from = now();
         while (true) {
             while (self.lines.next()) |item| switch (item) {
                 .line => |line| {
@@ -302,15 +330,22 @@ pub const Client = struct {
                 .too_long => return error.BadAnswer,
             };
             self.drain();
+            const space = self.lines.space();
+            // On a Mac what is there is taken at once.
             var ready: u32 = 0;
-            if (Win.PeekNamedPipe(self.output.?, null, 0, null, &ready, null) == 0) return error.EngineEnded;
+            if (mac) {
+                ready = @intCast(Mac.Child.read(self.child.output, space) orelse return error.EngineEnded);
+            } else if (Win.PeekNamedPipe(self.output.?, null, 0, null, &ready, null) == 0) return error.EngineEnded;
             if (ready == 0) {
                 if (may_cancel and self.cancelled.swap(false, .acq_rel)) return error.Cancelled;
-                if (Win.GetTickCount64() - from > patience_ms) return error.TimedOut;
+                if (now() - from > patience_ms) return error.TimedOut;
                 self.pause();
                 continue;
             }
-            const space = self.lines.space();
+            if (mac) {
+                self.lines.commit(ready);
+                continue;
+            }
             var n: u32 = 0;
             if (Win.ReadFile(self.output.?, space.ptr, @intCast(space.len), &n, null) == 0) return error.EngineEnded;
             self.lines.commit(n);
@@ -320,6 +355,7 @@ pub const Client = struct {
     /// Half a millisecond. `Sleep` would take up to sixteen, more than a
     /// question needs.
     fn pause(self: *Client) void {
+        if (comptime mac) return self.child.pause();
         const due: i64 = -5000;
         if (self.timer) |t| if (Win.SetWaitableTimer(t, &due, 0, null, null, 0) != 0) {
             _ = Win.WaitForSingleObject(t, 20);
@@ -329,6 +365,7 @@ pub const Client = struct {
     }
 
     fn spawn(self: *Client, launch: Launch) StartError!void {
+        if (comptime mac) return self.child.start(launch.program, std.mem.trimEnd(u8, launch.model, "/"), launch.threads);
         var application: [1024]u16 = undefined;
         if (launch.program.len == 0 or launch.program.len >= application.len) return error.BadPath;
         const length = std.unicode.utf8ToUtf16Le(&application, launch.program) catch return error.BadPath;
@@ -387,6 +424,11 @@ pub const Client = struct {
     }
 };
 
+/// Milliseconds of a clock that never goes back.
+fn now() u64 {
+    return if (mac) Mac.now() else Win.GetTickCount64();
+}
+
 const Handle = *anyopaque;
 const Win = struct {
     const StartupInfo = extern struct {
@@ -429,12 +471,13 @@ const Win = struct {
 };
 
 test "a program that is not there, and one that never started" {
-    if (!windows) return error.SkipZigTest;
+    if (!supported) return error.SkipZigTest;
+    if (mac) _ = Mac;
     const Static = struct {
         var client: Client = undefined;
     };
     Static.client.init();
-    try std.testing.expectError(error.NotFound, Static.client.start(.{ .program = "C:\\no\\such\\engine.exe", .model = "C:\\x" }));
+    try std.testing.expectError(error.NotFound, Static.client.start(.{ .program = if (windows) "C:\\no\\such\\engine.exe" else "/no/such/engine", .model = if (windows) "C:\\x" else "/x" }));
     var out: [0]f32 = undefined;
     try std.testing.expectError(error.NotRunning, Static.client.embedMany(.query, &.{}, &out, &.{}));
     Static.client.stop();

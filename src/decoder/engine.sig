@@ -280,7 +280,7 @@ pub const Engine = struct {
             };
             e.ears = h.ears;
             // Its pages were copied.
-            if (builtin.os.tag == .windows) _ = VirtualUnlock(h.ears.map.?.memory.ptr, h.ears.map.?.memory.len);
+            letGo(h.ears.map.?.memory);
             e.own_template = options.template == null and std.mem.find(u8, e.chat.source, "AUDIO]") == null;
             if (e.own_template) e.chat.source = ears.template;
         }
@@ -430,6 +430,16 @@ pub const Engine = struct {
         for (list[0..n]) |x| all += std.mem.alignForward(usize, x.len, 64);
         if (how == .locked) {
             e.not_locked = all;
+            if (comptime builtin.os.tag == .macos) {
+                // What a program may hold is most of the memory here.
+                const page = std.heap.pageSize();
+                e.not_locked = 0;
+                for (list[0..n]) |x| {
+                    const from = std.mem.alignBackward(usize, @intFromPtr(x.ptr), page);
+                    if (x.len > 0 and std.c.mlock(@ptrFromInt(from), @intFromPtr(x.ptr) + x.len - from) != 0) e.not_locked += x.len;
+                }
+                return;
+            }
             if (builtin.os.tag != .windows) return;
             // A program may hold as much as its least working set.
             var least: usize = 0;
@@ -467,8 +477,20 @@ pub const Engine = struct {
     /// the room. Those made from a folder are gone.
     fn release(e: *Engine, bytes: []const u8) void {
         if (e.made.bytes.len > 0 and bytes.len > 0) e.made.discard(@intFromPtr(bytes.ptr) - @intFromPtr(e.made.bytes.ptr), bytes.len) catch {};
+        letGo(bytes);
+    }
+    /// Pages of a file need not stay in memory for this program.
+    fn letGo(bytes: []const u8) void {
+        if (bytes.len == 0) return;
         // Unlocking what was never locked takes it out of the working set.
-        if (builtin.os.tag == .windows and bytes.len > 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
+        if (builtin.os.tag == .windows) _ = VirtualUnlock(bytes.ptr, bytes.len);
+        if (comptime builtin.os.tag == .macos) {
+            const page = std.heap.pageSize();
+            const from = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
+            const to = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+            // (MADV_DONTNEED)
+            if (to > from) _ = std.c.madvise(@ptrFromInt(from), to - from, 4);
+        }
     }
     extern "kernel32" fn VirtualLock(*const anyopaque, usize) callconv(.winapi) c_int;
     extern "kernel32" fn VirtualUnlock(*const anyopaque, usize) callconv(.winapi) c_int;

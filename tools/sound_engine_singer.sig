@@ -11,6 +11,8 @@
 //! minute of which is used; the app asks for the singer's consent before it
 //! keeps one, as for a copied voice.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const sound = @import("sound_gen");
 const engine = @import("sound_engine.sig");
@@ -130,7 +132,7 @@ fn readVoice(job: *const Job, path: []const u8) !usize {
 fn fileOf(folder: []const u8) []const u8 {
     for (names) |name| {
         var room: [4200]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch continue;
         std.Io.Dir.cwd().access(engine.io, path, .{}) catch continue;
         return name;
     }

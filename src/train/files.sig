@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const db = @import("db_file");
 const disk = @import("model_export").disk;
 const windows = builtin.os.tag == .windows;
+const mac = builtin.os.tag == .macos;
 
 const Win = struct {
     extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) *anyopaque;
@@ -40,6 +41,16 @@ const Wide = struct {
     }
 };
 
+const Path = struct {
+    buf: [4096:0]u8 = undefined,
+    fn of(p: *Path, path: []const u8) ?[*:0]const u8 {
+        if (path.len == 0 or path.len >= p.buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+        @memcpy(p.buf[0..path.len], path);
+        p.buf[path.len] = 0;
+        return &p.buf;
+    }
+};
+
 pub const Error = error{ FileMissing, FileUnreadable, FolderProblem, NotEnoughSpace } || db.Error;
 
 /// The last thing that did not work: what, the file, the system's number.
@@ -47,8 +58,16 @@ pub var trouble: []const u8 = "";
 pub var trouble_error: anyerror = error.None;
 var trouble_room: [1000]u8 = undefined;
 fn failed(what: []const u8, path: []const u8, e: Error) Error {
-    const code = if (windows) Win.GetLastError() else 0;
-    const words = switch (code) {
+    const code: u32 = if (windows) Win.GetLastError() else if (mac) @intCast(std.c._errno().*) else 0;
+    const words = if (mac) switch (code) {
+        2, 20 => " (it is not there)",
+        1, 13, 30 => " (not allowed)",
+        12 => " (too little memory)",
+        16, 26 => " (another program uses it)",
+        28, 69 => " (the disk is full)",
+        5 => " (the disk could not read it)",
+        else => "",
+    } else switch (code) {
         2, 3 => " (it is not there)",
         5 => " (not allowed)",
         8, 14, 1450, 1455 => " (too little memory)",
@@ -59,7 +78,7 @@ fn failed(what: []const u8, path: []const u8, e: Error) Error {
     };
     const end = path[path.len - @min(path.len, 700) ..];
     trouble_error = e;
-    trouble = std.fmt.bufPrint(&trouble_room, "{s} {s}: Windows error {d}{s}", .{ what, end, code, words }) catch what;
+    trouble = std.fmt.bufPrint(&trouble_room, "{s} {s}: " ++ (if (mac) "macOS" else "Windows") ++ " error {d}{s}", .{ what, end, code, words }) catch what;
     return e;
 }
 
@@ -71,6 +90,23 @@ pub const Map = struct {
     written: u64 = 0,
 
     pub fn open(path: []const u8) Error!Map {
+        if (comptime mac) {
+            const c = std.c;
+            var p: Path = .{};
+            const file = c.open(p.of(path) orelse return error.FileMissing, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (file < 0) return failed("opening", path, error.FileMissing);
+            defer _ = c.close(file);
+            var about: c.Stat = undefined;
+            if (c.fstat(file, &about) != 0) return failed("measuring", path, error.FileUnreadable);
+            // (a folder can be opened here)
+            if (!c.S.ISREG(about.mode)) return error.FileUnreadable;
+            if (about.size == 0) return .{};
+            const size: usize = @intCast(about.size);
+            const ptr = c.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0);
+            if (ptr == c.MAP_FAILED) return failed("mapping", path, error.FileUnreadable);
+            const when = about.mtimespec;
+            return .{ .bytes = @as([*]const u8, @ptrCast(ptr))[0..size], .written = @as(u64, @intCast(@max(0, when.sec))) *% std.time.ns_per_s +% @as(u64, @intCast(when.nsec)) };
+        }
         if (!windows) return error.UnsupportedPlatform;
         var wide: Wide = .{};
         const file = Win.CreateFileW(wide.of(path) orelse return error.FileMissing, 0x80000000, 7, null, 3, 0x80, null);
@@ -88,6 +124,7 @@ pub const Map = struct {
     }
     pub fn close(m: *Map) void {
         if (windows and m.bytes.len > 0) _ = Win.UnmapViewOfFile(m.bytes.ptr);
+        if (mac and m.bytes.len > 0) _ = std.c.munmap(@ptrCast(@alignCast(m.bytes.ptr)), m.bytes.len);
         m.* = .{};
     }
 };
@@ -97,12 +134,20 @@ pub fn join(out: []u8, folder: []const u8, name: []const u8) Error![]const u8 {
     return std.fmt.bufPrint(out, "{s}/{s}", .{ folder, name }) catch error.PathTooLong;
 }
 pub const makeFolder = disk.makeFolder;
+/// What lies at this path; a link counts as itself.
+fn lookAt(path: []const u8) ?std.c.Stat {
+    var p: Path = .{};
+    var about: std.c.Stat = undefined;
+    return if (std.c.fstatat(std.c.AT.FDCWD, p.of(path) orelse return null, &about, std.c.AT.SYMLINK_NOFOLLOW) == 0) about else null;
+}
 pub fn exists(path: []const u8) bool {
+    if (comptime mac) return lookAt(path) != null;
     var wide: Wide = .{};
     return windows and Win.GetFileAttributesW(wide.of(path) orelse return false) != 0xffffffff;
 }
 /// A folder of this name that is no link to somewhere else.
 pub fn isOwnFolder(path: []const u8) bool {
+    if (comptime mac) return std.c.S.ISDIR((lookAt(path) orelse return false).mode);
     if (!windows) return false;
     var wide: Wide = .{};
     const a = Win.GetFileAttributesW(wide.of(path) orelse return false);
@@ -113,6 +158,25 @@ pub fn isOwnFolder(path: []const u8) bool {
 pub const Name = struct { text: [60]u8, len: u8, folder: bool };
 fn list(path: []const u8, out: []Name) Error![]Name {
     if (!isOwnFolder(path)) return error.FolderProblem;
+    if (comptime mac) {
+        var p: Path = .{};
+        const dir = std.c.opendir(p.of(path) orelse return error.PathTooLong) orelse return failed("listing", path, error.FolderProblem);
+        defer _ = std.c.closedir(dir);
+        var n: usize = 0;
+        while (true) {
+            std.c._errno().* = 0;
+            const e = std.c.readdir(dir) orelse return if (std.c._errno().* == 0) out[0..n] else failed("listing", path, error.FolderProblem);
+            const s = e.name[0..e.namlen];
+            if (std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) continue;
+            if (s.len == 0 or s.len > 60 or n == out.len) return error.FolderProblem;
+            out[n] = .{ .text = undefined, .len = @intCast(s.len), .folder = false };
+            @memcpy(out[n].text[0..s.len], s);
+            // (not every disk says it in the list)
+            var b: [4096]u8 = undefined;
+            out[n].folder = isOwnFolder(try join(&b, path, s));
+            n += 1;
+        }
+    }
     var b: [4096]u8 = undefined;
     var wide: Wide = .{};
     const all = std.fmt.bufPrint(&b, "{s}/*", .{path}) catch return error.PathTooLong;
@@ -144,7 +208,7 @@ const inner_folders = [_][]const u8{ pooling, @import("decision.sig").templates 
 pub fn removeFolder(path: []const u8) Error!void {
     var names: [64]Name = undefined;
     var b: [4096]u8 = undefined;
-    var wide: Wide = .{};
+    var wide: if (mac) Path else Wide = .{};
     for (try list(path, &names)) |*n| {
         if (n.folder) {
             const known = for (inner_folders) |x| {
@@ -153,9 +217,13 @@ pub fn removeFolder(path: []const u8) Error!void {
             try removeFolder(try join(&b, path, known));
             continue;
         }
-        if (Win.DeleteFileW(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong) == 0) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
+        if (!unlink(wide.of(try join(&b, path, n.text[0..n.len])) orelse return error.PathTooLong, false)) return failed("deleting", b[0 .. path.len + 1 + n.len], error.FileRemoveFailed);
     }
-    if (Win.RemoveDirectoryW(wide.of(path) orelse return error.PathTooLong) == 0) return failed("deleting", path, error.FileRemoveFailed);
+    if (!unlink(wide.of(path) orelse return error.PathTooLong, true)) return failed("deleting", path, error.FileRemoveFailed);
+}
+fn unlink(path: if (mac) [*:0]const u8 else [*:0]const u16, folder: bool) bool {
+    if (comptime mac) return (if (folder) std.c.rmdir(path) else std.c.unlink(path)) == 0;
+    return (if (folder) Win.RemoveDirectoryW(path) else Win.DeleteFileW(path)) != 0;
 }
 /// The steps of the checkpoints in a folder, lowest first.
 pub fn steps(path: []const u8, out: []u64) []u64 {
@@ -231,6 +299,23 @@ pub const Folder = struct {
     pub fn finish(f: *Folder) Error!void {
         // An older one of the same name goes only when the new one is whole.
         if (exists(f.real)) try removeFolder(f.real);
+        if (comptime mac) {
+            var a: Path = .{};
+            var b: Path = .{};
+            const here = std.c.AT.FDCWD;
+            const from = a.of(f.path()) orelse return error.PathTooLong;
+            const to = b.of(f.real) orelse return error.PathTooLong;
+            if (std.c.renameatx_np(here, from, here, to, .{ .EXCL = true }) != 0) {
+                // (ENOTSUP: disks of other systems can not promise that nothing is replaced)
+                if (std.c._errno().* != 45 or std.c.rename(from, to) != 0) return failed("naming", f.real, error.FileRenameFailed);
+            }
+            // The name is on the disk too.
+            const up = std.c.open(a.of(disk.parent(f.real)) orelse return error.PathTooLong, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (up < 0) return;
+            defer _ = std.c.close(up);
+            _ = std.c.fsync(up);
+            return;
+        }
         var a: Wide = .{};
         var b: Wide = .{};
         if (Win.MoveFileExW(a.of(f.path()) orelse return error.PathTooLong, b.of(f.real) orelse return error.PathTooLong, 8) == 0) return failed("naming", f.real, error.FileRenameFailed);
@@ -362,7 +447,7 @@ test "a folder appears when it is whole" {
     try std.testing.expect(std.mem.endsWith(u8, m.bytes, "\x80\x3f\x00\xc0\xcd\x3dab"));
     m.close();
     try std.testing.expectError(error.FileMissing, Map.open(dir ++ "/none"));
-    try std.testing.expectEqualStrings("opening " ++ dir ++ "/none: Windows error 2 (it is not there)", trouble);
+    try std.testing.expectEqualStrings("opening " ++ dir ++ "/none: " ++ (if (mac) "macOS" else "Windows") ++ " error 2 (it is not there)", trouble);
     try removeFolder(dir);
     try std.testing.expect(!exists(dir));
 }

@@ -12,4 +12,15 @@ for f in decoder/card_kernels decoder/card_look image_gen/kernels sound/kernels 
   "$out/kernels" 256 src/$f.ptx > "$out/${f//\//-}.txt" 2>&1 || { bad=1; echo "$f: not all"; }
 done
 cat "$out"/*-*.txt | cut -c1-600
+# Kernels with real work, each against what the processor makes of it.
+LIB=$(dirname "$(command -v sig)")/lib
+while read -r name args; do
+  case "$name" in "#"*|"") continue;; esac
+  echo "== $name"
+  sig build-exe -lc -OReleaseFast -femit-bin="$out/$name" ${args//\$LIB/$LIB} || { bad=1; continue; }
+done < tools/macos/programs.txt
+for what in operators models; do
+  echo "== training: $what"; "$out/train_card_check" $what > "$out/$what.txt" 2>&1 || { bad=1; grep -i "fail\|differ\|far\|error\|wrong" "$out/$what.txt" | head -60; }
+  tail -25 "$out/$what.txt"
+done
 exit $bad

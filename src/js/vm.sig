@@ -283,6 +283,17 @@ pub const Vm = struct {
             // (what an error needs, and the largest frames between two checks)
             vm.stack_low = @max(vm.stack_low, end.* + @min(384 << 10, (vm.stack_top - end.*) / 4));
         }
+        if (comptime builtin.os.tag == .macos) {
+            // pthread.h: the thread's stack grows down from this address.
+            const C = struct {
+                extern "c" fn pthread_get_stackaddr_np(std.c.pthread_t) *anyopaque;
+                extern "c" fn pthread_get_stacksize_np(std.c.pthread_t) usize;
+            };
+            const me = std.c.pthread_self();
+            const size = C.pthread_get_stacksize_np(me);
+            vm.stack_top = @intFromPtr(C.pthread_get_stackaddr_np(me));
+            vm.stack_low = @max(vm.stack_low, vm.stack_top - size + @min(384 << 10, size / 4));
+        }
     }
 
     fn setup(vm: *Vm) Error!void {

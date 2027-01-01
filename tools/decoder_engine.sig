@@ -159,7 +159,7 @@ pub fn main(init: std.process.Init) !u8 {
     var adapters: usize = 0;
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var way: decoder.blocks.Way = .{};
-    var options: engine.Options = .{ .threads = @min(8, std.Thread.getCpuCount() catch 1) };
+    var options: engine.Options = .{ .threads = @min(8, decoder.fast() orelse (std.Thread.getCpuCount() catch 1)) };
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
