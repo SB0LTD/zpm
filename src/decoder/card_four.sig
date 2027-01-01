@@ -219,6 +219,8 @@ pub const teams = struct {
             pub const widest = 20480;
             const From = if (gated) serve.teams.gate else serve.teams.level;
             pub const words = widest / 2 + 4;
+            /// Sixteens that a thread asks for before it needs the first.
+            const ahead = 4;
             pub fn blocks(a: Args) u32 {
                 return a.n[2];
             }
@@ -227,15 +229,32 @@ pub const teams = struct {
                 var y: [16]f32 = undefined;
                 var most: f32 = 1e-12;
                 var i = t * 16;
-                while (i < in) : (i += k.threads * 16) {
+                if (gated and a.n[4] != 0) {
+                    while (i < in) : (i += ahead * k.threads * 16) {
+                        const Words = @Vector(4, u32);
+                        var g: [ahead][2]Words = undefined;
+                        var u: [ahead][2]Words = undefined;
+                        inline for (UpTo(ahead).all) |j| inline for (UpTo(2).all) |h| {
+                            const start = 2 * (@as(u64, row) * a.n[1] + @min(i + j * k.threads * 16, in - 16)) + h * 16;
+                            g[j][h] = at(Words, a.p[0] + start)[0];
+                            u[j][h] = at(Words, a.p[2] + start)[0];
+                        };
+                        inline for (UpTo(ahead).all) |j| if (i + j * k.threads * 16 < in) inline for (UpTo(2).all) |h| inline for (UpTo(2).all) |q| {
+                            var two: [2]u32 = undefined;
+                            inline for (UpTo(2).all) |l| {
+                                const from = g[j][h][q * 2 + l];
+                                const by = u[j][h][q * 2 + l];
+                                const low = k.bent(a.n[3], k.brain(from & 0xffff)) * k.brain(by & 0xffff);
+                                const high = k.bent(a.n[3], @bitCast(from & 0xffff0000)) * @as(f32, @bitCast(by & 0xffff0000));
+                                most = @max(most, @max(@abs(low), @abs(high)));
+                                two[l] = k.twoBrains(low, high);
+                            }
+                            k.putEight(s, (i + j * k.threads * 16) / 2 + h * 4 + q * 2, two);
+                        };
+                    }
+                } else while (i < in) : (i += k.threads * 16) {
                     if (gated) {
-                        if (a.n[4] != 0) {
-                            var up: [16]f32 = undefined;
-                            const start = 2 * (@as(u64, row) * a.n[1] + i);
-                            serve.teams.level.open(a.p[0] + start, &y);
-                            serve.teams.level.open(a.p[2] + start, &up);
-                            inline for (UpTo(16).all) |j| y[j] = k.bent(a.n[3], y[j]) * up[j];
-                        } else From.bend(a, row, i, &y);
+                        From.bend(a, row, i, &y);
                     } else From.open(a.p[0] + 2 * (@as(u64, row) * a.n[1] + i), &y);
                     inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
                     inline for (UpTo(4).all) |j| k.putEight(s, i / 2 + j * 2, [2]u32{ k.twoBrains(y[j * 4], y[j * 4 + 1]), k.twoBrains(y[j * 4 + 2], y[j * 4 + 3]) });

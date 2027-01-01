@@ -54,8 +54,11 @@ pub const Rounds = struct {
     parts: u64 = 0,
     /// Blocks of a product that keep the whole card busy.
     busy: usize = 0,
-    /// Of those with 4 bits: a block for so many quarters of a processor.
-    four_share: usize = 12,
+    /// Blocks for each processor, in twelfths: of `Even`, and of those with 4
+    /// bits, for few rows and for many. Few only wait for the weights, and more
+    /// spans are more to add up.
+    even_share: usize = 8,
+    four_share: [2]usize = .{ 8, 16 },
 
     pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, runs: u64 = 0, parts: u64 = 0 };
     pub fn sizes(plan: decoder.Plan, lines: usize, last: bool) Sizes {
@@ -236,9 +239,9 @@ pub const Rounds = struct {
                 places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
             }
             const each = 4 * more.even_columns * side;
-            // These read the weights as fast as they come: a block for every
-            // third processor is enough, and more spans are more to add up.
-            const busy = r.busy / blocks_each / 3;
+            // These read the weights as fast as they come: two blocks for
+            // three processors are enough.
+            const busy = r.busy / blocks_each * r.even_share / 12;
             const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             const below = a.p[0] - r.parts;
@@ -271,7 +274,8 @@ pub const Rounds = struct {
         var done: usize = 0;
         while (done < rows) {
             const left = rows - done;
-            const now = if (left >= 256) left / 256 * 256 else if (left >= 128) 128 else left;
+            // (one block of 256 is done before one of 128 and one for the rest)
+            const now = if (left >= 256) left / 256 * 256 else left;
             const side: usize = if (now > 128) 256 else if (now > 64) 128 else if (now > 32) 64 else if (now > 16) 32 else 16;
             var a: Args = .{};
             a.p[0] = level;
@@ -289,7 +293,7 @@ pub const Rounds = struct {
                 places += (j.out + four.columns - 1) / four.columns * ((now + side - 1) / side);
             }
             const each = 4 * four.columns * side;
-            const busy = r.busy / blocks_each * 4 / r.four_share;
+            const busy = r.busy / blocks_each * r.four_share[@intFromBool(now >= 512)] / 12;
             const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
             const below = a.p[0] - r.parts;
