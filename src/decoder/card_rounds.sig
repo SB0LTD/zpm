@@ -717,15 +717,6 @@ test "products in 4 bits" {
     const line = four.line(in);
     for (0..most) |i| {
         four.rowOf(S.x[i * in ..][0..in], S.mine[i * line ..][0..line]);
-        // Opened again, in the order of the numbers.
-        const its = S.mine[i * line ..][0..line];
-        const scale: f32 = @bitCast(its[in / 2 + in / 16 ..][0..4].*);
-        for (&S.rows[i], 0..) |*to, n| {
-            const byte = its[n / 64 * 32 + four.seat((n / 8) % 8) * 4 + (n % 8) / 2];
-            const number = (byte >> @intCast((n % 2) * 4)) & 15;
-            const size = ([8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 })[number & 7] * four.scaleOf(its[in / 2 + n / 16]);
-            to.* = (if (number & 8 != 0) -size else size) * scale;
-        }
     }
     r.parts = c.memory + (90 << 20);
     const w = c.memory;
@@ -746,6 +737,21 @@ test "products in 4 bits" {
     };
     // (a division on the card may end one place beside the processor's)
     try std.testing.expect(same * 1000 >= most * (in / 16) * 9 * 999);
+    // What the card made of x, opened again in the order of the numbers: one
+    // that lies between two numbers may have gone the other way there.
+    for (0..most) |i| {
+        const row: u32 = @intCast(i);
+        const scale: f32 = @bitCast(S.lines[@intCast(four.scaleAt(0, row, in))..][0..4].*);
+        for (&S.rows[i], 0..) |*o, n| {
+            const from: u32 = @intCast(n / 16 * 16);
+            const line_of_it: usize = @intCast(four.numbersAt(0, row, in, from));
+            const byte = S.lines[line_of_it + (n % 128) / 64 * 32 + four.seat((n / 8) % 8) * 4 + (n % 8) / 2];
+            const number = (byte >> @intCast((n % 2) * 4)) & 15;
+            const its = S.lines[@as(usize, @intCast(four.scalesAt(0, row, in, from))) + (n / 16) % 8];
+            const size = ([8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 })[number & 7] * four.scaleOf(its);
+            o.* = (if (number & 8 != 0) -size else size) * scale;
+        }
+    }
     for ([_]usize{ 1, 16, 17, 40, 64, 100, 128, 200, 256 }) |rows| {
         const job: Rounds.Job = .{ .w = w, .line = 0, .in = in, .out = out, .bias = 0, .to = to, .to_line = out, .four = true, .scale = 0.25 };
         var other = job;
@@ -765,7 +771,7 @@ test "products in 4 bits" {
                 far += std.math.pow(f64, sum - S.got[i * out + n], 2);
                 all += std.math.pow(f64, sum, 2);
             };
-            try std.testing.expect(@sqrt(far / all) < 2e-3);
+            try std.testing.expect(@sqrt(far / all) < 1e-4);
         }
     }
 }
