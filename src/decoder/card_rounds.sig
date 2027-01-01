@@ -57,8 +57,77 @@ pub const Rounds = struct {
     /// Blocks for each processor, in twelfths: of `Even`, and of those with 4
     /// bits, for few rows and for many. Few only wait for the weights, and more
     /// spans are more to add up.
-    even_share: usize = 8,
-    four_share: [2]usize = .{ 8, 16 },
+    even_share: usize = 6,
+    four_share: [2]usize = .{ 6, 16 },
+
+    ahead: Ahead = .{},
+    /// What `look` left in spans for `gate` to put together.
+    apart: struct { spans: u32 = 0, shared: u32 = 0, heads: u32 = 0 } = .{},
+
+    /// Small kernels bring weights of the next product into the card's cache
+    /// (see `foresight`): which these are, as they came the last time.
+    const Ahead = struct {
+        const most_groups = 512;
+        const none = std.math.maxInt(u16);
+        /// For each processor: what a small kernel takes no longer for, and a
+        /// fraction of the cache.
+        const for_each = 60 << 10;
+        const Group = struct { next: u16 = none, at: [4]u64 = @splat(0), bytes: [4]u32 = @splat(0) };
+        groups: [most_groups]Group = @splat(.{}),
+        count: usize = 0,
+        /// The product before, and how much of the next one was brought.
+        last: usize = none,
+        brought: u32 = 0,
+        /// Bytes that one kernel brings, for so many rows at most.
+        each: u32 = 0,
+        rows: usize = 64,
+
+        /// A product with these begins.
+        fn went(f: *Ahead, jobs: []const Job) void {
+            const now = for (f.groups[0..f.count], 0..) |*g, i| {
+                if (g.at[0] == jobs[0].w) break i;
+            } else f.add(jobs) orelse return;
+            if (f.last != none) f.groups[f.last].next = @intCast(now);
+            f.last = now;
+            f.brought = 0;
+        }
+        fn add(f: *Ahead, jobs: []const Job) ?usize {
+            if (f.count == most_groups) return null;
+            const g = &f.groups[f.count];
+            g.* = .{};
+            for (jobs, 0..) |j, i| {
+                g.at[i] = j.w;
+                g.bytes[i] = @intCast(if (j.four) four.wovenBytes(j.in, j.out) else if (j.even) more.wovenBytes(j.in, j.out) else 0);
+            }
+            f.count += 1;
+            return f.count - 1;
+        }
+        /// What a kernel for so many rows brings: begins and pieces.
+        fn take(f: *Ahead, rows: usize, at: *[4]u64, pieces: *[4]u32, count: usize) void {
+            at.* = @splat(0);
+            pieces.* = @splat(0);
+            if (f.each == 0 or rows > f.rows or f.last == none or f.groups[f.last].next == none) return;
+            const g = &f.groups[f.groups[f.last].next];
+            var skip = f.brought;
+            var left = f.each;
+            var n: usize = 0;
+            for (g.at, g.bytes) |from, bytes| {
+                const begin = @min(skip, bytes);
+                skip -= begin;
+                const some = @min(left, bytes - begin) / 256;
+                if (some == 0) continue;
+                at[n] = from + begin;
+                pieces[n] = some;
+                left -= some * 256;
+                f.brought += some * 256;
+                n += 1;
+                if (n == count) break;
+            }
+        }
+    };
+    fn foresee(r: *Rounds, rows: usize, a: *Args) void {
+        r.ahead.take(rows, a.p[5..9], a.n[8..12], 4);
+    }
 
     pub const Sizes = struct { few: u64 = 0, heat: u64 = 0, spans: u64 = 0, runs: u64 = 0, parts: u64 = 0 };
     pub fn sizes(plan: decoder.Plan, lines: usize, last: bool) Sizes {
@@ -73,6 +142,7 @@ pub const Rounds = struct {
         try c.check("cuModuleLoadDataEx", d.cuModuleLoadDataEx(&r.module, @embedFile("card_serve.ptx"), 0, &.{}, &.{}));
         inline for (comptime std.enums.values(more.Kernel), &r.each) |k, *to| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(to, r.module, "decoder_" ++ @tagName(k)));
         inline for (comptime std.enums.values(more.Team), &r.team) |k, *to| try c.check("cuModuleGetFunction", d.cuModuleGetFunction(to, r.module, "decoder_" ++ @tagName(k)));
+        r.ahead.each = Ahead.for_each * @as(u32, @intCast(@max(processors, 1)));
         var generation: [2]c_int = undefined;
         for (&generation, attribute_generation) |*to, which| try c.check("cuDeviceGetAttribute", d.cuDeviceGetAttribute(to, which, c.device));
         // (these instructions are of this generation alone)
@@ -117,7 +187,8 @@ pub const Rounds = struct {
     /// The products of the `rows` rows at `x` (bf16, `x_line` numbers apart)
     /// with up to three matrices of one kind and inner size, in blocks that
     /// suit the number of rows.
-    pub fn products(r: *const Rounds, c: *Card, kind: kernels.Kind, x: u64, x_line: usize, rows: usize, jobs: []const Job) card.Error!void {
+    pub fn products(r: *Rounds, c: *Card, kind: kernels.Kind, x: u64, x_line: usize, rows: usize, jobs: []const Job) card.Error!void {
+        r.ahead.went(jobs);
         const in = kernels.lineOf(jobs[0].in);
         // All of them are, or none.
         if (jobs[0].four) return r.fourProducts(c, x, x_line, rows, @intCast(in), jobs, r.leveled());
@@ -185,19 +256,33 @@ pub const Rounds = struct {
     /// What a part of a layer gave (`given` or 0, by its norm `before` or 0) is
     /// added to the rows at `x`, and the norm of the sum is ready for
     /// `products`: these are then asked for x = 0.
-    pub fn settle(r: *const Rounds, c: *Card, x: u64, width: usize, rows: usize, norm: u64, eps: f32, given: u64, gain: f32, before: u64, before_eps: f32, four_bits: bool) card.Error!void {
+    pub fn settle(r: *Rounds, c: *Card, x: u64, width: usize, rows: usize, norm: u64, eps: f32, given: u64, gain: f32, before: u64, before_eps: f32, four_bits: bool) card.Error!void {
         var a: Args = .{ .f = .{ eps, gain } };
         a.p[0..5].* = .{ x, norm, r.leveled(), given, before };
         a.n[0..3].* = .{ @intCast(width), @intCast(rows), @bitCast(before_eps) };
+        r.foresee(rows, &a);
         try if (four_bits) r.startFour(c, .settle, a) else r.start(c, .settle, a);
     }
     pub const widest = more.teams.settle.widest;
+    /// `norm` and `turn` of card_kernels.sig for questions and keys, in one
+    /// kernel; see `readied` for `a`.
+    pub fn readied(r: *const Rounds, c: *Card, a: Args) card.Error!void {
+        try r.start(c, .readied, a);
+    }
     /// bent(gate) * up of `rows` lines of `in` numbers is ready in the same way.
-    pub fn gate(r: *const Rounds, c: *Card, from: u64, up: u64, in: usize, rows: usize, how: u32, four_bits: bool, halves: bool) card.Error!void {
+    pub fn gate(r: *Rounds, c: *Card, from: u64, up: u64, in: usize, rows: usize, how: u32, four_bits: bool, halves: bool) card.Error!void {
         std.debug.assert(four_bits or !halves);
         var a: Args = .{};
         a.p[0..3].* = .{ from, r.leveled(), up };
         a.n[0..5].* = .{ @intCast(in), @intCast(in), @intCast(rows), how, @intFromBool(halves) };
+        if (r.apart.spans > 0) {
+            std.debug.assert(!four_bits);
+            a.p[3] = r.spans;
+            a.n[4] = r.apart.spans;
+            a.n[6..8].* = .{ r.apart.shared, r.apart.heads };
+            r.apart = .{};
+        }
+        r.foresee(rows, &a);
         try if (four_bits) r.startFour(c, .gate, a) else r.start(c, .gate, a);
     }
     /// The same for up to four matrices that are all `even`. x = 0: the rows
@@ -239,8 +324,8 @@ pub const Rounds = struct {
                 places += (j.out + more.even_columns - 1) / more.even_columns * ((now + side - 1) / side);
             }
             const each = 4 * more.even_columns * side;
-            // These read the weights as fast as they come: two blocks for
-            // three processors are enough.
+            // These read the weights as fast as they come: a block for
+            // two processors is enough.
             const busy = r.busy / blocks_each * r.even_share / 12;
             const cut = if (places > more.most_places) 1 else @max(1, @min((busy + places - 1) / places, (parts_room - counters) / (places * each), in / least_part));
             a.n[11] = @intCast(partOf(in, cut));
@@ -384,8 +469,9 @@ pub const Rounds = struct {
     }
     /// The attention of single queries (`a`: as for `Look`), when it is one
     /// that `Gaze` is made for; false: nothing was done. `longest`: the keys
-    /// that the query with most of them sees.
-    pub fn look(r: *const Rounds, c: *Card, kind: kernels.Kept, a: Args, longest: usize) card.Error!bool {
+    /// that the query with most of them sees. `gated`: these are all rows, and
+    /// `gate` comes next, which puts the spans together itself.
+    pub fn look(r: *Rounds, c: *Card, kind: kernels.Kept, a: Args, longest: usize, gated: bool) card.Error!bool {
         var b = a;
         b.p[3] = r.spans;
         const packs = if (a.n[4] < 4) 0 else a.n[3] / a.n[4] * ((a.n[4] + more.gaze_heads - 1) / more.gaze_heads);
@@ -395,12 +481,21 @@ pub const Rounds = struct {
             b.n[1] = @intCast(@max(1, @min(@min(want, (longest + 63) / 64), most_spans / (a.n[0] * packs))));
             b.p[6] = r.runs;
             b.n[11] = r.run_count;
+            var at: [4]u64 = undefined;
+            var pieces: [4]u32 = undefined;
+            r.ahead.take(a.n[0], &at, &pieces, 1);
+            b.p[7] = at[0];
+            b.p[8] = pieces[0];
             try r.start(c, .watch, b);
         } else {
             b.n[1] = @intCast(spansOf(a, longest) orelse return false);
             try r.start(c, switch (kind) {
                 inline else => |x| @field(more.Team, "gaze_" ++ @tagName(x)),
             }, b);
+        }
+        if (gated and a.n[6] == 128) {
+            r.apart = .{ .spans = b.n[1], .shared = a.n[4], .heads = a.n[3] };
+            return true;
         }
         b.p[0] = r.spans;
         b.p[3] = a.p[3];
@@ -815,6 +910,64 @@ test "the kernel that turns eight numbers gives what the one for two gives" {
         }
     };
 }
+test "questions and keys made ready at once are those of several kernels" {
+    tried = .{};
+    try tried.open();
+    defer tried.close();
+    const most = 70;
+    const heads = 12;
+    const groups = 3;
+    const ring = 1000;
+    const S = struct {
+        var x: [3][most * heads * 128]f32 = undefined;
+        var gains: [2][128]f32 = undefined;
+        var table: [most * 64][2]f32 = undefined;
+        var got: [2][most * heads * 128 + 3 * 2 * groups * ring * 128]u16 = undefined;
+    };
+    for (&S.x) |*of| for (of) |*a| {
+        a.* = Tried.number() * 2;
+    };
+    for (&S.gains) |*of| for (of) |*a| {
+        a.* = 1 + 0.3 * Tried.number();
+    };
+    for (&S.table, 0..) |*t, i| t.* = .{ @cos(@as(f32, @floatFromInt(i))), @sin(@as(f32, @floatFromInt(i))) };
+    const c = &tried.card;
+    const r = &tried.rounds;
+    var x: [3]u64 = undefined;
+    for (&x, 0..) |*to, i| to.* = c.memory + i * (1 << 20);
+    const gains = c.memory + (4 << 20);
+    const table = gains + (1 << 20);
+    const places = table + (1 << 20);
+    const to = places + (1 << 20);
+    const size = std.mem.sliceAsBytes(&S.got[0]).len;
+    try c.put(gains, std.mem.sliceAsBytes(&S.gains));
+    try c.put(table, std.mem.sliceAsBytes(&S.table));
+    for ([_]usize{ 1, 9, most }, [_]usize{ 64, 0, 64 }, [_]u32{ 1, 1, 0 }) |rows, pairs, beside| {
+        var where: [most]decoder.Row = undefined;
+        for (where[0..rows], 0..) |*one, i| one.* = .{ .slot = @intCast(1 + i / 60), .place = @intCast(ring * 3 - 20 + i) };
+        try c.put(places, std.mem.sliceAsBytes(where[0..rows]));
+        const keys = to + 2 * most * heads * 128;
+        const values = keys + 2 * groups * ring * 128;
+        for (0..2) |turn| {
+            for (x, &S.x) |at, *of| try c.put(at, std.mem.sliceAsBytes(of));
+            try c.check("cuMemsetD8", c.driver.cuMemsetD8_v2(to, 0, size));
+            if (turn == 0) {
+                try c.team(.norm, card.argsOf(.{ x[0], gains, x[0] }, .{ 128, rows * heads, heads, heads * 128, heads * 128, 0 }, 1e-5));
+                try c.team(.norm, card.argsOf(.{ x[1], gains + 512, x[1] }, .{ 128, rows * groups, groups, groups * 128, groups * 128, 0 }, 1e-5));
+                try r.turn(c, rows * heads * 64, card.argsOf(.{ x[0], to, table }, .{ 128, heads, heads * 128, beside, rows, 0, 128, pairs }, 0));
+                try r.turn(c, rows * groups * 64, card.argsOf(.{ x[1], keys, table, x[2], values, places }, .{ 128, groups, groups * 128, beside, ring, 2 * groups, 128, pairs }, 0));
+            } else try r.readied(c, card.argsOf(.{ x[0], gains, to, x[1], gains + 512, keys, x[2], values, table, places }, .{ rows, heads, groups, heads * 128, groups * 128, beside, ring, 2 * groups, pairs }, 1e-5));
+            try c.get(std.mem.sliceAsBytes(&S.got[turn]), to);
+        }
+        var some: usize = 0;
+        for (S.got[0], S.got[1]) |a, b| {
+            const one: f32 = @as(f16, @bitCast(a));
+            some += @intFromBool(a != 0);
+            if (beside == 1) try std.testing.expectEqual(a, b) else try std.testing.expectApproxEqAbs(one, @as(f32, @as(f16, @bitCast(b))), 2e-3 * (1 + @abs(one)));
+        }
+        try std.testing.expect(some > rows * (heads + 2 * groups) * 127);
+    }
+}
 /// Lines of `level`: no number further apart than what bf16 cuts off.
 fn alike(one: []align(4) const u8, other: []align(4) const u8, width: usize, rows: usize) !void {
     const wide: u32 = @intCast(width);
@@ -941,7 +1094,7 @@ test "attention in spans gives what one query and head at a time give" {
         try c.team(.look_f16, a);
         try c.get(std.mem.sliceAsBytes(&S.one), out);
         a.p[3] = out + (1 << 20);
-        try std.testing.expect(try tried.rounds.look(c, .f16, a, @min(2000, sees)));
+        try std.testing.expect(try tried.rounds.look(c, .f16, a, @min(2000, sees), false));
         try c.get(std.mem.sliceAsBytes(&S.other), a.p[3]);
         for (S.one, S.other) |x, y| try std.testing.expectApproxEqAbs(x, y, 5e-3);
     }
@@ -1030,9 +1183,21 @@ test "attention of answers with guesses gives what one query at a time gives" {
         try c.team(.look_f16, a);
         try c.get(std.mem.sliceAsBytes(S.one[0 .. n * 32 * 128]), out);
         a.p[3] = out + (12 << 20);
-        try std.testing.expect(try tried.rounds.look(c, .f16, a, longest));
+        try std.testing.expect(try tried.rounds.look(c, .f16, a, longest, false));
         try c.get(std.mem.sliceAsBytes(S.other[0 .. n * 32 * 128]), a.p[3]);
         for (S.one[0 .. n * 32 * 128], S.other[0 .. n * 32 * 128]) |p, o| try std.testing.expectApproxEqAbs(p, o, 5e-3);
+        // Put together by the gate that comes next, or before it.
+        const Lines = struct {
+            var of: [2][more.even_group * more.evenLine(32 * 128)]u8 align(4) = undefined;
+        };
+        tried.rounds.parts = c.memory + (100 << 20);
+        for (&Lines.of, 0..) |*to, turn| {
+            if (turn == 1) try std.testing.expect(try tried.rounds.look(c, .f16, a, longest, true));
+            try tried.rounds.gate(c, a.p[3] + (12 << 20), if (turn == 0) a.p[3] else 0, 32 * 128, n, 2, false, false);
+            try c.get(to, tried.rounds.leveled());
+        }
+        // To the last bit: an answer must not depend on which of them it was.
+        try std.testing.expectEqualSlices(u8, &Lines.of[0], &Lines.of[1]);
     }
 }
 test "the likeliest words are those of a plain search" {

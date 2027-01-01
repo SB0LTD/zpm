@@ -10,6 +10,7 @@ const Pool = @import("task_pool").Pool;
 const card = @import("card.sig");
 const kernels = @import("card_kernels.sig");
 const more = @import("card_dflash.sig");
+const Rounds = @import("card_rounds.sig").Rounds;
 const model = @import("model.sig");
 const dflash = @import("dflash.sig");
 const Drafter = dflash.Drafter;
@@ -244,7 +245,7 @@ pub const Place = struct {
         try p.part.card.launch(@tagName(which), p.each[@backingInt(which)], (items + kernels.block - 1) / kernels.block, kernels.block, items, a);
     }
     fn asTeam(p: *Place, comptime which: more.Team, a: Args) card.Error!void {
-        try p.part.card.launch(@tagName(which), p.team[@backingInt(which)], @field(more.teams, @tagName(which)).blocks(a), kernels.threads, 0, a);
+        try p.part.card.launch(@tagName(which), p.team[@backingInt(which)], @field(more.teams, @tagName(which)).blocks(a), if (@hasDecl(@field(more.teams, @tagName(which)), "crew")) @field(more.teams, @tagName(which)).crew else kernels.threads, 0, a);
     }
     /// The products of `count` rows (bf16) with a matrix, as f32.
     fn times(p: *Place, w: *const Weight, from: u64, from_line: usize, count: usize, to: u64, to_line: usize) card.Error!void {
@@ -258,6 +259,18 @@ pub const Place = struct {
         try c.team(switch (w.kind) {
             inline else => |kind| @field(kernels.Team, "product_" ++ @tagName(kind)),
         }, a);
+    }
+    const One = struct { *const Weight, u64, usize };
+    /// The same with several that take the same rows, in one go where that can
+    /// be.
+    fn several(p: *Place, from: u64, from_line: usize, count: usize, some: []const One) card.Error!void {
+        var jobs: [3]Rounds.Job = undefined;
+        for (some, jobs[0..some.len]) |x, *to| {
+            const w = x[0];
+            if (!w.even) break;
+            to.* = .{ .w = w.at, .line = w.line(), .in = w.in, .out = w.out, .bias = 0, .to = x[1], .to_line = x[2], .even = true };
+        } else return p.part.rounds.products(&p.part.card, .q4_k, from, from_line, count, jobs[0..some.len]);
+        for (some) |x| try p.times(x[0], from, from_line, count, x[1], x[2]);
     }
     /// Rows through a norm, for products.
     fn normTo(p: *Place, from: u64, gain: u64, to: u64, count: usize, eps: f32) card.Error!void {
@@ -304,8 +317,7 @@ pub const Place = struct {
         try p.times(&p.join, p.joined, lineOf(n.join.in), count, p.fresh, n.width);
         try p.normTo(p.fresh, p.join_norm, p.normed, count, n.eps);
         for (p.layers[0..n.layers.len]) |*l| {
-            try p.times(&l.k, p.normed, n.width, count, p.k, groups);
-            try p.times(&l.v, p.normed, n.width, count, p.v, groups);
+            try p.several(p.normed, n.width, count, &.{ .{ &l.k, p.k, groups }, .{ &l.v, p.v, groups } });
             try p.keep(x, l, count);
         }
     }
@@ -331,9 +343,7 @@ pub const Place = struct {
             try p.normTo(p.x, l.attention_norm, p.normed, count, n.eps);
             try p.times(&l.attention_change, p.normed, width, count, p.change, lineOf(n.changes()));
             try p.convolve(x, l.attention_base, 0, p.normed, brains, 0, p.turned, brains, count);
-            try p.times(&l.q, p.turned, width, count, p.q, wide);
-            try p.times(&l.k, p.turned, width, count, p.k, groups);
-            try p.times(&l.v, p.turned, width, count, p.v, groups);
+            try p.several(p.turned, width, count, &.{ .{ &l.q, p.q, wide }, .{ &l.k, p.k, groups }, .{ &l.v, p.v, groups } });
             try p.normHeads(p.q, l.q_norm, n.head, n.heads, count, n.eps);
             try p.part.rounds.turn(c, count * heads / 2, argsOf(.{ p.q, p.heads, p.turns }, .{ n.head, n.heads, wide, 0, count, 0, n.head, n.head / 2 }, 0));
             try p.keep(x, l, count);
@@ -344,10 +354,15 @@ pub const Place = struct {
             try p.normTo(p.x, l.forward_norm, p.normed, count, n.eps);
             try p.times(&l.forward_change, p.normed, width, count, p.change, lineOf(n.changes()));
             try p.convolve(x, l.forward_base, 0, p.normed, brains, 0, p.turned, brains, count);
-            try p.times(&l.gate, p.turned, width, count, p.gate, inner);
-            try p.times(&l.up, p.turned, width, count, p.up, inner);
-            try c.each(.gated, count * inner, argsOf(.{ p.gate, p.up, p.bent }, .{ brains, 0 }, 0));
-            try p.times(&l.down, p.bent, inner, count, p.fresh, width);
+            try p.several(p.turned, width, count, &.{ .{ &l.gate, p.gate, inner }, .{ &l.up, p.up, inner } });
+            if (l.down.even and Rounds.holds(inner, count)) {
+                // (ready for the product, without a way through the memory)
+                try p.part.rounds.gate(c, p.gate, p.up, inner, count, 0, false, false);
+                try p.times(&l.down, 0, inner, count, p.fresh, width);
+            } else {
+                try c.each(.gated, count * inner, argsOf(.{ p.gate, p.up, p.bent }, .{ brains, 0 }, 0));
+                try p.times(&l.down, p.bent, inner, count, p.fresh, width);
+            }
             try p.convolve(x, l.forward_base, 1, p.fresh, whole, p.x, p.x, whole, count);
         }
         // Only the tokens that are wanted, one after the other.

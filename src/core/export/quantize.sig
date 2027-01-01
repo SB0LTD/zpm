@@ -1468,6 +1468,20 @@ fn decode256(t: Type, b: []const u8, out: *[K]f32) void {
             const m = getHalf(b[2..]);
             const five = t == .q5_k;
             const low = b[if (five) 48 else 16..];
+            if (!five) {
+                // (the words of every token that is written come through here)
+                const Bytes = @Vector(32, u8);
+                const Numbers = @Vector(32, f32);
+                for (0..4) |pair| {
+                    const both: Bytes = low[32 * pair ..][0..32].*;
+                    for ([2]Bytes{ both & @as(Bytes, @splat(15)), both >> @as(@Vector(32, u3), @splat(4)) }, 2 * pair..) |q, group| {
+                        const s = unpackScale(b[4..16], group);
+                        const numbers: Numbers = @floatFromInt(q);
+                        out[32 * group ..][0..32].* = @as(Numbers, @splat(d * f(s.scale))) * numbers - @as(Numbers, @splat(m * f(s.floor)));
+                    }
+                }
+                return;
+            }
             for (out, 0..) |*o, i| {
                 const s = unpackScale(b[4..16], i / 32);
                 const byte = low[32 * (i / 64) + i % 32];

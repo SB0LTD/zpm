@@ -4,15 +4,18 @@
 //! is the same with and without guesses.
 const std = @import("std");
 
-/// Tokens guessed at once.
+/// Tokens that a small model guesses at once.
 pub const most = 16;
+/// And that are taken from the conversation itself, where a long passage is
+/// written once more.
+pub const reach = 63;
 
 /// The tokens that came after the last place in the conversation where it
 /// went as it goes now. Returns how many tokens were the same before it; 0:
 /// there is no such place, and else `to` is full.
 pub fn lookUp(tokens: []const u32, to: []u32) usize {
     const least = 3;
-    const longest = 16;
+    const longest = 32;
     const n = tokens.len;
     if (n <= least or to.len == 0) return 0;
     var best: usize = 0;
@@ -75,15 +78,16 @@ test "the likeliest tokens in their order" {
     try std.testing.expectApproxEqAbs(0.125, shares[2], 1e-5);
 }
 
-/// Kinds of guesses that come true about equally often: five of the look-up,
+/// Kinds of guesses that come true about equally often: six of the look-up,
 /// by how many tokens before the place were the same, and four of the small
 /// model, by the share it gives its token.
-const kinds = 9;
+const kinds = 10;
+const looked_kinds = 6;
 pub fn kindOfMatch(same: usize) u8 {
-    return if (same < 4) 0 else if (same < 6) 1 else if (same < 9) 2 else if (same < 16) 3 else 4;
+    return if (same < 4) 0 else if (same < 6) 1 else if (same < 9) 2 else if (same < 16) 3 else if (same < 32) 4 else 5;
 }
 pub fn kindOfShare(share: f32) u8 {
-    return if (share < 0.6) 5 else if (share < 0.8) 6 else if (share < 0.95) 7 else 8;
+    return looked_kinds + @as(u8, if (share < 0.6) 0 else if (share < 0.8) 1 else if (share < 0.95) 2 else 3);
 }
 
 /// How often the guesses for one answer come true.
@@ -91,7 +95,7 @@ pub const Trust = struct {
     /// Taken for true until there is something to go by. Low for the look-up:
     /// what it would have said is held against each token anyway, so that it
     /// earns its trust without costing time.
-    const first = [kinds]f32{ 0.15, 0.25, 0.4, 0.6, 0.8, 0.4, 0.6, 0.8, 0.9 };
+    const first = [kinds]f32{ 0.15, 0.25, 0.4, 0.6, 0.8, 0.95, 0.4, 0.6, 0.8, 0.9 };
     const longest_rest = 256;
     /// When many answers share a pass: one more costs the drafter little, and
     /// what it says of a text changes from one paragraph to the next.
@@ -105,12 +109,14 @@ pub const Trust = struct {
     won: f32 = 0.2,
     pause: usize = 8,
     rest: usize = 0,
+    /// How many of a drafter's guesses came true of late.
+    drawn: f32 = 3,
 
     /// `before`: of another answer, to know the small model by.
     pub fn init(count: usize, before: *const Trust) Trust {
-        var t: Trust = .{ .most = count, .won = before.won, .pause = before.pause };
+        var t: Trust = .{ .most = count, .won = before.won, .pause = before.pause, .drawn = before.drawn };
         t.rest = if (t.won < 0) t.pause else 0;
-        for (5..kinds) |k| {
+        for (looked_kinds..kinds) |k| {
             t.right[k] = before.right[k];
             t.tries[k] = before.tries[k];
         }
@@ -219,6 +225,26 @@ pub const Cost = struct {
             }
         }
         return count;
+    }
+    /// Whether these guesses, which cost nothing to come by, win more for an
+    /// answer than asking a drafter of whose guesses `drawn` come true. `asked`:
+    /// what the drafter takes for one answer, in units.
+    pub fn instead(c: *const Cost, answers: usize, chances: []const f32, drawn: f32, asked: f32) bool {
+        const tried = @min(most, 2 * drawn + 1);
+        const part = 1 / @as(f32, @floatFromInt(answers));
+        const all_tried: usize = @intFromFloat(tried * @as(f32, @floatFromInt(answers)));
+        const takes = c.more(answers, all_tried) * part + asked;
+        // What time is worth where the drafter is asked.
+        const worth_of = (1 + drawn) / (c.of[@min(most_rows, answers)] * part + takes);
+        var won: f32 = 0;
+        var chance: f32 = 1;
+        var right: f32 = 0;
+        for (chances, 1..) |x, n| {
+            chance *= x;
+            right += chance;
+            won = @max(won, right - worth_of * c.more(answers, n * answers) * part);
+        }
+        return won > drawn - worth_of * takes;
     }
     /// How many guesses of each answer go into a pass, so that all answers
     /// together win the most tokens in its time: always the one that is most
@@ -355,6 +381,18 @@ test "guesses are chosen for all answers together" {
     try t.expect(few[0] > before);
 }
 
+test "what the conversation says comes before the drafter when it wins more" {
+    var c: Cost = .{};
+    c.set(&.{ .{ .rows = 1, .ns = 1000 }, .{ .rows = 16, .ns = 1080 }, .{ .rows = 32, .ns = 1200 }, .{ .rows = 64, .ns = 1420 } });
+    const copied: [63]f32 = @splat(0.98);
+    const vague: [63]f32 = @splat(0.5);
+    for ([_]usize{ 1, 4 }) |answers| {
+        try std.testing.expect(c.instead(answers, &copied, 3, 0.17));
+        try std.testing.expect(!c.instead(answers, &vague, 3, 0.17));
+        // (a drafter that is hardly ever right)
+        try std.testing.expect(c.instead(answers, &vague, 0.1, 0.17));
+    }
+}
 test "guesses that have no room go, the least likely first" {
     const t = std.testing;
     var counts = [_]usize{ 3, 0, 2, 4 };

@@ -79,6 +79,8 @@ pub const Options = struct {
     blocks: ?blocks.Way = null,
     /// Made for many answers at once: see `Plan.serve`.
     serve: bool = false,
+    /// See `Card.spin`: for a machine that does nothing else.
+    spin: bool = false,
     /// Bytes of each card that all conversations share, each as long as it is;
     /// 0: each has all of `context` for itself. Only with `serve`.
     pool: u64 = 0,
@@ -281,9 +283,11 @@ pub const Engine = struct {
             .batch = @max(1, @max(options.batch, if (options.serve) @as(usize, most_said + 2 * most_slots) else 0) / block) * block,
             .experts_here = options.experts_here,
             .serve = options.serve,
+            .spin = options.spin,
             .shared = options.serve and options.pool > 0,
             // No more rows at once than for the most answers.
             .ahead = if (!guesses) 0 else @min(@min(options.ahead, guess.most), if (options.serve) guess.most else most_slots / slots - 1),
+            .reach = if (guesses and options.serve) guess.reach else 0,
             .said = if (guesses and options.serve) @min(most_said, slots * (1 + @min(options.ahead, guess.most))) else 0,
         };
         e.look_up = options.look_up and guesses;

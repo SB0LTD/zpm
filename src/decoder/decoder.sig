@@ -32,6 +32,8 @@ pub const Plan = struct {
     batch: usize = card.usual_batch,
     /// Tokens of an answer that are guessed at once.
     ahead: usize = 0,
+    /// Those from the conversation itself, when they can be more.
+    reach: usize = 0,
     /// Tokens of answers and guesses in one pass when these share the room, so
     /// that a few answers may have many guesses; 0: room for all of each.
     said: usize = 0,
@@ -45,6 +47,8 @@ pub const Plan = struct {
     /// that are fastest for many at once: what one gives may then differ in
     /// its last bits with the others. See `Decoder.launch`.
     serve: bool = false,
+    /// See `Card.spin`.
+    spin: bool = false,
     /// The conversations share the card's memory: each has as much of it as it
     /// is long, see card_book.sig. Only with `serve`.
     shared: bool = false,

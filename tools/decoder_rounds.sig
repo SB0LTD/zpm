@@ -227,11 +227,22 @@ pub const Rounds = struct {
         if (!r.on or !d.plan.shared) return;
         const book = &s.e.card.parts[0].book;
         const half = book.left / 2;
+        var given: usize = 0;
         for (0..s.slots.len) |number| {
             const end = @min(d.plan.context, usual_places);
             if (!d.fits(number, end) or book.left < half) break;
             try d.grow(number, end);
+            given = number + 1;
         }
+        // The first time that a piece of the memory is used takes longest: all
+        // of them are, once, and those that were not given away come back.
+        for (given..s.slots.len) |number| {
+            var end = d.plan.context;
+            while (end >= 1024 and !d.fits(number, end)) end /= 2;
+            if (end < 1024) break;
+            try d.grow(number, end);
+        }
+        for (given..s.slots.len) |number| try d.shrink(number, 0);
         // The first long prompt would wait for all that a card does once.
         const n = (d.mostRows() - @min(d.mostRows(), decoder.decoder.Decoder.linesOf(d.plan))) / 128 * 128;
         if (n == 0 or s.e.card.grownTo(0) < n) return;
@@ -281,7 +292,7 @@ pub const Rounds = struct {
     /// So many places an answer may fill before room is made again.
     fn needs(s: *const Server, slot: *const Slot) usize {
         const plan = &s.e.decoder.plan;
-        return @min(plan.context, @max(slot.len, slot.read) + 2 + plan.ahead + s.closing_len);
+        return @min(plan.context, @max(slot.len, slot.read) + 2 + @max(plan.ahead, plan.reach) + s.closing_len);
     }
     fn oldest(s: *Server, what: enum { short, paused }) ?*Slot {
         var best: ?*Slot = null;
@@ -467,6 +478,10 @@ pub const Rounds = struct {
                 if (made > 0) try r.utter(s, slot);
                 if (slot.state != .writing or slot.late.kind == .end) break;
                 const hit = right < slot.found and slot.tokens[slot.read] == slot.guesses[right];
+                if (right == 0) if (slot.looked) |x_looked| {
+                    if (x_looked.place == slot.read) slot.trust.learn(x_looked.kind, slot.tokens[slot.read] == x_looked.token);
+                    slot.looked = null;
+                };
                 if (right < made or (right == 0 and slot.found > 0)) slot.trust.learn(slot.kinds[right], hit);
                 if (right == made or !hit) break;
                 right += 1;
@@ -477,6 +492,7 @@ pub const Rounds = struct {
             slot.found = 0;
             if (slot.asked_small) {
                 slot.asked_small = false;
+                slot.trust.drawn += (@as(f32, @floatFromInt(right)) - slot.trust.drawn) / 8;
                 // (what the guesses of all took, by how many were its own)
                 const part = s.cost.more(answers, made_all) * @as(f32, @floatFromInt(made)) / @as(f32, @floatFromInt(@max(1, made_all)));
                 // A token won is worth its part of a whole round, prompts and all.

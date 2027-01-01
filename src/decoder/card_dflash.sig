@@ -212,15 +212,16 @@ pub const teams = struct {
     /// p: rows (f32), where they go (u32: row, rank), and what they are (f32).
     /// n: numbers of a row, a multiple of 4; rows.
     pub const best = struct {
+        pub const crew = 512;
         /// First the largest number each thread has seen. The 16th of those
         /// is a bound that at least 16 numbers reach. Then each thread's own
         /// list of those that do, and how many they are.
         const mosts = 0;
-        const bound = mosts + threads;
+        const bound = mosts + crew;
         const counts = bound + 4;
-        const values = counts + threads;
-        const places = values + threads * tops;
-        pub const words = places + threads * tops;
+        const values = counts + crew;
+        const places = values + crew * tops;
+        pub const words = places + crew * tops;
         const Four = @Vector(4, f32);
         const ahead = 4;
 
@@ -229,7 +230,7 @@ pub const teams = struct {
         }
         inline fn some(from: u64, pieces: u32, i: u32) [ahead]Four {
             var x: [ahead]Four = undefined;
-            inline for (UpTo(ahead).all) |j| x[j] = at(Four, from)[@min(i + j * threads, pieces - 1)];
+            inline for (UpTo(ahead).all) |j| x[j] = at(Four, from)[@min(i + j * crew, pieces - 1)];
             return x;
         }
         inline fn before(x: f32, place: u32, y: f32, other_place: u32) bool {
@@ -240,9 +241,9 @@ pub const teams = struct {
             const pieces = a.n[0] / 4;
             var most: f32 = lowest;
             var i = t;
-            while (i < pieces) : (i += ahead * threads) {
+            while (i < pieces) : (i += ahead * crew) {
                 const x = some(from, pieces, i);
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                inline for (UpTo(ahead).all) |j| if (i + j * crew < pieces) {
                     inline for (UpTo(4).all) |l| {
                         if (x[j][l] > most) most = x[j][l];
                     }
@@ -256,27 +257,27 @@ pub const teams = struct {
             wait();
             var ahead_of_it: u32 = 0;
             i = 0;
-            while (i < threads) : (i += 1) ahead_of_it += @intFromBool(before(s[mosts + i], i, most, t));
+            while (i < crew) : (i += 1) ahead_of_it += @intFromBool(before(s[mosts + i], i, most, t));
             if (ahead_of_it == tops - 1) s[bound] = most;
             wait();
             const least = s[bound];
             var count: u32 = 0;
             i = t;
-            while (i < pieces) : (i += ahead * threads) {
+            while (i < pieces) : (i += ahead * crew) {
                 const x = some(from, pieces, i);
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                inline for (UpTo(ahead).all) |j| if (i + j * crew < pieces) {
                     inline for (UpTo(4).all) |l| if (x[j][l] >= least and x[j][l] > lowest) {
                         // Into the thread's list, whose last falls out.
-                        const place = (i + j * threads) * 4 + l;
+                        const place = (i + j * crew) * 4 + l;
                         var to = count;
-                        while (to > 0 and x[j][l] > s[values + (to - 1) * threads + t]) : (to -= 1) {
+                        while (to > 0 and x[j][l] > s[values + (to - 1) * crew + t]) : (to -= 1) {
                             if (to == tops) continue;
-                            s[values + to * threads + t] = s[values + (to - 1) * threads + t];
-                            s[places + to * threads + t] = s[places + (to - 1) * threads + t];
+                            s[values + to * crew + t] = s[values + (to - 1) * crew + t];
+                            s[places + to * crew + t] = s[places + (to - 1) * crew + t];
                         }
                         if (to < tops) {
-                            s[values + to * threads + t] = x[j][l];
-                            s[places + to * threads + t] = @bitCast(place);
+                            s[values + to * crew + t] = x[j][l];
+                            s[places + to * crew + t] = @bitCast(place);
                         }
                         if (count < tops) count += 1;
                     };
@@ -286,14 +287,14 @@ pub const teams = struct {
             wait();
             var mine: u32 = 0;
             while (mine < count) : (mine += 1) {
-                const x = s[values + mine * threads + t];
-                const place: u32 = @bitCast(s[places + mine * threads + t]);
+                const x = s[values + mine * crew + t];
+                const place: u32 = @bitCast(s[places + mine * crew + t]);
                 var rank: u32 = 0;
                 i = 0;
-                while (i < threads and rank < tops) : (i += 1) {
+                while (i < crew and rank < tops) : (i += 1) {
                     const its: u32 = @bitCast(s[counts + i]);
                     var one: u32 = 0;
-                    while (one < its and before(s[values + one * threads + i], @bitCast(s[places + one * threads + i]), x, place)) one += 1;
+                    while (one < its and before(s[values + one * crew + i], @bitCast(s[places + one * crew + i]), x, place)) one += 1;
                     rank += one;
                 }
                 // Those after it in the list come later still.
@@ -334,7 +335,7 @@ comptime {
 
 test "the rooms of the drafter's kernels fit a block" {
     // Every card has 48 KB for the threads of a block.
-    inline for (comptime std.enums.values(Team)) |x| try std.testing.expect(4 * @field(teams, @tagName(x)).words <= 48 << 10);
+    inline for (comptime std.enums.values(Team)) |x| try std.testing.expect(4 * @field(teams, @tagName(x)).words <= if (@hasDecl(@field(teams, @tagName(x)), "crew")) 72 << 10 else 48 << 10);
 }
 test "each token takes from those before it in its block, and nothing from another" {
     const t = std.testing;

@@ -43,6 +43,10 @@ pub const Card = struct {
     memory: u64 = 0,
     /// Told of every kernel, when somebody wants to know how long they take.
     times: ?*Times = null,
+    /// The processor asks the card all the time whether it is done, instead of
+    /// sleeping until then: a pass is over sooner, and a core is never free.
+    /// Set before `open`.
+    spin: bool = false,
     /// The last call that failed, and what it said.
     call: []const u8 = "",
     code: c_int = 0,
@@ -57,11 +61,12 @@ pub const Card = struct {
     const attribute_major = 75;
     const jit_error_log = 5;
     const jit_error_log_bytes = 6;
+    const spins = 1;
     const blocking_sync = 4;
 
     /// The card at this place of the driver's list, without the kernels.
     pub fn open(c: *Card, driver: Driver, place: usize) (error{TooOld} || Error)!void {
-        c.* = .{ .driver = driver };
+        c.* = .{ .driver = driver, .spin = c.spin };
         const d = &c.driver;
         try c.check("cuDeviceGet", d.cuDeviceGet(&c.device, @intCast(place)));
         try c.check("cuDeviceGetName", d.cuDeviceGetName(&c.name_room, c.name_room.len, c.device));
@@ -69,7 +74,7 @@ pub const Card = struct {
         try c.check("cuDeviceGetAttribute", d.cuDeviceGetAttribute(&major, attribute_major, c.device));
         // The first with tensor cores for bf16.
         if (major < 8) return error.TooOld;
-        _ = d.cuDevicePrimaryCtxSetFlags_v2(c.device, blocking_sync);
+        _ = d.cuDevicePrimaryCtxSetFlags_v2(c.device, if (c.spin) spins else blocking_sync);
         try c.check("cuDevicePrimaryCtxRetain", d.cuDevicePrimaryCtxRetain(&c.context, c.device));
         errdefer c.close();
         try c.here();
@@ -1413,7 +1418,14 @@ pub const Part = struct {
         const all = [_]Job{ .{ .h = &l.q, .to = p.q, .line = q_line }, .{ .h = &l.k, .to = p.k, .line = k_line }, .{ .h = &l.v, .to = p.v, .line = k_line }, .{ .h = &l.attention_gate, .to = p.gate, .line = wide } };
         try p.times(&s.work, p.normed[s.how], width, all[0..if (p.smooth and l.attention_gate.out > 0) 4 else 3]);
         const turning = if (m.still(layer)) 0 else turned;
-        if (l.q_norm != 0 and m.family.norms_after) {
+        // Answers alone: what follows is one kernel, not five.
+        const alone = p.smooth and ask.pieces.len == 1 and !ask.pieces[0].prompt;
+        const at_once = alone and l.q_norm != 0 and !m.family.norms_after and p.plan.kind == .f16 and m.head == 128 and size == 128 and (turning == 0 or turning == 64) and q_size == heads * m.head and k_size == groups * m.head;
+        if (at_once) {
+            var r = argsOf(.{ p.q, l.q_norm, p.heads, p.k, l.k_norm, l.memory, p.v, values, table, p.rows }, .{ n, heads, groups, q_line, k_line, together, shape.places, both, turning }, m.eps);
+            r.f[1] = 0;
+            try p.rounds.readied(c, r);
+        } else if (l.q_norm != 0 and m.family.norms_after) {
             try c.team(.norm, argsOf(.{ p.q, l.q_norm, p.q }, .{ q_size, n, 1, q_line, q_line, 0 }, m.eps));
             try c.team(.norm, argsOf(.{ p.k, l.k_norm, p.k }, .{ k_size, n, 1, k_line, k_line, 0 }, m.eps));
         } else if (l.q_norm != 0) {
@@ -1423,8 +1435,8 @@ pub const Part = struct {
         // Of all heads, when all had to be made, its own.
         const q = p.q + 4 * m.head * if (q_size > heads * m.head) p.cut.first_head else 0;
         const k = p.k + 4 * m.head * if (k_size > groups * m.head) p.cut.first_group else 0;
-        if (ask.pieces.len == 0) try p.rounds.turn(c, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
-        if (p.plan.kind == .f16) {
+        if (at_once) {} else if (ask.pieces.len == 0) try p.rounds.turn(c, pairs * heads, argsOf(.{ q, p.heads, table }, .{ m.head, heads, q_line, together, n, 0, size, turning }, 0));
+        if (at_once) {} else if (p.plan.kind == .f16) {
             try p.rounds.turn(c, pairs * groups, argsOf(.{ k, l.memory, table, p.v, values, p.rows }, .{ m.head, groups, k_line, together, shape.places, both, size, turning }, 0));
         } else {
             try p.rounds.turn(c, pairs * groups, argsOf(.{ k, p.loose[0], table, p.v, p.loose[1] }, .{ m.head, groups, k_line, together, n, 0, size, turning }, 0));
@@ -1436,7 +1448,7 @@ pub const Part = struct {
         if (ask.prompt) a.p[4] = 0;
         a.p[5] = p.plan.block - 1;
         a.f[1] = m.attention_cap;
-        if (ask.pieces.len > 0) try p.attendPieces(ask, a, q, q_line, table, turning, together) else try c.team(switch (p.plan.kind) {
+        if (ask.pieces.len > 0) try p.attendPieces(ask, a, q, q_line, table, turning, together, at_once, alone and gated) else try c.team(switch (p.plan.kind) {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
         if (gated and p.smooth) {
@@ -1451,7 +1463,7 @@ pub const Part = struct {
     /// Attention for rows of several conversations: each piece of a prompt by
     /// itself, on the tensor cores, and the tokens of answers together. `a` is
     /// what it would be for all rows at once, whose keys are kept already.
-    fn attendPieces(p: *Part, ask: *const decoder.Ask, a: Args, q: u64, q_line: usize, table: u64, turning: usize, together: u32) Error!void {
+    fn attendPieces(p: *Part, ask: *const decoder.Ask, a: Args, q: u64, q_line: usize, table: u64, turning: usize, together: u32, ready: bool, gated: bool) Error!void {
         const c = &p.card;
         const m = p.m.?;
         const heads: usize = a.n[3];
@@ -1459,7 +1471,7 @@ pub const Part = struct {
         const bytes: usize = if (a.n[8] == @backingInt(kernels.Store.f32)) 4 else 2;
         for (ask.pieces) |piece| {
             const at = p.heads + 2 * piece.from * heads * size;
-            try p.rounds.turn(c, piece.count * m.head / 2 * heads, argsOf(.{ q + 4 * piece.from * q_line, at, table + 8 * piece.from * turning }, .{ m.head, heads, q_line, together, piece.count, 0, size, turning }, 0));
+            if (!ready) try p.rounds.turn(c, piece.count * m.head / 2 * heads, argsOf(.{ q + 4 * piece.from * q_line, at, table + 8 * piece.from * turning }, .{ m.head, heads, q_line, together, piece.count, 0, size, turning }, 0));
             const rows = ask.rows[piece.from..][0..piece.count];
             var b = a;
             b.p[0] = at;
@@ -1479,7 +1491,7 @@ pub const Part = struct {
             var longest: usize = 0;
             for (rows) |row| longest = @max(longest, @min(row.place + 1, a.n[9]));
             const done = p.rounds.on() and switch (p.plan.kind) {
-                inline else => |kind| try p.rounds.look(c, @field(kernels.Kept, @tagName(kind)), b, longest),
+                inline else => |kind| try p.rounds.look(c, @field(kernels.Kept, @tagName(kind)), b, longest, gated),
             };
             if (!done) try c.team(switch (p.plan.kind) {
                 inline else => |kind| @field(kernels.Team, "look_" ++ @tagName(kind)),

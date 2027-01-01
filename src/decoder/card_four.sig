@@ -129,6 +129,9 @@ pub fn rowOf(x: []const f32, to: []u8) void {
     to[x.len / 2 + x.len / 16 ..][0..4].* = @bitCast(most / top);
 }
 
+/// Threads of a block of the kernels between two products.
+const staff = serve.foresight.crew;
+
 /// What `Settle` of card_serve.sig ends with: the sums lie in `s`, `by` and the
 /// factors at `gains` make the norm of them, which goes to `row` of `to`.
 pub inline fn settled(t: u32, width: u32, by: f32, gains: u64, to: u64, row: u32, s: Shared) void {
@@ -137,19 +140,19 @@ pub inline fn settled(t: u32, width: u32, by: f32, gains: u64, to: u64, row: u32
     const pieces = width / 4;
     var most: f32 = 1e-12;
     var i = t;
-    while (i < pieces) : (i += 4 * k.threads) {
+    while (i < pieces) : (i += 4 * staff) {
         var gain: [4]Four = undefined;
-        inline for (UpTo(4).all) |j| gain[j] = at(Four, gains)[@min(i + j * k.threads, pieces - 1)];
-        inline for (UpTo(4).all) |j| if (i + j * k.threads < pieces) inline for (UpTo(4).all) |l| {
-            const y = s[(i + j * k.threads) * 4 + l] * by * gain[j][l];
-            s[(i + j * k.threads) * 4 + l] = y;
+        inline for (UpTo(4).all) |j| gain[j] = at(Four, gains)[@min(i + j * staff, pieces - 1)];
+        inline for (UpTo(4).all) |j| if (i + j * staff < pieces) inline for (UpTo(4).all) |l| {
+            const y = s[(i + j * staff) * 4 + l] * by * gain[j][l];
+            s[(i + j * staff) * 4 + l] = y;
             most = @max(most, @abs(y));
         };
     }
     most = mostOfAll(t, s, marks, most);
     const up = top / most;
     i = t;
-    while (i / 32 * 32 < pieces) : (i += k.threads) {
+    while (i / 32 * 32 < pieces) : (i += staff) {
         var y: [4]f32 = undefined;
         var high: f32 = 0;
         inline for (UpTo(4).all) |l| {
@@ -166,12 +169,13 @@ pub inline fn settled(t: u32, width: u32, by: f32, gains: u64, to: u64, row: u32
     }
     if (t == 0) at(f32, scaleAt(to, row, width))[0] = most / top;
 }
-/// The highest over all threads; `marks`: four words of `s` that are free.
+/// The highest over all threads; `marks`: a word of `s` for each warp.
 inline fn mostOfAll(t: u32, s: Shared, marks: u32, x: f32) f32 {
     const mine = k.mostOf32(x);
     if (t % 32 == 0) s[marks + t / 32] = mine;
     wait();
-    const most = @max(@max(s[marks], s[marks + 1]), @max(s[marks + 2], s[marks + 3]));
+    var most = s[marks];
+    inline for (UpTo(staff / 32).all) |i| most = @max(most, s[marks + i]);
     wait();
     return most;
 }
@@ -218,28 +222,30 @@ pub const teams = struct {
         return struct {
             pub const widest = 20480;
             const From = if (gated) serve.teams.gate else serve.teams.level;
-            pub const words = widest / 2 + 4;
+            pub const crew = staff;
+            pub const words = widest / 2 + staff / 32;
             /// Sixteens that a thread asks for before it needs the first.
             const ahead = 4;
             pub fn blocks(a: Args) u32 {
-                return a.n[2];
+                return a.n[2] + serve.foresight.blocksOf(a);
             }
             inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
+                if (row >= a.n[2]) return serve.foresight.run(t, row - a.n[2], a);
                 const in = a.n[0];
                 var y: [16]f32 = undefined;
                 var most: f32 = 1e-12;
                 var i = t * 16;
                 if (gated and a.n[4] != 0) {
-                    while (i < in) : (i += ahead * k.threads * 16) {
+                    while (i < in) : (i += ahead * staff * 16) {
                         const Words = @Vector(4, u32);
                         var g: [ahead][2]Words = undefined;
                         var u: [ahead][2]Words = undefined;
                         inline for (UpTo(ahead).all) |j| inline for (UpTo(2).all) |h| {
-                            const start = 2 * (@as(u64, row) * a.n[1] + @min(i + j * k.threads * 16, in - 16)) + h * 16;
+                            const start = 2 * (@as(u64, row) * a.n[1] + @min(i + j * staff * 16, in - 16)) + h * 16;
                             g[j][h] = at(Words, a.p[0] + start)[0];
                             u[j][h] = at(Words, a.p[2] + start)[0];
                         };
-                        inline for (UpTo(ahead).all) |j| if (i + j * k.threads * 16 < in) inline for (UpTo(2).all) |h| inline for (UpTo(2).all) |q| {
+                        inline for (UpTo(ahead).all) |j| if (i + j * staff * 16 < in) inline for (UpTo(2).all) |h| inline for (UpTo(2).all) |q| {
                             var two: [2]u32 = undefined;
                             inline for (UpTo(2).all) |l| {
                                 const from = g[j][h][q * 2 + l];
@@ -249,10 +255,10 @@ pub const teams = struct {
                                 most = @max(most, @max(@abs(low), @abs(high)));
                                 two[l] = k.twoBrains(low, high);
                             }
-                            k.putEight(s, (i + j * k.threads * 16) / 2 + h * 4 + q * 2, two);
+                            k.putEight(s, (i + j * staff * 16) / 2 + h * 4 + q * 2, two);
                         };
                     }
-                } else while (i < in) : (i += k.threads * 16) {
+                } else while (i < in) : (i += staff * 16) {
                     if (gated) {
                         From.bend(a, row, i, &y);
                     } else From.open(a.p[0] + 2 * (@as(u64, row) * a.n[1] + i), &y);
@@ -262,7 +268,7 @@ pub const teams = struct {
                 most = mostOfAll(t, s, widest / 2, most);
                 const up = top / most;
                 i = t * 16;
-                while (i < in) : (i += k.threads * 16) {
+                while (i < in) : (i += staff * 16) {
                     var high: f32 = 0;
                     inline for (UpTo(4).all) |j| {
                         const two = k.getEight([2]u32, s, i / 2 + j * 2);
@@ -299,7 +305,9 @@ pub const teams = struct {
             const pitch = if (side == 256) 20 else 24;
             const scales = depth / 8;
             const stage = (side + columns) * pitch;
-            pub const words = 2 * stage;
+            /// As of `Even` of card_serve.sig.
+            pub const stages = if (side <= 32) 4 else 2;
+            pub const words = stages * stage;
             const Pair = @Vector(2, u32);
             const Mine = struct { w: u64, out: u64, count: u32, out_line: u32, row: u32, column: u32, scale: f32 };
             inline fn spansOf(a: Args) u32 {
@@ -353,16 +361,15 @@ pub const teams = struct {
                 const right = if (side >= 128) ((t / 32) % 4) * 32 else t / 32 * 16;
                 const below = if (side >= 128) t / 128 * (side / 2) else 0;
                 var c: [downs][acrosses][4]f32 = @splat(@splat(@splat(0)));
-                bring(t, &m, a, both, first);
+                inline for (UpTo(stages - 1).all) |i| if (first + i * depth < end) bring(t, &m, a, both + i * stage, first + i * depth);
                 var from: u32 = first;
                 var turn: u32 = 0;
                 while (from < end) : (from += depth) {
-                    const s = both + turn;
-                    turn = stage - turn;
-                    if (from + depth < end) {
-                        bring(t, &m, a, both + turn, from + depth);
-                        serve.arrived(1);
-                    } else serve.arrived(0);
+                    const s = both + turn * stage;
+                    const last = (stages - 1) * depth;
+                    if (from + last < end) bring(t, &m, a, both + ((turn + stages - 1) % stages) * stage, from + last);
+                    turn = (turn + 1) % stages;
+                    serve.arrivedBut(stages - 1, (end - from - 1) / depth);
                     wait();
                     var w: [acrosses][2]Pair = undefined;
                     var w_scales: [acrosses]u32 = undefined;

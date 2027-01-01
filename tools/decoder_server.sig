@@ -86,9 +86,11 @@ pub const Slot = struct {
 
     /// What the next tokens may be, and how many the small model has read.
     /// Of those found only `guess_count` are read with the next token.
-    guesses: [guess.most]u32 = undefined,
-    kinds: [guess.most]u8 = undefined,
-    chances: [guess.most]f32 = undefined,
+    guesses: [guess.reach]u32 = undefined,
+    kinds: [guess.reach]u8 = undefined,
+    chances: [guess.reach]f32 = undefined,
+    /// What the conversation would have said next where the drafter was asked.
+    looked: ?struct { place: usize, token: u32, kind: u8 } = null,
     found: usize = 0,
     guess_count: usize = 0,
     /// The small model was asked, and what that took, in passes.
@@ -1198,18 +1200,21 @@ pub const Server = struct {
             const most = @min(slot.trust.most, slot.limit - slot.written() - 1);
             if (most == 0) continue;
             if (s.e.look_up) {
-                const same = guess.lookUp(slot.tokens[0..slot.len], slot.guesses[0..most]);
+                const far = if (s.rounds.on) @min(@max(most, s.e.decoder.plan.reach), slot.limit - slot.written() - 1) else most;
+                const same = guess.lookUp(slot.tokens[0..slot.len], slot.guesses[0..far]);
                 // What follows may be a recording, which nobody writes.
-                const words = for (slot.guesses[0..most], 0..) |token, i| {
+                const words = for (slot.guesses[0..far], 0..) |token, i| {
                     if (ears.isSound(token)) break i;
-                } else most;
+                } else far;
                 if (same > 0 and words > 0) {
                     slot.found = words;
                     for (slot.kinds[0..words], slot.chances[0..words], same..) |*kind, *chance, n| {
                         kind.* = guess.kindOfMatch(n);
                         chance.* = slot.trust.chance(kind.*);
                     }
-                    if (s.cost.best(answers, answers, slot.chances[0..words]) > 0) continue;
+                    const drafts = s.rounds.on and s.e.drafter != null and slot.trust.rest == 0 and !slot.hears();
+                    if (if (drafts) s.cost.instead(answers, slot.chances[0..words], slot.trust.drawn, s.passes.each(answers) / s.cost.unit) else s.cost.best(answers, answers, slot.chances[0..words]) > 0) continue;
+                    slot.looked = .{ .place = slot.len, .token = slot.guesses[0], .kind = slot.kinds[0] };
                 }
             }
             // The small model has no ears.

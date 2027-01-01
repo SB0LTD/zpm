@@ -120,3 +120,27 @@ test "quantize: importance moves the error away from the columns that matter" {
     }
     try testing.expect(even < odd);
 }
+
+test "quantize: Q4_K read many at once is what one at a time gives" {
+    var random: std.Random.DefaultPrng = .init(11);
+    for (0..50) |_| {
+        var block: [144]u8 = undefined;
+        random.random().bytes(&block);
+        // Two factors that are numbers.
+        for ([_]usize{ 1, 3 }) |i| block[i] = (block[i] & 0x80) | (block[i] & 0x3b);
+        var out: [256]f32 = undefined;
+        try q.decodeRow(.q4_k, &block, &out);
+        const d: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+        const m: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[2..4], .little)));
+        for (out, 0..) |x, i| {
+            const group = i / 32;
+            const s = block[4..16];
+            const scale = if (group < 4) s[group] & 63 else (s[group + 4] & 15) | ((s[group - 4] >> 6) << 4);
+            const floor = if (group < 4) s[group + 4] & 63 else (s[group + 4] >> 4) | ((s[group] >> 6) << 4);
+            const byte = block[16 + 32 * (i / 64) + i % 32];
+            const number = if (group % 2 == 0) byte & 15 else byte >> 4;
+            const expected = d * @as(f32, @floatFromInt(scale)) * @as(f32, @floatFromInt(number)) - m * @as(f32, @floatFromInt(floor));
+            try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(x)));
+        }
+    }
+}

@@ -181,6 +181,7 @@ pub const Cards = struct {
             p.begin(m, plan);
             p.share = wish.shares[i];
             const place = if (named) driver.find(wish.list[i], real) orelse return error.NoSuchCard else i;
+            p.card.spin = plan.spin;
             p.card.open(driver, place) catch |err| {
                 if (err == error.TooOld) c.say("the card has no tensor cores for bf16") else c.say(p.card.trouble());
                 if (named) c.leave(p, if (err == error.TooOld) "it has no tensor cores for bf16" else "its driver refused");

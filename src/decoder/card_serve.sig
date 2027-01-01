@@ -299,6 +299,11 @@ inline fn gather(comptime turned: bool, from: anytype) [4]u32 {
 pub inline fn arrived(comptime n: u32) void {
     asm volatile (std.fmt.comptimePrint("cp.async.wait_group {d};", .{n}) ::: .{ .memory = true });
 }
+/// The same for a number that is known only now: at most `most` are missing.
+pub inline fn arrivedBut(comptime most: u32, n: u32) void {
+    if (n >= most) return arrived(most);
+    inline for (UpTo(most).all) |i| if (n == i) arrived(i);
+}
 /// Bytes of a row of x as `level` leaves it: `in` is a multiple of 256.
 pub inline fn evenLine(in: u32) u32 {
     return in + (in / 32 + 15) / 16 * 16;
@@ -346,6 +351,39 @@ pub inline fn addSpans(comptime downs: u32, comptime acrosses: u32, comptime cre
     }
     return true;
 }
+/// Blocks that a kernel for few rows has beside its own: they read weights of
+/// the next product, so that these lie in the card's cache when it begins. The
+/// card's memory would be idle meanwhile. p5 to p8: where matrices begin; n8 to
+/// n11: how many pieces of 256 bytes of each.
+pub const foresight = struct {
+    /// Threads of a block of the small kernels, and pieces that each reads.
+    pub const crew = 256;
+    const each = 2;
+    pub fn blocks(pieces: u32) u32 {
+        return (pieces + each * crew - 1) / (each * crew);
+    }
+    pub fn blocksOf(a: Args) u32 {
+        return blocks(a.n[8] + a.n[9] + a.n[10] + a.n[11]);
+    }
+    pub inline fn run(t: u32, block: u32, a: Args) void {
+        bring(t, block, a.p[5..9].*, a.n[8..12].*);
+    }
+    pub inline fn bring(t: u32, block: u32, p: [4]u64, n: [4]u32) void {
+        var all: u32 = 0;
+        inline for (UpTo(each).all) |k4| {
+            var left = (block * each + k4) * crew + t;
+            var from: u64 = 0;
+            inline for (UpTo(4).all) |j| if (from == 0) {
+                if (left < n[j]) from = p[j] + 256 * @as(u64, left) else left -= n[j];
+            };
+            if (from != 0) inline for (UpTo(8).all) |j| {
+                all ^= at(u32, from + 32 * j)[0];
+            };
+        }
+        // What nobody looks at would not be read. (No matrix begins at 1.)
+        if (p[3] == 1) at(u32, p[0])[t] = all;
+    }
+};
 /// Columns of a block of `Even`.
 pub const even_columns = 128;
 /// A matrix for `Even` lies as its blocks read it: of every 128 of its rows,
@@ -749,13 +787,15 @@ pub const teams = struct {
     pub const level = Level(false);
     /// The same of what `gated` of card_kernels.sig makes, without a way
     /// through the card's memory. p0: gate, p2: up (f32 both), n3: how the gate
-    /// is bent.
+    /// is bent. n4: 0, or up is what `unite` would make of so many spans at p3,
+    /// of heads with 128 numbers; then n6: heads that share a group, n7: heads.
     pub const gate = Level(true);
     fn Level(comptime gated: bool) type {
         return struct {
+            pub const crew = foresight.crew;
             pub const words = 1;
             pub fn blocks(a: Args) u32 {
-                return a.n[2];
+                return a.n[2] + foresight.blocksOf(a);
             }
             pub inline fn open(from: u64, y: *[16]f32) void {
                 inline for (UpTo(2).all) |j| {
@@ -772,18 +812,50 @@ pub const teams = struct {
                 var u: [4]@Vector(4, f32) = undefined;
                 inline for (UpTo(4).all) |j| {
                     g[j] = at(@Vector(4, f32), a.p[0] + start)[j];
-                    u[j] = at(@Vector(4, f32), a.p[2] + start)[j];
+                    if (a.n[4] == 0) u[j] = at(@Vector(4, f32), a.p[2] + start)[j];
                 }
+                if (a.n[4] != 0) u = united(a, row, i);
                 inline for (UpTo(16).all) |j| y[j] = k.bent(a.n[3], g[j / 4][j % 4]) * u[j / 4][j % 4];
             }
+            /// Sixteen numbers as `unite` makes them.
+            inline fn united(a: Args, row: u32, i: u32) [4]@Vector(4, f32) {
+                const Four = @Vector(4, f32);
+                const head = i / 128;
+                const shared = a.n[6];
+                const each = (shared + gaze_heads - 1) / gaze_heads;
+                const inside = head % shared;
+                const pack = row * (a.n[7] / shared * each) + head / shared * each + inside / gaze_heads;
+                const from = a.p[3] + 4 * (@as(u64, pack * a.n[4]) * gaze_room + (inside % gaze_heads) * gaze_line);
+                var most: f32 = -3.0e38;
+                var span: u32 = 0;
+                while (span < a.n[4]) : (span += 1) most = @max(most, at(f32, from + 4 * @as(u64, span) * gaze_room)[128]);
+                var x: [4]Four = @splat(@splat(0));
+                var sum: f32 = 0;
+                span = 0;
+                while (span < a.n[4]) : (span += 1) {
+                    const one = from + 4 * @as(u64, span) * gaze_room;
+                    const by = k.exp(at(f32, one)[128] - most);
+                    // (the lines of heads are not whole fours apart)
+                    inline for (UpTo(4).all) |j| inline for (UpTo(2).all) |h| {
+                        const two = at(@Vector(2, f32), one + 4 * (i % 128) + 16 * j)[h];
+                        x[j][h * 2] += by * two[0];
+                        x[j][h * 2 + 1] += by * two[1];
+                    };
+                    sum += by * at(f32, one)[129];
+                }
+                // (divided as there: the last bit counts, since these become bytes)
+                inline for (UpTo(4).all) |j| x[j] /= @splat(sum);
+                return x;
+            }
             inline fn run(t: u32, block: u32, a: Args, _: Shared) void {
+                if (block >= a.n[2]) return foresight.run(t, block - a.n[2], a);
                 const in = a.n[0];
                 const from = a.p[0] + 2 * @as(u64, block) * a.n[1];
                 var y: [16]f32 = undefined;
                 var i = t * 16;
                 // Sixteen threads share the 256 numbers of a sum. All of a warp go
                 // round as often.
-                while (i / 512 * 512 < in) : (i += threads * 16) {
+                while (i / 512 * 512 < in) : (i += crew * 16) {
                     if (i >= in) y = @splat(0) else if (gated) bend(a, block, i, &y) else open(from + 2 * @as(u64, i), &y);
                     var most: f32 = 1e-30;
                     inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
@@ -808,6 +880,77 @@ pub const teams = struct {
         };
     }
 
+    /// Questions and keys through their norms, turned and where attention wants
+    /// them, and the values beside the keys: `norm` and `turn` of
+    /// card_kernels.sig for both, for heads of 128 numbers of which all pairs
+    /// turn or none. Each warp has one head of a row. p: questions, factors of
+    /// their norm, where they go, keys, factors, where they go, values, where
+    /// they go, cosines and sines, slot and place of each row. n: rows, heads,
+    /// groups, lengths of the lines of questions and of keys, 1 if neighbours
+    /// turn together, places of a group, groups of a slot, pairs that turn. f0:
+    /// what the norms add.
+    pub const readied = struct {
+        pub const words = 1;
+        const Two = @Vector(2, f32);
+        pub fn blocks(a: Args) u32 {
+            return (a.n[0] * (a.n[1] + a.n[2]) + threads / 32 - 1) / (threads / 32);
+        }
+        inline fn halves(to: u64, x: Two) void {
+            at(u32, to)[0] = k.toHalf(x[0]) | (k.toHalf(x[1]) << 16);
+        }
+        inline fn run(t: u32, block: u32, a: Args, _: Shared) void {
+            const lane = t % 32;
+            const unit = block * (threads / 32) + t / 32;
+            const asks = a.n[0] * a.n[1];
+            if (unit >= asks + a.n[0] * a.n[2]) return;
+            const key = unit >= asks;
+            const row = if (key) (unit - asks) / a.n[2] else unit / a.n[1];
+            const head = if (key) (unit - asks) % a.n[2] else unit % a.n[1];
+            const apart = a.n[5] == 0 and a.n[8] != 0;
+            const one: u32 = if (apart) lane * 2 else lane * 4;
+            const two: u32 = if (apart) one + 64 else one + 2;
+            const line: u64 = if (key) a.n[4] else a.n[3];
+            const start = 4 * (row * line + head * 128);
+            const from = start + if (key) a.p[3] else a.p[0];
+            const gain = if (key) a.p[4] else a.p[1];
+            var x = at(Two, from + 4 * one)[0];
+            var y = at(Two, from + 4 * two)[0];
+            const g = at(Two, gain + 4 * one)[0];
+            const h = at(Two, gain + 4 * two)[0];
+            // (where neighbours turn together, added in the order of `norm`, so
+            // that the last bit is the same)
+            const by = 1 / @sqrt(k.sumOf32(x[0] * x[0] + x[1] * x[1] + y[0] * y[0] + y[1] * y[1]) / 128 + a.f[0]);
+            inline for (UpTo(2).all) |j| {
+                x[j] = x[j] * by * g[j];
+                y[j] = y[j] * by * h[j];
+            }
+            if (a.n[8] != 0) {
+                const turns = at(@Vector(4, f32), a.p[8] + 8 * @as(u64, row) * a.n[8])[lane];
+                // (from copies: a number is written before the next is made)
+                const u = x;
+                const v = y;
+                if (apart) {
+                    inline for (UpTo(2).all) |j| {
+                        x[j] = u[j] * turns[j * 2] - v[j] * turns[j * 2 + 1];
+                        y[j] = u[j] * turns[j * 2 + 1] + v[j] * turns[j * 2];
+                    }
+                } else {
+                    x[0] = u[0] * turns[0] - u[1] * turns[1];
+                    x[1] = u[0] * turns[1] + u[1] * turns[0];
+                    y[0] = v[0] * turns[2] - v[1] * turns[3];
+                    y[1] = v[0] * turns[3] + v[1] * turns[2];
+                }
+            }
+            const spot = if (key) k.placeOf(a.p[9], row, a.n[7], head, a.n[6]) else @as(u64, head) * a.n[0] + row;
+            const to = 2 * 128 * spot;
+            halves((if (key) a.p[5] else a.p[2]) + to + 2 * one, x);
+            halves((if (key) a.p[5] else a.p[2]) + to + 2 * two, y);
+            if (!key) return;
+            halves(a.p[7] + to + 2 * one, at(Two, a.p[6] + start + 4 * one)[0]);
+            halves(a.p[7] + to + 2 * two, at(Two, a.p[6] + start + 4 * two)[0]);
+        }
+    };
+
     /// A row of the model between two parts of a layer, all at once: what the
     /// last part gave goes through its norm and is added, and the norm of the
     /// sum becomes bytes as of `level`. A block makes one row.
@@ -818,6 +961,7 @@ pub const teams = struct {
     /// `four`: the norm of the sum becomes 4 bits, as of card_four.sig.
     pub fn Settle(comptime four: bool) type {
         return struct {
+            pub const crew = foresight.crew;
             pub const widest = 8192;
             const warps = widest / 128;
             const marks = widest;
@@ -825,18 +969,20 @@ pub const teams = struct {
             const Four = @Vector(4, f32);
             const ahead = 8;
             pub fn blocks(a: Args) u32 {
-                return a.n[1];
+                return a.n[1] + foresight.blocksOf(a);
             }
             /// The sum over all threads.
             inline fn whole(t: u32, s: Shared, x: f32) f32 {
                 const mine = k.sumOf32(x);
                 if (t % 32 == 0) s[marks + t / 32] = mine;
                 wait();
-                const sum = s[marks] + s[marks + 1] + s[marks + 2] + s[marks + 3];
+                var sum: f32 = 0;
+                inline for (UpTo(crew / 32).all) |i| sum += s[marks + i];
                 wait();
                 return sum;
             }
             pub inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
+                if (row >= a.n[1]) return foresight.run(t, row - a.n[1], a);
                 const width = a.n[0];
                 const pieces = width / 4;
                 const start = 4 * @as(u64, row) * width;
@@ -846,10 +992,10 @@ pub const teams = struct {
                 var sum: f32 = 0;
                 var i = t;
                 if (a.p[3] != 0 and a.p[4] != 0) {
-                    while (i < pieces) : (i += ahead * threads) {
+                    while (i < pieces) : (i += ahead * crew) {
                         var z: [ahead]Four = undefined;
-                        inline for (UpTo(ahead).all) |j| z[j] = given[@min(i + j * threads, pieces - 1)];
-                        inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                        inline for (UpTo(ahead).all) |j| z[j] = given[@min(i + j * crew, pieces - 1)];
+                        inline for (UpTo(ahead).all) |j| if (i + j * crew < pieces) {
                             sum += @reduce(.Add, z[j] * z[j]);
                         };
                     }
@@ -857,19 +1003,19 @@ pub const teams = struct {
                 }
                 sum = 0;
                 i = t;
-                while (i < pieces) : (i += ahead * threads) {
+                while (i < pieces) : (i += ahead * crew) {
                     var y: [ahead]Four = undefined;
                     var z: [ahead]Four = undefined;
                     inline for (UpTo(ahead).all) |j| {
-                        const piece = @min(i + j * threads, pieces - 1);
+                        const piece = @min(i + j * crew, pieces - 1);
                         y[j] = x[piece];
                         if (a.p[3] != 0) {
                             z[j] = given[piece];
                             if (a.p[4] != 0) z[j] *= at(Four, a.p[4])[piece];
                         }
                     }
-                    inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                        const piece = i + j * threads;
+                    inline for (UpTo(ahead).all) |j| if (i + j * crew < pieces) {
+                        const piece = i + j * crew;
                         var all = y[j];
                         if (a.p[3] != 0) {
                             all += z[j] * @as(Four, @splat(by));
@@ -883,11 +1029,11 @@ pub const teams = struct {
                 if (four) return @import("card_four.sig").settled(t, width, by, a.p[1], a.p[2], row, s);
                 // The highest of every 256: two warps have 128 each.
                 i = t;
-                while (i / 32 * 32 < pieces) : (i += ahead * threads) {
+                while (i / 32 * 32 < pieces) : (i += ahead * crew) {
                     var gain: [ahead]Four = undefined;
-                    inline for (UpTo(ahead).all) |j| gain[j] = at(Four, a.p[1])[@min(i + j * threads, pieces - 1)];
-                    inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                        const piece = i + j * threads;
+                    inline for (UpTo(ahead).all) |j| gain[j] = at(Four, a.p[1])[@min(i + j * crew, pieces - 1)];
+                    inline for (UpTo(ahead).all) |j| if (i + j * crew < pieces) {
+                        const piece = i + j * crew;
                         var most: f32 = 1e-30;
                         inline for (UpTo(4).all) |l| {
                             const y = s[piece * 4 + l] * by * gain[j][l];
@@ -900,7 +1046,7 @@ pub const teams = struct {
                 }
                 wait();
                 i = t;
-                while (i < pieces) : (i += threads) {
+                while (i < pieces) : (i += crew) {
                     const half = i / 64 * 2;
                     const up = 127 / @max(s[marks + half], s[marks + half + 1]);
                     var word: u32 = 0;
@@ -943,9 +1089,11 @@ pub const teams = struct {
             const pitch = depth / 4 + 8;
             const slim = depth / 8 + 8;
             const beside = depth / 4;
-            /// One piece is worked on while the next comes.
+            /// One piece is worked on while the next ones come: blocks for few
+            /// rows are done with one sooner than the memory answers.
+            pub const stages = if (side <= 32) 4 else 2;
             const stage = side * pitch + columns * slim;
-            pub const words = 2 * stage;
+            pub const words = stages * stage;
             const Two = @Vector(2, f32);
             const Pair = @Vector(2, u32);
             const Mine = struct { w: u64, out: u64, count: u32, out_line: u32, row: u32, column: u32 };
@@ -1005,17 +1153,16 @@ pub const teams = struct {
                 const right = if (side == 128) ((t / 32) % 4) * 32 else t / 32 * 16;
                 const below = if (side == 128) t / 128 * 64 else 0;
                 var c: [downs][acrosses][4]f32 = @splat(@splat(@splat(0)));
-                bring(t, &m, a, both, first);
+                inline for (UpTo(stages - 1).all) |i| if (first + i * depth < end) bring(t, &m, a, both + i * stage, first + i * depth);
                 var from: u32 = first;
                 var turn: u32 = 0;
                 var v: [downs][acrosses][4]u32 = undefined;
                 while (from < end) : (from += depth) {
-                    const s = both + turn;
-                    turn = stage - turn;
-                    if (from + depth < end) {
-                        bring(t, &m, a, both + turn, from + depth);
-                        arrived(1);
-                    } else arrived(0);
+                    const s = both + turn * stage;
+                    const last = (stages - 1) * depth;
+                    if (from + last < end) bring(t, &m, a, both + ((turn + stages - 1) % stages) * stage, from + last);
+                    turn = (turn + 1) % stages;
+                    arrivedBut(stages - 1, (end - from - 1) / depth);
                     wait();
                     var r: [acrosses][2]Pair = undefined;
                     inline for (UpTo(acrosses).all) |n| {
@@ -1228,10 +1375,15 @@ pub const teams = struct {
         inline fn packsOf(a: Args) u32 {
             return a.n[3] / a.n[4] * ((a.n[4] + gaze_heads - 1) / gaze_heads);
         }
-        pub fn blocks(a: Args) u32 {
+        inline fn own(a: Args) u32 {
             return a.n[11] * packsOf(a) * a.n[1];
         }
+        /// And blocks as of `foresight`: p7, and in p8 how many pieces.
+        pub fn blocks(a: Args) u32 {
+            return own(a) + foresight.blocks(@intCast(a.p[8]));
+        }
         inline fn run(t: u32, index: u32, a: Args, both: Shared) void {
+            if (index >= own(a)) return foresight.bring(t, index - own(a), .{ a.p[7], 0, 0, 0 }, .{ @truncate(a.p[8]), 0, 0, 0 });
             const packs = packsOf(a);
             const span = index % a.n[1];
             const pack = (index / a.n[1]) % packs;
@@ -1289,8 +1441,8 @@ pub const teams = struct {
                     var m = most;
                     inline for (UpTo(8).all) |n| inline for (UpTo(4).all) |i| {
                         const column = key + n * 8 + Hold.c(lane, i)[1];
-                        const own = place + warp;
-                        c[n][i] = if (column <= own and column < end and own < column + a.n[9]) k.capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
+                        const mine = place + warp;
+                        c[n][i] = if (column <= mine and column < end and mine < column + a.n[9]) k.capped(c[n][i] * a.f[0], a.f[1]) else -3.0e38;
                         m[i >> 1] = @max(m[i >> 1], c[n][i]);
                     };
                     var by: [2]f32 = undefined;
@@ -1523,6 +1675,10 @@ pub const teams = struct {
     /// are 0xffffffff. f0, f1: factor and limit of the scores, for the sum
     /// alone; what goes out is without them.
     pub const top = struct {
+        /// Few rows leave the card room for many threads each, and many rows do
+        /// not mind them.
+        pub const crew = 512;
+        const warps = crew / 32;
         const bins = 512;
         const steps = 32;
         /// Scores that a thread asks for before it needs the first, in pieces
@@ -1533,7 +1689,7 @@ pub const teams = struct {
         const Four = @Vector(4, f32);
         /// Which word the `j`-th of them is, those of `i`.
         inline fn wordOf(i: u32, j: u32) u32 {
-            return i + j / near * (near * threads) + j % near;
+            return i + j / near * (near * crew) + j % near;
         }
         inline fn some(from: u64, i: u32, count: u32) [ahead]f32 {
             var x: [ahead]f32 = undefined;
@@ -1543,7 +1699,10 @@ pub const teams = struct {
             }
             return x;
         }
-        const first_bin = 16;
+        // What the warps found, three numbers of each; what all know.
+        const limit = 3 * warps;
+        const taken = limit + 1;
+        const first_bin = limit + 4;
         pub const words = first_bin + bins;
         pub fn blocks(a: Args) u32 {
             return a.n[2];
@@ -1571,6 +1730,11 @@ pub const teams = struct {
             // Small ones decide, and 1 - u has no room for them.
             return if (u < 1e-3) u + u * u / 2 else -k.log(@max(1 - u, 1e-9));
         }
+        inline fn highest(s: Shared, from: u32) f32 {
+            var x = s[from];
+            inline for (UpTo(warps).all) |i| x = @max(x, s[from + i]);
+            return x;
+        }
         inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
             const skip: u32 = @truncate((@as(u64, row) * a.n[1]) % 4);
             const scores = a.p[0] + 4 * (@as(u64, row) * a.n[1] - skip);
@@ -1582,7 +1746,7 @@ pub const teams = struct {
             var most: f32 = -3.0e38;
             var bad: f32 = 0;
             var i = t * near;
-            while (i < count_all) : (i += ahead * threads) {
+            while (i < count_all) : (i += ahead * crew) {
                 const x = some(scores, i, count_all);
                 inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip) {
                     if (x[j] != x[j]) bad = 1;
@@ -1593,15 +1757,14 @@ pub const teams = struct {
             bad = k.mostOf32(bad);
             if (t % 32 == 0) {
                 s[t / 32] = most;
-                s[4 + t / 32] = bad;
+                s[warps + t / 32] = bad;
             }
-            i = first_bin + t;
-            while (i < words) : (i += threads) counts[i] = 0;
+            if (t < bins) counts[first_bin + t] = 0;
             wait();
-            most = @max(@max(s[0], s[1]), @max(s[2], s[3]));
-            bad = @max(@max(s[4], s[5]), @max(s[6], s[7]));
+            most = highest(s, 0);
+            bad = highest(s, warps);
             i = t * near;
-            while (i < count_all) : (i += ahead * threads) {
+            while (i < count_all) : (i += ahead * crew) {
                 const x = some(scores, i, count_all);
                 inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip and !ends(a, wordOf(i, j) - skip)) {
                     const far = below(most, x[j]);
@@ -1613,11 +1776,11 @@ pub const teams = struct {
                 var sum: u32 = 0;
                 var bin: u32 = 0;
                 while (bin < bins and sum + counts[first_bin + bin] <= tops) : (bin += 1) sum += counts[first_bin + bin];
-                s[8] = @floatFromInt(bin);
-                counts[9] = 0;
+                s[limit] = @floatFromInt(bin);
+                counts[taken] = 0;
             }
             wait();
-            const within = s[8];
+            const within = s[limit];
             const high = k.capped(most * a.f[0], a.f[1]);
             const ids = at(u32, to + @offsetOf(Few, "ids"));
             const values = at(f32, to + @offsetOf(Few, "values"));
@@ -1626,11 +1789,11 @@ pub const teams = struct {
             var first: f32 = -3.0e38;
             var drawn: u32 = 0;
             i = t * near;
-            while (i < count_all) : (i += ahead * threads) {
+            while (i < count_all) : (i += ahead * crew) {
                 const x = some(scores, i, count_all);
                 inline for (UpTo(ahead).all) |j| if (wordOf(i, j) < count_all and wordOf(i, j) >= skip and !ends(a, wordOf(i, j) - skip)) {
                     if (below(most, x[j]) < within) {
-                        const spot = @atomicRmw(u32, &counts[9], .Add, 1, .monotonic);
+                        const spot = @atomicRmw(u32, &counts[taken], .Add, 1, .monotonic);
                         ids[spot] = wordOf(i, j) - skip;
                         values[spot] = x[j];
                     } else {
@@ -1652,15 +1815,15 @@ pub const teams = struct {
             const its = first;
             first = k.mostOf32(first);
             wait();
-            const count = counts[9];
+            const count = counts[taken];
             if (t % 32 == 0) {
                 s[t / 32] = left;
-                s[4 + t / 32] = mass;
-                s[10 + t / 32] = first;
+                s[warps + t / 32] = mass;
+                s[2 * warps + t / 32] = first;
             }
             wait();
             // (two that wait equally long: either)
-            if (seed != 0 and its == @max(@max(s[10], s[11]), @max(s[12], s[13]))) at(u32, to + @offsetOf(Few, "drawn"))[0] = drawn;
+            if (seed != 0 and its == highest(s, 2 * warps)) at(u32, to + @offsetOf(Few, "drawn"))[0] = drawn;
             if (t < most_ends) {
                 const id = @as([12]u32, a.n)[4 + t];
                 at(f32, to + @offsetOf(Few, "ends"))[t] = if (id < a.n[0]) at(f32, scores)[skip + id] else -3.0e38;
@@ -1669,13 +1832,15 @@ pub const teams = struct {
                 at(u32, to + @offsetOf(Few, "count"))[0] = count;
                 at(u32, to + @offsetOf(Few, "broken"))[0] = if (bad != 0) 1 else 0;
                 at(f32, to + @offsetOf(Few, "most"))[0] = most;
-                at(f32, to + @offsetOf(Few, "left"))[0] = @max(@max(s[0], s[1]), @max(s[2], s[3]));
-                at(f32, to + @offsetOf(Few, "mass"))[0] = s[4] + s[5] + s[6] + s[7];
+                at(f32, to + @offsetOf(Few, "left"))[0] = highest(s, 0);
+                mass = 0;
+                inline for (UpTo(warps).all) |k_| mass += s[warps + k_];
+                at(f32, to + @offsetOf(Few, "mass"))[0] = mass;
             }
         }
     };
 };
-pub const Team = enum { several, watch, level, gate, settle, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
+pub const Team = enum { readied, several, watch, level, gate, settle, even16, even32, even64, even128, top, gaze_f16, gaze_q8, gaze_q4, tile8_f16, tile8_bf16, tile8_q4_0, tile8_q8_0, tile8_q4_k, tile8_q5_k, tile8_q6_k, tile16_f16, tile16_bf16, tile16_q4_0, tile16_q8_0, tile16_q4_k, tile16_q5_k, tile16_q6_k, tile32_f16, tile32_bf16, tile32_q4_0, tile32_q8_0, tile32_q4_k, tile32_q5_k, tile32_q6_k, tile64_f16, tile64_bf16, tile64_q4_0, tile64_q8_0, tile64_q4_k, tile64_q5_k, tile64_q6_k, tile128_f16, tile128_bf16, tile128_q4_0, tile128_q8_0, tile128_q4_k, tile128_q5_k, tile128_q6_k, whole8_q4_0, whole8_q8_0, whole8_q4_k, whole8_q5_k, whole8_q6_k, whole16_q4_0, whole16_q8_0, whole16_q4_k, whole16_q5_k, whole16_q6_k, whole32_q4_0, whole32_q8_0, whole32_q4_k, whole32_q5_k, whole32_q6_k, whole64_q4_0, whole64_q8_0, whole64_q4_k, whole64_q5_k, whole64_q6_k };
 
 fn Entry(comptime name: []const u8, comptime team: bool) type {
     return struct {
