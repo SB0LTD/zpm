@@ -24,6 +24,7 @@ get() { mkdir -p "$B/models/$1"; curl -sfL --retry 3 -o "$B/models/$1/$2" "https
 get unsloth/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf; get unsloth/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
 for m in "$B"/models/*/*/*.gguf; do echo "== chat"; python3 -I tools/macos/models.py "$B/decoder_engine" "$m" || bad=1; done
 python3 -m venv "$B/py" && "$B/py/bin/pip" -q install numpy 2>&1 | tail -1
-"$B/py/bin/python" tools/macos/media.py "$B" "$B/models" "$B/media" fetch parts looks || bad=1
+# (taking voices apart needs a graphics chip, as on a PC)
+"$B/py/bin/python" tools/macos/media.py "$B" "$B/models" "$B/media" fetch looks || bad=1
 grep -h "python:" "$B"/said/*.txt
 echo "$bad failed"; exit $((bad > 0))
