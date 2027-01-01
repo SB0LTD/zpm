@@ -387,3 +387,29 @@ const small =
 test "GNU C: bits, carries, alignments, kinds of numbers" {
     try t.runsIn(c_test.c17, small, &.{});
 }
+
+test "built-in functions of _Float16 and __float128; prefetch" {
+    try t.runsIn(c_test.c17,
+        \\_Static_assert(__builtin_fabsf16(-2.0f16) == 2, "");
+        \\_Static_assert(__builtin_sqrtf16(4.0f16) == 2, "");
+        \\_Static_assert(__builtin_huge_valf128() > 1, "");
+        \\_Static_assert(sizeof(__builtin_nanf128("")) == 16, "");
+        \\union q { __float128 f; unsigned long long w[2]; }; union h { _Float16 f; unsigned short w; };
+        \\int halves(_Float16 a, _Float16 b) {
+        \\  union h n = { __builtin_nanf16("") }, s = { __builtin_nansf16("") };
+        \\  return __builtin_copysignf16(a, b) == -3 && __builtin_fabsf16(b) == 9 && __builtin_sqrtf16(__builtin_fabsf16(b)) == 3
+        \\    && __builtin_inff16() == __builtin_huge_valf16() && __builtin_isinf(-__builtin_inff16()) && n.w == 0x7e00 && s.w == 0x7d00;
+        \\}
+        \\int quads(union q a, union q b) {
+        \\  union q c = { __builtin_copysignf128(a.f, b.f) }, d = { __builtin_fabsf128(b.f) }, i = { -__builtin_inff128() }, n = { __builtin_nanf128("") };
+        \\  return c.w[1] == (a.w[1] | 1ull << 63) && c.w[0] == a.w[0] && d.w[1] == b.w[1] << 1 >> 1 && d.w[0] == b.w[0] && i.w[1] == 0xffffull << 48 && n.w[1] == 0x7fff8ull << 44;
+        \\}
+        \\int main(void) {
+        \\  int x[4] = { 1 };
+        \\  __builtin_prefetch(x); __builtin_prefetch(x + 1, 1); __builtin_prefetch((const int *)x, 0, 3);
+        \\  union q a = { .w = { 5, 0x3fff000000000000 } }, b = { .w = { 7, 0xc000000000000000 } };
+        \\  return !halves(3, -9) ? 1 : !quads(a, b) ? 2 : 0;
+        \\}
+    , &.{});
+    try t.refusedIn(c_test.c17, "void f(int *p) { __builtin_prefetch(p, 2); } int main(void) { return 0; }", "too large");
+}

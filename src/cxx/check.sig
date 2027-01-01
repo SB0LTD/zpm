@@ -1476,6 +1476,16 @@ pub fn builtin(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u3
             for (args, 0..) |a, i| out[i] = try convert(p, a, if (i == 0) const_void_ptr else size);
             return builtinCall(p, x, b, out[0..args.len], void_ptr);
         },
+        .__builtin_prefetch => {
+            // (address[, whether it is written[, how long it is of use, from 0 to 3]])
+            if (args.len == 0 or args.len > 3) return p.failAt(x.loc, "this built-in function has one to three arguments", none);
+            var out: [3]u32 = undefined;
+            for (args, 0..) |a, i| {
+                out[i] = try convert(p, a, if (i == 0) const_void_ptr else int);
+                if (i != 0 and !p.isDependentTree(a) and try constant.unsigned(p, a) > 2 * i - 1) return p.failAt(u.tree(a).loc, "this number is too large here", none);
+            }
+            return builtinCall(p, x, b, out[0..args.len], .basic(.void));
+        },
         .__builtin_launder, .__builtin_constant_p => {
             if (args.len != 1) return p.failAt(x.loc, "this built-in function has one argument", none);
             const a = try rvalue(p, args[0]);

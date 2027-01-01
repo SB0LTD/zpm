@@ -203,6 +203,14 @@ pub fn call(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32) Error
         var room: [48]u8 = undefined;
         return try checks.callFunction(p, try declared(p, key, twin.formatName(u.target, f.name, &room), f.signature), args, x.loc);
     }
+    if (builtins.constantOf(p, word)) |c| {
+        if (c[0] == .__builtin_huge_val) {
+            try count(p, x, args, 0);
+            return try checks.builtinCall(p, x, c[0], &.{}, c[1]);
+        }
+        try count(p, x, args, 1);
+        return try checks.builtinCall(p, x, c[0], &.{try checks.convert(p, args[0], try t.pointer(try t.withCv(.basic(.char), true, false)))}, c[1]);
+    }
     if (names.overflow(word)) |w| {
         try count(p, x, args, 3);
         // `s` or `u`, what is done, and the width.

@@ -966,7 +966,7 @@ const Asm = struct {
             ops[n] = try x.operand(s[from..]);
             n += 1;
         }
-        if (std.mem.eql(u8, word, "nop")) return;
+        if (std.mem.eql(u8, word, "nop") or std.mem.startsWith(u8, word, "prefetch") or std.mem.eql(u8, word, "prfm")) return;
         if (n < 2) return error.Unsupported;
         if (x.m.arm) {
             if (ops[0] != .reg) return error.Unsupported;

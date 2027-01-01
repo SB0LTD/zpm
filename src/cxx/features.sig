@@ -367,7 +367,16 @@ pub const Builtin = enum(u8) {
 pub const LibraryFunction = struct {
     name: []const u8,
     signature: []const u8,
-    real: enum { double, float, ldouble } = .double,
+    real: Real = .double,
+
+    pub const Real = enum {
+        double,
+        float,
+        ldouble,
+        /// `_Float16`, done with the function for float, and `__float128`.
+        half,
+        quad,
+    };
 };
 
 /// Those with a variant for each floating point type.
@@ -413,13 +422,20 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
     for (0..2) |short| {
         const stem = name[0 .. name.len - short];
         const last = name[name.len - 1];
-        if (short == 1 and last != 'f' and last != 'l') return null;
+        if (short == 1 and last != 'f' and last != 'l') break;
         for (real_functions) |f| {
             var words = std.mem.tokenizeScalar(u8, f[1], ' ');
             while (words.next()) |w| if (std.mem.eql(u8, w, stem)) {
                 return .{ .name = name, .signature = f[0], .real = if (short == 0) .double else if (last == 'f') .float else .ldouble };
             };
         }
+    }
+    const ends: struct { []const u8, LibraryFunction.Real, usize } = if (std.mem.endsWith(u8, name, "f16")) .{ "f16", .half, 1 } else if (std.mem.endsWith(u8, name, "f128")) .{ "f128", .quad, 4 } else return null;
+    const stem = name[0 .. name.len - ends[0].len];
+    for (real_functions) |f| {
+        if (ends[1] == .half and std.mem.indexOfAny(u8, f[0], "PD") != null) continue;
+        var words = std.mem.tokenizeScalar(u8, f[1], ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, stem)) return .{ .name = name[0 .. stem.len + ends[2]], .signature = f[0], .real = ends[1] };
     }
     return null;
 }
@@ -668,7 +684,8 @@ test "answers" {
     try std.testing.expectEqualStrings("modff", libraryFunction("__builtin_modff").?.name);
     try std.testing.expectEqualStrings("RRP", libraryFunction("__builtin_modff").?.signature);
     try std.testing.expect(libraryFunction("__builtin_modf").?.real == .double and libraryFunction("__builtin_erff").?.real == .float);
-    try std.testing.expect(libraryFunction("__builtin_f") == null and libraryFunction("sqrt") == null);
+    try std.testing.expect(std.mem.eql(u8, libraryFunction("__builtin_sqrtf16").?.name, "sqrtf") and std.mem.eql(u8, libraryFunction("__builtin_fabsf128").?.name, "fabsf128"));
+    try std.testing.expect(libraryFunction("__builtin_modff16") == null and libraryFunction("__builtin_f16") == null and libraryFunction("__builtin_f") == null and libraryFunction("sqrt") == null);
     try std.testing.expect(!hasFeature(&o, "cxx_exceptions") and hasFeature(&o, "__cxx_attributes__") and hasFeature(&o, "cxx_lambdas"));
     try std.testing.expectEqual(@as(u32, 201907), hasAttribute("", "nodiscard"));
     try std.testing.expectEqual(@as(u32, 1), hasAttribute("_Clang", "__lifetimebound__"));

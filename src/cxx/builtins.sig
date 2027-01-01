@@ -136,6 +136,8 @@ pub fn typeOf(p: *Parser, f: *const features.LibraryFunction, letter: u8) base.E
         .double => .double,
         .float => .float,
         .ldouble => .ldouble,
+        .half => .float16,
+        .quad => t.quad(),
     });
     return switch (letter) {
         'R' => own,
@@ -162,9 +164,31 @@ pub fn libraryCall(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32
     if (args.len != f.signature.len - 1) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
     var out: [4]u32 = undefined;
     for (args, f.signature[1..], 0..) |a, c, i| out[i] = try checks.convert(p, a, try typeOf(p, &f, c));
+    if (f.real == .half) {
+        // With the function for float: nothing else is rounded another way.
+        var single = f;
+        single.real = .float;
+        for (out[0..args.len], f.signature[1..]) |*a, c| a.* = try checks.convert(p, a.*, try typeOf(p, &single, c));
+        var room: [40]u8 = undefined;
+        const own = try u.symbols.intern(std.fmt.bufPrint(&room, "__builtin_{s}", .{f.name}) catch return error.NoSpace);
+        const y = (try libraryCall(p, x, own, out[0..args.len])).?;
+        if (f.signature[0] != 'R') return y;
+        return u.tree(try checks.convert(p, try p.make(y), .basic(.float16))).*;
+    }
     const y = try checks.builtinCall(p, x, .library_function, out[0..args.len], try typeOf(p, &f, f.signature[0]));
     u.tree(y.a).b = name;
     return y;
+}
+
+/// `inff128` and the like, without `__builtin_`: what it is, and its type.
+pub fn constantOf(p: *const Parser, word: []const u8) ?struct { Builtin, Type } {
+    const ty: Type, const stem = if (std.mem.cutSuffix(u8, word, "f16")) |w| .{ .basic(.float16), w } else if (std.mem.cutSuffix(u8, word, "f128")) |w| .{ .basic(p.u.types.quad()), w } else return null;
+    const Word = enum { huge_val, inf, nan, nans };
+    return .{ switch (std.meta.stringToEnum(Word, stem) orelse return null) {
+        .huge_val, .inf => .__builtin_huge_val,
+        .nan => .__builtin_nan,
+        .nans => .__builtin_nans,
+    }, ty };
 }
 
 /// A floating point number; integers become double.
@@ -331,7 +355,11 @@ fn libraryValue(r: *Runner, i: u32, t: *const Tree, args: []const u32) base.Erro
     const u = r.p.u;
     const f = features.libraryFunction(u.text(u.tree(t.a).b)).?;
     const Known = enum { abs, labs, llabs, ceil, copysign, fabs, floor, fmax, fmin, round, sqrt, trunc, strchr, strcmp, strncmp, wcslen, wcscmp, wmemcmp, wmemchr, memchr };
-    const plain = if (f.real == .double) f.name else f.name[0 .. f.name.len - 1];
+    const plain = f.name[0 .. f.name.len - @as(usize, switch (f.real) {
+        .double => 0,
+        .quad => 4,
+        else => 1,
+    })];
     const which = std.meta.stringToEnum(Known, plain) orelse return r.fail(i, "this function is no constant");
     switch (which) {
         .abs, .labs, .llabs => {
@@ -562,6 +590,10 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
             b[6] |= if (old) 0x08 else 0x04;
             return .{ .v = try l.floatCon(t, std.mem.readInt(u64, b[0..8], .little)) };
         },
+        .half => {
+            b[1] |= if (old) 0x02 else 0x01;
+            return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) };
+        },
         .x87 => b[7] |= 0x20,
         .quad => b[13] |= if (old) 0x80 else 0x40,
         .twin => b[if (l.isBig()) 14 else 6] |= 0x04,
@@ -575,14 +607,15 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
 fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {
     const u = l.u;
     const f = features.libraryFunction(u.text(u.tree(x.a).b)).?;
-    const Short = enum { fabs, fabsf, fabsl, sqrt, sqrtf, copysign, copysignf, abs, labs, llabs };
-    if (std.meta.stringToEnum(Short, f.name)) |s| switch (l.repOf(u.tree(args[0]).ty)) {
+    const Short = enum { fabs, fabsf, fabsl, fabsf128, sqrt, sqrtf, sqrtl, copysign, copysignf, copysignl, copysignf128, abs, labs, llabs };
+    const rep = l.repOf(if (args.len == 0) x.ty else u.tree(args[0]).ty);
+    if (std.meta.stringToEnum(Short, f.name)) |s| switch (rep) {
         .flt => |t| {
             const v = (try l.expr(args[0])).v;
-            if (s == .sqrt or s == .sqrtf) {
+            if (s == .sqrt or s == .sqrtf or s == .sqrtl) {
                 if (!l.m.o.no_fsqrt) return .{ .v = try l.un(.fsqrt, t, v) };
                 if (x.loc != 0) l.loc = x.loc;
-                return l.callNamed(if (t == .f32) "sqrtf" else "sqrt", l.repOf(x.ty), &.{.{ .v = v }}, &.{l.repOf(u.tree(args[0]).ty)});
+                return l.callNamed(f.name, l.repOf(x.ty), &.{.{ .v = v }}, &.{l.repOf(u.tree(args[0]).ty)});
             }
             const size = try l.un(.fabs, t, v);
             if (args.len == 1) return .{ .v = size };
@@ -592,6 +625,19 @@ fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {
         .int => |n| {
             const v = (try l.expr(args[0])).v;
             return .{ .v = try l.sel(n.ty, try l.cmpc(.slt, n.ty, v, 0), try l.bin(.sub, n.ty, try l.con(n.ty, 0), v), v) };
+        },
+        // Only the byte with the sign changes.
+        .x87, .quad => if (s != .sqrtl) {
+            const r = try l.tempFor(x.ty);
+            try l.write(x.ty.bare(), r, try l.expr(args[0]));
+            const last: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
+            var top = try l.binc(.@"and", .i8, try l.load(.i8, lower.at(r, last), false), 0x7f);
+            if (args.len == 2) {
+                const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), last), false);
+                top = try l.bin(.@"or", .i8, top, try l.binc(.@"and", .i8, sign, -0x80));
+            }
+            try l.store(.i8, lower.at(r, last), top, false);
+            return .{ .at = r };
         },
         else => {},
     };

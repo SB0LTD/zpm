@@ -120,6 +120,7 @@ const families = [_]struct { []const u8, []const u8 }{
     .{ "addc", "b s  l ll" },
     .{ "subc", "b s  l ll" },
 };
+const constants = "huge_valf16 inff16 nanf16 nansf16 huge_valf128 inff128 nanf128 nansf128";
 const overflows = "sadd saddl saddll uadd uaddl uaddll ssub ssubl ssubll usub usubl usubll smul smull smulll umul umull umulll";
 
 /// The family of `base` and what stands behind its name: `rotateleft`, `32`.
@@ -139,7 +140,7 @@ pub fn overflow(base: []const u8) ?[]const u8 {
 
 pub fn has(full: []const u8) bool {
     const base = std.mem.cutPrefix(u8, full, "__builtin_") orelse return false;
-    return std.meta.stringToEnum(Own, base) != null or library(base) != null or family(base) != null or overflow(base) != null;
+    return std.meta.stringToEnum(Own, base) != null or isIn(constants, base) or library(base) != null or family(base) != null or overflow(base) != null;
 }
 /// What only C has.
 pub fn hasOfC(full: []const u8) bool {
