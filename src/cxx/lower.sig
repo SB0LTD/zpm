@@ -443,6 +443,7 @@ fn attempt(m: *Module, g: *Global, insts: u32, full: bool, backend: anytype) (Er
     m.blobs.len = 0;
     m.work.pos = 0;
     m.cleanups.len = 0;
+    m.labels.len = 0;
     m.cases.len = 0;
     m.resumes.len = 0;
     m.tries.len = 0;
@@ -664,8 +665,8 @@ pub const Lower = struct {
     scope: u32 = none,
     child: u32 = 0,
     debug_block: u32 = 0,
-    labels: [512]struct { decl: u32, block: B } = undefined,
-    nlabels: u32 = 0,
+    /// The first of `Module.labels` by the lowest bits of its declaration.
+    labels: [256]u32 = @splat(none),
     /// Where all computed gotos meet, and what they were given.
     goto_block: B = none,
     goto_slot: u32 = none,

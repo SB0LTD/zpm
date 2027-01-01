@@ -512,6 +512,8 @@ pub const Module = struct {
     spots: base.List(lower.Spot),
     blocks: base.List(lower.Block),
     cleanups: base.List(lower.Cleanup),
+    /// Of one function.
+    labels: base.List(struct { decl: u32, block: opt.ir.B, next: u32 }),
     cases: base.List(lower.Case),
     /// Where the coroutine being made goes on after its first stop, its second ...
     resumes: base.List(opt.ir.B),
@@ -585,6 +587,7 @@ pub const Module = struct {
             .spots = try .init(a, if (c.debug != null) k.syms else 0),
             .blocks = try .init(a, if (c.debug != null) k.locals else 1),
             .cleanups = try .init(a, k.locals),
+            .labels = try .init(a, k.locals),
             .cases = try .init(a, k.locals),
             .resumes = try .init(a, k.locals / 4),
             .tries = try .init(a, k.locals / 8),

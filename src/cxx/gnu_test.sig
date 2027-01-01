@@ -1,5 +1,6 @@
 //! Tests of gnu.sig.
 
+const std = @import("std");
 const t = @import("run_test.sig");
 const c_test = @import("c_test.sig");
 
@@ -412,4 +413,15 @@ test "built-in functions of _Float16 and __float128; prefetch" {
         \\}
     , &.{});
     try t.refusedIn(c_test.c17, "void f(int *p) { __builtin_prefetch(p, 2); } int main(void) { return 0; }", "too large");
+}
+
+test "a function with many labels" {
+    const gpa = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("int f(int x) {\n");
+    for (0..600) |k| try text.writer.print("  if (x == {d}) goto l{d};\n", .{ k, k });
+    for (0..600) |k| try text.writer.print("  l{d}: x += {d};\n", .{ k, k % 3 });
+    try text.writer.writeAll("  return x; }\nint main(void) { return f(597) != 597 + 3; }");
+    try t.runsIn(c_test.c17, text.written(), &.{});
 }

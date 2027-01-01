@@ -590,11 +590,11 @@ pub fn returnStatement(l: *Lower, x: *const Tree) Error!void {
 // ---- goto ----
 
 fn labelBlock(l: *Lower, d: u32) Error!B {
-    for (l.labels[0..l.nlabels]) |x| if (x.decl == d) return x.block;
-    if (l.nlabels == l.labels.len) return l.fail("a function with so many labels is not supported");
+    const first = &l.labels[d % l.labels.len];
+    var k = first.*;
+    while (k != none) : (k = l.m.labels.at(k).next) if (l.m.labels.at(k).decl == d) return l.m.labels.at(k).block;
     const b = try l.newBlock();
-    l.labels[l.nlabels] = .{ .decl = d, .block = b };
-    l.nlabels += 1;
+    first.* = try l.m.labels.add(.{ .decl = d, .block = b, .next = first.* });
     return b;
 }
 
