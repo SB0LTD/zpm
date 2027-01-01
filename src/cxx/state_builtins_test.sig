@@ -68,6 +68,21 @@ test "functions that are called as on another system" {
     try t.refusedIn(c17, "int f(int); __attribute__((ms_abi)) int f(int n) { return n; }", "without this way");
 }
 
+test "an attribute behind the name of a structure is one of what is declared" {
+    try t.runsIn(c17,
+        \\struct s { char v[40]; };
+        \\struct s __attribute__((aligned(64))) x;
+        \\struct s __attribute__((ms_abi)) f(struct s a) { a.v[0]++; return a; }
+        \\struct s __attribute__((ms_abi)) (*p)(struct s) = f;
+        \\struct __attribute__((aligned(32))) q { char v; };
+        \\int main(void) {
+        \\  if (_Alignof(x) != 64 || _Alignof(struct s) != 1 || _Alignof(struct q) != 32) return 1;
+        \\  x.v[0] = 4;
+        \\  return f(x).v[0] == 5 && p(x).v[0] == 5 && x.v[0] == 4 ? 0 : 2;
+        \\}
+    , &.{});
+}
+
 test "the places a function comes back to" {
     try t.writes(c17,
         \\long buf[5];

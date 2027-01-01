@@ -55,9 +55,12 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     try decls.attributes(p, &a);
     var n: parser.Name = .{ .loc = where };
     if (p.at(.ident) or p.at(.colon_colon)) n = try p.name(.{ .filter = .types, .declaring = true });
-    try decls.attributes(p, &a);
+    var late: decls.Attributes = .{};
+    try decls.attributes(p, &late);
     const is_final = p.at(.ident) and p.token().sym == u.known.final and (p.peek(1) == .l_brace or p.peek(1) == .colon);
     const defines = p.at(.l_brace) or p.at(.colon) or is_final;
+    // `struct S __attribute__((ms_abi)) f(void);` says it of `f`.
+    if (defines or p.at(.semi)) a.join(&late) else s.attributes.join(&late);
     if (making != none) {
         if (!defines) return making;
         try define(p, making, a);
