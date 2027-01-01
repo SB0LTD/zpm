@@ -1093,7 +1093,7 @@ pub const Module = struct {
     }
     /// Data of a DLL, which is reached through a word that the linker makes.
     pub fn isImported(m: *const Module, g: *const Global) bool {
-        if (g.what != .variable or g.defined or !m.u.target.msvc()) return false;
+        if (g.what != .variable or g.defined or m.u.target.os != .windows) return false;
         if (m.u.linkageOf(g.decl)) |k| if (k.dllimport) return true;
         const c = m.u.memberOf(g.decl) orelse return false;
         return if (m.u.linkageOf(c)) |k| k.dllimport else false;
@@ -1613,7 +1613,7 @@ pub const Module = struct {
     /// Whether it is the address of a variable in a DLL, which only the running program knows.
     fn isElsewhere(m: *Module, v: constant_.Value) Error!bool {
         const u = m.u;
-        if (!u.target.msvc() or v != .address or v.address.base != .decl) return false;
+        if (u.target.os != .windows or v != .address or v.address.base != .decl) return false;
         const d = v.address.x;
         return u.decl(d).kind == .variable and !lower.isAutomatic(u, d) and m.isImported(try m.variableOf(d));
     }
@@ -2174,8 +2174,9 @@ pub const Module = struct {
             return m.writeRange(x, x.front, x.bytes.len);
         }
         try m.print("{s}:\n", .{name});
-        // Two names must not share an address, and Mach-O cuts sections at symbols.
-        if (x.size == 0) return m.print("\t.zero 1\n", .{});
+        // Mach-O cuts sections at symbols, so two names must not share an address. Elsewhere such an
+        // object takes nothing, as programs expect that put the ends of a table into its section.
+        if (x.size == 0 and m.format == .macho) return m.print("\t.zero 1\n", .{});
         try m.writeData(x);
     }
     fn takesNothing(name: []const u8) bool {

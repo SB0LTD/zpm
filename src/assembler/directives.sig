@@ -1075,6 +1075,8 @@ fn coffSection(a: *Asm, l: *Lex) Error!void {
         if (remove) more |= 0x800;
         if (read) more |= 0x4000_0000;
         if (write) more |= 0x8000_0000;
+        // What only debuggers read is never loaded.
+        if (startsWith(u8, base, ".debug_")) more |= 0x0200_0000;
         s.flags = more;
         if (l.eat(',')) {
             const w = l.word();

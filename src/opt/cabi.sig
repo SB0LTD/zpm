@@ -726,13 +726,14 @@ pub const State = struct {
             },
             .lp64, .lp64f, .lp64d, .ilp32, .ilp32f, .ilp32d => {
                 const w = s.abi.word();
+                var r: State = .init(s.abi, false);
+                r.word0 = s.word0;
+                r.sse0 = s.sse0;
+                if (r.floats(t)) |p| return p;
                 if (t.size > 2 * w) {
                     s.gp = 1;
                     return .one(.pointer, w, Loc.gp(s.first()));
                 }
-                var r: State = .init(s.abi, false);
-                r.word0 = s.word0;
-                r.sse0 = s.sse0;
                 return r.argRisc(t, true);
             },
             .aapcs, .aapcs_vfp => return s.retArm32(t),
@@ -1217,6 +1218,8 @@ pub const State = struct {
     fn argRisc(s: *State, t: Type, named: bool) Pass {
         const w = s.abi.word();
         const a0 = s.first();
+        // Before its size counts: two doubles are four words of a processor of 32 bits.
+        if (named) if (s.floats(t)) |p| return p;
         if (t.size > 2 * w) {
             if (s.gp < 8) {
                 s.gp += 1;
@@ -1224,7 +1227,6 @@ pub const State = struct {
             }
             return .one(.pointer, w, Loc.stack(s.take(w, w, w)));
         }
-        if (named) if (s.floats(t)) |p| return p;
         const wide = t.alignment >= 2 * w;
         // Only a variable argument begins at an even register.
         if (wide and !named) s.gp = std.mem.alignForward(u32, s.gp, 2);
@@ -2176,6 +2178,13 @@ test "RISC-V and LoongArch" {
     try testing.expectEqual(@as(u8, 2), d.n);
     try testing.expectEqual(Loc.gp(17), d.parts[0].loc);
     try testing.expectEqual(Loc.stack(0), d.parts[1].loc);
+    // Two doubles have a register each, here too.
+    const doubles: Type = .{ .size = 16, .alignment = 8, .aggregate = true, .leaves = &.{ .{ .off = 0, .size = 8, .kind = .float }, .{ .off = 8, .size = 8, .kind = .float } } };
+    for ([_]Pass{ w.arg(doubles, true), w.ret(doubles) }) |p| {
+        try testing.expectEqual(@as(u8, 2), p.n);
+        try testing.expectEqual(Loc.sse(11), p.parts[1].loc);
+    }
+    try testing.expectEqual(Pass.Kind.pointer, w.arg(doubles, false).kind);
 }
 
 /// `count` elements of `element` bytes, integers.

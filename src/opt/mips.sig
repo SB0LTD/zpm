@@ -619,6 +619,8 @@ fn lower(f: *Func, v: V, uses: []u32, conf: Config) Error!void {
             for ([_][2]V{ .{ i.b, i.a }, .{ i.a, i.b } }) |p| {
                 const d = f.insts[p[0]];
                 if (d.op != .shl or d.b != none or d.ty != i.ty or uses[p[0]] != 1 or p[0] == p[1] or d.imm < 1 or d.imm > 4) continue;
+                // The address of a variable on the stack is an addition itself.
+                if (f.insts[p[1]].op == .slot) continue;
                 i.op = .lea;
                 i.imm = 0;
                 i.a = p[1];
