@@ -2201,7 +2201,7 @@ pub const Lower = struct {
         // Two registers for each part at most, and a word for each of the stack.
         var room: usize = 5;
         for (args) |a| {
-            if (s.abi == .win64 and a.begins != null) return vector_calls.foreign(l);
+            if (a.begins) |t| if (s.isOther(t.*)) return vector_calls.foreign(l);
             // One number, an element of a vector perhaps, has two words at most.
             const number = a.t.vector == .none and a.t.size <= 8 and l.m.arch != .avr;
             room += if (number) 12 else 2 * cabi.max_parts + a.t.size / w + 4;
@@ -2263,7 +2263,8 @@ pub const Lower = struct {
                     }
                 },
                 .pointer => {
-                    const c = try l.temp(a.t.size, @min(16, a.t.alignment));
+                    // Of a vector the function loads a register at once.
+                    const c = if (a.t.win) try l.temp(@max(16, a.t.size), @max(16, a.t.alignment)) else try l.temp(a.t.size, @min(16, a.t.alignment));
                     switch (a.x) {
                         .at => |from| try l.copy(c, from, a.t.size),
                         .pair => try l.writeRep(.{ .wide = u64_int }, c, a.x, false, 16),

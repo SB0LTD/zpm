@@ -73,13 +73,17 @@ pub fn narrow(l: *Lower, t: *const cabi.Type, from: Ref, to: Ref) Error!void {
     }
 }
 
+fn isSplit(a: *const Arg) bool {
+    // Windows: `va_arg` wants one address.
+    return a.t.vector == .split and (a.named or !a.t.win);
+}
 /// The arguments `args` with a vector that has a place for each element as so many of them, and one with
 /// lanes as these are.
 pub fn spread(l: *Lower, args: []const Arg) Error![]const Arg {
     var all: usize = 0;
     var plain = true;
     for (args) |*a| {
-        const split = a.t.vector == .split;
+        const split = isSplit(a);
         all += if (split) a.t.count else 1;
         if (split or a.t.lane != 0) plain = false;
     }
@@ -87,7 +91,7 @@ pub fn spread(l: *Lower, args: []const Arg) Error![]const Arg {
     const out = try l.m.work.take(Arg, all);
     var n: usize = 0;
     for (args) |*a| {
-        const split = a.t.vector == .split;
+        const split = isSplit(a);
         if (!split and a.t.lane == 0) {
             out[n] = a.*;
             n += 1;
@@ -104,7 +108,8 @@ pub fn spread(l: *Lower, args: []const Arg) Error![]const Arg {
         const e = a.t.leaves[0];
         const ty = lower.partType(e.size, e.kind == .float);
         for (0..a.t.count) |k| {
-            out[n] = .{ .x = .{ .v = try l.load(ty, lower.at(from, @intCast(k * e.size)), false) }, .t = a.t.one(), .named = a.named, .begins = if (k == 0) &a.t else null };
+            const part = lower.at(from, @intCast(k * e.size));
+            out[n] = .{ .x = if (e.kind == .vector) .{ .at = part } else .{ .v = try l.load(ty, part, false) }, .t = a.t.one(), .named = a.named, .begins = if (k == 0) &a.t else null };
             n += 1;
         }
     }
@@ -113,7 +118,7 @@ pub fn spread(l: *Lower, args: []const Arg) Error![]const Arg {
 
 /// Parameter `d` of type `ty`, a vector of which `t` says that it has lanes or is split.
 pub fn parameter(l: *Lower, s: *cabi.State, d: u32, ty: types.Type, t: *const cabi.Type) Error!void {
-    if (s.abi == .win64) return foreign(l);
+    if (s.isOther(t.*)) return foreign(l);
     const z = try l.measure(ty);
     const slot = try l.marked(try l.newSlot(@max(16, z.size + 7), @max(8, z.alignment)), ty);
     const image = if (t.lane != 0) try l.newSlot(t.size + 16, 16) else slot;
@@ -125,6 +130,11 @@ pub fn parameter(l: *Lower, s: *cabi.State, d: u32, ty: types.Type, t: *const ca
             var pass = s.arg(one, true);
             // A word of the stack, whose end a small number is at.
             if (pass.kind == .stack) pass.kind = .parts;
+            if (pass.kind == .pointer) {
+                const p = try l.add(.{ .op = .param, .ty = l.ptr, .aux = pass.parts[0].loc });
+                try l.copy(lower.at(try l.slotRef(image), @intCast(k * one.size)), .{ .p = p }, one.size);
+                continue;
+            }
             try l.partsIn(s, &pass, image, @intCast(k * one.size));
         }
     } else {
@@ -147,5 +157,5 @@ pub fn finish(l: *Lower) Error!void {
     l.nlate = 0;
 }
 pub fn foreign(l: *Lower) Error {
-    return l.fail("a vector of this type as an argument of a function with the convention of Windows is not supported here");
+    return l.fail("a vector of this type as an argument of a function with the convention of another system is not supported here");
 }
