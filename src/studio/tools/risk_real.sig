@@ -304,7 +304,7 @@ const Judge = struct {
             w.text = buf[start..used];
             if (w.made) j.no_key = true;
             // PowerShell: the call of a method.
-            if (shell == .powershell and !w.quoted and i < s.len and s[i] == '(' and std.mem.findScalar(u8, w.text, '.') != null) j.refuse(.disguised);
+            if (shell == .powershell and !w.quoted and i < s.len and s[i] == '(' and std.mem.findScalar(u8, w.text, '.') != null and !reads(w.text)) j.refuse(.disguised);
             if (target != .none) {
                 j.redirect(shell, w, target == .writes);
                 target = .none;
@@ -390,17 +390,19 @@ const Judge = struct {
         if (shell == .cmd) p.text = std.mem.trimStart(u8, p.text, "@");
         if (p.text.len == 0) return j.refuse(.disguised);
         if (shell == .powershell and !called) {
-            // A value, not a command.
-            if (p.text[0] == '$') {
+            // A value, not a command: "$x", "[math]::Pi", what stands behind
+            // "(...)" as in ".Path.Length".
+            if (p.text[0] == '$' or tameType(p.text) or member(p.text)) {
                 j.no_key = true;
                 for (w[1..], 1..) |x, k| {
-                    j.place(shell, x);
+                    // (what something is compared with is no path)
+                    if (!compares(w[k - 1])) j.place(shell, x);
                     if (std.mem.endsWith(u8, x.text, "=") and k + 1 < w.len) return j.part(shell, w[k + 1 ..], piped, false);
                 }
                 return;
             }
             if (p.text[0] == '[') return j.refuse(.disguised);
-            if (p.quoted or p.text[0] == '-' or number(p.text)) {
+            if (p.quoted or p.text[0] == '-' or numbers(p.text)) {
                 j.no_key = true;
                 for (w[1..]) |x| j.place(shell, x);
                 return;
@@ -847,6 +849,51 @@ fn number(t: []const u8) bool {
     for (t) |c| if (!std.ascii.isDigit(c) and c != '.') return false;
     return t.len > 0;
 }
+fn compares(w: Word) bool {
+    var room: [key_max]u8 = undefined;
+    return !w.quoted and risk.among("-match -notmatch -like -notlike -eq -ne -replace -split -contains -notcontains -in -notin", lower(w.text, &room) orelse return false);
+}
+/// "3,5" and "+1": what a method is given.
+fn numbers(t: []const u8) bool {
+    for (t) |c| if (!std.ascii.isDigit(c) and std.mem.findScalar(u8, ".,+-", c) == null) return false;
+    return t.len > 0 and std.mem.findAny(u8, t, "0123456789") != null;
+}
+/// PowerShell's types that only hold or reckon with values.
+fn tameType(t: []const u8) bool {
+    if (t.len == 0 or t[0] != '[') return false;
+    const end = std.mem.findScalar(u8, t, ']') orelse return false;
+    var room: [key_max]u8 = undefined;
+    var name = lower(t[1..end], &room) orelse return false;
+    if (std.mem.startsWith(u8, name, "system.")) name = name["system.".len..];
+    if (!risk.among("math string int int32 int64 long double decimal bool char datetime datetimeoffset timespan guid version io.path pscustomobject ordered", name)) return false;
+    // (a cast may stand before anything, also before another type)
+    const rest = t[end + 1 ..];
+    return rest.len == 0 or rest[0] == '$' or rest[0] == '@' or std.mem.startsWith(u8, rest, "::");
+}
+/// ".Path.Length+1"
+fn member(t: []const u8) bool {
+    if (t.len < 2 or t[0] != '.' or !std.ascii.isAlphabetic(t[1])) return false;
+    for (t) |c| if (!risk.isWord(c) and std.mem.findScalar(u8, ".+-,[]", c) == null) return false;
+    return true;
+}
+/// The call of a method that only reads the text, date or number it is of:
+/// "$_.FullName.Substring". Files have a Replace, too, so that one only
+/// counts of a name that is surely text.
+fn reads(t: []const u8) bool {
+    if (t[0] == '[') return tameType(t) and std.mem.findScalar(u8, t, '$') == null;
+    if (t[0] != '$' and t[0] != '.') return false;
+    for (t) |c| if (!risk.isWord(c) and std.mem.findScalar(u8, "$.:[]", c) == null) return false;
+    if (std.mem.find(u8, t, "::") != null) return false;
+    const dot = std.mem.findScalarLast(u8, t, '.').?;
+    var room: [key_max]u8 = undefined;
+    const method = lower(t[dot + 1 ..], &room) orelse return false;
+    if (risk.among("substring trim trimstart trimend split tolower toupper tolowerinvariant toupperinvariant tostring startswith endswith contains indexof lastindexof padleft padright equals compareto gettype adddays addhours addminutes containskey", method)) return true;
+    if (!std.mem.eql(u8, method, "replace")) return false;
+    const before = t[0..dot];
+    var other: [key_max]u8 = undefined;
+    const of = lower(before[if (std.mem.findScalarLast(u8, before, '.')) |k| k + 1 else return false..], &other) orelse return false;
+    return risk.among("fullname name basename extension directoryname line path", of);
+}
 /// "NAME=value" in front of a command.
 fn assignment(t: []const u8) bool {
     const k = std.mem.findScalar(u8, t, '=') orelse return false;
@@ -924,6 +971,27 @@ test "real commands: hidden PowerShell" {
     });
     try check(.bash, &.{.{ "powershell.exe -EncodedCommand ZABpAHIA", .disguised, true, "" }});
     try check(.cmd, &.{.{ "powershell /enc ZABpAHIA", .disguised, true, "" }});
+}
+
+test "real commands: PowerShell that only reads values" {
+    try check(.powershell, &.{
+        .{ "Get-ChildItem -Recurse -File | Where-Object { $_.FullName -notmatch '\\.git\\' } | ForEach-Object { $_.FullName.Substring((Get-Location).Path.Length+1) }", .none, false, "" },
+        .{ "gci | % { $_.Name.Replace('a', 'b').ToUpper() }", .none, false, "" },
+        .{ "(Get-Content a.txt).Trim()", .none, false, "" },
+        .{ "$x = [math]::Round(1.5, 1)", .none, false, "" },
+        .{ "[System.IO.Path]::GetFileName('a/b')", .none, false, "" },
+        // the same look, and something else
+        .{ "$_.Replace('C:\\x', 'y')", .disguised, true, "" },
+        .{ "$f.File.Replace('C:\\x', 'y')", .disguised, true, "" },
+        .{ "$_.FullName.Substring(1); $_.Delete()", .disguised, true, "" },
+        .{ "$_.Name.Substring($(Remove-Item C:\\x))", .destructive, true, "" },
+        .{ "[IO.File]::Replace('a', 'b', 'c')", .disguised, true, "" },
+        .{ "[System.IO.Directory]::Delete('a')", .disguised, true, "" },
+        .{ "[string]$x = Remove-Item C:\\other", .destructive, true, "" },
+        .{ "[int](Remove-Item C:\\other)", .destructive, true, "" },
+        .{ "$x.Invoke()", .disguised, true, "" },
+        .{ "[scriptblock]::Create('x').Invoke()", .disguised, true, "" },
+    });
 }
 
 test "real commands: publishing, history and the system are asked every time" {
