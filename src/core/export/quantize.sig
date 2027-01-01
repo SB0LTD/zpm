@@ -56,6 +56,11 @@ pub const Type = enum(u32) {
     i64 = 27,
     f64 = 28,
     bf16 = 30,
+    /// Numbers of 4-bit floating point (e2m1) with an e4m3 scale for every 16,
+    /// and one for the matrix that stands beside it in the file. Of every 256
+    /// first the numbers, the lower bits first, then the scales. No number of
+    /// GGUF's own: only files for our servers have it.
+    nvfp4 = 1004,
 
     pub fn fromRaw(raw: u32) ?Type {
         return std.enums.fromInt(Type, raw);
@@ -82,6 +87,7 @@ pub const Type = enum(u32) {
             .iq3_s => "IQ3_S",
             .iq4_nl => "IQ4_NL",
             .iq4_xs => "IQ4_XS",
+            .nvfp4 => "NVFP4",
             .i8 => "I8",
             .i16 => "I16",
             .i32 => "I32",
@@ -110,7 +116,7 @@ pub const Type = enum(u32) {
             .q8_0 => 34,
             .q2_k => 84,
             .q3_k, .iq3_s => 110,
-            .q4_k => 144,
+            .q4_k, .nvfp4 => 144,
             .q5_k => 176,
             .q6_k => 210,
             .iq2_xxs => 66,
@@ -1376,6 +1382,15 @@ pub fn decodeRow(t: Type, in: []const u8, out: []f32) Error!void {
         },
         .i8 => for (out, 0..) |*o, i| {
             o.* = f(@as(i8, @bitCast(in[i])));
+        },
+        .nvfp4 => for (out, 0..) |*o, i| {
+            const b = in[i / 256 * step ..][0..step];
+            const number = (b[(i % 256) / 2] >> @intCast((i % 2) * 4)) & 15;
+            const scale = b[128 + (i % 256) / 16] & 127;
+            const size = ([8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 })[number & 7];
+            const part = f(@as(i32, scale & 7));
+            const by = if (scale < 8) part / 512 else std.math.ldexp(1 + part / 8, @as(i32, scale >> 3) - 7);
+            o.* = (if (number & 8 != 0) -size else size) * by;
         },
         .i16 => for (out, 0..) |*o, i| {
             o.* = f(std.mem.readInt(i16, in[2 * i ..][0..2], .little));

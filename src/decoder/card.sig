@@ -211,6 +211,10 @@ const Held = struct {
     /// lies as `weave` of card_serve.sig leaves it; looked for only with
     /// `Plan.serve`.
     even: bool = false,
+    /// NVFP4, which lies as `weave` of card_four.sig leaves it, and the number
+    /// that all of it is multiplied with.
+    four: bool = false,
+    scale: f32 = 1,
 
     fn line(h: *const Held) usize {
         return kernels.lineBytes(h.kind, h.in);
@@ -230,6 +234,22 @@ pub fn isEven(blocks: []const u8) bool {
     return true;
 }
 /// Puts Q4_K where `Even` of card_serve.sig reads it.
+/// Rows of NVFP4, as card_four.sig wants them.
+const Fours = struct {
+    const four = @import("card_four.sig");
+    from: *const Woven.Rows,
+    in: usize,
+    first: usize,
+    count: usize,
+    to: []u8,
+    pub fn run(l: *const Fours, part: usize) void {
+        var some: [four.columns][]const u8 = undefined;
+        const count = @min(four.columns, l.count - part * four.columns);
+        for (some[0..count], l.first + part * four.columns..) |*row, i| row.* = l.from.of(i, l.in);
+        const each = four.wovenBytes(l.in, four.columns);
+        four.weave(some[0..count], l.in, l.to[part * each ..][0..each]);
+    }
+};
 pub const Woven = struct {
     const serve = @import("card_serve.sig");
     const group = serve.even_columns;
@@ -417,6 +437,7 @@ const Slice = struct {
     }
     /// Bytes on the card.
     fn bytes(s: *const Slice) u64 {
+        if (s.w.type == .nvfp4) return Part.aligned(Fours.four.wovenBytes(s.in, s.out));
         return if (s.w.out == 0) 0 else Part.aligned(@as(u64, s.out) * kernels.lineBytes(kindOf(s.w.type), s.in));
     }
 };
@@ -597,6 +618,8 @@ pub const Part = struct {
     plain: bool = false,
     owed: u64 = 0,
     ready: u64 = 0,
+    /// The next rows are for NVFP4.
+    four_next: bool = false,
     /// A drafter that is given what goes into some of the layers.
     drafter: ?*Drafter = null,
     /// What another card gave for the same rows, when the cards add up what
@@ -852,7 +875,9 @@ pub const Part = struct {
         if (!p.out.even or p.norm == 0 or m.width != width or width > Rounds.widest) return false;
         for ([_]usize{ width, wide, inner }) |in| if (!Rounds.holds(in, p.batch)) return false;
         for (p.layers) |*l| {
-            for ([_]*const Held{ &l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down }) |h| if (!h.even) return false;
+            for ([_]*const Held{ &l.q, &l.k, &l.v, &l.o }) |h| if (!h.even) return false;
+            for ([_]*const Held{ &l.gate, &l.up, &l.down }) |h| if (!h.even and !h.four) return false;
+            if (l.gate.four != l.up.four) return false;
             if (l.attention_gate.out > 0 and !l.attention_gate.even) return false;
             if (l.attention_norm == 0 or l.forward_norm == 0) return false;
         }
@@ -879,8 +904,26 @@ pub const Part = struct {
         const rows = @max(1, staging_bytes / line);
         // (the matrices of experts are cut by other kernels)
         if (p.rounds.on() and h.kind == .q4_k and h.bias == 0 and p.m.?.experts == 0) h.even = Woven.fits(from.rowsOf(), h.in, h.out, pool);
-        p.woven = p.woven or h.even;
+        h.four = w.type == .nvfp4;
+        h.scale = w.scale;
+        if (h.four and (p.rounds.fours == null or p.m.?.experts > 0 or h.in % 256 != 0)) {
+            std.log.err("weights of NVFP4 need a server (--serve) on a card of the GeForce RTX 50 series", .{});
+            return error.CardFailed;
+        }
+        p.woven = p.woven or h.even or h.four;
         var i: usize = 0;
+        if (h.four) {
+            const each = Fours.four.wovenBytes(h.in, Fours.four.columns);
+            const most = @max(1, room.len / each) * Fours.four.columns;
+            const all = from.rowsOf();
+            while (i < h.out) : (i += most) {
+                const some = @min(most, h.out - i);
+                const put_it: Fours = .{ .from = &all, .in = h.in, .first = i, .count = some, .to = room };
+                pool.each((some + Fours.four.columns - 1) / Fours.four.columns, &put_it);
+                try p.card.put(h.at + Fours.four.wovenBytes(h.in, i), room[0..Fours.four.wovenBytes(h.in, some)]);
+                try progress.more(some * from.rowBytes());
+            }
+        }
         if (h.even) while (i < h.out) : (i += Woven.rowsAt(h.in, room.len)) {
             const some = @min(Woven.rowsAt(h.in, room.len), h.out - i);
             try p.card.put(h.at + Woven.bytes(h.in, i), Woven.lay(from.rowsOf(), h.in, i, some, pool, room));
@@ -1298,6 +1341,7 @@ pub const Part = struct {
         try c.here();
         p.owed = 0;
         p.ready = 0;
+        p.four_next = false;
         p.smooth = p.plain and ask.look == null and ask.pieces.len > 0;
         if (c.times) |t| try t.turn(c, n);
         // All that goes over does so before the first kernel: a copy to the
@@ -1393,7 +1437,7 @@ pub const Part = struct {
             inline else => |kind| if (ask.prompt) @field(kernels.Team, "attend_" ++ @tagName(kind)) else @field(kernels.Team, "look_" ++ @tagName(kind)),
         }, a);
         if (gated and p.smooth) {
-            try p.rounds.gate(c, p.gate, p.up, wide, n, 2);
+            try p.rounds.gate(c, p.gate, p.up, wide, n, 2, l.o.four);
             p.ready = p.mixed[s.how];
         } else if (gated) {
             try p.times(&s.work, p.normed[s.how], width, &.{.{ .h = &l.attention_gate, .to = p.gate, .line = wide }});
@@ -1455,11 +1499,12 @@ pub const Part = struct {
         const m = p.m.?;
         const width = kernels.lineOf(m.width);
         const inner = kernels.lineOf(p.cut.inner);
+        p.four_next = l.gate.four;
         try p.join(p.x, p.fresh, l.forward_norm, p.normed[s.how], s.n, s.kind);
         if (l.router.out > 0) return p.experts(&s.work, l, layer, s.ask);
         try p.times(&s.work, p.normed[s.how], width, &.{ .{ .h = &l.gate, .to = p.gate, .line = inner }, .{ .h = &l.up, .to = p.up, .line = inner } });
         if (p.smooth) {
-            try p.rounds.gate(&p.card, p.gate, p.up, inner, s.n, @backingInt(m.family.bend));
+            try p.rounds.gate(&p.card, p.gate, p.up, inner, s.n, @backingInt(m.family.bend), l.down.four);
             p.ready = p.bent[s.how];
         } else try p.card.each(.gated, s.n * inner, argsOf(.{ p.gate, p.up, p.bent[s.how] }, .{ s.kind, @as(u32, @backingInt(m.family.bend)) }, 0));
         try p.times(&s.work, p.bent[s.how], inner, &.{.{ .h = &l.down, .to = p.fresh, .line = width }});
@@ -1524,7 +1569,8 @@ pub const Part = struct {
         const m = p.m.?;
         const width = kernels.lineOf(m.width);
         if (p.smooth) {
-            try p.rounds.settle(&p.card, x, width, n, gain, m.eps, given, m.part_gain, if (given != 0) p.owed else 0, m.after_eps);
+            try p.rounds.settle(&p.card, x, width, n, gain, m.eps, given, m.part_gain, if (given != 0) p.owed else 0, m.after_eps, p.four_next);
+            p.four_next = false;
             p.ready = to;
             return;
         }
@@ -1644,8 +1690,8 @@ pub const Part = struct {
             for (jobs, 0..) |first, i| if (!took[i]) {
                 var some: [4]Rounds.Job = undefined;
                 var count: usize = 0;
-                for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind and j.h.even == first.h.even) {
-                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even };
+                for (jobs[i..], took[i..jobs.len]) |j, *t| if (j.h.kind == first.h.kind and j.h.even == first.h.even and j.h.four == first.h.four) {
+                    some[count] = .{ .w = j.h.at, .line = j.h.line(), .in = j.h.in, .out = j.h.out, .bias = j.h.bias, .to = j.to, .to_line = j.line, .even = j.h.even, .four = j.h.four, .scale = j.h.scale };
                     count += 1;
                     t.* = true;
                 };

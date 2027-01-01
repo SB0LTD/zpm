@@ -85,6 +85,8 @@ pub const Matrix = struct {
     bytes: []const u8 = "",
     out: usize = 0,
     in: usize = 0,
+    /// All its numbers are to be multiplied with this (NVFP4).
+    scale: f32 = 1,
     /// What adapters add to its products.
     added: []const Added = &.{},
 
@@ -98,7 +100,7 @@ pub const Matrix = struct {
     /// `count` rows from `first` on, as a matrix.
     pub fn some(m: *const Matrix, first: usize, count: usize) Matrix {
         const size = m.rowBytes();
-        return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in };
+        return .{ .type = m.type, .bytes = m.bytes[first * size ..][0 .. count * size], .out = count, .in = m.in, .scale = m.scale };
     }
 };
 /// The largest rank of an adapter.
@@ -461,7 +463,17 @@ pub const Model = struct {
             .i8, .i16, .i32, .i64, .f64 => return m.no("{s} is stored as {s}, which no model here uses", .{ name, t.info.type.label() }),
             else => {},
         }
-        return .{ .type = t.info.type, .bytes = t.bytes, .out = out, .in = in };
+        var w: Matrix = .{ .type = t.info.type, .bytes = t.bytes, .out = out, .in = in };
+        if (w.type == .nvfp4) {
+            // It stands beside the matrix: `blk.0.ffn_up.scale`.
+            var beside: [128]u8 = undefined;
+            const plain = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
+            const its = std.fmt.bufPrint(&beside, "{s}.scale", .{plain}) catch return error.Damaged;
+            const one = m.tensor(its) orelse return m.no("{s} is not in the file", .{its});
+            if (one.info.type != .f32 or one.bytes.len != 4) return m.no("{s} is no single number", .{its});
+            w.scale = @bitCast(one.bytes[0..4].*);
+        }
+        return w;
     }
     pub fn maybe(m: *Model, name: []const u8, len: usize) Error!Vector {
         return if (m.tensor(name) == null) &.{} else m.vector(name, len);

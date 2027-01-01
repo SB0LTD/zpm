@@ -88,6 +88,9 @@ pub const Engine = struct {
                 const line = switch (p.way) {
                     .open => blk: {
                         widen(p.m.type, row, open[0..p.m.in]);
+                        if (p.m.scale != 1) for (open[0..p.m.in]) |*x| {
+                            x.* *= p.m.scale;
+                        };
                         break :blk open[0..p.m.in];
                     },
                     .bytes => if (p.m.type == .q4_0) blk: {

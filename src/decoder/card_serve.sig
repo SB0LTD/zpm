@@ -218,7 +218,7 @@ inline fn wholesTo(a: [4]u32, b: [2]u32, c: *[4]u32) void {
 }
 /// Has `n` bytes of the card's memory brought to the block's own, and does not
 /// wait; no register holds them on the way.
-inline fn copy(comptime n: u32, to: anytype, from: u64) void {
+pub inline fn copy(comptime n: u32, to: anytype, from: u64) void {
     asm volatile (std.fmt.comptimePrint("cp.async.{s}.shared.global [%[to]], [%[from]], {d};", .{ if (n == 16) "cg" else "ca", n })
         :
         : [to] "l" (@intFromPtr(to)),
@@ -243,12 +243,43 @@ inline fn gather(comptime turned: bool, from: anytype) [4]u32 {
     return .{ r0, r1, r2, r3 };
 }
 /// Waits for all that this thread has asked for but the last `n` times.
-inline fn arrived(comptime n: u32) void {
+pub inline fn arrived(comptime n: u32) void {
     asm volatile (std.fmt.comptimePrint("cp.async.wait_group {d};", .{n}) ::: .{ .memory = true });
 }
 /// Bytes of a row of x as `level` leaves it: `in` is a multiple of 256.
 pub inline fn evenLine(in: u32) u32 {
     return in + (in / 32 + 15) / 16 * 16;
+}
+/// What `c` holds of each block of a place goes into the card's memory, and the
+/// last of them to come has the sums of all in `c`; the others are done.
+pub inline fn addSpans(comptime downs: u32, comptime acrosses: u32, comptime crew: u32, t: u32, block: u32, spans: u32, a: Args, s: Shared, c: *[downs][acrosses][4]f32) bool {
+    if (spans == 1) return true;
+    const place = block / spans;
+    const span = block % spans;
+    const results = downs * acrosses * 4;
+    const size = results * crew;
+    const room = a.p[0] - 256 * @as(u64, @as(u32, @bitCast(a.f[1])));
+    const left = room + 4 * most_places + 4 * @as(u64, block - span) * size;
+    const own = at(f32, left + 4 * @as(u64, span) * size);
+    inline for (UpTo(results).all) |i| own[i * crew + t] = c[i / 4 / acrosses][(i / 4) % acrosses][i % 4];
+    wait();
+    if (t == 0) {
+        // What was left is seen by all before the count is.
+        before();
+        const seen = countUp(room + 4 * @as(u64, place));
+        before();
+        if (seen == spans - 1) at(u32, room + 4 * @as(u64, place))[0] = 0;
+        k.putEight(s, 0, seen);
+    }
+    wait();
+    if (k.getEight(u32, s, 0) != spans - 1) return false;
+    inline for (UpTo(results).all) |i| {
+        var sum: f32 = 0;
+        var n: u32 = 0;
+        while (n < spans) : (n += 1) sum += at(f32, left + 4 * (@as(u64, n) * size + i * crew + t))[0];
+        c[i / 4 / acrosses][(i / 4) % acrosses][i % 4] = sum;
+    }
+    return true;
 }
 /// Columns of a block of `Even`.
 pub const even_columns = 128;
@@ -657,59 +688,59 @@ pub const teams = struct {
     pub const gate = Level(true);
     fn Level(comptime gated: bool) type {
         return struct {
-        pub const words = 1;
-        pub fn blocks(a: Args) u32 {
-            return a.n[2];
-        }
-        inline fn open(from: u64, y: *[16]f32) void {
-            inline for (UpTo(2).all) |j| {
-                const eight = k.eight(from + 16 * j);
-                inline for (UpTo(4).all) |l| {
-                    y[j * 8 + l * 2] = k.brain(eight[l] & 0xffff);
-                    y[j * 8 + l * 2 + 1] = @bitCast(eight[l] & 0xffff0000);
+            pub const words = 1;
+            pub fn blocks(a: Args) u32 {
+                return a.n[2];
+            }
+            pub inline fn open(from: u64, y: *[16]f32) void {
+                inline for (UpTo(2).all) |j| {
+                    const eight = k.eight(from + 16 * j);
+                    inline for (UpTo(4).all) |l| {
+                        y[j * 8 + l * 2] = k.brain(eight[l] & 0xffff);
+                        y[j * 8 + l * 2 + 1] = @bitCast(eight[l] & 0xffff0000);
+                    }
                 }
             }
-        }
-        inline fn bend(a: Args, row: u32, i: u32, y: *[16]f32) void {
-            const start = 4 * (@as(u64, row) * a.n[1] + i);
-            var g: [4]@Vector(4, f32) = undefined;
-            var u: [4]@Vector(4, f32) = undefined;
-            inline for (UpTo(4).all) |j| {
-                g[j] = at(@Vector(4, f32), a.p[0] + start)[j];
-                u[j] = at(@Vector(4, f32), a.p[2] + start)[j];
-            }
-            inline for (UpTo(16).all) |j| y[j] = k.bent(a.n[3], g[j / 4][j % 4]) * u[j / 4][j % 4];
-        }
-        inline fn run(t: u32, block: u32, a: Args, _: Shared) void {
-            const in = a.n[0];
-            const from = a.p[0] + 2 * @as(u64, block) * a.n[1];
-            const to = a.p[1] + @as(u64, block) * evenLine(in);
-            var y: [16]f32 = undefined;
-            var i = t * 16;
-            // Sixteen threads share the 256 numbers of a sum. All of a warp go
-            // round as often.
-            while (i / 512 * 512 < in) : (i += threads * 16) {
-                if (i >= in) y = @splat(0) else if (gated) bend(a, block, i, &y) else open(from + 2 * @as(u64, i), &y);
-                var most: f32 = 1e-30;
-                inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
-                inline for (.{ 1, 2, 4, 8 }) |far| most = @max(most, k.other(most, far));
-                const by = 127 / most;
-                var sum: f32 = 0;
-                var word: [4]u32 = @splat(0);
-                inline for (UpTo(16).all) |j| {
-                    const up = @mulAdd(f32, y[j], by, lift);
-                    sum += up - lift;
-                    word[j / 4] |= (@as(u32, @bitCast(up)) & 255) << ((j % 4) * 8);
+            pub inline fn bend(a: Args, row: u32, i: u32, y: *[16]f32) void {
+                const start = 4 * (@as(u64, row) * a.n[1] + i);
+                var g: [4]@Vector(4, f32) = undefined;
+                var u: [4]@Vector(4, f32) = undefined;
+                inline for (UpTo(4).all) |j| {
+                    g[j] = at(@Vector(4, f32), a.p[0] + start)[j];
+                    u[j] = at(@Vector(4, f32), a.p[2] + start)[j];
                 }
-                if (i < in) at(Eight, to + i)[0] = word;
-                inline for (.{ 1, 2, 4, 8 }) |far| sum += k.other(sum, far);
-                if (t % 16 == 0 and i < in) {
-                    const scale = at(f32, to + in + i / 256 * 8);
-                    scale[0] = most / 127;
-                    scale[1] = sum * (most / 127);
+                inline for (UpTo(16).all) |j| y[j] = k.bent(a.n[3], g[j / 4][j % 4]) * u[j / 4][j % 4];
+            }
+            inline fn run(t: u32, block: u32, a: Args, _: Shared) void {
+                const in = a.n[0];
+                const from = a.p[0] + 2 * @as(u64, block) * a.n[1];
+                const to = a.p[1] + @as(u64, block) * evenLine(in);
+                var y: [16]f32 = undefined;
+                var i = t * 16;
+                // Sixteen threads share the 256 numbers of a sum. All of a warp go
+                // round as often.
+                while (i / 512 * 512 < in) : (i += threads * 16) {
+                    if (i >= in) y = @splat(0) else if (gated) bend(a, block, i, &y) else open(from + 2 * @as(u64, i), &y);
+                    var most: f32 = 1e-30;
+                    inline for (UpTo(16).all) |j| most = @max(most, @abs(y[j]));
+                    inline for (.{ 1, 2, 4, 8 }) |far| most = @max(most, k.other(most, far));
+                    const by = 127 / most;
+                    var sum: f32 = 0;
+                    var word: [4]u32 = @splat(0);
+                    inline for (UpTo(16).all) |j| {
+                        const up = @mulAdd(f32, y[j], by, lift);
+                        sum += up - lift;
+                        word[j / 4] |= (@as(u32, @bitCast(up)) & 255) << ((j % 4) * 8);
+                    }
+                    if (i < in) at(Eight, to + i)[0] = word;
+                    inline for (.{ 1, 2, 4, 8 }) |far| sum += k.other(sum, far);
+                    if (t % 16 == 0 and i < in) {
+                        const scale = at(f32, to + in + i / 256 * 8);
+                        scale[0] = most / 127;
+                        scale[1] = sum * (most / 127);
+                    }
                 }
             }
-        }
         };
     }
 
@@ -719,112 +750,117 @@ pub const teams = struct {
     /// p: x (f32), the norm's factors, out, what was given (f32) or 0, the
     /// factors of its own norm or 0. n: width, rows, the f32 that its norm adds.
     /// f: the same for the norm of the sum, the factor of what was given.
-    pub const settle = struct {
-        pub const widest = 8192;
-        const warps = widest / 128;
-        const marks = widest;
-        pub const words = widest + 2 * warps;
-        const Four = @Vector(4, f32);
-        const ahead = 4;
-        pub fn blocks(a: Args) u32 {
-            return a.n[1];
-        }
-        /// The sum over all threads.
-        inline fn whole(t: u32, s: Shared, x: f32) f32 {
-            const mine = k.sumOf32(x);
-            if (t % 32 == 0) s[marks + t / 32] = mine;
-            wait();
-            const sum = s[marks] + s[marks + 1] + s[marks + 2] + s[marks + 3];
-            wait();
-            return sum;
-        }
-        inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
-            const width = a.n[0];
-            const pieces = width / 4;
-            const start = 4 * @as(u64, row) * width;
-            const x = at(Four, a.p[0] + start);
-            const given = at(Four, a.p[3] + start);
-            var by: f32 = a.f[1];
-            var sum: f32 = 0;
-            var i = t;
-            if (a.p[3] != 0 and a.p[4] != 0) {
+    pub const settle = Settle(false);
+    /// `four`: the norm of the sum becomes 4 bits, as of card_four.sig.
+    pub fn Settle(comptime four: bool) type {
+        return struct {
+            pub const widest = 8192;
+            const warps = widest / 128;
+            const marks = widest;
+            pub const words = widest + 2 * warps;
+            const Four = @Vector(4, f32);
+            const ahead = 4;
+            pub fn blocks(a: Args) u32 {
+                return a.n[1];
+            }
+            /// The sum over all threads.
+            inline fn whole(t: u32, s: Shared, x: f32) f32 {
+                const mine = k.sumOf32(x);
+                if (t % 32 == 0) s[marks + t / 32] = mine;
+                wait();
+                const sum = s[marks] + s[marks + 1] + s[marks + 2] + s[marks + 3];
+                wait();
+                return sum;
+            }
+            pub inline fn run(t: u32, row: u32, a: Args, s: Shared) void {
+                const width = a.n[0];
+                const pieces = width / 4;
+                const start = 4 * @as(u64, row) * width;
+                const x = at(Four, a.p[0] + start);
+                const given = at(Four, a.p[3] + start);
+                var by: f32 = a.f[1];
+                var sum: f32 = 0;
+                var i = t;
+                if (a.p[3] != 0 and a.p[4] != 0) {
+                    while (i < pieces) : (i += ahead * threads) {
+                        var z: [ahead]Four = undefined;
+                        inline for (UpTo(ahead).all) |j| z[j] = given[@min(i + j * threads, pieces - 1)];
+                        inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                            sum += @reduce(.Add, z[j] * z[j]);
+                        };
+                    }
+                    by *= 1 / @sqrt(whole(t, s, sum) / @as(f32, @floatFromInt(width)) + @as(f32, @bitCast(a.n[2])));
+                }
+                sum = 0;
+                i = t;
                 while (i < pieces) : (i += ahead * threads) {
+                    var y: [ahead]Four = undefined;
                     var z: [ahead]Four = undefined;
-                    inline for (UpTo(ahead).all) |j| z[j] = given[@min(i + j * threads, pieces - 1)];
+                    inline for (UpTo(ahead).all) |j| {
+                        const piece = @min(i + j * threads, pieces - 1);
+                        y[j] = x[piece];
+                        if (a.p[3] != 0) {
+                            z[j] = given[piece];
+                            if (a.p[4] != 0) z[j] *= at(Four, a.p[4])[piece];
+                        }
+                    }
                     inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                        sum += @reduce(.Add, z[j] * z[j]);
+                        const piece = i + j * threads;
+                        var all = y[j];
+                        if (a.p[3] != 0) {
+                            all += z[j] * @as(Four, @splat(by));
+                            x[piece] = all;
+                        }
+                        inline for (UpTo(4).all) |l| s[piece * 4 + l] = all[l];
+                        sum += @reduce(.Add, all * all);
                     };
                 }
-                by *= 1 / @sqrt(whole(t, s, sum) / @as(f32, @floatFromInt(width)) + @as(f32, @bitCast(a.n[2])));
-            }
-            sum = 0;
-            i = t;
-            while (i < pieces) : (i += ahead * threads) {
-                var y: [ahead]Four = undefined;
-                var z: [ahead]Four = undefined;
-                inline for (UpTo(ahead).all) |j| {
-                    const piece = @min(i + j * threads, pieces - 1);
-                    y[j] = x[piece];
-                    if (a.p[3] != 0) {
-                        z[j] = given[piece];
-                        if (a.p[4] != 0) z[j] *= at(Four, a.p[4])[piece];
-                    }
+                by = 1 / @sqrt(whole(t, s, sum) / @as(f32, @floatFromInt(width)) + a.f[0]);
+                if (four) return @import("card_four.sig").settled(t, width, by, a.p[1], a.p[2], row, s);
+                // The highest of every 256: two warps have 128 each.
+                i = t;
+                while (i / 32 * 32 < pieces) : (i += ahead * threads) {
+                    var gain: [ahead]Four = undefined;
+                    inline for (UpTo(ahead).all) |j| gain[j] = at(Four, a.p[1])[@min(i + j * threads, pieces - 1)];
+                    inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
+                        const piece = i + j * threads;
+                        var most: f32 = 1e-30;
+                        inline for (UpTo(4).all) |l| {
+                            const y = s[piece * 4 + l] * by * gain[j][l];
+                            s[piece * 4 + l] = y;
+                            most = @max(most, @abs(y));
+                        }
+                        most = k.mostOf32(most);
+                        if (t % 32 == 0) s[marks + piece / 32] = most;
+                    };
                 }
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                    const piece = i + j * threads;
-                    var all = y[j];
-                    if (a.p[3] != 0) {
-                        all += z[j] * @as(Four, @splat(by));
-                        x[piece] = all;
-                    }
-                    inline for (UpTo(4).all) |l| s[piece * 4 + l] = all[l];
-                    sum += @reduce(.Add, all * all);
-                };
-            }
-            by = 1 / @sqrt(whole(t, s, sum) / @as(f32, @floatFromInt(width)) + a.f[0]);
-            // The highest of every 256: two warps have 128 each.
-            i = t;
-            while (i / 32 * 32 < pieces) : (i += ahead * threads) {
-                var gain: [ahead]Four = undefined;
-                inline for (UpTo(ahead).all) |j| gain[j] = at(Four, a.p[1])[@min(i + j * threads, pieces - 1)];
-                inline for (UpTo(ahead).all) |j| if (i + j * threads < pieces) {
-                    const piece = i + j * threads;
-                    var most: f32 = 1e-30;
+                wait();
+                const to = a.p[2] + @as(u64, row) * evenLine(width);
+                i = t;
+                while (i < pieces) : (i += threads) {
+                    const half = i / 64 * 2;
+                    const up = 127 / @max(s[marks + half], s[marks + half + 1]);
+                    var word: u32 = 0;
+                    var all: f32 = 0;
                     inline for (UpTo(4).all) |l| {
-                        const y = s[piece * 4 + l] * by * gain[j][l];
-                        s[piece * 4 + l] = y;
-                        most = @max(most, @abs(y));
+                        const y = @mulAdd(f32, s[i * 4 + l], up, lift);
+                        all += y - lift;
+                        word |= (@as(u32, @bitCast(y)) & 255) << (l * 8);
                     }
-                    most = k.mostOf32(most);
-                    if (t % 32 == 0) s[marks + piece / 32] = most;
-                };
-            }
-            wait();
-            const to = a.p[2] + @as(u64, row) * evenLine(width);
-            i = t;
-            while (i < pieces) : (i += threads) {
-                const half = i / 64 * 2;
-                const up = 127 / @max(s[marks + half], s[marks + half + 1]);
-                var word: u32 = 0;
-                var all: f32 = 0;
-                inline for (UpTo(4).all) |l| {
-                    const y = @mulAdd(f32, s[i * 4 + l], up, lift);
-                    all += y - lift;
-                    word |= (@as(u32, @bitCast(y)) & 255) << (l * 8);
+                    at(u32, to)[i] = word;
+                    all = k.sumOf32(all);
+                    if (t % 32 == 0) s[marks + warps + i / 32] = all;
                 }
-                at(u32, to)[i] = word;
-                all = k.sumOf32(all);
-                if (t % 32 == 0) s[marks + warps + i / 32] = all;
+                wait();
+                if (t < width / 256) {
+                    const scale = @max(s[marks + 2 * t], s[marks + 2 * t + 1]) / 127;
+                    const its = at(f32, to + width + @as(u64, t) * 8);
+                    its[0] = scale;
+                    its[1] = (s[marks + warps + 2 * t] + s[marks + warps + 2 * t + 1]) * scale;
+                }
             }
-            wait();
-            if (t < width / 256) {
-                const scale = @max(s[marks + 2 * t], s[marks + 2 * t + 1]) / 127;
-                const its = at(f32, to + width + @as(u64, t) * 8);
-                its[0] = scale;
-                its[1] = (s[marks + warps + 2 * t] + s[marks + warps + 2 * t + 1]) * scale;
-            }
-        }
-    };
+        };
+    }
 
     /// `Whole` for Q4_K whose blocks of 256 have one scale and one offset, as
     /// in models that were trained so (`Held.even`), and with one scale for as
@@ -957,30 +993,7 @@ pub const teams = struct {
                     wait();
                 }
                 const s = both;
-                if (spans > 1) {
-                    const results = downs * acrosses * 4;
-                    const room = a.p[0] - 256 * @as(u64, @as(u32, @bitCast(a.f[1])));
-                    const left = room + 4 * most_places + 4 * @as(u64, block - span) * columns * side;
-                    const own = at(f32, left + 4 * @as(u64, span) * columns * side);
-                    inline for (UpTo(results).all) |i| own[i * crew + t] = c[i / 4 / acrosses][(i / 4) % acrosses][i % 4];
-                    wait();
-                    if (t == 0) {
-                        // What was left is seen by all before the count is.
-                        before();
-                        const seen = countUp(room + 4 * @as(u64, place));
-                        before();
-                        if (seen == spans - 1) at(u32, room + 4 * @as(u64, place))[0] = 0;
-                        k.putEight(s, 0, seen);
-                    }
-                    wait();
-                    if (k.getEight(u32, s, 0) != spans - 1) return;
-                    inline for (UpTo(results).all) |i| {
-                        var sum: f32 = 0;
-                        var n: u32 = 0;
-                        while (n < spans) : (n += 1) sum += at(f32, left + 4 * (@as(u64, n) * columns * side + i * crew + t))[0];
-                        c[i / 4 / acrosses][(i / 4) % acrosses][i % 4] = sum;
-                    }
-                }
+                if (!addSpans(downs, acrosses, crew, t, block, spans, a, s, &c)) return;
                 inline for (UpTo(downs).all) |y| inline for (UpTo(2).all) |half| {
                     const to = m.row + below + y * 16 + half * 8 + lane / 4;
                     if (to < a.n[1]) {
@@ -1578,7 +1591,7 @@ fn Entry(comptime name: []const u8, comptime team: bool) type {
     };
 }
 comptime {
-    if (card) {
+    if (card and @import("root") == @This()) {
         for (std.enums.values(Kernel)) |x| @export(&Entry(@tagName(x), false).start, .{ .name = "decoder_" ++ @tagName(x) });
         for (std.enums.values(Team)) |x| @export(&Entry(@tagName(x), true).start, .{ .name = "decoder_" ++ @tagName(x) });
     }
