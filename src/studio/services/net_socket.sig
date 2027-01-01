@@ -532,6 +532,8 @@ test "net_socket on macOS: a bell, a peer that left, a port used again" {
     const port = listener.port;
     var second: Listener = .{};
     try testing.expectError(error.PortBusy, second.open(loopback_be, port));
+    // (the second one asked whether somebody answers there)
+    while (listener.waitReady(200)) _ = w32.closesocket((listener.accept() orelse break).fd);
     try testPair(&listener, &S.near, &S.far);
     defer S.near.close();
     defer S.far.close();

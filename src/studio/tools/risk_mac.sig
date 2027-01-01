@@ -207,7 +207,10 @@ const Reader = struct {
                 r.target = .string;
                 return;
             }
-            const mark = markAt(r.s, &r.i) orelse return j.refuse(.disguised);
+            const mark = markAt(r.s, &r.i) orelse {
+                r.i += 2;
+                return j.refuse(.disguised);
+            };
             if (r.marks_n == r.marks.len) return j.refuse(.disguised);
             r.marks[r.marks_n] = mark;
             r.marks_n += 1;
