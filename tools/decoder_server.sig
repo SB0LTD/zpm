@@ -19,10 +19,11 @@ const form = decoder.form;
 const code = protocol.code;
 const Sampler = serve.Sampler(engine.most_vocabulary);
 const ears = decoder.ears;
+const eyes = decoder.eyes;
 const Look = decoder.look.Look;
 const looking = decoder.look;
 const Sink = chat.TokenSink(engine.Codec, Own);
-/// Puts a recording's tokens where its mark stood.
+/// Puts the tokens of a recording or a picture where its mark stood.
 const Own = struct {
     server: *Server,
     pub fn sound(own: Own, n: usize, at: usize, out: []u32) !usize {
@@ -34,6 +35,18 @@ const Own = struct {
         for (out[1..][0..heard.rows], 0..) |*to, row| to.* = ears.tokenOf(heard.hash, row);
         heard.at = at + 1;
         return 1 + heard.rows;
+    }
+    pub fn picture(own: Own, n: usize, at: usize, out: []u32) !usize {
+        const s = own.server;
+        if (n >= s.seen.len or s.seen[n].hash == 0) return error.TextTooLong;
+        const seen = &s.seen[n];
+        const count = seen.size.tokens();
+        if (out.len < count + 2) return error.TokenCapacity;
+        out[0] = s.e.picture_begins;
+        for (out[1..][0..count], 0..) |*to, row| to.* = eyes.tokenOf(seen.hash, row);
+        out[1 + count] = s.e.picture_ends;
+        seen.at = at + 1;
+        return count + 2;
     }
 };
 /// A recording of a request, and where its rows stand; `at` 0: left out.
@@ -65,6 +78,7 @@ const Slot = struct {
     reused: usize = 0,
     strengths: decoder.Strengths = @splat(0),
     heard: [protocol.max_sounds]Heard = @splat(.{}),
+    seen: [protocol.max_pictures]eyes.Seen = @splat(.{}),
 
     /// What the next tokens may be, and how many the small model has read.
     /// Of those found only `guess_count` are read with the next token.
@@ -115,6 +129,11 @@ const Slot = struct {
             if (h.at > 0) break true;
         } else false;
     }
+    fn sees(s: *const Slot) bool {
+        return for (&s.seen) |*p| {
+            if (p.at > 0) break true;
+        } else false;
+    }
     fn thinking(s: *const Slot) bool {
         return s.splitter.state == .reasoning;
     }
@@ -157,8 +176,11 @@ pub const Server = struct {
     scratch: [256 << 10]u8,
     /// Those of the newest request, and its texts with their marks.
     heard: [protocol.max_sounds]Heard,
+    seen: [protocol.max_pictures]eyes.Seen,
     marked: [protocol.max_line]u8,
     tokens: [engine.most_context]u32,
+    /// Where the tokens of a pass stand; see `Engine.spots`.
+    spots: [decoder.card.batch][3]i32,
 
     /// Bytes that `init` needs beside the server.
     pub fn bytesFor(slots: usize, context: usize, texts: []const []const u8) usize {
@@ -336,6 +358,7 @@ pub const Server = struct {
 
     fn encode(s: *Server, request: protocol.Generate, messages: []const protocol.Message) !usize {
         for (&s.heard) |*x| x.at = 0;
+        for (&s.seen) |*x| x.at = 0;
         var sink: Sink = .{ .codec = s.codec, .own = .{ .server = s }, .out = &s.tokens, .text = &s.text };
         try chat.render(.{ .dialect = &s.e.chat, .messages = messages, .tools = request.tools, .thinking = request.thinking, .scratch = &s.scratch }, &sink);
         try sink.flush();
@@ -351,61 +374,104 @@ pub const Server = struct {
         if (s.form.node_count > 0 and !s.table.ready) s.table.build(Texts{ .text = &s.e.text });
     }
 
-    /// Takes the recordings of a request in and puts their marks into its
-    /// texts. False: refused, and said why.
-    fn hear(s: *Server, request: *const protocol.Generate) !bool {
+    /// Takes the recordings and pictures of a request in and puts their marks
+    /// into its texts. False: refused, and said why.
+    fn takeParts(s: *Server, request: *const protocol.Generate) !bool {
         s.heard = @splat(.{});
-        var n: usize = 0;
+        s.seen = @splat(.{});
+        var sounds: usize = 0;
+        var pictures: usize = 0;
         var used: usize = 0;
-        for (@constCast(request.messages)) |*message| if (message.sounds.len > 0) {
-            const x = s.e.ears orelse {
-                try s.fail(request.id, code.no_hearing, "this engine can not hear recordings: it was started without a file for hearing");
-                return false;
-            };
-            if (n == 0) {
-                x.begin();
-                for (s.slots) |*slot| if (slot.state != .free) for (&slot.heard) |*h| if (h.at > 0) x.need(h.hash);
-            }
+        for (@constCast(request.messages)) |*message| {
+            var left = message.sounds;
+            var shown = message.pictures;
+            if (left.len + shown.len == 0) continue;
             const start = used;
             var from: usize = 0;
-            for (message.sounds) |sound| {
-                const known = x.add(sound.source) catch |err| {
-                    const name: []const u8, const why: []const u8 = switch (err) {
-                        error.Unreadable => .{ code.sound_unreadable, "can not be read" },
-                        error.NotWave => .{ code.sound_unsupported, "is not a WAVE file" },
-                        error.Unsupported => .{ code.sound_unsupported, "is a WAVE file of a rare kind that is not read here" },
-                        error.Empty => .{ code.sound_unsupported, "has no sound in it" },
-                        error.TooLong => .{ code.sound_too_large, std.fmt.comptimePrint("does not fit: at most {d} minutes can be held at a time", .{ears.most_minutes}) },
-                        error.TooMany => .{ code.sound_too_large, std.fmt.comptimePrint("is one too many: at most {d} can be held at a time", .{ears.most}) },
-                        error.NotEnoughMemory => .{ code.sound_too_large, "needs more memory than there is" },
-                    };
-                    var b: [160]u8 = undefined;
-                    try s.fail(request.id, name, std.fmt.bufPrint(&b, "recording {d} {s}", .{ n + 1, why }) catch unreachable);
-                    return false;
-                };
-                s.heard[n] = .{ .hash = known.hash, .rows = known.rows };
-                const mark = chat.soundMark(n);
-                for ([2][]const u8{ message.content[from..sound.at], &mark }) |text| {
-                    if (text.len > s.marked.len - used) {
-                        try s.fail(request.id, code.bad_request, "the conversation's text is too long");
-                        return false;
-                    }
-                    @memcpy(s.marked[used..][0..text.len], text);
-                    used += text.len;
+            while (left.len + shown.len > 0) {
+                const picture = shown.len > 0 and (left.len == 0 or shown[0].at <= left[0].at);
+                const part = if (picture) shown[0] else left[0];
+                const taken = if (picture) try s.takePicture(request.id, pictures, part.source) else try s.takeSound(request.id, sounds, part.source);
+                if (!taken) return false;
+                const mark = if (picture) chat.pictureMark(pictures) else chat.soundMark(sounds);
+                if (!try s.putMarked(request.id, &used, message.content[from..part.at]) or !try s.putMarked(request.id, &used, &mark)) return false;
+                from = part.at;
+                if (picture) {
+                    shown = shown[1..];
+                    pictures += 1;
+                } else {
+                    left = left[1..];
+                    sounds += 1;
                 }
-                from = sound.at;
-                n += 1;
             }
-            const rest = message.content[from..];
-            if (rest.len > s.marked.len - used) {
-                try s.fail(request.id, code.bad_request, "the conversation's text is too long");
-                return false;
-            }
-            @memcpy(s.marked[used..][0..rest.len], rest);
-            used += rest.len;
+            if (!try s.putMarked(request.id, &used, message.content[from..])) return false;
             message.content = s.marked[start..used];
+        }
+        return true;
+    }
+    fn putMarked(s: *Server, id: u64, used: *usize, text: []const u8) !bool {
+        if (text.len > s.marked.len - used.*) {
+            try s.fail(id, code.bad_request, "the conversation's text is too long");
+            return false;
+        }
+        @memcpy(s.marked[used.*..][0..text.len], text);
+        used.* += text.len;
+        return true;
+    }
+    fn takeSound(s: *Server, id: u64, n: usize, source: protocol.Picture.Source) !bool {
+        const x = s.e.ears orelse {
+            try s.fail(id, code.no_hearing, "this engine can not hear recordings: it was started without a file for hearing");
+            return false;
+        };
+        if (n == 0) {
+            x.begin();
+            for (s.slots) |*slot| if (slot.state != .free) for (&slot.heard) |*h| if (h.at > 0) x.need(h.hash);
+        }
+        const known = x.add(source) catch |err| {
+            const name: []const u8, const why: []const u8 = switch (err) {
+                error.Unreadable => .{ code.sound_unreadable, "can not be read" },
+                error.NotWave => .{ code.sound_unsupported, "is not a WAVE file" },
+                error.Unsupported => .{ code.sound_unsupported, "is a WAVE file of a rare kind that is not read here" },
+                error.Empty => .{ code.sound_unsupported, "has no sound in it" },
+                error.TooLong => .{ code.sound_too_large, std.fmt.comptimePrint("does not fit: at most {d} minutes can be held at a time", .{ears.most_minutes}) },
+                error.TooMany => .{ code.sound_too_large, std.fmt.comptimePrint("is one too many: at most {d} can be held at a time", .{ears.most}) },
+                error.NotEnoughMemory => .{ code.sound_too_large, "needs more memory than there is" },
+            };
+            return s.refusePart(id, name, "recording", n, why);
+        };
+        s.heard[n] = .{ .hash = known.hash, .rows = known.rows };
+        return true;
+    }
+    fn takePicture(s: *Server, id: u64, n: usize, source: protocol.Picture.Source) !bool {
+        const x = s.e.eyes orelse {
+            try s.fail(id, code.no_vision, no_eyes);
+            return false;
+        };
+        if (n == 0) {
+            x.begin();
+            for (s.slots) |*slot| if (slot.state != .free) for (&slot.seen) |*p| if (p.at > 0) x.need(p.hash);
+        }
+        s.seen[n] = x.add(source) catch |err| {
+            const name: []const u8, const why: []const u8 = switch (err) {
+                error.Unreadable => .{ code.picture_unreadable, "can not be read" },
+                error.UnknownFormat => .{ code.picture_unsupported, "is none of PNG, JPEG, WebP and BMP" },
+                error.UnsupportedKind => .{ code.picture_unsupported, "is of a rare kind that is not read here" },
+                error.TooThin => .{ code.picture_unsupported, "is too long and thin" },
+                error.Damaged => .{ code.picture_damaged, "is damaged" },
+                error.TooLarge => .{ code.picture_too_large, "is too large" },
+                error.TooMany, error.TooManyPictures => .{ code.picture_too_large, std.fmt.comptimePrint("is one too many: at most {d} can be held at a time", .{eyes.most}) },
+                error.OutOfMemory, error.NoRoom => .{ code.picture_too_large, "needs more memory than there is" },
+                error.Cancelled, error.ThreadFailed => .{ code.picture_unreadable, "can not be read" },
+            };
+            return s.refusePart(id, name, "picture", n, why);
         };
         return true;
+    }
+    const no_eyes = "this engine cannot see pictures: it was started without a vision file";
+    fn refusePart(s: *Server, id: u64, name: []const u8, what: []const u8, n: usize, why: []const u8) !bool {
+        var b: [160]u8 = undefined;
+        try s.fail(id, name, std.fmt.bufPrint(&b, "{s} {d} {s}", .{ what, n + 1, why }) catch unreachable);
+        return false;
     }
 
     /// The request's text is gone when the next line is read, so all of it
@@ -417,14 +483,14 @@ pub const Server = struct {
         if (s.busy() == s.slots.len) return s.fail(id, code.busy, if (s.slots.len == 1) "another answer is being written" else "as many answers are being written as were asked for at the start");
         for (s.slots) |*slot| if (slot.state != .free and slot.id == id) return s.fail(id, code.bad_request, "this id is in use");
         const strengths = s.strengthsOf(&request) orelse return s.fail(id, code.bad_request, "adapters must be a list with at most one number, up to 100, for each loaded adapter");
-        for (request.messages) |message| if (message.pictures.len > 0) return s.fail(id, code.no_vision, "this engine cannot see pictures");
+        if (s.e.eyes == null) for (request.messages) |message| if (message.pictures.len > 0) return s.fail(id, code.no_vision, no_eyes);
         if (request.sampling.problem()) |problem| return s.fail(id, code.invalid_sampling, problem);
         s.formOf(&request) catch return s.fail(id, code.bad_request, s.form.problem());
         if (s.form.node_count > 0 and s.e.blocks != null) return s.fail(id, code.bad_request, "a diffusion model fills in its words out of order, so its answer can not be held to a form");
         if (s.form.tool_count > 0 and s.odd_calls) return s.fail(id, code.bad_request, "this model writes its tool calls in a way that can not be held to a form");
         if (request.form.len > 0 and request.tools.len > 0 and s.table.mark_count == 0) return s.fail(id, code.bad_request, "this model's tool calls have no mark, so it can not have tools and a form at once");
 
-        if (!try s.hear(&request)) return;
+        if (!try s.takeParts(&request)) return;
 
         // Room for an answer is part of what must fit when it may be shortened.
         const kept = if (request.shorten) context - @min(context / 2, if (request.max_tokens == 0) context / 4 else request.max_tokens) else context;
@@ -510,6 +576,7 @@ pub const Server = struct {
         slot.trust = .init(if (request.guess) s.e.decoder.plan.ahead else 0, &s.known);
         @memcpy(slot.next[0..n], tokens);
         slot.heard = s.heard;
+        slot.seen = s.seen;
         // Until its turn `strengths` says what its memory was made with.
         s.askedOf(slot).* = strengths;
     }
@@ -642,6 +709,28 @@ pub const Server = struct {
                     break;
                 }
             };
+            // Or those of one picture.
+            for (&slot.seen) |*p| if (p.at > 0) {
+                const end = p.at + p.size.tokens();
+                if (slot.read < p.at) {
+                    n = @min(n, p.at - slot.read);
+                } else if (slot.read < end) {
+                    n = @min(n, end - slot.read);
+                    const width = s.e.model.width;
+                    const all = s.e.eyes.?.rows(p.hash, .{ .context = @constCast(&stop), .asked = &Stop.askedOfIt }) catch |err| {
+                        if (err == error.Cancelled) return;
+                        slot.state = .free;
+                        return s.fail(slot.id, code.picture_too_large, if (err == error.NotEnoughMemory) "there is not enough memory to look at a picture" else "a picture is no longer there; ask again");
+                    };
+                    rows = all[(slot.read - p.at) * width ..][0 .. n * width];
+                    break;
+                }
+            };
+            if (slot.sees()) {
+                for (s.spots[0..n], slot.read..) |*to, at| to.* = eyes.spotOf(&slot.seen, at);
+                s.e.spots = s.spots[0..n];
+            }
+            defer s.e.spots = null;
             const watched = slot.look and s.watch(&.{});
             defer s.e.looked = null;
             s.e.read(s.numberOf(slot), slot.tokens[slot.read..][0..n], rows, slot.read, stop) catch |err| {
@@ -666,6 +755,9 @@ pub const Server = struct {
         pub fn now(stop: Stop) bool {
             stop.s.poll(false) catch return true;
             return stop.slot.cancelled or stop.s.ended;
+        }
+        fn askedOfIt(raw: *anyopaque) bool {
+            return asked(raw);
         }
         fn asked(raw: ?*anyopaque) bool {
             const stop: *const Stop = @ptrCast(@alignCast(raw.?));
@@ -701,6 +793,13 @@ pub const Server = struct {
         for (pass.rows[0..pass.n], some[0..pass.n]) |row, *to| to.* = s.slots[row.slot].look;
         const watched = std.mem.findScalar(bool, some[0..pass.n], true) != null and s.watch(some[0..pass.n]);
         defer s.e.looked = null;
+        // Conversations with pictures and without go through together.
+        for (s.slots) |*slot| if (slot.state == .writing and slot.sees()) {
+            for (s.spots[0..pass.n], pass.rows[0..pass.n]) |*to, row| to.* = eyes.spotOf(&s.slots[row.slot].seen, row.place);
+            s.e.spots = s.spots[0..pass.n];
+            break;
+        };
+        defer s.e.spots = null;
         const start = s.host.nowNs();
         try s.e.write(pass.tokens[0..pass.n], pass.rows[0..pass.n]);
         var answers: usize = 0;

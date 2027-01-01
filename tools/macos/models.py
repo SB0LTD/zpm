@@ -2,10 +2,20 @@
 the chip. The likeliest token each time; two ways of calculating may choose
 differently where two tokens are as good as alike, so what counts is that both
 answers are right and begin alike."""
-import json, os, subprocess, sys, threading, time
+import glob, json, os, struct, subprocess, sys, tempfile, threading, time, zlib
 
 LONG = "The lighthouse stands on a rock in the north. Its keeper is called Edda, and her cat is called Bosun. " + "".join(f"On day {i} the wind came from the {['north', 'east', 'south', 'west'][i % 4]} and {i * 3 % 17} ships went by. " for i in range(1, 60))
 ASKED = [("What is the capital of France? Answer in one word.", "paris", 12), ("Write the numbers from 1 to 20, separated by commas.", "17, 18, 19", 80), (LONG + "\n\nWhat is the name of the keeper's cat? Answer in one word.", "bosun", 12)]
+
+
+def picture():
+    """A PNG: the left half red, the right half blue."""
+    part = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = (b"\0" + bytes([230, 20, 20]) * 224 + bytes([20, 20, 230]) * 224) * 448
+    path = os.path.join(tempfile.mkdtemp(), "halves.png")
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 448, 448, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
+    return path
 
 
 class Engine:
@@ -39,7 +49,9 @@ class Engine:
 
 
 def main(engine, model):
-    bad, seen = 0, {}
+    bad, seen, asked = 0, {}, list(ASKED)
+    if glob.glob(os.path.join(os.path.dirname(model), "mmproj*.gguf")):
+        asked.append(([{"type": "image", "path": picture()}, {"type": "text", "text": "Which two colors are in this picture? Name only the colors."}], "red", 20))
     for where, more in (("processor", ["--card", "0", "--card-layers", "0"]), ("chip", [])):
         e = Engine(engine, "--model", model, "--context", "4096", *more)
         if e.ready["ev"] != "ready":
@@ -51,7 +63,7 @@ def main(engine, model):
         if where == "chip" and not r.get("card_layers"):
             print("FAIL the chip was not used:", r.get("notes"), "".join(e.said[-8:]))
             bad = 1
-        for i, (words, want, most) in enumerate(ASKED):
+        for i, (words, want, most) in enumerate(asked):
             text, last = e.ask(words, most)
             good = want in text.lower()
             bad |= not good
@@ -59,7 +71,7 @@ def main(engine, model):
             n, m = last.get("prompt_tokens", 0) - last.get("reused_tokens", 0), last.get("output_tokens", 0)
             print(f"  {'ok  ' if good else 'FAIL'} {text[:110]!r}  prompt {n} tokens at {n * 1000 / max(1, last.get('prefill_ms', 0)):.0f}/s, answer {m} at {m * 1000 / max(1, last.get('decode_ms', 0)):.0f}/s", "" if last["ev"] == "done" else last)
         e.p.kill()
-    for i in range(len(ASKED)):
+    for i in range(len(asked)):
         a, b = seen.get(("processor", i)), seen.get(("chip", i))
         if a != b:
             print(f"  question {i + 1} differs: {a!r} / {b!r}")

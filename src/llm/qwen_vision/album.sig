@@ -45,6 +45,31 @@ pub const Entry = struct {
     size: grid.Size,
 };
 
+/// The size that a picture file is given when it may have so many tokens.
+pub fn sizeOf(file: []const u8, tokens: usize) Error!grid.Size {
+    const p = try picture.examine(file);
+    return sized(&p, tokens);
+}
+fn sized(p: *const picture.Picture, tokens: usize) Error!grid.Size {
+    const size = grid.fit(p.width(), p.height(), tokens * grid.cell * grid.cell) orelse return error.TooThin;
+    // The smallest size of a very thin picture can be past the limit.
+    return if (size.tokens() > @min(tokens, max_tokens)) error.TooThin else size;
+}
+/// The file's picture upright, on white, and at that size.
+pub fn pixelsOf(file: []const u8, tokens: usize, pixels: *pages.Region) Error!grid.Size {
+    const p = try picture.examine(file);
+    const size = try sized(&p, tokens);
+    const own = std.mem.alignForward(usize, p.work_bytes, 64);
+    const same = size.width == p.width() and size.height == p.height();
+    var work = pages.reserve(own + if (same) 0 else resize.workBytes(p.width(), p.height(), size.width, size.height)) catch return error.OutOfMemory;
+    defer work.close();
+    const rgb = try picture.decode(file, &p, @alignCast(work.bytes));
+    pixels.* = pages.reserve(size.width * size.height * 3) catch return error.OutOfMemory;
+    errdefer pixels.close();
+    if (same) @memcpy(pixels.bytes, rgb) else try resize.resize(rgb, p.width(), p.height(), pixels.bytes, size.width, size.height, @alignCast(work.bytes[own..]));
+    return size;
+}
+
 /// Asked now and then while the tower works; true: give up.
 pub const Stop = struct {
     context: *anyopaque,
@@ -102,7 +127,7 @@ pub const Album = struct {
         };
         if (slot.pixels.bytes.len == 0 and slot.rows.bytes.len == 0) {
             // A failure leaves a known picture its number, and a new one none.
-            const size = try self.read(file, &slot.pixels);
+            const size = try pixelsOf(file, self.tokens, &slot.pixels);
             if (slot.seen == 0) {
                 self.serial = (self.serial + 1) % (1 << serial_bits);
                 slot.serial = self.serial;
@@ -127,23 +152,6 @@ pub const Album = struct {
             if (out == null or slot.seen < out.?.seen) out = slot;
         }
         return out;
-    }
-
-    /// Upright, on white, and at the size the model wants it.
-    fn read(self: *const Album, file: []const u8, pixels: *pages.Region) Error!grid.Size {
-        const p = try picture.examine(file);
-        const size = grid.fit(p.width(), p.height(), self.tokens * grid.cell * grid.cell) orelse return error.TooThin;
-        // The smallest size of a very thin picture can be past the limit.
-        if (size.tokens() > @min(self.tokens, max_tokens)) return error.TooThin;
-        const own = std.mem.alignForward(usize, p.work_bytes, 64);
-        const same = size.width == p.width() and size.height == p.height();
-        var work = pages.reserve(own + if (same) 0 else resize.workBytes(p.width(), p.height(), size.width, size.height)) catch return error.OutOfMemory;
-        defer work.close();
-        const rgb = try picture.decode(file, &p, @alignCast(work.bytes));
-        pixels.* = pages.reserve(size.width * size.height * 3) catch return error.OutOfMemory;
-        errdefer pixels.close();
-        if (same) @memcpy(pixels.bytes, rgb) else try resize.resize(rgb, p.width(), p.height(), pixels.bytes, size.width, size.height, @alignCast(work.bytes[own..]));
-        return size;
     }
 
     fn slotOf(self: *const Album, token: u32) ?*const Slot {
@@ -215,13 +223,13 @@ pub const Album = struct {
         fn lead(self: *Job) !void {
             try self.crew.start(self.album.threads);
             defer self.crew.stop();
-            try tower.run(self.album.weights, &self.crew, self.slot.pixels.bytes, self.slot.size, self.work, self.out);
+            try tower.run(self.album.weights, self.crew.hands(), self.slot.pixels.bytes, self.slot.size, self.work, self.out);
         }
     };
 
     fn look(self: *Album, slot: *Slot, stop: Stop) Error!void {
         const tokens = slot.size.tokens();
-        var work = pages.reserve(tower.workBytes(tokens, self.threads)) catch return error.OutOfMemory;
+        var work = pages.reserve(tower.workBytes(self.weights.shape, tokens, self.threads)) catch return error.OutOfMemory;
         defer work.close();
         var out = pages.reserve(tokens * self.weights.out_width * @sizeOf(f32)) catch return error.OutOfMemory;
         errdefer out.close();

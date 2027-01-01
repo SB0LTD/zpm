@@ -7,6 +7,36 @@ const worker = @import("worker_thread");
 
 pub const most = 8;
 
+/// One part of a job, on the thread that has the scratch of this number.
+pub const Call = *const fn (*const anyopaque, usize, usize) void;
+
+/// Whoever does the work on a picture: a crew, or threads that are there
+/// already. Nobody else may give them work meanwhile.
+pub const Hands = struct {
+    owner: *anyopaque,
+    /// Threads besides the caller's.
+    count: usize,
+    share: *const fn (*anyopaque, usize, *const anyopaque, Call) void,
+    /// Asked between two jobs, on the caller's thread; true: give up.
+    asked: *const fn (*anyopaque) bool,
+
+    /// `context.run(part, slot)` for every part, on all threads; `slot` is at
+    /// most `count` and belongs to one thread at a time.
+    pub fn each(self: Hands, parts: usize, context: anytype) void {
+        const Context = @typeInfo(@TypeOf(context)).pointer.child;
+        const Adapter = struct {
+            fn call(raw: *const anyopaque, part: usize, slot: usize) void {
+                const it: *const Context = @ptrCast(@alignCast(raw));
+                it.run(part, slot);
+            }
+        };
+        self.share(self.owner, parts, context, &Adapter.call);
+    }
+    pub fn stopped(self: Hands) bool {
+        return self.asked(self.owner);
+    }
+};
+
 pub const Crew = struct {
     threads: [most]worker.Thread = @splat(.{}),
     count: usize = 0,
@@ -20,9 +50,9 @@ pub const Crew = struct {
     slots: std.atomic.Value(u32) = .init(0),
     parts: u32 = 0,
     context: *const anyopaque = undefined,
-    call: *const fn (*const anyopaque, usize, usize) void = undefined,
+    call: Call = undefined,
 
-    /// All but the caller's thread, which leads: see `each`.
+    /// All but the caller's thread, which leads: see `Hands.each`.
     pub fn start(self: *Crew, count: usize) worker.Error!void {
         errdefer self.stop();
         for (self.threads[0 .. std.math.clamp(count, 1, most) - 1]) |*thread| {
@@ -42,18 +72,18 @@ pub const Crew = struct {
         return self.cancelled.load(.monotonic);
     }
 
-    /// `context.run(part, slot)` for every part, on all threads; `slot` is
-    /// below `most` and belongs to one thread at a time.
-    pub fn each(self: *Crew, parts: usize, context: anytype) void {
-        const Context = @typeInfo(@TypeOf(context)).pointer.child;
-        const Adapter = struct {
-            fn call(raw: *const anyopaque, part: usize, slot: usize) void {
-                const it: *const Context = @ptrCast(@alignCast(raw));
-                it.run(part, slot);
-            }
-        };
+    /// Of a crew that was started, until it stops.
+    pub fn hands(self: *Crew) Hands {
+        return .{ .owner = self, .count = self.count, .share = &spread, .asked = &wasStopped };
+    }
+    fn wasStopped(raw: *anyopaque) bool {
+        const self: *Crew = @ptrCast(@alignCast(raw));
+        return self.stopped();
+    }
+    fn spread(raw: *anyopaque, parts: usize, context: *const anyopaque, call: Call) void {
+        const self: *Crew = @ptrCast(@alignCast(raw));
         self.context = context;
-        self.call = &Adapter.call;
+        self.call = call;
         self.parts = @intCast(parts);
         self.next.store(0, .monotonic);
         self.idle.store(0, .monotonic);

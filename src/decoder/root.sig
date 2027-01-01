@@ -18,6 +18,7 @@ pub const folder = @import("folder.sig");
 pub const kept = @import("kept.sig");
 pub const shelf = @import("shelf.sig");
 pub const ears = @import("ears.sig");
+pub const eyes = @import("eyes.sig");
 pub const experts = @import("experts.sig");
 pub const inputs = @import("inputs.sig");
 pub const states = @import("states.sig");
@@ -41,10 +42,12 @@ test {
     _ = head;
     _ = blocks;
     _ = ears;
+    _ = eyes;
     _ = decide;
     _ = cards;
     _ = experts;
     _ = inputs;
     _ = @import("tests.sig");
     _ = @import("state_tests.sig");
+    _ = @import("eyes_tests.sig");
 }

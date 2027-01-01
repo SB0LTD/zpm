@@ -60,6 +60,9 @@ pub const Ask = struct {
     rows: []const Row,
     /// Rows of numbers in the place of these tokens' words.
     heard: ?[]const f32 = null,
+    /// Time, row and column of each token where a conversation has pictures;
+    /// null: each turns by its place alone. See `Decoder.sections`.
+    spots: ?[]const [3]i32 = null,
     /// Tokens of a prompt: they follow each other in one conversation, and
     /// the card may round a little more. Others are each of any conversation,
     /// and what one gives does not depend on the rest.
@@ -119,6 +122,9 @@ pub const Decoder = struct {
     /// Cosine and sine of each pair, for every place of the batch; then the
     /// same for layers that see a window.
     turns: [][2]f32,
+    /// How many pairs of a head turn by the time, the row and the column of a
+    /// token (Qwen3.5); they take turns. 0: all by the time.
+    sections: [3]usize = @splat(0),
     scores: []f32,
     /// For experts: what each token gives to each, the rows of one expert,
     /// and the sum of their answers.
@@ -331,6 +337,13 @@ pub const Decoder = struct {
             x.* *= m.word_gain;
         };
     }
+    /// By which of the three a pair of a head turns: rows have pairs 1, 4, 7
+    /// and so on, columns 2, 5, 8, as many as their sections say, and the
+    /// time has the rest.
+    pub fn axisOf(sections: [3]usize, pair: usize) usize {
+        const axis = pair % 3;
+        return if (axis > 0 and pair < 3 * sections[axis]) axis else 0;
+    }
     /// `stop` is asked before each layer.
     pub fn read(d: *Decoder, ask: Ask, stop: anytype) (error{Cancelled} || card.Error)!void {
         const m = d.m;
@@ -342,8 +355,9 @@ pub const Decoder = struct {
         std.debug.assert(n % d.plan.block == 0 and ask.rows[0].place % d.plan.block == 0);
         if (m.stateful()) try d.beginStates(ask.rows);
         if (ask.heard) |all| @memcpy(d.x[0 .. n * m.width], all) else d.words(ask.tokens, d.x);
-        for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds) |*to, speed| {
-            const a = @as(f64, @floatFromInt(row.place)) * speed;
+        for (m.turns, 0..) |speeds, which| for (ask.rows, 0..) |row, i| for (d.turns[(which * line + i) * half ..][0..half], speeds, 0..) |*to, speed, pair| {
+            const at: f64 = if (ask.spots) |all| @floatFromInt(all[i][axisOf(d.sections, pair)]) else @floatFromInt(row.place);
+            const a = at * speed;
             to.* = .{ @floatCast(@cos(a) * m.turn_gain), @floatCast(@sin(a) * m.turn_gain) };
         };
         const scored = ask.to orelse d.logits;

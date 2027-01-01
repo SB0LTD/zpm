@@ -108,7 +108,7 @@ pub const Text = struct {
 
     fn openPairs(t: *Text, m: *Model, list: exported.gguf.Items) !void {
         const pre = m.text("tokenizer.ggml.pre") orelse "default";
-        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, smollm, @"gpt-2", refact, dbrx, @"smaug-bpe", glm4, @"chatglm-bpe", tekken, @"gpt-4o", other };
+        const Pre = enum { @"llama-bpe", llama3, @"llama-v3", qwen2, @"deepseek-r1-qwen", qwen35, qwen4, smollm, @"gpt-2", refact, dbrx, @"smaug-bpe", glm4, @"chatglm-bpe", tekken, @"gpt-4o", other };
         const w = &t.words;
         switch (std.meta.stringToEnum(Pre, pre) orelse .other) {
             .@"llama-bpe", .llama3, .@"llama-v3" => {
@@ -131,9 +131,11 @@ pub const Text = struct {
                 w.cut = .qwen;
                 w.nfc = std.mem.eql(u8, pre, "qwen2");
             },
-            .qwen35 => {
+            // (qwen4: a piece that is a token is never merged from smaller ones)
+            .qwen35, .qwen4 => |cut| {
                 w.cut = .qwen_marks;
                 w.nfc = true;
+                w.whole = cut == .qwen4;
             },
             .smollm => w.cut = .gpt2_digits,
             .@"gpt-2", .refact => w.cut = .gpt2,

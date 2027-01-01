@@ -11,6 +11,7 @@ const kernels = @import("card_kernels.sig");
 const play = @import("card_play.sig");
 const Cards = @import("cards.sig").Cards;
 const Shelf = @import("shelf.sig").Shelf;
+const eyes = @import("eyes.sig");
 const Never = @import("engine.sig").Never;
 const testing = std.testing;
 
@@ -149,6 +150,10 @@ const Plain = struct {
     var s: [4][shape.values][shape.key][shape.value]f64 = undefined;
     var keys: [places][head]f64 = undefined;
     var values: [places][head]f64 = undefined;
+    /// Of a text with pictures: where each token stands, and the rows that
+    /// pictures have in the place of words.
+    var spots: ?[]const [3]i32 = null;
+    var given: []const f32 = &.{};
 
     fn times(w: *const model.Matrix, x: []const f64, out: []f64) void {
         for (out, 0..) |*o, r| {
@@ -172,7 +177,9 @@ const Plain = struct {
     }
     fn turn(x: *[head]f64, place: usize) void {
         for (0..2) |p| {
-            const a = @as(f64, @floatFromInt(place)) * std.math.pow(f64, 10000, -@as(f64, @floatFromInt(2 * p)) / 4);
+            // The first pair turns by the time, the second by the row.
+            const at: usize = if (spots) |all| @intCast(all[place][p]) else place;
+            const a = @as(f64, @floatFromInt(at)) * std.math.pow(f64, 10000, -@as(f64, @floatFromInt(2 * p)) / 4);
             const one = x[p];
             const two = x[p + 2];
             x[p] = one * @cos(a) - two * @sin(a);
@@ -184,7 +191,7 @@ const Plain = struct {
         s = @splat(@splat(@splat(@splat(0))));
         for (tokens, 0..) |token, t| {
             var x: [width]f64 = undefined;
-            for (&x, 0..) |*v, c| v.* = @as(f32, @bitCast(std.mem.readInt(u32, m.words.row(token)[4 * c ..][0..4], .little)));
+            for (&x, 0..) |*v, c| v.* = if (token >> 31 != 0) given[t * width + c] else @as(f32, @bitCast(std.mem.readInt(u32, m.words.row(token)[4 * c ..][0..4], .little)));
             for (m.layers, 0..) |*l, i| {
                 var n: [width]f64 = undefined;
                 var y: [width]f64 = undefined;
@@ -262,8 +269,8 @@ const Plain = struct {
             short(x[from..][0..shape.key], &q);
             short(x[shape.keys * shape.key + from ..][0..shape.key], &k);
             const g = @exp(l.rate[h] * @log(1 + @exp(alpha[h] + l.step[h])));
-            var given: [shape.value]f64 = undefined;
-            for (&given, 0..) |*to, c| {
+            var shown: [shape.value]f64 = undefined;
+            for (&shown, 0..) |*to, c| {
                 var r: f64 = 0;
                 for (own, k) |*row, a| {
                     row[c] *= g;
@@ -276,8 +283,8 @@ const Plain = struct {
                     to.* += b * row[c] / @sqrt(@as(f64, @floatFromInt(shape.key)));
                 }
             }
-            norm(&given, l.gain, eps, &given);
-            for (seen[h * shape.value ..][0..shape.value], given, z[h * shape.value ..][0..shape.value]) |*to, a, b| to.* = a * b * sigmoid(b);
+            norm(&shown, l.gain, eps, &shown);
+            for (seen[h * shape.value ..][0..shape.value], shown, z[h * shape.value ..][0..shape.value]) |*to, a, b| to.* = a * b * sigmoid(b);
         }
         times(&l.o, &seen, y);
     }
@@ -310,6 +317,88 @@ test "a model whose layers carry states gives what its formulas say" {
     Plain.run(m, &tokens, &Scores.want);
     try Tiny.read(0, &tokens, 0, true, &Scores.first);
     for (Scores.want, Scores.first[0..Scores.want.len]) |a, b| try testing.expectApproxEqAbs(a, b, 3e-3);
+}
+
+test "a text with pictures turns by time, row and column" {
+    try Tiny.open(3);
+    defer Tiny.close();
+    const d = &Tiny.d;
+    d.sections = .{ 1, 1, 0 };
+    defer Plain.spots = null;
+    // 3 across and 2 down, and 2 across and 4 down.
+    const pictures = [_]eyes.Seen{
+        .{ .hash = 1, .size = .{ .width = 96, .height = 64 }, .at = 5 },
+        .{ .hash = 2, .size = .{ .width = 64, .height = 128 }, .at = 20 },
+    };
+    const S = struct {
+        var given: [long * width]f32 = undefined;
+        var spots: [long][3]i32 = undefined;
+        var rows: [long]decoder.Row = undefined;
+        var x: [8 * heads * head]f32 align(16) = undefined;
+        var turned: [8 * heads * head]u16 align(16) = undefined;
+
+        fn read(slot: u32, tokens: []const u32, from: usize, to: usize, with: bool, out: []f32) !void {
+            for (rows[from..to], from..) |*row, p| row.* = .{ .slot = slot, .place = @intCast(p) };
+            const heard = if (tokens[from] >> 31 != 0) given[from * width .. to * width] else null;
+            try Tiny.d.read(.{ .tokens = tokens[from..to], .rows = rows[from..to], .heard = heard, .spots = if (with) spots[from..to] else null, .prompt = true, .to = out[from * vocabulary ..][0 .. (to - from) * vocabulary] }, Never{});
+        }
+    };
+    var random = std.Random.DefaultPrng.init(6);
+    for (&S.given) |*v| v.* = random.random().floatNorm(f32);
+    for (&S.spots, 0..) |*to, p| to.* = eyes.spotOf(&pictures, p);
+    var tokens = someTokens(long, 8);
+    for (pictures) |p| for (0..p.size.tokens()) |row| {
+        tokens[p.at + row] = eyes.tokenOf(p.hash, row);
+    };
+    Plain.spots = &S.spots;
+    Plain.given = &S.given;
+    Plain.run(&Tiny.m, &tokens, &Scores.want);
+    const all = Scores.first[0 .. long * vocabulary];
+    const again = Scores.again[0 .. long * vocabulary];
+    for ([_]usize{ 0, 5, 11, 20, 28 }, [_]usize{ 5, 11, 20, 28, long }) |from, to| try S.read(0, &tokens, from, to, true, all);
+    for (Scores.want, all) |a, b| try testing.expectApproxEqAbs(a, b, 3e-3);
+    // A picture in parts, with a copy of the states inside it to go back to.
+    for ([_]usize{ 0, 5, 7, 11, 20 }, [_]usize{ 5, 7, 11, 20, 23 }) |from, to| try S.read(1, &tokens, from, to, true, again);
+    try d.mark(1);
+    try S.read(1, &tokens, 23, 28, true, again);
+    try testing.expectEqual(@as(usize, 23), d.goBack(1, 25));
+    for ([_]usize{ 23, 28 }, [_]usize{ 28, long }) |from, to| try S.read(1, &tokens, from, to, true, again);
+    try near(all, again, 1e-5);
+    // By their places alone they would give something else.
+    for ([_]usize{ 0, 5, 11, 20, 28 }, [_]usize{ 5, 11, 20, 28, long }) |from, to| try S.read(1, &tokens, from, to, false, again);
+    var most: f32 = 0;
+    for (all, again) |a, b| most = @max(most, @abs(a - b));
+    try testing.expect(most > 1e-2);
+
+    // A text without pictures is the same to the last bit, beside them or not.
+    const text = someTokens(long, 9);
+    for (&S.spots, 0..) |*to, p| to.* = eyes.spotOf(&.{}, p);
+    try S.read(2, &text, 0, long, false, all);
+    try S.read(2, &text, 0, long, true, again);
+    try testing.expectEqualSlices(f32, all, again);
+
+    // The card turns by the same table.
+    for (&S.spots, 0..) |*to, p| to.* = eyes.spotOf(&pictures, p);
+    for ([_]usize{ 0, 5, 11, 20 }, [_]usize{ 5, 11, 20, 28 }) |from, to| try S.read(0, &tokens, from, to, true, again);
+    for (&S.x) |*v| v.* = random.random().floatNorm(f32);
+    each(.turn, 8 * heads * head / 2, argsOf(.{ &S.x, &S.turned, d.turns.ptr }, .{ head, heads, heads * head, 0, 8, 1, head, 2 }, 0));
+    for (0..8) |i| for (0..heads) |h| {
+        var want: [head]f64 = undefined;
+        for (&want, S.x[(i * heads + h) * head ..][0..head]) |*to, v| to.* = v;
+        Plain.turn(&want, 20 + i);
+        for (want, S.turned[(h * 8 + i) * head ..][0..head]) |a, b| try testing.expectApproxEqAbs(a, @as(f16, @bitCast(b)), 4e-3);
+    };
+}
+
+test "pairs of a head by sections" {
+    // Those of Qwen3.5: 11 pairs by time, 11 by row, 10 by column.
+    var counts: [3]usize = @splat(0);
+    for (0..32) |pair| counts[decoder.Decoder.axisOf(.{ 11, 11, 10 }, pair)] += 1;
+    try testing.expectEqual([3]usize{ 11, 11, 10 }, counts);
+    for ([_]usize{ 0, 1, 2, 3, 29, 30, 31 }, [_]usize{ 0, 1, 2, 0, 2, 0, 1 }) |pair, want| try testing.expectEqual(want, decoder.Decoder.axisOf(.{ 11, 11, 10 }, pair));
+    // What is over turns by the time, and so does all of a model without.
+    for ([_]usize{ 0, 1, 2, 3, 4, 5 }, [_]usize{ 0, 1, 2, 0, 0, 0 }) |pair, want| try testing.expectEqual(want, decoder.Decoder.axisOf(.{ 4, 1, 1 }, pair));
+    for (0..8) |pair| try testing.expectEqual(@as(usize, 0), decoder.Decoder.axisOf(@splat(0), pair));
 }
 
 test "states: one by one, in parts and beside others is the same as at once" {
