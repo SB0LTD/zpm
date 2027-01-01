@@ -1,0 +1,35 @@
+# The parts of an app on macOS that need a real Mac: the window, drawing,
+# files, network, processes and the sandbox.
+name: macOS app layer
+on:
+  push:
+    branches: ["claude/sbai-mac*"]
+    paths: ["src/platform/**", "src/ui/kit/**", "src/studio/**", "tools/macos/**", ".github/workflows/macos-studio.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-studio-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Check
+        run: bash tools/macos/check.sh "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore

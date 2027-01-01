@@ -5,7 +5,8 @@
 //!     const NSString = objc.class("NSString");
 //!     const s = objc.send(objc.Id, NSString, "stringWithUTF8String:", .{text});
 //!
-//! Every thread that calls into AppKit or Foundation outside the event loop
+//! Wire it as the module `objc`: several modules use it, and a file may
+//! belong to only one. Every thread that calls into AppKit or Foundation outside the event loop
 //! needs a `Pool`. Sending to null does nothing and answers zero, as in
 //! Objective-C. Nothing here allocates; what the frameworks make is theirs.
 
@@ -113,12 +114,12 @@ fn sendFrom(comptime R: type, to: Id, comptime name: [:0]const u8, args: anytype
     // (a struct of more than 16 bytes comes back through memory, which on
     // Intel is another entry)
     const big = builtin.cpu.arch == .x86_64 and @typeInfo(R) == .@"struct" and @sizeOf(R) > 16;
-    const entry = if (big) "_stret" else "";
+    const how = if (big) "_stret" else "";
     var super = extern struct { to: Id, class: Id }{ .to = to, .class = above };
     const first: *anyopaque = if (above != null) @ptrCast(&super) else to orelse
         return if (R == void) {} else std.mem.zeroes(R);
     const sel = selector(name);
-    const f = if (above != null) runtime(*const anyopaque, "objc_msgSendSuper" ++ entry) else runtime(*const anyopaque, "objc_msgSend" ++ entry);
+    const f = if (above != null) runtime(*const anyopaque, "objc_msgSendSuper" ++ how) else runtime(*const anyopaque, "objc_msgSend" ++ how);
     const S = *anyopaque;
     return switch (n) {
         0 => @as(*const fn (S, Sel) callconv(.c) R, @ptrCast(@alignCast(f)))(first, sel),
@@ -129,6 +130,12 @@ fn sendFrom(comptime R: type, to: Id, comptime name: [:0]const u8, args: anytype
         5 => @as(*const fn (S, Sel, Arg(A, 0), Arg(A, 1), Arg(A, 2), Arg(A, 3), Arg(A, 4)) callconv(.c) R, @ptrCast(@alignCast(f)))(first, sel, args[0], args[1], args[2], args[3], args[4]),
         else => @compileError("no method here takes more than 5"),
     };
+}
+
+/// The message function itself, as the type of a method that takes more:
+/// `entry(*const fn (*anyopaque, Sel, ...) callconv(.c) R)(to, selector, ...)`.
+pub fn entry(comptime F: type) F {
+    return runtime(F, "objc_msgSend");
 }
 
 /// What an argument is passed as: a null or a string literal needs a type.

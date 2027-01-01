@@ -749,15 +749,28 @@ const spot_fragment =
 
 // ── OpenGL beyond gl.sig ────────────────────────────────────────────────────
 
-extern "opengl32" fn glGetError() callconv(.c) u32;
-extern "opengl32" fn glGetIntegerv(u32, *i32) callconv(.c) void;
-extern "opengl32" fn glTexSubImage2D(u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
-extern "opengl32" fn glDrawArrays(u32, i32, i32) callconv(.c) void;
-extern "opengl32" fn glDepthFunc(u32) callconv(.c) void;
-extern "opengl32" fn glDepthMask(u8) callconv(.c) void;
-extern "opengl32" fn glDrawPixels(i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
-extern "opengl32" fn glRasterPos2f(f32, f32) callconv(.c) void;
-extern "opengl32" fn glPixelZoom(f32, f32) callconv(.c) void;
+const on_mac = @import("builtin").os.tag == .macos;
+const from = if (on_mac) gl.macos else linked;
+const glGetError = from.glGetError;
+const glGetIntegerv = from.glGetIntegerv;
+const glTexSubImage2D = from.glTexSubImage2D;
+const glDrawArrays = from.glDrawArrays;
+const glDepthFunc = from.glDepthFunc;
+const glDepthMask = from.glDepthMask;
+const glDrawPixels = from.glDrawPixels;
+const glRasterPos2f = from.glRasterPos2f;
+const glPixelZoom = from.glPixelZoom;
+const linked = struct {
+    extern "opengl32" fn glGetError() callconv(.c) u32;
+    extern "opengl32" fn glGetIntegerv(u32, *i32) callconv(.c) void;
+    extern "opengl32" fn glTexSubImage2D(u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
+    extern "opengl32" fn glDrawArrays(u32, i32, i32) callconv(.c) void;
+    extern "opengl32" fn glDepthFunc(u32) callconv(.c) void;
+    extern "opengl32" fn glDepthMask(u8) callconv(.c) void;
+    extern "opengl32" fn glDrawPixels(i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void;
+    extern "opengl32" fn glRasterPos2f(f32, f32) callconv(.c) void;
+    extern "opengl32" fn glPixelZoom(f32, f32) callconv(.c) void;
+};
 extern "opengl32" fn wglGetProcAddress([*:0]const u8) callconv(.c) ?*const anyopaque;
 
 /// OpenGL 2 functions, found by name; null when one is missing.
@@ -804,7 +817,7 @@ const Rooms = struct {
 fn found(comptime Set: type) ?Set {
     var f: Set = undefined;
     inline for (@typeInfo(Set).@"struct".field_names) |name| {
-        const p = wglGetProcAddress(name) orelse return null;
+        const p = (if (on_mac) gl.macos.find(*const anyopaque, name) else wglGetProcAddress(name)) orelse return null;
         // (some drivers answer with small numbers instead of null)
         if (@intFromPtr(p) <= 3 or @intFromPtr(p) == std.math.maxInt(usize)) return null;
         @field(f, name) = @ptrCast(@alignCast(p));
