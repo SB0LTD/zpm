@@ -11,6 +11,10 @@ pub const ir = @import("ir.sig");
 pub const cfg = @import("cfg.sig");
 pub const inliner = @import("inline.sig");
 pub const whole = @import("whole.sig");
+pub const compact = @import("compact.sig");
+pub const known = @import("known.sig");
+pub const slices = @import("slices.sig");
+pub const jumps = @import("jumps.sig");
 pub const lto = @import("lto.sig");
 pub const mem2reg = @import("mem2reg.sig");
 pub const variables = @import("variables.sig");
@@ -93,10 +97,29 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
     try mem2reg.run(f, s);
     f.vars.done = true;
     try watch.after("mem2reg");
-    for (0..6) |_| {
+    for (0..6) |n| {
         var changed = try simplify.run(f, s);
         try cfg.analyze(f, s);
         try watch.after("simplify");
+        // Addresses are simpler now: more of the slots are only loaded and stored.
+        if (n < 2 and changed) {
+            try mem2reg.run(f, s);
+            try watch.after("mem2reg after simplify");
+        }
+        if (n < 3 and try slices.run(f, s)) {
+            changed = true;
+            try watch.after("slices");
+            _ = try simplify.run(f, s);
+            try cfg.analyze(f, s);
+            try watch.after("simplify after slices");
+        }
+        if (n < 3 and !o.off.has(.thread) and try jumps.run(f, s)) {
+            changed = true;
+            try watch.after("jumps");
+            _ = try simplify.run(f, s);
+            try cfg.analyze(f, s);
+            try watch.after("simplify after jumps");
+        }
         if (!o.off.has(.thread) and try simplify.thread(f, s)) {
             changed = true;
             try cfg.analyze(f, s);
@@ -169,6 +192,7 @@ pub fn optimizeWith(f: *Func, s: *Scratch, o: vector.Options, watch: anytype) !v
         try watch.after("tails");
     }
     if (!o.off.has(.reduce) and try loops.reduce(f, s)) try watch.after("reduce");
+    if (!o.off.has(.reduce) and loops.settled(f)) try watch.after("settled");
     _ = try simplify.dce(f, s);
     try watch.after("dce");
     // Last, so that only what is really in memory counts, and nothing moves the looks.

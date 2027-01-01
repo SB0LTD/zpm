@@ -578,6 +578,7 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
             i.from = if (r.float) .f32 else .void;
             i.a = none;
         },
+        .shl, .shr, .sar => sel.distance(f, v, uses),
         .select => {
             if (i.ty.isVec()) return error.Unsupported;
             const r = try flags(f, v, i.a, uses);
@@ -600,6 +601,10 @@ fn lower(f: *Func, v: V, uses: []u32) Error!void {
         },
         .add, .sub, .@"and", .@"or", .xor, .cmpf => if (word and i.b != none and i.scale == 0) {
             if (i.op == .@"or" and turn(f, v, uses)) return;
+            if (sel.turnBy(f, v, uses)) {
+                i.imm = -1;
+                return;
+            }
             if (i.op == .sub and f.insts[i.a].op == .iconst and f.insts[i.a].imm == 0) {
                 uses[i.a] -= 1;
                 i.op = .neg;
@@ -1204,7 +1209,7 @@ fn E(comptime Sink: type) type {
                     try e.three(.madd, i, d);
                 },
                 .madd, .msub => try e.out(.{ .op = if (i.op == .madd) .madd else .msub, .ty = w32(ty), .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .c = try e.reg(i.c) }),
-                .extr => try e.out(.{ .op = .extr, .ty = ty, .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .imm = i.imm }),
+                .extr => if (i.imm < 0) try e.three(.rorv, i, d) else try e.out(.{ .op = .extr, .ty = ty, .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .imm = i.imm }),
                 .shl, .shr, .sar => {
                     if (ty.isVec()) {
                         if (i.b != none) return error.Unsupported;

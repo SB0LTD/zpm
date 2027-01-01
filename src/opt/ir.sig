@@ -304,7 +304,7 @@ pub const Op = enum(u8) {
     spill, // a: the value, aux: the spilled value
     copy,
     madd, // c + a * b (ARM64)
-    extr, // the bits of a:b from imm up (ARM64); x86-64: a turned right by imm bits, without b
+    extr, // the bits of a:b from imm up (ARM64); x86-64: a turned right by imm bits, or by b where there is one. ARM64: imm -1: a turned right by b
     msub, // c - a * b
     // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
     addf, // add, and the flags

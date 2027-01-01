@@ -37,7 +37,7 @@ pub const Op = enum(u8) {
     shl, // d <- d shl b (imm or cl)
     shr,
     sar,
-    ror, // d <- d turned right by b (imm)
+    ror, // d <- d turned right by b (imm or cl)
     shlx, // d <- a shl b
     shrx,
     sarx,
@@ -504,7 +504,12 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = op, .ty = ty, .d = d, .b = .{ .reg = ra.rcx } });
                 },
-                .extr => {
+                .extr => if (i.b != none) {
+                    try e.push(.{ .reg = d }, .{ .reg = try e.reg(i.a) }, i.ty);
+                    try e.push(.{ .reg = ra.rcx }, .{ .reg = try e.reg(i.b) }, .i32);
+                    try e.flush();
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .reg = ra.rcx } });
+                } else {
                     try e.copy(i.ty, d, try e.reg(i.a));
                     try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
                 },

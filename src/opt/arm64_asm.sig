@@ -58,6 +58,7 @@ pub const Op = enum(u8) {
     lslv,
     lsrv,
     asrv,
+    rorv,
     ubfm, // imm: immr, shift: imms
     sbfm,
     extr, // (a:b) >> imm
@@ -347,6 +348,7 @@ pub fn encode(m: M, to: i64) error{Unsupported}!u32 {
         .lslv => sf | 0x1ac02000 | dab,
         .lsrv => sf | 0x1ac02400 | dab,
         .asrv => sf | 0x1ac02800 | dab,
+        .rorv => sf | 0x1ac02c00 | dab,
         .ubfm, .sbfm => @as(u32, if (m.op == .ubfm) 0x53000000 else 0x13000000) | (if (x) sf | (1 << 22) else 0) | field(imm, 16) | field(m.shift, 10) | a | d,
         .extr => 0x13800000 | (if (x) sf | (1 << 22) else 0) | field(imm, 10) | dab,
         .clz => sf | 0x5ac01000 | a | d,

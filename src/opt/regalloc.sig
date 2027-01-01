@@ -297,7 +297,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .shl, .shr, .sar => if (i.b != none and !conf.bmi2) {
+                    .shl, .shr, .sar, .extr => if (i.b != none and (!conf.bmi2 or i.op == .extr)) {
                         r.hold(rcx, .{ .start = p + late, .end = p + def_at, .next = 0 });
                         r.addTie(i.b, none, rcx, w);
                         r.addTie(v, i.a, 0, w);
@@ -310,7 +310,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .pairs, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma, .extr => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .pairs, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);
@@ -423,6 +423,8 @@ pub fn For(comptime T: type) type {
             for (0..f.nr) |ri| {
                 const b = f.rpo[ri];
                 const n = f.nsucc(b);
+                // All its entries lead to one place.
+                if (n == 1 and f.insts[f.term(b)].op == .table) cfg.choose(f, b, 0);
                 if (n < 2) continue;
                 for (0..n) |k| {
                     const t = f.succs(b)[k];

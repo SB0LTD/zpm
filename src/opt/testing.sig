@@ -658,7 +658,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: emit.Config, in: Inputs
                 c.flags = .none;
             },
             .ror => {
-                const n: u6 = @intCast(i.b.imm);
+                const n: u6 = @truncate(if (i.b == .imm) @as(u64, @bitCast(i.b.imm)) else c.r[i.b.reg][0]);
                 const x = c.r[i.d][0];
                 try c.gp(i.d, i.ty, if (i.ty == .i64) std.math.rotr(u64, x, n) else std.math.rotr(u32, @truncate(x), n));
                 c.flags = .none;
@@ -1029,6 +1029,14 @@ pub const Gen = struct {
         return if (ty == .i32) r else g.add(.{ .op = .zext, .ty = ty, .from = .i32, .a = r });
     }
     fn cond(g: *Gen, d: u32) ir.Error!V {
+        // The same variable against a few constants: one test often says how the next one goes.
+        if (g.nl > g.fixed and g.r.uintLessThan(u32, 3) == 0) {
+            const l = g.locals[g.fixed + g.r.uintLessThan(usize, @min(3, g.nl - g.fixed))];
+            if (l.ty.isInt()) {
+                const y = ([_]i64{ 0, 4, 8, 20, -1 })[g.r.uintLessThan(usize, 5)];
+                return g.add(.{ .op = .icmp, .ty = l.ty, .cc = g.r.enumValue(ir.Cc), .a = try g.get(l.slot, l.ty), .b = try g.con(l.ty, y) });
+            }
+        }
         const ty = ([_]Ty{ .i8, .i16, .i32, .i64, .f32, .f64 })[g.r.uintLessThan(usize, if (g.ptr == .i16) 4 else 6)];
         const a = try g.expr(ty, d);
         const b = try g.expr(ty, d);
@@ -1128,6 +1136,7 @@ pub const Gen = struct {
                 if (ty.size() < 4) return g.add(.{ .op = if (g.r.boolean()) .neg else .not, .ty = ty, .a = try g.expr(ty, n) });
                 if (g.r.uintLessThan(u32, 4) == 0) { // the bits turned around
                     const x = try g.expr(ty, n);
+                    if (g.r.boolean()) return g.turnedBy(ty, x, n);
                     const k = 1 + g.r.uintLessThan(u32, ty.bits() - 1);
                     const l = try g.add(.{ .op = .shl, .ty = ty, .a = x, .b = try g.con(ty, k) });
                     const h = try g.add(.{ .op = .shr, .ty = ty, .a = x, .b = try g.con(ty, ty.bits() - k) });
@@ -1144,6 +1153,30 @@ pub const Gen = struct {
         }
         const ops = [_]ir.Op{ .add, .add, .sub, .mul, .@"and", .@"or", .xor };
         return g.add(.{ .op = ops[g.r.uintLessThan(usize, ops.len)], .ty = ty, .a = try g.expr(ty, n), .b = try g.expr(ty, n) });
+    }
+    /// The bits of `x` turned around by a distance that is no constant; now and then with a mistake.
+    fn turnedBy(g: *Gen, ty: Ty, x: V, n: u32) ir.Error!V {
+        const few: Ty = if (g.r.boolean()) ty else .i8;
+        const all = try g.con(few, ty.bits() - 1);
+        const k = try g.add(.{ .op = .@"and", .ty = few, .a = try g.expr(few, n), .b = all });
+        const back = switch (g.r.uintLessThan(u32, 8)) {
+            0, 1, 2 => try g.add(.{ .op = .neg, .ty = few, .a = k }),
+            3, 4 => try g.add(.{ .op = .sub, .ty = few, .a = try g.con(few, ty.bits()), .b = k }),
+            5, 6 => blk: {
+                const o = try g.add(.{ .op = .not, .ty = few, .a = k });
+                const m = try g.add(.{ .op = .@"and", .ty = few, .a = o, .b = all });
+                break :blk try g.add(.{ .op = .add, .ty = few, .a = m, .b = try g.con(few, 1) });
+            },
+            else => try g.add(.{ .op = .not, .ty = few, .a = k }),
+        };
+        var by = [_]V{ k, try g.add(.{ .op = .@"and", .ty = few, .a = back, .b = all }) };
+        if (few != ty) for (&by) |*y| {
+            y.* = try g.add(.{ .op = .zext, .ty = ty, .from = few, .a = y.* });
+        };
+        const left = g.r.uintLessThan(usize, 2);
+        const l = try g.add(.{ .op = .shl, .ty = ty, .a = x, .b = by[left] });
+        const h = try g.add(.{ .op = .shr, .ty = ty, .a = x, .b = by[1 - left] });
+        return g.add(.{ .op = ([_]ir.Op{ .@"or", .@"or", .@"or", .xor })[g.r.uintLessThan(usize, 4)], .ty = ty, .a = l, .b = h });
     }
     /// A number from bytes, or from pairs of them, in either order; now and then with a mistake.
     fn bytes(g: *Gen, ty: Ty) ir.Error!V {
@@ -1493,7 +1526,8 @@ pub const Gen = struct {
         const a = try g.get(p, .i64);
         const b = try g.get(q, .i64);
         var x = try g.add(.{ .op = .load, .ty = ty, .a = a });
-        if (g.r.boolean()) x = try g.add(.{ .op = if (ty.isInt()) .xor else .fadd, .ty = ty, .a = x, .b = try g.add(.{ .op = .load, .ty = ty, .a = b }) });
+        // Times one it stays what it is, but only of numbers that were computed: others may be signaling.
+        if (g.r.boolean() or !ty.isInt()) x = try g.add(.{ .op = if (ty.isInt()) .xor else .fadd, .ty = ty, .a = x, .b = try g.add(.{ .op = .load, .ty = ty, .a = b }) });
         x = try g.add(.{ .op = if (ty.isInt()) .add else .fmul, .ty = ty, .a = x, .b = other });
         _ = try g.add(.{ .op = .store, .ty = ty, .a = if (g.r.uintLessThan(u32, 4) == 0) a else b, .c = x });
         try g.set(p, .i64, try g.add(.{ .op = .add, .ty = .i64, .a = a, .b = try g.con(.i64, size) }));
@@ -1828,6 +1862,11 @@ pub fn simulate64(p: *const Program64, s: *ir.Scratch, conf: opt.arm64.Config, i
             .umull => try c.set(i.d, .i64, c.x(i.a, .i32)[0] * c.x(i.b, .i32)[0]),
             .smull => try c.set(i.d, .i64, @bitCast(ir.signExtend(@bitCast(c.x(i.a, .i32)[0]), 32) * ir.signExtend(@bitCast(c.x(i.b, .i32)[0]), 32))),
             .umulh, .smulh => try c.set(i.d, .i64, try laneOp(if (i.op == .umulh) .mulhu else .mulhs, .i64, c.x(i.a, .i64)[0], c.x(i.b, .i64)[0], 0)),
+            .rorv => {
+                const a = c.x(i.a, w)[0];
+                const n = c.x(i.b, w)[0];
+                try c.set(i.d, w, if (w == .i64) std.math.rotr(u64, a, n % 64) else std.math.rotr(u32, @as(u32, @truncate(a)), n % 32));
+            },
             .udiv, .sdiv, .lslv, .lsrv, .asrv => try c.set(i.d, w, try laneOp(switch (i.op) {
                 .udiv => .udiv,
                 .sdiv => .sdiv,
@@ -2293,7 +2332,18 @@ fn checkInline(mem: []align(16) u8, seed: u64) !bool {
     var g: ir.Func = try .init(&s, sizes);
     var gen: Gen = .{ .f = &g, .r = r, .big = seed % 3 == 0 };
     try gen.run();
-    const inner = opt.inliner.body(&g);
+    const in: Inputs = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
+    var inner = opt.inliner.body(&g);
+    const compact = r.boolean();
+    var want: Outcome = undefined;
+    if (compact) {
+        try opt.cfg.analyze(&g, &s);
+        want = interpret(&g, &s, in, 400_000, false) catch |e| switch (e) {
+            error.TooLong, error.Trap => return false,
+            else => return e,
+        };
+        inner = if (try opt.compact.run(&g, &s)) try opt.compact.body(&g, &s) else opt.inliner.body(&g);
+    }
     var symbols: [64]u32 = undefined;
     for (&symbols, 0..) |*x, i| x.* = @intCast(i);
 
@@ -2314,12 +2364,13 @@ fn checkInline(mem: []align(16) u8, seed: u64) !bool {
     try std.testing.expect(opt.inliner.possible(&f, v, inner));
     try opt.inliner.expand(&f, v, inner, &symbols);
 
-    const in: Inputs = .{ @bitCast(base), r.int(u32), r.int(u64), r.int(u8), @as(u32, @bitCast(@as(f32, 2.5))), @bitCast(@as(f64, -7)), r.int(u64), r.int(u32) };
-    try opt.cfg.analyze(&g, &s);
-    const want = interpret(&g, &s, in, 400_000, false) catch |e| switch (e) {
-        error.TooLong, error.Trap => return false,
-        else => return e,
-    };
+    if (!compact) {
+        try opt.cfg.analyze(&g, &s);
+        want = interpret(&g, &s, in, 400_000, false) catch |e| switch (e) {
+            error.TooLong, error.Trap => return false,
+            else => return e,
+        };
+    }
     try opt.cfg.analyze(&f, &s);
     try std.testing.expectEqual(want, try interpret(&f, &s, in, 2_000_000, false));
     try opt.optimize(&f, &s, .{});
@@ -2693,7 +2744,7 @@ fn checkLoop(ty: Ty, comptime body: anytype, o: opt.vector.Options, want: ir.Op)
     try std.testing.expectEqual(right, try interpret(&f, &s, values, 5000, false));
     var found = false;
     for (f.rpo[0..f.nr]) |b| {
-        if (f.blocks[b].depth == 0) continue;
+        // Not only in a loop: one that runs once is none.
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) found = found or (f.insts[v].op == want and f.insts[v].ty.isVec());
     }
@@ -2792,7 +2843,7 @@ fn checkWalk(down: bool) !void {
     try std.testing.expectEqual(right, try interpret(&f, &s, values, 5000, false));
     var found = false;
     for (f.rpo[0..f.nr]) |b| {
-        if (f.blocks[b].depth == 0) continue;
+        // Not only in a loop: one that runs once is none.
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) found = found or (f.insts[v].op == .load and f.insts[v].ty == .v4i32);
     }
@@ -3002,4 +3053,62 @@ test "slots of a function that moves the stack pointer are found from the frame 
     try opt.optimize(&f, &s, .{});
     try opt.arm64.generate(&f, &s, .{ .dynamic = true }, Arm{ .slots = &slots });
     try std.testing.expect(slots >= 2);
+}
+
+/// Blocks that ask about the same number again and again, in any order, and go on further down.
+fn checkTests(s: *ir.Scratch, r: std.Random) !void {
+    s.pos = 0;
+    var f: ir.Func = try .init(s, .{ .insts = 4000, .blocks = 300, .extra = 4000, .slots = 60 });
+    const n = 6 + r.uintLessThan(u32, 16);
+    for (0..n + 3) |_| _ = try f.newBlock();
+    const x = try f.append(0, .{ .op = .param, .ty = .i64, .aux = params[2].loc });
+    const p = try f.append(0, .{ .op = .param, .ty = .i64, .aux = params[6].loc });
+    for (0..n + 3) |k| {
+        const at: B = @intCast(k);
+        if (k >= n) {
+            const y = try f.append(at, .{ .op = .iconst, .ty = .i64, .imm = at });
+            const e = try f.newExtra(3);
+            f.extra[e..][0..3].* = .{ 1, y, ir.Loc.gp(0) };
+            _ = try f.append(at, .{ .op = .ret, .aux = e });
+            continue;
+        }
+        var v = x;
+        var y = ([_]i64{ 4, 8, 20 })[r.uintLessThan(usize, 3)];
+        var cc: ir.Cc = ([_]ir.Cc{ .ult, .uge, .ult, .uge, .eq })[r.uintLessThan(usize, 5)];
+        if (r.uintLessThan(u32, 5) < 2) {
+            const m = try f.append(at, .{ .op = .iconst, .ty = .i64, .imm = @as(i64, 1) << r.uintLessThan(u6, 3) });
+            v = try f.append(at, .{ .op = .@"and", .ty = .i64, .a = p, .b = m });
+            y = 0;
+            cc = .ne;
+        }
+        const z = try f.append(at, .{ .op = .iconst, .ty = .i64, .imm = y });
+        const c = try f.append(at, .{ .op = .icmp, .ty = .i64, .cc = cc, .a = v, .b = z });
+        _ = try f.append(at, .{ .op = .cbr, .a = c });
+        // Close ones more often: then ways meet.
+        for (&f.blocks[at].succ) |*to| to.* = @min(at + 1 + @min(r.uintLessThan(u32, 4), r.uintLessThan(u32, 8)), n + r.uintLessThan(u32, 3));
+    }
+    const sizes = [_]u64{ 0, 3, 4, 7, 8, 19, 20, 21 };
+    var want: [sizes.len * 8]u64 = undefined;
+    for (0..2) |round| {
+        for (&want, 0..) |*w, k| {
+            var in: Inputs = @splat(0);
+            in[2] = sizes[k / 8];
+            in[6] = k % 8;
+            const got = try interpret(&f, s, in, 1000, false);
+            if (round == 0) w.* = got.ret else try std.testing.expectEqual(w.*, got.ret);
+        }
+        if (round == 0) try opt.optimize(&f, s, .{});
+    }
+}
+test "tests that say how others go" {
+    const mem = try std.testing.allocator.alignedAlloc(u8, .@"16", 16 << 20);
+    defer std.testing.allocator.free(mem);
+    var s: ir.Scratch = .{ .mem = mem };
+    for (0..3000) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        checkTests(&s, prng.random()) catch |e| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, e });
+            return e;
+        };
+    }
 }

@@ -7,6 +7,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const inliner = @import("inline.sig");
+const known = @import("known.sig");
 const Func = ir.Func;
 const Error = ir.Error;
 const V = ir.V;
@@ -30,8 +31,11 @@ pub const Kept = struct {
     sse: u32 = 0,
 };
 
-/// Above this nobody wants a copy of a function that does not ask for it.
-pub const max_cost = 120;
+/// Above this nobody wants a copy of a function that does not ask for it. Known arguments may take
+/// most of it away (known.sig).
+pub const max_cost = 400;
+/// A copy of this cost is about as small as the call: only memory limits how many there are.
+pub const max_tiny = 12;
 /// But this much where the copy is all that stays of it.
 pub const max_once = 400;
 /// And a function with more instructions than this is not looked at.
@@ -47,7 +51,7 @@ pub fn cost(f: *const Func) u32 {
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .nop, .param, .slot, .iconst, .copy, .phi, .br, .ret, .callres => {},
             .call => n += 3 + f.call(v).nargs,
-            else => n += 1,
+            else => n += @intFromBool(!known.arrives(f.insts, &f.insts[v])),
         };
     }
     return n;
@@ -158,8 +162,14 @@ pub fn run(f: *Func, s: *ir.Scratch, self: u32, o: Options, host: anytype) Error
         const again = c.again + @intFromBool(k.id == self);
         if (again > 2 or c.depth > 8) continue;
         if (k.id == self and k.cost > 25) continue;
-        if (k.wish != .always and k.cost > worth(f, c.v, k, rare[b], o.small, c.depth == 0)) continue;
-        if (f.n + k.body.insts.len > limit and !(k.wish == .always and c.depth == 0)) continue;
+        const most = worth(f, c.v, k, rare[b], o.small, c.depth == 0);
+        if (k.wish != .always and k.cost > most) {
+            if (most < 45 or !knows(f, c.v)) continue;
+            if (try known.cost(f, c.v, k.body, s) > most) continue;
+        }
+        if (f.n + k.body.insts.len > limit and !(k.wish == .always and c.depth == 0)) {
+            if (k.cost > max_tiny or o.small or !inliner.hasRoom(f, k.body)) continue;
+        }
         if (!inliner.possible(f, c.v, k.body)) continue;
         const symbols = try host.symbols(k);
         const first = f.n;
@@ -180,6 +190,14 @@ fn spread(f: *const Func, rare: []bool, b: ir.B) void {
     const x = &f.blocks[b];
     if (x.hint == 1 and x.succ[0] != none) rare[x.succ[0]] = true;
     if (x.hint == 2 and x.succ[1] != none) rare[x.succ[1]] = true;
+}
+
+/// An argument is a number that is known.
+pub fn knows(f: *const Func, call: V) bool {
+    const ar = f.args(call);
+    var j: usize = 0;
+    while (j < ar.len) : (j += 2) if (f.insts[ar[j]].op == .iconst) return true;
+    return false;
 }
 
 /// What a copy at `call` may cost.

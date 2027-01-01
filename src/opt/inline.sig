@@ -1,8 +1,8 @@
 //! Puts the body of a called function in place of the call.
 //!
-//! Works on functions as the front end built them, before any pass: values cross blocks only
-//! through stack slots there, so nothing has to be repaired; mem2reg then sees caller and
-//! callee as one. Arguments meet parameters, and results meet the call's, by the place the
+//! Works on a caller as the front end built it, before any pass: its values cross blocks only
+//! through stack slots, so nothing has to be repaired; mem2reg then sees caller and
+//! callee as one. The callee may be simplified already (compact.sig) and have phis. Arguments meet parameters, and results meet the call's, by the place the
 //! calling convention gives them.
 
 const std = @import("std");
@@ -66,6 +66,21 @@ fn resultsOf(f: *const Func, call: V) [most]V {
     var v = f.insts[call].next;
     while (v != none and f.insts[v].op == .callres) : (v = f.insts[v].next) out[1 + @as(usize, @intCast(f.insts[v].imm))] = v;
     return out;
+}
+
+/// The predecessor `from` of `b`, if `b` has phis, is `to` now.
+fn renamed(f: *Func, b: B, from: B, to: B) void {
+    const first = f.blocks[b].first;
+    if (first == none or f.insts[first].op != .phi) return;
+    for (f.preds(b)) |*p| if (p.* == from) {
+        p.* = to;
+    };
+}
+
+/// Whether a copy leaves the passes the memory they need.
+pub fn hasRoom(f: *const Func, g: Body) bool {
+    return f.n + g.insts.len <= f.insts.len / 4 * 3 and f.nb + g.blocks.len <= f.blocks.len / 4 * 3 and
+        f.ne + g.extra.len <= f.extra.len / 4 * 3 and f.ns + g.slots.len <= f.slots.len / 4 * 3;
 }
 
 /// Whether `expand` can do it. Nothing is changed.
@@ -134,6 +149,7 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
     @memcpy(f.extra[es..][0..g.extra.len], g.extra);
     @memcpy(f.slots[ss..][0..g.slots.len], g.slots);
     for (f.blocks[bs..][0..g.blocks.len]) |*x| {
+        if (x.npreds != 0) x.preds += es;
         if (x.first != none) x.first += vs;
         if (x.last != none) x.last += vs;
         for (&x.succ) |*q| if (q.* != none) {
@@ -145,6 +161,14 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
     const rest = try f.newBlock();
     f.blocks[rest].succ = f.blocks[b].succ;
     f.blocks[rest].hint = f.blocks[b].hint;
+    // The phis of a copy made before know that block by its number.
+    const last = f.blocks[b].last;
+    if (last != none and f.insts[last].op == .table) {
+        const at = f.insts[last].aux;
+        for (f.extra[at + 2 ..][0..f.extra[at]]) |t| renamed(f, t, b, rest);
+    } else for (f.blocks[b].succ) |t| {
+        if (t != none) renamed(f, t, b, rest);
+    }
     const results = resultsOf(f, call);
     {
         const first = f.insts[call].next;
@@ -177,6 +201,15 @@ pub fn expand(f: *Func, call: V, g: Body, symbols: []const u32) Error!void {
         i.loc = if (i.loc == 0) loc else if (places) |first| i.loc + first else loc;
         switch (i.op) {
             .slot => i.aux += ss,
+            .phi => {
+                i.aux += es;
+                const block = &g.blocks[g.insts[n - vs].block];
+                for (f.extra[i.aux..][0..block.npreds]) |*q| q.* += vs;
+                // Once for each block that has any.
+                if (g.insts[n - vs].prev == none) for (f.extra[es + block.preds ..][0..block.npreds]) |*q| {
+                    q.* += bs;
+                };
+            },
             .table => {
                 i.aux += es;
                 for (f.extra[i.aux + 2 ..][0..f.extra[i.aux]]) |*q| q.* += bs;
