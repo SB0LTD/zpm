@@ -38,9 +38,13 @@ comptime {
 }
 const C = struct {
     extern "c" fn statfs(path: [*:0]const u8, out: *Statfs) c_int;
+    const Order = *const fn (*const *c.dirent, *const *c.dirent) callconv(.c) c_int;
+    extern "c" fn scandir(path: [*:0]const u8, list: *?[*]*c.dirent, select: ?*const fn (*const c.dirent) callconv(.c) c_int, order: ?Order) c_int;
+    extern "c" fn @"scandir$INODE64"(path: [*:0]const u8, list: *?[*]*c.dirent, select: ?*const fn (*const c.dirent) callconv(.c) c_int, order: ?Order) c_int;
     extern "c" fn @"statfs$INODE64"(path: [*:0]const u8, out: *Statfs) c_int;
     extern "c" fn confstr(name: c_int, out: ?[*]u8, len: usize) usize;
 };
+const scandir = if (builtin.cpu.arch == .x86_64) C.@"scandir$INODE64" else C.scandir;
 const statfs = if (builtin.cpu.arch == .x86_64) C.@"statfs$INODE64" else C.statfs;
 const user_temp_dir = 65537; // _CS_DARWIN_USER_TEMP_DIR
 const flag_hidden = 0x8000; // UF_HIDDEN
@@ -228,8 +232,12 @@ pub fn fullPath(given: []const u8, out: []u8) Error![]const u8 {
     return out[0..1];
 }
 
+/// In the order of the names, as Windows gives them: a Mac's file system has
+/// none. libc reads and sorts the folder, and keeps the list until `close`.
 pub const Dir = struct {
-    handle: ?*c.DIR = null,
+    handle: ?[*]*c.dirent = null,
+    n: usize = 0,
+    at: usize = 0,
     fd: c_int = -1,
     name_buf: [1024]u8 = undefined,
 
@@ -240,17 +248,38 @@ pub const Dir = struct {
         const p = try terminated(path, &z);
         const fd = c.open(p.ptr, .{ .DIRECTORY = true, .CLOEXEC = true });
         if (fd < 0) return lastError();
-        self.handle = c.fdopendir(fd) orelse {
+        const n = scandir(p.ptr, &self.handle, null, &inOrder);
+        if (n < 0) {
+            const err = lastError();
             _ = c.close(fd);
-            return error.IoFailed;
+            self.handle = null;
+            return err;
+        }
+        self.n = @intCast(n);
+        self.at = 0;
+        self.fd = fd;
+    }
+    fn inOrder(a: *const *c.dirent, b: *const *c.dirent) callconv(.c) c_int {
+        const x = a.*.name[0..a.*.namlen];
+        const y = b.*.name[0..b.*.namlen];
+        for (x[0..@min(x.len, y.len)], y[0..@min(x.len, y.len)]) |i, j| {
+            const k = std.ascii.toUpper(i);
+            const l = std.ascii.toUpper(j);
+            if (k != l) return if (k < l) -1 else 1;
+        }
+        if (x.len != y.len) return if (x.len < y.len) -1 else 1;
+        return switch (std.mem.order(u8, x, y)) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
         };
-        self.fd = fd; // (the handle's from now on)
     }
 
     pub fn next(self: *Dir) Error!?Entry {
         while (true) {
-            c._errno().* = 0;
-            const e = c.readdir(self.handle.?) orelse return if (c._errno().* == 0) null else error.IoFailed;
+            if (self.at == self.n) return null;
+            const e = self.handle.?[self.at];
+            self.at += 1;
             const len: usize = e.namlen;
             if (len == 0 or len >= self.name_buf.len) return error.InvalidPath;
             @memcpy(self.name_buf[0..len], e.name[0..len]);
@@ -277,9 +306,12 @@ pub const Dir = struct {
     }
 
     pub fn close(self: *Dir) void {
-        if (self.handle) |h| _ = c.closedir(h);
-        self.handle = null;
-        self.fd = -1;
+        if (self.handle) |l| {
+            for (l[0..self.n]) |e| c.free(e);
+            c.free(@ptrCast(l));
+            _ = c.close(self.fd);
+        }
+        self.* = .{};
     }
 };
 
@@ -364,6 +396,22 @@ test "sys on macOS: paths" {
     try testing.expectEqualStrings("/", try sys.fullPath("/../..", &buf));
     try testing.expect((try sys.fullPath("x", &buf))[0] == '/');
     try testing.expectEqualStrings("refs/main", sys.local("refs\\main"));
+}
+
+test "sys on macOS: a folder's names come in order" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const support = @import("test_support.sig");
+    var temp: support.Temp = .{};
+    try temp.init();
+    defer temp.deinit();
+    for ([_][]const u8{ "b.txt", "a10", "C", "a2", "_z", "A3" }) |name| try temp.write(name, "x");
+    var dir: sys.Dir = .{};
+    try dir.open(temp.path());
+    defer dir.close();
+    var out: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    while (try dir.next()) |e| try w.print("{s} ", .{e.name});
+    try std.testing.expectEqualStrings("a10 a2 A3 b.txt C _z ", w.buffered());
 }
 
 test "sys on macOS: links, rights and replacing" {

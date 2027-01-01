@@ -111,7 +111,7 @@ pub const Face = struct {
             base = rd32(data, 12 + 4 * index);
         } else if (index != 0) return null;
         if (data.len < 12 or base > data.len - 12) return null;
-        var f = Face{ .font = .{ .data = data } };
+        var f = Face{ .font = .{ .data = data, .base = base } };
         const t = &f.font;
         var head: u32 = 0;
         var hhea: u32 = 0;

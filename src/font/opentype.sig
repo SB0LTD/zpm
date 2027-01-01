@@ -16,6 +16,8 @@ pub const cff = @import("cff.sig");
 
 pub const Font = struct {
     data: []const u8,
+    /// Where this face begins: 0, but for a collection (.ttc).
+    base: u32 = 0,
     units_per_em: u16 = 1000,
     ascender: i16 = 0,
     descender: i16 = 0,
@@ -33,17 +35,21 @@ pub const Font = struct {
     kern_lookup_count: u32 = 0,
 
     pub fn init(data: []const u8) ?Font {
-        var f = Font{ .data = data };
-        if (data.len < 12) return null;
-        const n = f.u16at(4);
+        return initAt(data, 0);
+    }
+    /// Face `index` of a file: a collection (.ttc) has several.
+    pub fn initAt(data: []const u8, index: u32) ?Font {
+        const base = faceAt(data, index) orelse return null;
+        var f = Font{ .data = data, .base = base };
+        const n = f.u16at(base + 4);
         var head: u32 = 0;
         var hhea: u32 = 0;
         var maxp: u32 = 0;
         var cmap: u32 = 0;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            const rec = 12 + 16 * i;
-            if (rec + 16 > data.len) return null;
+            const rec = base + 12 + 16 * i;
+            if (@as(usize, rec) + 16 > data.len) return null;
             const tag = data[rec..][0..4];
             const off = f.u32at(rec + 8);
             if (off > data.len) continue; // (a table outside the file is no table)
@@ -395,7 +401,7 @@ pub const Font = struct {
     /// The face's style: OS/2 usWeightClass (1-1000, else 400) and whether
     /// fsSelection marks it italic or oblique.
     pub fn style(f: *const Font) Style {
-        const os2 = table(f.data, "OS/2") orelse return .{};
+        const os2 = f.part("OS/2") orelse return .{};
         var st = Style{};
         if (os2.len >= 6) {
             const w = std.mem.readInt(u16, os2[4..6], .big);
@@ -409,7 +415,11 @@ pub const Font = struct {
     /// else the family (name 1), from Windows' Unicode records, US English
     /// first; letters past ASCII become '?'. Empty when the font has none.
     pub fn familyName(f: *const Font, out: []u8) []const u8 {
-        return nameOf(f.data, &.{ 16, 1 }, out);
+        return nameIn(f.part("name") orelse return out[0..0], &.{ 16, 1 }, out);
+    }
+    /// One of its tables.
+    pub fn part(f: *const Font, tag: *const [4]u8) ?[]const u8 {
+        return tableFrom(f.data, f.base, tag);
     }
 };
 
@@ -439,10 +449,25 @@ pub fn closest(faces: []const Style, want: Style) usize {
 /// A table of a font file by its tag, in place; null when it has none or
 /// the directory points outside the file.
 pub fn table(data: []const u8, tag: *const [4]u8) ?[]const u8 {
+    return tableFrom(data, 0, tag);
+}
+/// How many faces a file has.
+pub fn faceCount(data: []const u8) u32 {
+    if (data.len < 16 or !std.mem.eql(u8, data[0..4], "ttcf")) return 1;
+    return @intCast(@min(std.mem.readInt(u32, data[8..12], .big), (data.len - 12) / 4));
+}
+fn faceAt(data: []const u8, index: u32) ?u32 {
     if (data.len < 12) return null;
-    const n: usize = std.mem.readInt(u16, data[4..6], .big);
+    if (!std.mem.eql(u8, data[0..4], "ttcf")) return if (index == 0) 0 else null;
+    if (index >= faceCount(data)) return null;
+    const at = std.mem.readInt(u32, data[12 + 4 * @as(usize, index) ..][0..4], .big);
+    return if (@as(usize, at) + 12 > data.len) null else at;
+}
+fn tableFrom(data: []const u8, base: usize, tag: *const [4]u8) ?[]const u8 {
+    if (data.len < base + 12) return null;
+    const n: usize = std.mem.readInt(u16, data[base + 4 ..][0..2], .big);
     for (0..n) |i| {
-        const rec = 12 + 16 * i;
+        const rec = base + 12 + 16 * i;
         if (rec + 16 > data.len) return null;
         if (!std.mem.eql(u8, data[rec..][0..4], tag)) continue;
         const off: usize = std.mem.readInt(u32, data[rec + 8 ..][0..4], .big);
@@ -456,12 +481,16 @@ pub fn table(data: []const u8, tag: *const [4]u8) ?[]const u8 {
 /// The first of `ids` the name table has (Windows Unicode BMP or full
 /// repertoire, US English preferred), as ASCII into `out`.
 pub fn nameOf(data: []const u8, ids: []const u16, out: []u8) []const u8 {
-    const t = table(data, "name") orelse return out[0..0];
+    return nameIn(table(data, "name") orelse return out[0..0], ids, out);
+}
+fn nameIn(t: []const u8, ids: []const u16, out: []u8) []const u8 {
     if (t.len < 6) return out[0..0];
     const count: usize = std.mem.readInt(u16, t[2..4], .big);
     const storage: usize = std.mem.readInt(u16, t[4..6], .big);
     for (ids) |want| {
         var found: ?[]const u8 = null;
+        // Apple's own fonts may have only names in the letters of old Macs.
+        var old: ?[]const u8 = null;
         for (0..count) |i| {
             const r = 6 + 12 * i;
             if (r + 12 > t.len) break;
@@ -471,12 +500,17 @@ pub fn nameOf(data: []const u8, ids: []const u16, out: []u8) []const u8 {
             const id = std.mem.readInt(u16, t[r + 6 ..][0..2], .big);
             const len: usize = std.mem.readInt(u16, t[r + 8 ..][0..2], .big);
             const off: usize = std.mem.readInt(u16, t[r + 10 ..][0..2], .big);
+            if (platform == 1 and enc == 0 and lang == 0 and id == want and storage + off + len <= t.len) old = t[storage + off ..][0..len];
             if (platform != 3 or (enc != 1 and enc != 10) or id != want) continue;
             if (storage + off + len > t.len) continue;
             if (found == null or lang == 0x409) found = t[storage + off ..][0..len];
             if (lang == 0x409) break;
         }
-        const s = found orelse continue;
+        const s = found orelse {
+            const plain = old orelse continue;
+            for (out[0..@min(out.len, plain.len)], plain[0..@min(out.len, plain.len)]) |*c, x| c.* = if (x >= 0x20 and x < 0x7f) x else '?';
+            return out[0..@min(out.len, plain.len)];
+        };
         var n: usize = 0;
         var k: usize = 0;
         while (k + 1 < s.len and n < out.len) : (k += 2) {
@@ -760,6 +794,34 @@ test "a font's glyphs, metrics and outline" {
     try testing.expectApproxEqAbs(@as(f32, 8), path.y, 1e-4);
     // the caller's transform is the path's again afterwards
     try testing.expectEqual(@as(f32, 1), path.xform.a);
+}
+
+test "a collection: two faces in one file" {
+    var one: [1024]u8 = undefined;
+    const n = testFont(&one);
+    // The list, then the face's own table of tables moved to 20; the tables
+    // are found from the start of the file, so each place moves with them.
+    var all: [1100]u8 = @splat(0);
+    all[0..4].* = "ttcf".*;
+    std.mem.writeInt(u32, all[8..12], 2, .big);
+    std.mem.writeInt(u32, all[12..16], 20, .big);
+    std.mem.writeInt(u32, all[16..20], 20, .big);
+    @memcpy(all[20..][0..n], one[0..n]);
+    for (0..std.mem.readInt(u16, one[4..6], .big)) |i| {
+        const at = all[20 + 12 + 16 * i + 8 ..][0..4];
+        std.mem.writeInt(u32, at, std.mem.readInt(u32, at, .big) + 20, .big);
+    }
+    const data = all[0 .. n + 20];
+    try testing.expectEqual(@as(u32, 2), faceCount(data));
+    const f = Font.initAt(data, 1) orelse return error.NotAFont;
+    const alone = Font.init(one[0..n]).?;
+    try testing.expectEqual(alone.glyphIndex('A'), f.glyphIndex('A'));
+    try testing.expectEqual(alone.glyphBox(1), f.glyphBox(1));
+    try testing.expectEqual(alone.style(), f.style());
+    try testing.expect(Font.initAt(data, 2) == null and Font.initAt(one[0..n], 1) == null);
+    var a: [40]u8 = undefined;
+    var b: [40]u8 = undefined;
+    try testing.expectEqualStrings(alone.familyName(&a), f.familyName(&b));
 }
 
 test "a face's style and family name" {
