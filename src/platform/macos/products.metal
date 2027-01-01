@@ -25,17 +25,20 @@ static inline float half_at(ulong at) { return float(*(device const half*)at); }
 // ── A product of 64 x 64 results, `depth` numbers deep at a time ───────────
 
 // Threadgroup memory: 64 rows of x, then 64 rows of w, `depth` numbers each. In
-// the end the results stand there. The less of it a block takes, the more blocks
-// a core of the chip has at work.
+// the end the results stand there. They are HALVES: with floats the chip is
+// three to nine times as slow. A half has the 8 bits of a bf16, but not its
+// range: 64 rows of such a matrix are first brought near to 2^12 by one power
+// of two (`Near`), and the results back again. What is 2^26 times smaller than
+// the largest loses bits then.
 constant uint side = 64;
 constant uint depth = DEPTH;
 
 // c += x . w for a quarter of the results: 32 x 32, by one SIMD group.
-static inline void multiply(thread simdgroup_float8x8 (&c)[4][4], threadgroup const float* x, threadgroup const float* w, uint simd, uint deep) {
+static inline void multiply(thread simdgroup_float8x8 (&c)[4][4], threadgroup const half* x, threadgroup const half* w, uint simd, uint deep) {
   x += simd / 2 * 32 * depth;
   w += simd % 2 * 32 * depth;
   for (uint k = 0; k < deep; k += 8) {
-    simdgroup_float8x8 l[4], r[4];
+    simdgroup_half8x8 l[4], r[4];
     for (uint i = 0; i < 4; i++) {
       simdgroup_load(l[i], x + i * 8 * depth + k, depth);
       simdgroup_load(r[i], w + i * 8 * depth + k, depth, ulong2(0), true);
@@ -51,6 +54,22 @@ static inline void nothing(thread simdgroup_float8x8 (&c)[4][4]) {
   for (uint m = 0; m < 4; m++) for (uint n = 0; n < 4; n++) c[m][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 }
 #define WAIT threadgroup_barrier(mem_flags::mem_threadgroup)
+
+// Of the largest number of a part, without its sign, as a bf16 has it.
+struct Near { float there, back; };
+static inline Near near(uint largest) {
+  const int e = clamp(int(largest >> 7) - 127, -100, 100) - 12;
+  return { ldexp(1.0f, -e), ldexp(1.0f, e) };
+}
+static inline uint largest(ushort4 x) { x &= 0x7fff; return max(max(x.x, x.y), max(x.z, x.w)); }
+// Each thread brings the largest that it saw, those of x before those of w.
+static inline void agree(uint saw, uint simd, threadgroup uint* s, thread Near& x, thread Near& w) {
+  saw = simd_max(saw);
+  if (simd_is_first()) s[simd] = saw;
+  WAIT;
+  x = near(max(s[0], s[1])); w = near(max(s[2], s[3]));
+  WAIT;
+}
 
 // ── Packed weights, 64 at a time ────────────────────────────────────────────
 
@@ -131,17 +150,28 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     const uint x_line = !first ? 0 : a.p[4] != 0 ? ((device const uint*)a.p[4])[mine] / a.n[6] : mine;
     const ulong x = a.p[1] + 2 * ulong(x_line) * a.n[4];
     const ulong w = a.p[0] + ulong(min(column + t - (first ? 0 : side), a.n[1] - 1)) * a.n[3];
-    threadgroup float4* to = (threadgroup float4*)(s + t * depth);
+    uint saw = 0;
+    if (first) for (uint k = 0; k < line; k += 4) saw = max(saw, largest(*(device const ushort4*)(x + 2 * k)));
+#if KIND == 1
+    else for (uint k = 0; k < line; k += 4) saw = max(saw, largest(*(device const ushort4*)(w + 2 * k)));
+#endif
+    Near by_x, by_w;
+    agree(saw, simd, (threadgroup uint*)s, by_x, by_w);
+#if KIND != 1
+    by_w = { 1, 1 };
+#endif
+    threadgroup half* h = (threadgroup half*)s;
+    threadgroup half4* to = (threadgroup half4*)(h + t * depth);
     for (uint k = 0; k < line; k += 64) {
       Raw r;
       if (!first) r = fetch(w, line, k);
       for (uint from = 0; from < 64; from += depth) {
         if (first) {
           device const ushort4* at = (device const ushort4*)(x + 2 * (k + from));
-          for (uint i = 0; i < depth / 4; i++) to[i] = brain(at[i]);
-        } else for (uint i = 0; i < depth / 4; i++) to[i] = four(r, from / 4 + i, k);
+          for (uint i = 0; i < depth / 4; i++) to[i] = half4(brain(at[i]) * by_x.there);
+        } else for (uint i = 0; i < depth / 4; i++) to[i] = half4(four(r, from / 4 + i, k) * by_w.there);
         WAIT;
-        multiply(c, s, s + side * depth, simd, depth);
+        multiply(c, h, h + side * depth, simd, depth);
         WAIT;
       }
     }
@@ -149,7 +179,7 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     WAIT;
     for (uint i = t; i < side * side; i += 128) {
       const uint y = row + i / side, z = column + i % side;
-      if (y < a.n[2] && z < a.n[1]) ((device float*)a.p[3])[ulong(y) * a.n[5] + z] = s[i] + (a.p[2] != 0 ? ((device const float*)a.p[2])[z] : 0.0f);
+      if (y < a.n[2] && z < a.n[1]) ((device float*)a.p[3])[ulong(y) * a.n[5] + z] = s[i] * by_x.back * by_w.back + (a.p[2] != 0 ? ((device const float*)a.p[2])[z] : 0.0f);
     }
     WAIT;
   }
@@ -227,11 +257,11 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
 
 #if PART == 4 || PART == 5
 struct Args { ulong p[6]; uint n[10]; float f[2]; uint items; };
-static inline float4 number(ulong at) {
+static inline half4 number(ulong at, float by) {
 #if KIND == 0
-  return float4(*(device const half4*)at);
+  return *(device const half4*)at;
 #else
-  return brain(*(device const ushort4*)at);
+  return half4(brain(*(device const ushort4*)at) * by);
 #endif
 }
 kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer(1)]], uint t [[thread_position_in_threadgroup]], uint inner_group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], threadgroup float* s [[threadgroup(0)]]) {
@@ -258,7 +288,15 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     const bool first = t < side;
     const uint mine = first ? row + t : column + t - side;
     const bool there = mine < (first ? rows : columns);
-    threadgroup float4* to = (threadgroup float4*)(s + t * depth);
+    Near by_x = { 1, 1 }, by_w = { 1, 1 };
+#if PART == 4 && KIND == 1
+    uint saw = 0;
+    if (there) for (uint k = 0; k < inner; k += 4) saw = max(saw, largest(*(device const ushort4*)((first ? a.p[0] : w_from) + 2 * (ulong(mine) * (first ? a.n[3] : w_line) + k))));
+    agree(saw, simd, (threadgroup uint*)s, by_x, by_w);
+#endif
+    const float by = first ? by_x.there : by_w.there;
+    threadgroup half* h = (threadgroup half*)s;
+    threadgroup half4* to = (threadgroup half4*)(h + t * depth);
     for (uint k = 0; k < inner; k += depth) {
       for (uint i = 0; i < depth / 8; i++) {
         const uint lane = k + i * 8;
@@ -280,18 +318,18 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
           }
 #endif
         }
-        to[2 * i] = good ? number(from) : float4(0);
-        to[2 * i + 1] = good ? number(from + 8) : float4(0);
+        to[2 * i] = good ? number(from, by) : half4(0);
+        to[2 * i + 1] = good ? number(from + 8, by) : half4(0);
       }
       WAIT;
-      multiply(c, s, s + side * depth, simd, min(depth, inner - k));
+      multiply(c, h, h + side * depth, simd, min(depth, inner - k));
       WAIT;
     }
     lay_down(c, s, simd);
     WAIT;
     for (uint i = t; i < side * side; i += 128) {
       const uint y = row + i / side, z = column + i % side;
-      if (y < rows && z < columns) ((device float*)out)[ulong(y) * out_line + z] = s[i];
+      if (y < rows && z < columns) ((device float*)out)[ulong(y) * out_line + z] = s[i] * by_x.back * by_w.back;
     }
     WAIT;
   }
@@ -307,18 +345,32 @@ static inline ushort to_brain(float x) { const uint b = as_type<uint>(x); return
 
 // 64 rows from `first` on, their numbers from `k` on; thread `t` of 64. `down`:
 // the matrix lies the other way, k counts its rows.
-static inline void bring(bool down, uint t, Lies m, uint k, threadgroup float* to) {
+static inline void bring(bool down, uint t, Lies m, uint k, float by, threadgroup half* to) {
   if (down) {
     if (t >= depth) return;
     const uint row = k + t;
     device const ushort* from = (device const ushort*)(m.at + 2 * (ulong(min(row, m.rows - 1)) * m.line + m.first));
-    for (uint i = 0; i < side; i++) to[i * depth + t] = row < m.rows && m.first + i < m.line ? brain(from[i]) : 0.0f;
+    for (uint i = 0; i < side; i++) to[i * depth + t] = row < m.rows && m.first + i < m.line ? half(brain(from[i]) * by) : 0.0h;
   } else {
     const uint row = m.first + t;
     device const ushort4* from = (device const ushort4*)(m.at + 2 * (ulong(min(row, m.rows - 1)) * m.line + k));
-    threadgroup float4* line = (threadgroup float4*)(to + t * depth);
-    for (uint i = 0; i < depth / 4; i++) line[i] = row < m.rows && k + i * 4 < m.line ? brain(from[i]) : float4(0);
+    threadgroup half4* line = (threadgroup half4*)(to + t * depth);
+    for (uint i = 0; i < depth / 4; i++) line[i] = row < m.rows && k + i * 4 < m.line ? half4(brain(from[i]) * by) : half4(0);
   }
+}
+// The largest of what thread `t` of 64 sees of them, `inner` numbers deep.
+static inline uint see(bool down, uint t, Lies m, uint inner) {
+  uint saw = 0;
+  if (down) {
+    for (uint row = t; row < min(inner, m.rows); row += 64) {
+      device const ushort* from = (device const ushort*)(m.at + 2 * (ulong(row) * m.line + m.first));
+      for (uint i = 0; i < side && m.first + i < m.line; i++) saw = max(saw, uint(from[i] & 0x7fff));
+    }
+  } else if (m.first + t < m.rows) {
+    device const ushort4* from = (device const ushort4*)(m.at + 2 * ulong(m.first + t) * m.line);
+    for (uint i = 0; i * 4 < min((inner + 7) / 8 * 8, m.line); i++) saw = max(saw, largest(from[i]));
+  }
+  return saw;
 }
 kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer(1)]], uint t [[thread_position_in_threadgroup]], uint inner_group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], threadgroup float* s [[threadgroup(0)]]) {
   const uint group = inner_group + launch.first + a.first;
@@ -333,14 +385,24 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
     if (empty && (a.n[7] != 2 || column >= a.n[5])) continue;
     simdgroup_float8x8 c[4][4];
     nothing(c);
-    if (!empty) for (uint pass = 0; pass < (a.n[8] != 0 ? 2u : 1u); pass++) {
-      const uint inner = pass == 0 ? a.n[0] : a.n[8];
-      const Lies x = { pass == 0 ? a.p[0] : a.p[3], pass == 0 ? a.n[3] : (inner + 15) / 16 * 16, row, X_DOWN ? a.n[0] : a.n[2] };
-      const Lies w = { pass == 0 ? a.p[1] : a.p[4], pass == 0 ? a.n[4] : a.n[9], column, W_DOWN ? inner : a.n[1] };
-      for (uint k = 0; k < inner; k += depth) {
-        if (t < side) bring(X_DOWN, t, x, k, s); else bring(W_DOWN, t - side, w, k, s + side * depth);
+    Near by_x = { 1, 1 }, by_w = { 1, 1 };
+    threadgroup half* h = (threadgroup half*)s;
+    if (!empty) {
+      // Both passes go into the same sums, so they are brought near by the same.
+      const uint passes = a.n[8] != 0 ? 2 : 1, inners[2] = { a.n[0], a.n[8] };
+      Lies x[2], w[2];
+      uint saw = 0;
+      for (uint pass = 0; pass < passes; pass++) {
+        const uint inner = inners[pass];
+        x[pass] = { pass == 0 ? a.p[0] : a.p[3], pass == 0 ? a.n[3] : (inner + 15) / 16 * 16, row, X_DOWN ? a.n[0] : a.n[2] };
+        w[pass] = { pass == 0 ? a.p[1] : a.p[4], pass == 0 ? a.n[4] : a.n[9], column, W_DOWN ? inner : a.n[1] };
+        saw = max(saw, t < side ? see(X_DOWN, t, x[pass], inner) : see(W_DOWN, t - side, w[pass], inner));
+      }
+      agree(saw, simd, (threadgroup uint*)s, by_x, by_w);
+      for (uint pass = 0; pass < passes; pass++) for (uint k = 0; k < inners[pass]; k += depth) {
+        if (t < side) bring(X_DOWN, t, x[pass], k, by_x.there, h); else bring(W_DOWN, t - side, w[pass], k, by_w.there, h + side * depth);
         WAIT;
-        multiply(c, s, s + side * depth, simd, min(depth, (inner - k + 7) / 8 * 8));
+        multiply(c, h, h + side * depth, simd, min(depth, (inners[pass] - k + 7) / 8 * 8));
         WAIT;
       }
     }
@@ -350,7 +412,7 @@ kernel void run(constant Args& a [[buffer(0)]], constant Launch& launch [[buffer
       const uint y = row + i / side, z = column + i % side;
       if (y >= a.n[2]) continue;
       const ulong place = ulong(y) * a.n[5] + z;
-      const float sum = s[i] * a.f[0] + (a.p[5] != 0 && z < a.n[1] ? ((device const float*)a.p[5])[z] : 0.0f);
+      const float sum = s[i] * by_x.back * by_w.back * a.f[0] + (a.p[5] != 0 && z < a.n[1] ? ((device const float*)a.p[5])[z] : 0.0f);
       if (a.n[7] == 2) {
         if (z < a.n[5]) ((device ushort*)a.p[2])[place] = z < a.n[1] ? to_brain(sum) : ushort(0);
       } else if (z < a.n[1]) {

@@ -88,6 +88,8 @@ fn packed_(module: ?*anyopaque, comptime kind: decoder.Kind, r: std.Random) !voi
     const in = 512 + 256;
     const out = 333;
     const rows = 139;
+    // (beyond what a half can hold, for two of them)
+    const far_up: f32 = if (kind == .bf16 or kind == .q4_k) 3e7 else 3;
     const line = decoder.lineBytes(kind, in);
     const bytes = B.w[0 .. out * line];
     r.bytes(bytes);
@@ -127,7 +129,7 @@ fn packed_(module: ?*anyopaque, comptime kind: decoder.Kind, r: std.Random) !voi
         }
     }
     for (B.x[0 .. rows * in], B.short[0 .. rows * in]) |*x, *s| {
-        s.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 3)) >> 16);
+        s.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * far_up)) >> 16);
         x.* = @bitCast(@as(u32, s.*) << 16);
     }
     for (B.bias[0..out]) |*b| b.* = r.floatNorm(f32);
@@ -219,11 +221,11 @@ fn halves(module: ?*anyopaque, r: std.Random) !void {
         const out = 200;
         const rows = 300;
         for (many[0 .. out * in], B.open[0 .. out * in]) |*s, *o| {
-            s.* = short(brain, r.floatNorm(f32));
+            s.* = short(brain, r.floatNorm(f32) * @as(f32, if (brain) 1e6 else 1));
             o.* = long(brain, s.*);
         }
         for (B.short[0 .. rows * in], B.x[0 .. rows * in]) |*s, *o| {
-            s.* = short(brain, r.floatNorm(f32));
+            s.* = short(brain, r.floatNorm(f32) * @as(f32, if (brain) 1e-12 else 1));
             o.* = long(brain, s.*);
         }
         try w.put(std.mem.sliceAsBytes(many[0 .. out * in]));

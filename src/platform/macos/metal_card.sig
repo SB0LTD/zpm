@@ -309,7 +309,7 @@ fn byHand(name: []const u8, out: []u8, shared: *u32) ?[]const u8 {
     shared.* = switch (head.part) {
         2, 3 => 8192 * @as(u32, head.many),
         7, 8 => if (head.lanes == 64) 24576 else 32768,
-        else => 512 * depth,
+        else => @max(64 * 64 * 4, 256 * depth),
     };
     const text = @embedFile("products.metal");
     const start_text = std.fmt.bufPrint(out, "#define PART {d}\n#define MANY {d}\n#define X_DOWN {}\n#define W_DOWN {}\n#define LANES {d}\n#define KEPT {d}\n#define DEPTH {d}\n", .{ head.part, head.many, head.x_down, head.w_down, head.lanes, head.kept, depth }) catch return null;
