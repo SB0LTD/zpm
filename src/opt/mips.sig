@@ -947,7 +947,11 @@ fn E(comptime Sink: type) type {
             };
             for (e.saved) |g| {
                 off = below(e.conf, off, g);
-                try e.frame(if (save) .{ .saved = .{ .reg = g, .off = off - above } } else .{ .restored = g });
+                // Where a register for floats has 32 bits, an f64 is two of them for whoever unwinds.
+                const pair = g >= vec and !e.conf.wide and !e.conf.six();
+                const first = if (pair and e.f.big) g + 1 else g;
+                try e.frame(if (save) .{ .saved = .{ .reg = first, .off = off - above } } else .{ .restored = first });
+                if (pair) try e.frame(if (save) .{ .saved = .{ .reg = first ^ 1, .off = off + 4 - above } } else .{ .restored = first ^ 1 });
             }
         }
         fn enter(e: *Self) !void {

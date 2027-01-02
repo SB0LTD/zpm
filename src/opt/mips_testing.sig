@@ -971,6 +971,37 @@ test "how to undo the frame" {
     try std.testing.expectEqual(9, c.n);
     try std.testing.expectEqual(36, c.len);
 }
+test "both halves of a saved float are found again" {
+    for ([_]bool{ false, true }) |big| for ([_]u8{ 2, 6 }) |release| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
+        f.ptr = .i32;
+        f.big = big;
+        const b = try f.newBlock();
+        const at = try f.newExtra(ir.Call.words);
+        const v = try f.append(b, .{ .op = .call, .aux = 3, .info = at });
+        // It writes to $f20, which the caller wants back.
+        f.call(v).* = .{ .gp_clobber = 0, .sse_clobber = 1 << 20, .ret = .{ none, none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+        f.has_call = true;
+        _ = try f.append(b, .{ .op = .unreach });
+        try opt.optimize(&f, &s, .{});
+        var conf = conf32;
+        conf.release = release;
+        var c = try code(&s, conf, big);
+        c.unwind = try s.take(mips.Unwind, 100);
+        try mips.generate(&f, &s, conf, &c);
+        try c.finish();
+        var off: [2]?i64 = .{ null, null };
+        for (c.unwind[0..c.nu]) |u| switch (u.op) {
+            .saved => |x| if (x.reg == 52 or x.reg == 53) {
+                off[x.reg - 52] = x.off;
+            },
+            else => {},
+        };
+        const low = off[0] orelse return error.NotSaved;
+        if (release == 6) try std.testing.expectEqual(null, off[1]) else try std.testing.expectEqual(if (big) low - 4 else low + 4, off[1]);
+    };
+}
 test "a naked function is its body" {
     var s: ir.Scratch = .{ .mem = &test_mem };
     var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
