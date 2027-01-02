@@ -31,24 +31,24 @@ const Tree = unit.Tree;
 // ---- small trees ----
 
 /// A variable nobody can name, with the settled value `e`.
-fn hidden(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
+pub fn hidden(p: *Parser, ty: Type, e: u32, where: u32) Error!u32 {
     return p.u.declare(.{ .kind = .variable, .loc = where, .scope = p.scope, .ty = ty, .init = e, .flags = .{ .defined = true } });
 }
 
-fn infix(p: *Parser, k: Kind, a: u32, b: u32, where: u32) Error!u32 {
+pub fn infix(p: *Parser, k: Kind, a: u32, b: u32, where: u32) Error!u32 {
     const e = try p.make(.{ .op = .binary, .sub = @backingInt(k), .a = a, .b = b, .loc = where });
     try check.settle(p, e);
     return e;
 }
 
-fn either(p: *Parser, c: u32, yes: u32, no: u32, where: u32) Error!u32 {
+pub fn either(p: *Parser, c: u32, yes: u32, no: u32, where: u32) Error!u32 {
     const e = try p.make(.{ .op = .conditional, .a = c, .b = yes, .c = no, .loc = where });
     try check.settle(p, e);
     return e;
 }
 
 /// The variables `ds`, then the value of `e`. `alt`: only these variables and `e` can throw.
-fn withVariables(p: *Parser, ds: []const u32, e: u32, where: u32) Error!Tree {
+pub fn withVariables(p: *Parser, ds: []const u32, e: u32, where: u32) Error!Tree {
     const s = try p.make(.{ .op = .decl_stmt, .b = try p.u.makeList(ds), .loc = where, .flags = .{ .checked = true } });
     return .{ .op = .statement_expr, .a = e, .b = try p.u.makeList(&.{s}), .ty = p.u.tree(e).ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = true } };
 }
@@ -70,7 +70,7 @@ fn classOf(p: *Parser, o: Order, where: u32) Error!u32 {
     const u = p.u;
     const missing = "'<=>' needs <compare>";
     if (u.std_scope == none) return p.failAt(where, missing, none);
-    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(@tagName(o)), lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(@tagName(o)), lookup.anything, .any);
     const d = f.one(u);
     u.stack.len = f.mark;
     if (d == none or u.decl(d).kind != .class or !u.classOf(d).complete) return p.failAt(where, missing, none);
@@ -214,7 +214,7 @@ pub fn implicitEquality(p: *Parser, class: u32) Error!void {
         d.flags.linkage = false;
         const first = u.extra.len;
         _ = try u.extra.addAll(ps[0..x.nparams]);
-        const f = try u.newFunction(d, .{ .role = .operator, .op = .equal_equal, .defaulted = true, .params = first, .nparams = x.nparams, .requires_tokens = x.requires_tokens });
+        const f = try u.newFunction(d, .{ .role = .operator, .op = .equal_equal, .defaulted = true, .explicit_this = x.explicit_this, .params = first, .nparams = x.nparams, .requires_tokens = x.requires_tokens });
         u.scope(scope).decl = f;
     }
 }

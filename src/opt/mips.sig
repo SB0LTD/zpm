@@ -80,6 +80,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     fn word(c: Config) Ty {
         return if (c.wide) .i64 else .i32;
@@ -617,6 +619,8 @@ fn lower(f: *Func, v: V, uses: []u32, conf: Config) Error!void {
             for ([_][2]V{ .{ i.b, i.a }, .{ i.a, i.b } }) |p| {
                 const d = f.insts[p[0]];
                 if (d.op != .shl or d.b != none or d.ty != i.ty or uses[p[0]] != 1 or p[0] == p[1] or d.imm < 1 or d.imm > 4) continue;
+                // The address of a variable on the stack is an addition itself.
+                if (f.insts[p[1]].op == .slot) continue;
                 i.op = .lea;
                 i.imm = 0;
                 i.a = p[1];
@@ -943,7 +947,11 @@ fn E(comptime Sink: type) type {
             };
             for (e.saved) |g| {
                 off = below(e.conf, off, g);
-                try e.frame(if (save) .{ .saved = .{ .reg = g, .off = off - above } } else .{ .restored = g });
+                // Where a register for floats has 32 bits, an f64 is two of them for whoever unwinds.
+                const pair = g >= vec and !e.conf.wide and !e.conf.six();
+                const first = if (pair and e.f.big) g + 1 else g;
+                try e.frame(if (save) .{ .saved = .{ .reg = first, .off = off - above } } else .{ .restored = first });
+                if (pair) try e.frame(if (save) .{ .saved = .{ .reg = first ^ 1, .off = off + 4 - above } } else .{ .restored = first ^ 1 });
             }
         }
         fn enter(e: *Self) !void {
@@ -963,6 +971,7 @@ fn E(comptime Sink: type) type {
                 try e.addImm(false, fp, sp, e.top);
                 try e.frame(.{ .cfa = .{ .reg = fp, .off = above } });
                 if (e.size != 0) try e.addImm(false, sp, sp, -e.size);
+                try e.touch();
                 if (e.realign != 0) {
                     try e.imm(.addiu, t1, 0, -@as(i64, e.realign));
                     try e.three(.@"and", sp, sp, t1);
@@ -971,12 +980,23 @@ fn E(comptime Sink: type) type {
                 // No saved register is read before the stack pointer is back.
                 try e.addImm(false, sp, sp, -e.size);
                 try e.frame(.{ .cfa = .{ .reg = sp, .off = e.top + e.size + above } });
+                try e.touch();
             }
             if (e.gp) {
                 // $t9 is still as it came.
                 try e.out(.{ .op = .gp });
                 if (e.conf.gp == .lost) try e.access(try storeOp(word), as.gp, sp, e.gp_at);
             }
+        }
+        /// The pages of the slots, from above.
+        fn touch(e: *Self) !void {
+            const whole = e.size & ~@as(i64, 4095);
+            if (!e.conf.probe or whole == 0) return;
+            try e.addImm(false, t0, sp, whole);
+            if (whole != e.size) try e.access(.sb, 0, t0, 0);
+            try e.imm(e.pick(false, .addiu, .daddiu), t0, t0, -4096);
+            try e.access(.sb, 0, t0, 0);
+            try e.out(.{ .op = .bne, .a = t0, .b = sp, .imm = -2 });
         }
         /// `last`: the jump behind it.
         fn leave(e: *Self, last: M) !void {
@@ -1469,8 +1489,9 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.out(.{ .op = .jalr, .d = lr, .a = t9 }) else try e.out(.{ .op = .call, .aux = i.aux });
                     if (e.gp and e.conf.gp == .lost and c.noreturn_ == 0) try e.access(try loadOp(word, true), as.gp, sp, e.gp_at);
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, full(e.conf, ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, full(e.conf, f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, full(e.conf, f.insts[other].ty));
                     }
                     try e.flush();
                 },

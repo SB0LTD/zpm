@@ -1,6 +1,7 @@
 //! LoongArch instructions: a readable form (`M`) and its machine words. The names of `Op` are
 //! the assembler's with `_` for `.`; `sext_b` and `sext_h` are its ext.w.b and ext.w.h, `sladd`
-//! its alsl. Base integer and floating-point instructions of 64-bit processors, no vectors.
+//! its alsl. Base integer and floating-point instructions of 64-bit processors, no vectors, and
+//! the few that only processors of 32 bits need: `narrow` and `inReduced` say which those have.
 
 const std = @import("std");
 const ir = @import("ir.sig");
@@ -43,6 +44,8 @@ pub const Op = enum(u8) {
     rotri_d,
     bstrins_d, // the lowest bits of a into d: imm is where, see `field`
     bstrpick_d, // these bits of a, zeros above
+    bstrins_w,
+    bstrpick_w,
     // Registers
     add_w,
     add_d,
@@ -178,6 +181,8 @@ pub const Op = enum(u8) {
     movgr2fr_d,
     movfr2gr_s,
     movfr2gr_d,
+    movgr2frh_w, // into the upper half of d, whose lower one stays
+    movfrh2gr_s, // the upper half of a
     movgr2fcc, // d is a flag: the lowest bit of a
     movfcc2gr,
     fcvt_s_d,
@@ -238,6 +243,7 @@ pub const Fmt = enum {
     sh5, // d, a, imm
     sh6,
     bits, // d, a, imm: `field`
+    bits5, // likewise, below bit 32
     u20, // d, imm
     rx, // d, a, c
     sx, // b, a, c
@@ -279,6 +285,8 @@ pub fn info(op: Op) Enc {
         .rotri_d => e(.sh6, .i, 0x004d0000),
         .bstrins_d => e(.bits, .i, 0x00800000),
         .bstrpick_d => e(.bits, .i, 0x00c00000),
+        .bstrins_w => e(.bits5, .i, 0x00600000),
+        .bstrpick_w => e(.bits5, .i, 0x00608000),
         .add_w => e(.r, .i, 0x00100000),
         .add_d => e(.r, .i, 0x00108000),
         .sub_w => e(.r, .i, 0x00110000),
@@ -409,6 +417,8 @@ pub fn info(op: Op) Enc {
         .movgr2fr_d => e(.r1, .d, 0x0114a800),
         .movfr2gr_s => e(.r1, .f, 0x0114b400),
         .movfr2gr_d => e(.r1, .d, 0x0114b800),
+        .movgr2frh_w => e(.r1, .d, 0x0114ac00),
+        .movfrh2gr_s => e(.r1, .d, 0x0114bc00),
         .movgr2fcc => e(.r1, .f, 0x0114d800),
         .movfcc2gr => e(.r1, .f, 0x0114dc00),
         .fcvt_s_d => e(.r1, .d, 0x01191800),
@@ -438,6 +448,106 @@ pub fn info(op: Op) Enc {
     };
 }
 
+/// What does to a register of 32 bits what `op` does to one of 64; null: such a processor has nothing
+/// of the kind. An i32 is the whole register there, so the instructions for it stay.
+pub fn narrow(op: Op) ?Op {
+    return switch (op) {
+        .addi_d => .addi_w,
+        .slli_d => .slli_w,
+        .srli_d => .srli_w,
+        .srai_d => .srai_w,
+        .rotri_d => .rotri_w,
+        .bstrins_d => .bstrins_w,
+        .bstrpick_d => .bstrpick_w,
+        .add_d => .add_w,
+        .sub_d => .sub_w,
+        .sll_d => .sll_w,
+        .srl_d => .srl_w,
+        .sra_d => .sra_w,
+        .rotr_d => .rotr_w,
+        .mul_d => .mul_w,
+        .mulh_d => .mulh_w,
+        .mulh_du => .mulh_wu,
+        .div_d => .div_w,
+        .mod_d => .mod_w,
+        .div_du => .div_wu,
+        .mod_du => .mod_wu,
+        .sladd_d => .sladd_w,
+        .clz_d => .clz_w,
+        .ctz_d => .ctz_w,
+        .ld_wu => .ld_w,
+        .lu32i_d,
+        .lu52i_d,
+        .pcaddu18i,
+        .sladd_wu,
+        .revb_2w,
+        .revb_d,
+        .ld_d,
+        .st_d,
+        .ldx_b,
+        .ldx_h,
+        .ldx_w,
+        .ldx_d,
+        .ldx_bu,
+        .ldx_hu,
+        .ldx_wu,
+        .stx_b,
+        .stx_h,
+        .stx_w,
+        .stx_d,
+        .ll_d,
+        .sc_d,
+        .amswap_w,
+        .amswap_d,
+        .amadd_w,
+        .amadd_d,
+        .amswap_db_w,
+        .amswap_db_d,
+        .amadd_db_w,
+        .amadd_db_d,
+        .fldx_s,
+        .fldx_d,
+        .fstx_s,
+        .fstx_d,
+        .movgr2fr_d,
+        .movfr2gr_d,
+        .ftintrm_l_d,
+        .ftintrp_l_d,
+        .ftintrz_l_s,
+        .ftintrz_l_d,
+        .ffint_s_l,
+        .ffint_d_l,
+        => null,
+        else => op,
+    };
+}
+/// LA32R, the smallest processors of 32 bits, have this one too, if processors of 32 bits do at all.
+pub fn inReduced(op: Op) bool {
+    return switch (op) {
+        .pcalau12i,
+        .rotri_w,
+        .bstrins_w,
+        .bstrpick_w,
+        .maskeqz,
+        .masknez,
+        .orn,
+        .andn,
+        .rotr_w,
+        .sladd_w,
+        .clz_w,
+        .ctz_w,
+        .revb_2h,
+        .sext_h,
+        .sext_b,
+        .beqz,
+        .bnez,
+        .movgr2fcc,
+        .movfcc2gr,
+        => false,
+        else => true,
+    };
+}
+
 pub fn fits12(x: i64) bool {
     return x >= -2048 and x < 2048;
 }
@@ -445,7 +555,7 @@ pub fn fits12(x: i64) bool {
 pub fn fitsU12(x: i64) bool {
     return x >= 0 and x < 4096;
 }
-/// `imm` of `bstrins_d` and `bstrpick_d`: `n` bits from bit `lo` on.
+/// `imm` of `bstrins` and `bstrpick`: `n` bits from bit `lo` on.
 pub fn field(lo: u32, n: u32) i64 {
     return lo | ((lo + n - 1) << 6);
 }
@@ -529,6 +639,11 @@ pub fn encode(m: M) ir.Error!u32 {
             if (m.imm < 0 or m.imm > 0xfff or (x >> 6) < (x & 63)) return error.Unsupported;
             return t.w | d | a | (x << 10);
         },
+        .bits5 => {
+            const lo = x & 63;
+            if (m.imm < 0 or m.imm > 0x7ff or lo > 31 or (x >> 6) < lo) return error.Unsupported;
+            return t.w | d | a | (x << 10);
+        },
         .u20 => {
             if (m.imm < -0x8_0000 or m.imm > 0xf_ffff) return error.Unsupported;
             return t.w | d | ((x & 0xf_ffff) << 5);
@@ -565,6 +680,7 @@ fn fixed(op: Op) u32 {
         .fc => 0xffff_8018,
         .sel => 0xfffc_0000,
         .i12, .u12, .s, .bits => 0xffc0_0000,
+        .bits5 => 0xffe0_8000,
         .i14 => 0xff00_0000,
         .sh6 => 0xffff_0000,
         .u20 => 0xfe00_0000,
@@ -593,6 +709,7 @@ pub fn decode(w: u32) ?M {
             .i12 => .{ .op = op, .d = r0, .a = r1, .imm = ir.signExtend(lo, 12) },
             .s => .{ .op = op, .b = r0, .a = r1, .imm = ir.signExtend(lo, 12) },
             .u12, .bits => .{ .op = op, .d = r0, .a = r1, .imm = lo & 0xfff },
+            .bits5 => .{ .op = op, .d = r0, .a = r1, .imm = lo & 0x7df },
             .i14 => .{ .op = op, .d = r0, .a = r1, .imm = ir.signExtend(lo, 14) * 4 },
             .sh5 => .{ .op = op, .d = r0, .a = r1, .imm = lo & 31 },
             .sh6 => .{ .op = op, .d = r0, .a = r1, .imm = lo & 63 },
@@ -666,6 +783,10 @@ test "words" {
         .{ .{ .op = .add_d, .d = 4, .a = 4, .b = 5 }, 0x00109484 },
         .{ .{ .op = .sladd_d, .d = 4, .a = 5, .b = 6, .imm = 3 }, 0x002d18a4 },
         .{ .{ .op = .bstrpick_d, .d = 4, .a = 4, .imm = field(0, 32) }, 0x00df0084 },
+        .{ .{ .op = .bstrpick_w, .d = 4, .a = 4, .imm = field(0, 16) }, 0x006f8084 },
+        .{ .{ .op = .bstrins_w, .d = 4, .a = 0, .imm = field(8, 24) }, 0x007f2004 },
+        .{ .{ .op = .movgr2frh_w, .d = f0, .a = 4 }, 0x0114ac80 },
+        .{ .{ .op = .movfrh2gr_s, .d = 4, .a = f0 + 1 }, 0x0114bc24 },
         .{ .{ .op = .amadd_db_d, .d = 4, .b = 5, .a = 6 }, 0x386a94c4 },
         .{ .{ .op = .ll_d, .d = 4, .a = 5 }, 0x220000a4 },
         .{ .{ .op = .fadd_d, .d = f0, .a = f0 + 1, .b = f0 + 2 }, 0x01010820 },
@@ -680,6 +801,22 @@ test "words" {
     try std.testing.expectError(error.Unsupported, encode(.{ .op = .b, .imm = 1 << 27 }));
     try std.testing.expectError(error.Unsupported, encode(.{ .op = .slli_w, .imm = 32 }));
     try std.testing.expectError(error.Unsupported, encode(.{ .op = .ll_w, .imm = 2 }));
+    try std.testing.expectError(error.Unsupported, encode(.{ .op = .bstrpick_w, .imm = field(8, 25) }));
+}
+test "what processors of 32 bits have" {
+    for (std.enums.values(Op)) |op| {
+        const x = narrow(op) orelse {
+            // Words can be loaded and stored.
+            try std.testing.expect(op != .ld_w and op != .st_w and op != .ll_w and op != .sc_w);
+            continue;
+        };
+        try std.testing.expectEqual(x, narrow(x).?);
+        // The same operands, apart from where bits may lie.
+        const a = info(op).f;
+        const b = info(x).f;
+        try std.testing.expect(a == b or (a == .sh6 and b == .sh5) or (a == .bits and b == .bits5));
+        try std.testing.expectEqual(info(op).x, info(x).x);
+    }
 }
 test "every word is read back" {
     for (std.enums.values(Op)) |op| {

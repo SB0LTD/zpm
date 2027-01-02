@@ -6,6 +6,7 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const simplify = @import("simplify.sig");
+const variables = @import("variables.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -39,6 +40,10 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
                 else => {},
             }
         }
+        // The copy would be one more way into a block with phis (compact.sig).
+        for (f.succs(h)) |q| if (f.insts[f.blocks[q].first].op == .phi) {
+            ok = false;
+        };
         if (!ok or n > 24) continue;
         // Values of the header that other blocks use.
         v = f.blocks[h].first;
@@ -55,6 +60,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
                     if (map[x] == none) map[x] = try f.newSlot(ty.size(), @intCast(@ctz(ty.size())));
                     const a = try f.before(u, .{ .op = .slot, .ty = f.ptr, .aux = map[x] });
                     p.* = try f.before(u, .{ .op = .load, .ty = ty, .a = a });
+                    if (f.vars.said.len != 0) variables.moved(f, x, p.*);
                 }
             }
         }
@@ -69,6 +75,7 @@ pub fn rotate(f: *Func, s: *Scratch) Error!bool {
             }
             v = nx;
         }
+        if (f.vars.said.len != 0) variables.rotated(f, h);
         // The copy in front.
         const c = try f.newBlock();
         v = f.blocks[h].first;
@@ -334,6 +341,43 @@ fn lastValue(f: *const Func, escaped: []const bool, h: B, last: B, l: V, r: Rang
         u = i.prev;
     }
     return none;
+}
+
+/// What counts up is used after it went up: in terms of the new value, so that old and new do not both
+/// need a register and a move between them. Needs cfg.analyze and leaves it right.
+pub fn settled(f: *Func) bool {
+    var any = false;
+    for (f.rpo[0..f.nr]) |h| {
+        if (f.blocks[h].header != h) continue;
+        var x = f.blocks[h].first;
+        while (x != none and f.insts[x].op == .phi) : (x = f.insts[x].next) {
+            if (!f.insts[x].ty.isInt()) continue;
+            for (f.preds(h), 0..) |p, k| {
+                if (!f.dominates(h, p)) continue;
+                const n = f.inputs(x)[k];
+                const d = f.insts[n];
+                if (d.op != .add or d.a != x or d.b != none or d.block != p) continue;
+                // Behind it in its block.
+                var v = d.next;
+                while (v != none) : (v = f.insts[v].next) {
+                    const i = &f.insts[v];
+                    switch (i.op) {
+                        .add => if (i.a != x or i.b != none) continue,
+                        .load, .store => if (i.a != x or i.flags.mem) continue,
+                        else => continue,
+                    }
+                    const by = i.imm -% d.imm;
+                    if (by < std.math.minInt(i32) or by > std.math.maxInt(i32)) continue;
+                    i.a = n;
+                    i.imm = if (i.op == .add) ir.signExtend(by, i.ty.bits()) else by;
+                    i.flags.nuw = false;
+                    i.flags.nsw = false;
+                    any = true;
+                }
+            }
+        }
+    }
+    return any;
 }
 
 /// Counters that a loop may get: each holds a register.

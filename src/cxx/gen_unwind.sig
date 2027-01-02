@@ -28,9 +28,13 @@ const unit = @import("unit.sig");
 const mangle = @import("mangle.sig");
 const traits = @import("traits.sig");
 const tables = @import("tables.sig");
+const ms_eh = @import("ms_eh.sig");
+const objc = @import("objc.sig");
 const lower = @import("lower.sig");
+const ms_member = @import("ms_member.sig");
 const cpu_ = @import("cpu.sig");
 const gen_object = @import("gen_object.sig");
+const gen_arc = @import("gen_arc.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
 
@@ -67,12 +71,15 @@ pub const Guard = struct { action: u32, pad: B };
 /// Whether exceptions exist at all. On WebAssembly the engine has to know them, and only the
 /// option for that says so: without it a `throw` calls the library, and no handler is entered.
 pub fn on(l: *const Lower) bool {
-    return l.u.options.exceptions and (l.m.arch != .wasm32 or l.u.options.wasm_exceptions);
+    return l.u.options.exceptions and (!l.m.arch.isWasm() or l.u.options.wasm_exceptions);
 }
 
 /// Functions of the library that throw. The others are asked for without looking.
 pub fn libraryThrows(name: []const u8) bool {
     if (std.mem.startsWith(u8, name, "_Znw") or std.mem.startsWith(u8, name, "_Zna")) return true;
+    for ([_][]const u8{ "??2@", "??_U@" }) |x| if (std.mem.startsWith(u8, name, x)) return true;
+    for ([_][]const u8{ "_CxxThrowException", "__sig_eh_throw", "__sig_eh_rethrow", "__RTDynamicCast", "__RTtypeid", "__RTCastToVoid", "_Init_thread_header", "__dyn_tls_on_demand_init" }) |x| if (std.mem.eql(u8, x, name)) return true;
+    if (std.mem.eql(u8, name, "objc_exception_throw") or std.mem.eql(u8, name, "objc_exception_rethrow")) return true;
     for ([_][]const u8{ "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
@@ -84,7 +91,8 @@ pub fn libraryThrows(name: []const u8) bool {
 pub fn guard(l: *Lower) Error!?Guard {
     if (!on(l)) return null;
     const m = l.m;
-    const gaps = l.quiet and m.format != .coff and m.arch != .wasm32;
+    // A copy of this function may end up in one whose table says something about every call.
+    const gaps = l.quiet and !(l.keeping and mayMove(l)) and (m.format != .coff or (m.arch == .x86 and !l.u.target.msvc())) and !m.arch.isWasm();
     const first = m.chain.len;
     if (l.unwinding) {
         if (gaps) {
@@ -110,6 +118,8 @@ pub fn guard(l: *Lower) Error!?Guard {
                     ended = ended or h.all;
                 }
             },
+            .run => cleanup = cleanup or c.noisy,
+            .stack, .length => {},
             else => cleanup = true,
         }
     }
@@ -126,6 +136,11 @@ pub fn guard(l: *Lower) Error!?Guard {
     return .{ .action = action, .pad = try landing(l, try way(l, top), if (some) action else null) };
 }
 
+/// Whether the landing pads of a function work in another one that it is copied to.
+pub fn mayMove(l: *const Lower) bool {
+    return !l.m.arch.isWasm() and !l.u.target.msvc();
+}
+
 /// How many of the first `n` entries matter here: those above are being undone, or no longer needed.
 fn under(l: *const Lower, n: u32) u32 {
     var k = n;
@@ -135,6 +150,15 @@ fn under(l: *const Lower, n: u32) u32 {
         k -= 1;
     }
 }
+
+/// The number of an action in the function of `l` that does what `x` did where it was: it undoes
+/// something, or catches everything.
+pub fn sameAction(l: *Lower, x: Undo) Error!u32 {
+    const first = l.m.chain.len;
+    for (0..x.all) |_| _ = try l.m.chain.add(try filterOf(l, null));
+    return actionOf(l, first, x.cleanup);
+}
+pub const Undo = struct { all: u32, cleanup: bool };
 
 /// The number of the action with the filters from `first` on in `Module.chain`.
 fn actionOf(l: *Lower, first: u32, cleanup: bool) Error!u32 {
@@ -153,12 +177,12 @@ fn actionOf(l: *Lower, first: u32, cleanup: bool) Error!u32 {
     return m.actions.add(.{ .first = first, .n = @intCast(mine.len), .cleanup = cleanup });
 }
 
-/// The selector for a type; null: everything.
+/// The selector for a type; null: everything. For Visual C++ it is the type the handler declares.
 fn filterOf(l: *Lower, ty: ?Type) Error!u32 {
     const m = l.m;
     var link: []const u8 = "";
     if (ty) |t| {
-        const g = try tables.infoOf(m, t);
+        const g = if (objc.pointee(l.u, t)) |x| try m.recordOf(try l.u.record(.eh_type, x.decl, 0)) else if (l.u.target.msvc()) try ms_eh.wanted(m, t) else try tables.infoOf(m, t);
         try m.need(g);
         link = g.link;
     }
@@ -185,7 +209,7 @@ fn landing(l: *Lower, to: B, action: ?u32) Error!B {
     const b = try l.newBlock();
     l.cur = b;
     if (l.pad_symbol == none) l.pad_symbol = try l.m.blob("");
-    if (l.m.arch == .wasm32) {
+    if (l.m.arch.isWasm()) {
         const e = (try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(0) }, .{} } }))[0];
         try l.store(l.ptr, try l.slotRef(l.exception_slot), e, false);
         try l.store(.i32, try l.slotRef(l.selector_slot), if (action) |k| try choose(l, e, k) else try l.con(.i32, 0), false);
@@ -194,6 +218,17 @@ fn landing(l: *Lower, to: B, action: ?u32) Error!B {
         return b;
     }
     const regs = cpu_.landing(l.m.arch);
+    if (l.u.target.msvc()) {
+        // One register is what the unwinder gives for sure; the selector is what it leads to.
+        try ms_eh.need(l, ms_eh.personality);
+        for (regs) |n| l.touch(Loc.gp(n));
+        const e = (try l.rawCall(l.pad_symbol, none, &.{}, .{ .gp = @as(u32, 1) << @intCast(regs[1]), .ret = .{ .{ .ty = l.ptr, .loc = Loc.gp(regs[0]) }, .{} } }))[0];
+        try l.store(l.ptr, try l.slotRef(l.exception_slot), e, false);
+        try l.store(.i32, try l.slotRef(l.selector_slot), try l.load(.i32, .{ .p = e }, false), false);
+        try l.enter(to);
+        l.guards += 1;
+        return b;
+    }
     // Some of them belong to the caller of this function, which has to save them then.
     for (regs) |n| l.touch(Loc.gp(n));
     const r = try l.rawCall(l.pad_symbol, none, &.{}, .{ .ret = .{
@@ -268,8 +303,13 @@ fn way(l: *Lower, n: u32) Error!B {
 
 fn undo(l: *Lower, c: *const Cleanup) Error!void {
     switch (c.kind) {
-        .object, .end_catch, .frame => try l.clean(c),
+        .object, .end_catch, .frame, .byref => try l.clean(c),
+        .run => if (c.noisy) try l.clean(c),
         .new_frame => try gen_coroutine.release(l, c),
+        .exit => {
+            l.nothrow = true;
+            _ = try l.callNamed("__tsan_func_exit", .none, &.{}, &.{});
+        },
         .place => {
             const r: Ref = .{ .p = c.p, .off = c.off };
             const part = l.part;
@@ -279,9 +319,9 @@ fn undo(l: *Lower, c: *const Cleanup) Error!void {
         },
         .range => try gen_object.destroyRange(l, c.p, try l.load(l.ptr, try l.slotRef(c.slot), false), c.ty),
         .memory => if (c.n == none) try gen_object.release(l, .{}, c.p, c.bytes, c.array, c.alignment) else try gen_object.giveBack(l, c.n, c.p, c.bytes, c.alignment),
-        .guard => _ = try l.callNamed("__cxa_guard_abort", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
-        .exception => _ = try l.callNamed("__cxa_free_exception", .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
-        .try_, .dead => {},
+        .guard => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_guard_abort"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
+        .exception => _ = try l.callNamed(try ms_eh.nameOf(l, "__cxa_free_exception"), .none, &.{.{ .v = c.p }}, &.{l.ptrRep()}),
+        .try_, .dead, .stack, .length => {},
     }
 }
 
@@ -292,12 +332,13 @@ fn resumeBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.resume_block = try l.newBlock();
     l.cur = l.resume_block;
-    if (l.m.arch == .wasm32) {
+    if (l.m.arch.isWasm()) {
         _ = try l.blob("\tthrow __cpp_exception\n", &.{.{ try exception(l), Loc.gp(0) }}, .{ .noreturn_ = true });
         return l.resume_block;
     }
     // On ARM the personality function has noted which exception it is.
-    if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, "_Unwind_Resume", &.{try exception(l)});
+    @import("inline.sig").throws(l, none);
+    if (l.u.target.eabi()) try last(l, "__cxa_end_cleanup", &.{}) else try last(l, try ms_eh.nameOf(l, "_Unwind_Resume"), &.{try exception(l)});
     return l.resume_block;
 }
 /// Ends the program because of the exception.
@@ -307,11 +348,13 @@ fn stopBlock(l: *Lower) Error!B {
     defer l.cur = saved;
     l.stop_block = try l.newBlock();
     l.cur = l.stop_block;
-    _ = try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
-    try last(l, "_ZSt9terminatev", &.{});
+    // C alone has nothing of C++'s library.
+    const plain = l.u.options.objc and l.u.options.c;
+    _ = try l.callNamed(if (plain) "objc_begin_catch" else try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = try exception(l) }}, &.{l.ptrRep()});
+    try last(l, if (plain) "objc_terminate" else try ms_eh.nameOf(l, "_ZSt9terminatev"), &.{});
     return l.stop_block;
 }
-/// Calls a function of the library that does not come back; what it throws goes past this function.
+/// Calls a function of the library that does not come back.
 fn last(l: *Lower, name: []const u8, xs: []const V) Error!void {
     l.nothrow = true;
     return raise(l, name, xs);
@@ -328,10 +371,17 @@ pub fn raise(l: *Lower, name: []const u8, xs: []const V) Error!void {
 fn push(l: *Lower, c: Cleanup) Error!void {
     _ = try l.m.cleanups.add(c);
 }
+/// ThreadSanitizer keeps the functions that a thread is in: an exception that leaves this one takes
+/// it off as `ret` does.
+pub fn keepExit(l: *Lower) Error!void {
+    if (l.m.o.tsan and on(l) and !l.quiet) try push(l, .{ .kind = .exit });
+}
 /// The object at `r` is there, but what it belongs to is not complete.
 pub fn keepPlace(l: *Lower, r: Ref, ty: Type, v: mangle.Variant, part: u32) Error!void {
     if (!on(l) or l.unwinding or l.u.types.isRef(ty) or !lower.needsDestroying(l.u, ty)) return;
-    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = ty.bare(), .variant = v, .n = part });
+    var of = ty.bare();
+    of.own = ty.own;
+    return push(l, .{ .kind = .place, .p = r.p, .off = r.off, .ty = of, .variant = v, .n = part });
 }
 /// Elements of type `of` are there from `first` up to the address in `slot`.
 pub fn keepRange(l: *Lower, first: V, slot: u32, of: Type) Error!void {
@@ -381,17 +431,20 @@ pub fn forget(l: *Lower, ty: Type) void {
 
 pub fn throw(l: *Lower, x: *const Tree) Error!void {
     const m = l.m;
-    if (x.a == none) return raise(l, "__cxa_rethrow", &.{});
+    const ms = l.u.target.msvc();
+    if (x.a == none) return raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     const ty = l.u.tree(x.a).ty.bare();
     const z = try l.measure(ty);
-    const p = (try l.callNamed("__cxa_allocate_exception", l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
+    if (ms and z.alignment > 2 * m.wordSize()) return l.fail("throwing an object with an alignment of more than two addresses is not supported for Visual C++");
+    const p = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_allocate_exception"), l.ptrRep(), &.{.{ .v = try l.con(l.ptr, @intCast(z.size)) }}, &.{l.ptrRep()})).v;
     const mark = m.cleanups.len;
     try push(l, .{ .kind = .exception, .p = p });
     try l.initialize(x.a, .{ .ref = .{ .p = p }, .ty = ty });
     finish(l, mark);
+    if (ms) return raise(l, try ms_eh.nameOf(l, "__cxa_throw"), &.{ p, try l.addr(try l.global(try ms_eh.thrown(m, ty))) });
     const info = try gen_virtual.infoOf(l, ty);
     var undoer: V = none;
-    if (lower.needsDestroying(l.u, ty)) {
+    if (lower.hasDestructor(l.u, ty)) {
         const f = try m.special(l.u.classType(ty).?, .destructor, l.loc);
         undoer = try l.addr(try l.global(try m.functionOf(f, .complete)));
     } else undoer = try l.con(l.ptr, 0);
@@ -421,12 +474,13 @@ pub fn begin(l: *Lower, i: u32) Error!Open {
     const u = l.u;
     const m = l.m;
     const list = u.list(u.tree(i).b);
+    if (l.blocks_open != 0) return l.no(i, "a 'try' within an argument of a function that is given objects by value is not supported on 32-bit Windows");
     const after = try l.newBlock();
     const depth = m.cleanups.len;
     const first = m.catches.len;
     for (list) |h| {
         const d = u.tree(h).a;
-        const wants: ?Type = if (d == none) null else u.types.deref(u.decl(d).ty);
+        const wants: ?Type = if (d == none) null else if (u.target.msvc()) u.decl(d).ty else u.types.deref(u.decl(d).ty);
         _ = try m.catches.add(.{ .block = try l.newBlock(), .filter = try filterOf(l, wants), .all = d == none });
     }
     const n = try m.tries.add(.{ .first = first, .n = @intCast(list.len) });
@@ -455,7 +509,8 @@ pub fn end(l: *Lower, t: *const Open) Error!void {
 
 /// Bytes in front of a thrown object that belong to the unwinder.
 fn headerSize(l: *const Lower) i64 {
-    if (l.m.format == .coff) return 64;
+    if (l.u.target.msvc()) return ms_eh.front;
+    if (l.m.format == .coff and l.m.arch != .x86) return 64;
     // ARM's has room for the unwinder's own notes.
     if (l.u.target.eabi()) return 88;
     // LLVM's unwinder fills it up to that with words of 32 bits as well.
@@ -463,8 +518,10 @@ fn headerSize(l: *const Lower) i64 {
 }
 
 fn beginCatch(l: *Lower, e: V, noisy: bool) Error!V {
-    const p = (try l.callNamed("__cxa_begin_catch", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
-    try push(l, .{ .kind = .end_catch, .noisy = noisy, .scope = l.scope });
+    // `@catch`
+    const of_objc = l.u.tree(l.scope).op == .handler and l.u.tree(l.scope).sub == 1;
+    const p = (try l.callNamed(if (of_objc) "objc_begin_catch" else try ms_eh.nameOf(l, "__cxa_begin_catch"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
+    try push(l, .{ .kind = .end_catch, .noisy = noisy, .objc = of_objc, .scope = l.scope });
     return p;
 }
 
@@ -476,6 +533,7 @@ fn handler(l: *Lower, h: u32, again: bool) Error!void {
     l.scope = h;
     l.child = 0;
     const depth = l.m.cleanups.len;
+    try ms_member.dropBlocks(l);
     const e = try exception(l);
     if (x.a == none) {
         _ = try beginCatch(l, e, true);
@@ -485,7 +543,7 @@ fn handler(l: *Lower, h: u32, again: bool) Error!void {
     defer l.in_handler = saved;
     if (again) l.in_handler = l.g.decl != none and u.funcOf(l.g.decl).role == .constructor;
     try l.stmt(x.b);
-    if (again) try raise(l, "__cxa_rethrow", &.{});
+    if (again) try raise(l, try ms_eh.nameOf(l, "__cxa_rethrow"), &.{});
     return l.leave(depth);
 }
 
@@ -511,14 +569,14 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         return l.store(l.ptr, try l.slotRef(slot), p, false);
     }
     const z = try l.measure(of);
-    const slot = try l.newSlot(z.size, z.alignment);
+    const slot = try l.marked(try l.newSlot(z.size, z.alignment), of);
     try l.setLocal(d, .{ .slot = slot });
     const to: lower.LVal = .{ .ref = try l.slotRef(slot), .ty = of };
     if (class) |c| {
         const f = try l.m.special(c, .copy_constructor, u.decl(d).loc);
         if (!u.funcOf(f).trivial) {
             // Copied before it counts as caught: what that throws ends the program.
-            const from = (try l.callNamed("__cxa_get_exception_ptr", l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
+            const from = (try l.callNamed(try ms_eh.nameOf(l, "__cxa_get_exception_ptr"), l.ptrRep(), &.{.{ .v = e }}, &.{l.ptrRep()})).v;
             const saved = l.unwinding;
             l.unwinding = true;
             defer l.unwinding = saved;
@@ -531,6 +589,10 @@ fn parameter(l: *Lower, e: V, d: u32) Error!void {
         return l.atEnd(slot, of, d);
     }
     const p = try beginCatch(l, e, false);
+    if (objc.ownership(u, ty) != null) {
+        try gen_arc.hold(l, to.ref, ty, p);
+        return l.atEnd(slot, ty, d);
+    }
     if (u.types.kind(of) == .pointer) return l.write(of, to.ref, .{ .v = p });
     _ = try l.set(to, try l.get(.{ .ref = .{ .p = p }, .ty = of }));
 }

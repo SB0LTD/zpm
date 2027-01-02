@@ -8,6 +8,7 @@
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
+const beyond = @import("mips_more.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -50,7 +51,7 @@ pub fn flags(arch: types.Arch, six: bool) u32 {
     return (release << 28) | 5 | (if (wide) 0 else @as(u32, 0x1000)) | (if (six) @as(u32, 0x400) else 0);
 }
 
-fn small(w: []const u8) ?u32 {
+pub fn small(w: []const u8) ?u32 {
     if (w.len == 0 or w.len > 2 or (w.len == 2 and w[0] == '0')) return null;
     for (w) |c| if (c < '0' or c > '9') return null;
     const n = std.fmt.parseInt(u32, w, 10) catch return null;
@@ -538,29 +539,31 @@ const conditions6 = [_]struct { []const u8, u32 }{
     .{ "or", 17 }, .{ "une", 18 }, .{ "ne", 19 },
 };
 
-const Inst = struct {
+pub const Inst = struct {
     a: *Asm,
     l: *Lex,
     first: bool = true,
+    /// For mips_more.sig.
+    word: u32 = 0,
 
-    fn comma(i: *Inst) Error!void {
+    pub fn comma(i: *Inst) Error!void {
         if (i.first) {
             i.first = false;
             return;
         }
         if (!i.l.eat(',')) return i.a.fail("an operand is missing", .{});
     }
-    fn more(i: *Inst) bool {
+    pub fn more(i: *Inst) bool {
         return if (i.first) !i.l.done() else i.l.peek() == ',';
     }
-    fn wide(i: *const Inst) bool {
+    pub fn wide(i: *const Inst) bool {
         return i.a.arch().is64();
     }
-    fn mode(i: *const Inst) *State.Mode {
+    pub fn mode(i: *const Inst) *State.Mode {
         return &i.a.mips.now;
     }
     /// The next word if it is a register, else nothing is read.
-    fn tryReg(i: *Inst) Error!?u32 {
+    pub fn tryReg(i: *Inst) Error!?u32 {
         const save = i.l.i;
         const first = i.first;
         try i.comma();
@@ -571,18 +574,18 @@ const Inst = struct {
         i.first = first;
         return null;
     }
-    fn reg(i: *Inst) Error!u32 {
+    pub fn reg(i: *Inst) Error!u32 {
         try i.comma();
         const w = i.l.word();
         return general(w, i.wide()) orelse return i.a.fail("not a register: '{s}'", .{w});
     }
-    fn freg(i: *Inst) Error!u32 {
+    pub fn freg(i: *Inst) Error!u32 {
         try i.comma();
         const w = i.l.word();
         // A number alone will do.
         return float(w) orelse (if (w.len > 1 and w[0] == '$') small(w[1..]) else null) orelse return i.a.fail("not a floating-point register: '{s}'", .{w});
     }
-    fn expr(i: *Inst) Error!u32 {
+    pub fn expr(i: *Inst) Error!u32 {
         try i.comma();
         return i.bare();
     }
@@ -608,20 +611,20 @@ const Inst = struct {
         const x = try a.node(.{ .op = .wrap, .a = e, .mod = m });
         return if (c == '+' or c == '-') a.continued(l, x, 0) else x;
     }
-    fn number(i: *Inst, min: i64, max: i64) Error!u32 {
+    pub fn number(i: *Inst, min: i64, max: i64) Error!u32 {
         try i.comma();
         const v = try i.a.absolute(i.l);
         if (v < min or v > max) return i.a.fail("{d} is not between {d} and {d}", .{ v, min, max });
         return @truncate(@as(u64, @bitCast(v)));
     }
-    fn emit(i: *Inst, w: u32) Error!void {
+    pub fn emit(i: *Inst, w: u32) Error!void {
         try i.a.word32(w);
     }
     fn rrr(i: *Inst, w: u32, d: u32, s: u32, t: u32) Error!void {
         return i.emit(w | (s << 21) | (t << 16) | (d << 11));
     }
     /// For the instruction behind a jump that has just been written.
-    fn slot(i: *Inst) Error!void {
+    pub fn slot(i: *Inst) Error!void {
         if (i.mode().reorder) try i.emit(0);
     }
     fn scratch(i: *Inst) Error!u32 {
@@ -629,7 +632,7 @@ const Inst = struct {
         return at_reg;
     }
     /// `w` has room for 16 bits; the expression is a number or has a relocation.
-    fn low(i: *Inst, w: u32, e: u32, unsigned: bool) Error!void {
+    pub fn low(i: *Inst, w: u32, e: u32, unsigned: bool) Error!void {
         const v = try i.a.eval(e);
         if (v.isConst()) {
             if (v.off < (if (unsigned) @as(i64, 0) else -0x8000) or v.off > (if (unsigned) @as(i64, 0xffff) else 0x7fff))
@@ -670,9 +673,9 @@ const Inst = struct {
         if (v < -0x8000_0000 or v > 0xffff_ffff) return i.a.fail("{d} does not fit in 32 bits", .{v});
         return @as(i32, @truncate(v));
     }
-    const Address = struct { e: u32, base: ?u32 };
+    pub const Address = struct { e: u32, base: ?u32 };
     /// 8($sp), ($4), %lo(x)($4), x
-    fn address(i: *Inst) Error!Address {
+    pub fn address(i: *Inst) Error!Address {
         try i.comma();
         var e: ?u32 = null;
         const save = i.l.i;
@@ -739,7 +742,7 @@ const Inst = struct {
         try a.fixup(.m_16, 4, try a.node(.{ .op = .wrap, .a = e, .mod = .lo }), 0, 0);
     }
     /// The branch `w` to what follows.
-    fn target(i: *Inst, w: u32) Error!void {
+    pub fn target(i: *Inst, w: u32) Error!void {
         const e = try i.expr();
         const v = try i.a.eval(e);
         if (v.isConst()) {
@@ -763,6 +766,14 @@ const Inst = struct {
 pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
     var i: Inst = .{ .a = a, .l = l };
     const now = &a.mips.now;
+    const start = l.i;
+    const operands = l.rest();
+    l.i = start;
+    if (beyond.withAccumulator(w, operands) orelse beyond.find(w)) |r| {
+        try beyond.instruction(&i, r);
+        if (!l.done()) return a.fail("unexpected '{s}' after the operands", .{l.rest()});
+        return;
+    }
     if (std.mem.startsWith(u8, w, "c.") or std.mem.startsWith(u8, w, "cmp.")) {
         var it = std.mem.splitScalar(u8, w, '.');
         const six = eql(u8, it.next().?, "cmp");
@@ -1376,6 +1387,8 @@ pub fn relocation(a: *Asm, kind: Fix, mod: Mod) Error!Asm.Relocation {
     const no: u32 = 0xffff_ffff;
     const k: u32 = switch (kind) {
         .m_pc16 => if (mod == .none) 10 else no,
+        .m_pc19 => if (mod == .none) 63 else no,
+        .m_pc21 => if (mod == .none) 60 else no,
         .m_pc26 => if (mod == .none) 61 else no,
         .m_26 => if (mod == .none) 4 else no,
         .m_16 => switch (mod) {
@@ -1448,6 +1461,14 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x: i64, mod: Mod) Error!void {
         .m_pc16 => {
             if (x < -0x20000 or x > 0x1ffff or x & 3 != 0) return a.fail("the target of this branch is too far away", .{});
             w |= (v >> 2) & 0xffff;
+        },
+        .m_pc19 => {
+            if (x < -0x10_0000 or x > 0xf_ffff or x & 3 != 0) return a.fail("this address is too far away", .{});
+            w |= (v >> 2) & 0x7_ffff;
+        },
+        .m_pc21 => {
+            if (x < -0x40_0000 or x > 0x3f_ffff or x & 3 != 0) return a.fail("the target of this branch is too far away", .{});
+            w |= (v >> 2) & 0x1f_ffff;
         },
         .m_pc26 => {
             if (x < -0x800_0000 or x > 0x7ff_ffff or x & 3 != 0) return a.fail("the target of this jump is too far away", .{});

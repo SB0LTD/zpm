@@ -3,8 +3,10 @@
 const run_test = @import("run_test.sig");
 const runs = run_test.runs;
 const refused = run_test.refused;
+const refusedOn = run_test.refusedOn;
 const runsAs = run_test.runsAs;
 const compiles = run_test.compiles;
+const runsOn = run_test.runsOn;
 
 test "packs in the template arguments of a called function" {
     try runs(
@@ -82,6 +84,28 @@ test "constants where a number is needed" {
         \\static_assert(sizeof(wide) == 8 && wide(-1) < 0 && sizeof(word) == 8 && word(-1) > 0);
         \\int main() { return sizeof heap == 512 && alignof(S) == 8 && sizeof(S::more) == 4 && sizeof(__uint128_t) == 16 && __int128_t(-1) < 0 ? 0 : 1; }
     , &.{});
+}
+
+test "the modes of numbers, complex numbers and vectors" {
+    // Floats of 80 bits are there on x86 alone.
+    try runsOn(
+        \\typedef _Complex float c128 __attribute__((__mode__(__TC__))); typedef _Complex double c80 __attribute__((mode(XC)));
+        \\typedef _Complex float c32 __attribute__((mode(SC))), c64 __attribute__((mode(DC))); typedef float f128 __attribute__((mode(TF)));
+        \\typedef double f80 __attribute__((mode(XF))); typedef float f16 __attribute__((mode(HF)));
+        \\typedef int v4si __attribute__((mode(V4SI))); typedef float v2df __attribute__((__mode__(__V2DF__))); typedef unsigned v16qi __attribute__((mode(V16QI)));
+        \\typedef unsigned wide __attribute__((mode(TI)));
+        \\static_assert(sizeof(c128) == 32 && sizeof(c80) == 32 && sizeof(c32) == 8 && sizeof(c64) == 16 && sizeof(f128) == 16 && sizeof(f80) == 16 && sizeof(f16) == 2);
+        \\static_assert(sizeof(v4si) == 16 && sizeof(v2df) == 16 && sizeof(v16qi) == 16 && sizeof(wide) == 16 && wide(-1) > 0);
+        \\template <class A, class B> struct same { static const bool value = false; }; template <class A> struct same<A, A> { static const bool value = true; };
+        \\static_assert(same<c128, _Complex __float128>::value && same<c80, _Complex long double>::value && same<f80, long double>::value);
+        \\static_assert(f80(1.25L) * 4 == 5);
+        \\int main() {
+        \\  v4si a = {1, 2, 3, 4}; v2df b = {1.5, 2.5}; v16qi c = {}; c = ~c; c64 z = 3.0;
+        \\  return a[3] == 4 && b[1] == 2.5 && c[7] == 255 && __real__ z == 3 && __imag__ z == 0 ? 0 : 1; }
+    , &.{}, .x86_64);
+    try refused("typedef float t __attribute__((mode(TC)));", "does not fit");
+    try refused("typedef float t __attribute__((mode(V3SF)));", "not supported");
+    try refused("typedef float t __attribute__((mode(SD)));", "not supported");
 }
 
 test "members whose default constructor is a template" {
@@ -674,7 +698,25 @@ test "arguments of alias templates that are found" {
         \\    return n == 2 && t.b == 'a' && u.a == 1 ? 0 : 1;
         \\}
     , &.{});
-    try refused("template <class T, class U> struct A { A(T) {} T t; }; template <class T> using B = A<T, int>; int main() { B b(1); return 0; }", "");
+    // Aliases that say some of the arguments, or compute them.
+    try runs(
+        \\template <class T> struct usual { T *p = 0; }; template <class T> struct other { int id; other(int i) : id(i) {} };
+        \\template <class T, class A = usual<T>> struct list { T first; A a; list(T t) : first(t), a{} {} list(T t, const A &a) : first(t), a(a) {} };
+        \\namespace pm { template <class T> using list = ::list<T, other<T>>; }
+        \\template <class T, class U> struct A { A(T, U *) {} T t; }; template <class T> using B = A<T, const char>; template <class T> using C = A<T *, int>;
+        \\template <class T, int N> struct arr { T a[N]; }; template <class T, class... U> arr(T, U...) -> arr<T, 1 + sizeof...(U)>; template <int N> using ints = arr<int, N>; template <class T> using two = arr<T, 2>;
+        \\template <class T> concept small = sizeof(T) < 4; template <small T> using tiny = usual<T>;
+        \\template <class A, class B> struct from { from(A) {} from(B, int = 0) {} }; template <class T> using fixed = from<long, T>;
+        \\int main() {
+        \\    pm::list l(1, other<int>(4)); static_assert(__is_same(decltype(l), list<int, other<int>>));
+        \\    B b(1, "x"); static_assert(__is_same(decltype(b), A<int, const char>)); int n = 0; C c(&n, &n); static_assert(__is_same(decltype(c), A<int *, int>));
+        \\    ints i{1, 2, 3}; static_assert(sizeof(i) == 12); two t{'a', 'b'}; static_assert(sizeof(t) == 2);
+        \\    fixed f('a', 1); static_assert(__is_same(decltype(f), from<long, char>));
+        \\    return l.a.id == 4 && i.a[2] == 3 && t.a[1] == 'b' ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("template <class T, class U> struct A { A(T, U) {} }; template <class T> using B = A<T, T>; int main() { B b(1, 'a'); return 0; }", "cannot be found");
+    try refused("template <class T, class U> struct A { A(T, U) {} }; template <class T> using B = A<T *, int>; int main() { B b(1, 1); return 0; }", "cannot be found");
     try refused("template <class T> using P = T *; int main() { P p(0); return 0; }", "needs arguments");
 }
 
@@ -1062,6 +1104,33 @@ test "coroutines: a generator, to its end and destroyed before" {
     , &.{ 10, 11, 12, 1, 90, 0, 10, 11, 1, 90, 0, 90 });
 }
 
+test "coroutines go on with each other on every processor" {
+    const src = coroutine ++
+        \\struct other { std::coroutine_handle<> to; bool await_ready() const noexcept { return false; } std::coroutine_handle<> await_suspend(std::coroutine_handle<>) const noexcept { return to; } void await_resume() const noexcept {} };
+        \\gen last() { note(2); co_yield 5; }
+        \\gen first(std::coroutine_handle<> to) { note(1); co_await other{to}; note(3); }
+        \\int main() { gen b = last(); gen a = first(std::coroutine_handle<>::from_address(b.h.address())); a.next(); if (b.get() != 5) return 1; a.next(); return 0; }
+    ;
+    try runs(src, &.{ 1, 2, 3, 90, 90 });
+    try compiles(src, .s390x, .s390x, 2);
+    try compiles(src, .sparc64, .sparcv9, 8);
+    try compiles(src, .mips64, .n64, 4);
+    try compiles(src, .powerpc64le, .elfv2, 3);
+}
+
+test "variables that no stop separates are not in the frame of a coroutine" {
+    try runs(coroutine ++
+        \\gen plain(long n) { co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen busy(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b, e = d + c, f = e + d, g = f + e, h = g + f; n = h + a; co_yield (int)__builtin_coro_size(); co_yield (int)n; }
+        \\gen kept(long n) { long a = n * 2, b = a + 1, c = b + a, d = c + b; co_yield (int)__builtin_coro_size(); co_yield (int)(a + b + c + d); }
+        \\int main() {
+        \\  gen p = plain(1), b = busy(1), k = kept(1); p.next(); b.next(); k.next();
+        \\  if (p.get() != b.get() || k.get() < p.get() + 32) return 1;
+        \\  b.next(); k.next(); return b.get() == 57 && k.get() == 18 ? 0 : 2;
+        \\}
+    , &.{ 90, 90, 90 });
+}
+
 test "coroutines: lambdas, members, templates, references and jumps" {
     try runs(coroutine ++
         \\struct M { int k; gen each(int n) const { for (int i = 1; i <= n; ++i) co_yield k * i; } };
@@ -1299,4 +1368,271 @@ test "captured arrays and packs, throwing by moving, literals of C" {
         \\int main() { int a[3] = {1, 2, 3}; auto f = [a](int i) { return a[i]; }; auto [x, y, z] = a; a[1] = 9; int got = 0; try { Box<int> b(7); throw b; } catch (Box<int> &e) { got = e.v; }
         \\  P p = (P){4, 5}; int s = 0; for (int v : a) s += v; return f(1) == 2 && y == 2 && z == 3 && x == 1 && got == 7 && sum(1, 2, 3) == 9 && p.b == 5 && s == 13 ? 0 : 1; }
     , &.{});
+}
+
+/// The way `arm_neon.h` says what its functions are.
+const neon =
+    \\typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t;
+    \\typedef __attribute__((neon_vector_type(8))) int8_t int8x8_t; typedef __attribute__((neon_vector_type(16))) uint8_t uint8x16_t;
+    \\typedef __attribute__((neon_vector_type(8))) uint8_t uint8x8_t; typedef __attribute__((neon_vector_type(8))) int16_t int16x8_t;
+    \\typedef __attribute__((neon_vector_type(4))) int32_t int32x4_t; typedef __attribute__((neon_vector_type(4))) float float32x4_t;
+    \\typedef __attribute__((neon_polyvector_type(8))) uint8_t poly8x8_t; typedef __attribute__((neon_vector_type(4))) __fp16 float16x4_t;
+    \\typedef struct uint8x8x2_t { uint8x8_t val[2]; } uint8x8x2_t;
+    \\extern int32x4_t vaddq_s32(int32x4_t, int32x4_t) __asm__("sig:add.4s 0 1");
+    \\extern int32x4_t vdupq_n_s32(int32_t) __asm__("sig:dupr.4s 0");
+    \\extern int32x4_t vld1q_s32(int32_t const *) __asm__("sig:ldr.q 0 #0");
+    \\extern void vst1q_s32(int32_t *, int32x4_t) __asm__("sig:str.q 1 0 #0");
+    \\extern int32x4_t vshlq_n_s32(int32x4_t, int) __asm__("sig:shl.4s 0 1");
+    \\extern int32_t vgetq_lane_s32(int32x4_t, int) __asm__("sig:umov.4s 0 1");
+    \\extern int32_t vaddvq_s32(int32x4_t) __asm__("sig:addv.4s 0");
+    \\extern int16x8_t vmull_s8(int8x8_t, int8x8_t) __asm__("sig:smull.8b 0 1");
+    \\extern int8x8_t vdup_n_s8(int8_t) __asm__("sig:dupr.8b 0");
+    \\extern uint8x8_t vdup_n_u8(uint8_t) __asm__("sig:dupr.8b 0");
+    \\extern int16_t vgetq_lane_s16(int16x8_t, int) __asm__("sig:smov.8h 0 1");
+    \\extern uint8_t vget_lane_u8(uint8x8_t, int) __asm__("sig:umov.8b 0 1");
+    \\extern uint8x8x2_t vzip_u8(uint8x8_t, uint8x8_t) __asm__("sig:zip1.8b 0 1;zip2.8b 0 1;-> a b");
+    \\extern poly8x8_t vreinterpret_p8_u8(uint8x8_t) __asm__("sig:-> 0");
+    \\
+;
+
+test "functions that are machine instructions" {
+    try runsOn(neon ++
+        \\template <int N> int32x4_t shifted(int32x4_t v) { return vshlq_n_s32(v, N); }
+        \\int which(uint8x8_t) { return 1; } int which(poly8x8_t) { return 2; } int which(int8x8_t) { return 3; }
+        \\struct four { int32x4_t v; explicit four(int x) : v(vdupq_n_s32(x)) {} four operator+(four o) const { four r(0); r.v = vaddq_s32(v, o.v); return r; } };
+        \\constexpr int two = 2;
+        \\int main() {
+        \\  int a[4] = {1, 2, 3, 4}, b[4];
+        \\  int32x4_t s = vdupq_n_s32(0);
+        \\  for (int i = 0; i < 5; i++) s = vaddq_s32(s, vld1q_s32(a));
+        \\  vst1q_s32(b, shifted<two>(s));
+        \\  if (b[0] != 20 || b[1] != 40 || b[2] != 60 || b[3] != 80) return 1;
+        \\  if (vaddvq_s32((four(3) + four(4)).v) != 28) return 2;
+        \\  if (vgetq_lane_s16(vmull_s8(vdup_n_s8(-100), vdup_n_s8(100)), 7) != -10000) return 3;
+        \\  uint8x8x2_t z = vzip_u8(vdup_n_u8(200), vdup_n_u8(9)), y; y = z;
+        \\  if (vget_lane_u8(y.val[0], 0) != 200 || vget_lane_u8(y.val[1], 7) != 9) return 4;
+        \\  if (which(z.val[0]) != 1 || which(vreinterpret_p8_u8(z.val[0])) != 2 || which(vdup_n_s8(1)) != 3) return 5;
+        \\  int32x4_t v = {1, -2, 3, 4}, w = v; w[1] = 5; v = (v + w) * w - (v & w);
+        \\  if (v[0] != 1 || v[1] != 11 || v[2] != 15 || v[3] != 28) return 6;
+        \\  int32x4_t m = v > w; if (m[0] != 0 || m[1] != -1 || (v != v)[2] != 0 || (v <= w)[0] != -1) return 7;
+        \\  return 0;
+        \\}
+    , &.{}, .aarch64);
+    try refused(neon ++ "int main() { return vgetq_lane_s32(vdupq_n_s32(1), 0); }", "not supported yet on this processor");
+}
+
+test "__fp16 and __bf16" {
+    try runs(
+        \\int which(__fp16) { return 1; } int which(float) { return 2; } int which(double) { return 3; }
+        \\int main() {
+        \\  __fp16 a = 1.5f, b = 2; a += b; a++;
+        \\  __bf16 c, d; c = d; (void)c;
+        \\  return a == 4.5f && which(a) == 1 && which(a + b) == 2 && which(-a) == 2 && sizeof(__fp16) == 2 && sizeof(c) == 2 ? 0 : 1;
+        \\}
+    , &.{});
+    try refused("__bf16 f(__bf16 a) { return a + a; } int main() { return 0; }", "");
+    try refused("typedef __attribute__((neon_vector_type(3))) int v; int main() { return 0; }", "NEON");
+    // As glibc declares them.
+    try runsOn(
+        \\typedef __attribute__((__neon_vector_type__(4))) float __f32x4_t;
+        \\typedef __SVFloat32_t __sv_f32_t; typedef __SVFloat64_t __sv_f64_t; typedef __SVBool_t __sv_bool_t; typedef __clang_svint8x2_t two;
+        \\#define __vpcs __attribute__ ((__aarch64_vector_pcs__))
+        \\extern "C" { __vpcs __f32x4_t _ZGVnN4v_cosf(__f32x4_t); __sv_f32_t _ZGVsMxv_cosf(__sv_f32_t, __sv_bool_t); __sv_f64_t _ZGVsMxvv_pow(__sv_f64_t, __sv_f64_t, __sv_bool_t); }
+        \\template <class T, class U> constexpr bool same = false; template <class T> constexpr bool same<T, T> = true;
+        \\static_assert(same<decltype(_ZGVsMxv_cosf), __SVFloat32_t(__SVFloat32_t, __SVBool_t)> && !same<__sv_f32_t, __sv_f64_t>);
+        \\void f(__sv_f32_t *, two); __attribute__((aarch64_sve_pcs)) void g();
+        \\int main() { __sv_f32_t *p = nullptr; int (*q)(int) __attribute__((aarch64_vector_pcs)) = nullptr; return p || q; }
+    , &.{}, .aarch64);
+    try refusedOn(.aarch64, "int main() { return sizeof(__SVInt8_t); }", "no size that is known");
+    try refusedOn(.aarch64, "struct S { __SVBool_t x; }; int main() { return sizeof(S); }", "no size that is known");
+    try refusedOn(.aarch64, "__attribute__((aarch64_vector_pcs)) int f() { return 0; } int main() { return f(); }", "needs an assembler");
+}
+
+test "arithmetic with 16-bit floats" {
+    try runs(
+        \\typedef unsigned short u16;
+        \\static u16 bits(_Float16 x) { u16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\static _Float16 of(u16 x) { _Float16 r; __builtin_memcpy(&r, &x, 2); return r; }
+        \\int main() {
+        \\  volatile float one = 1, third = 3, big = 65520, tiny = 2.98023223876953125e-8f; volatile double d = 1.0004882812500003;
+        \\  _Float16 a = one, b = third;
+        \\  if (bits(a) != 0x3c00 || bits(a / b) != 0x3555 || bits(-a) != 0xbc00) return 1;
+        \\  // Halfway goes to the even one; the double lies above the middle and rounds up only once.
+        \\  if (bits((_Float16)d) != 0x3c01 || bits((_Float16)(float)1.00048828125f) != 0x3c00) return 2;
+        \\  if (bits((_Float16)big) != 0x7c00 || bits((_Float16)tiny) != 0 || bits((_Float16)(tiny * 1.5f)) != 1) return 3;
+        \\  for (int i = 0; i < 0x7c00; i++) { float f = of(i); if (bits((_Float16)f) != i || bits((_Float16)(double)-f) != (i | 0x8000)) return 4; }
+        \\  a += b; a++; if ((int)a != 5 || !(a > b) || (a == b)) return 5;
+        \\  return (float)of(0x0001) == 5.9604644775390625e-8f ? 0 : 6;
+        \\}
+    , &.{});
+}
+
+/// As libc++ has it: in an inline namespace, and with the struct private.
+const own_location =
+    \\namespace std { inline namespace __1 { class source_location {
+    \\  struct __impl { const char *_M_file_name; const char *_M_function_name; unsigned _M_line; unsigned _M_column; };
+    \\  const __impl *p = nullptr; using given = decltype(__builtin_source_location());
+    \\public:
+    \\  static consteval source_location current(given x = __builtin_source_location()) noexcept { source_location l; l.p = static_cast<const __impl *>(x); return l; }
+    \\  constexpr source_location() noexcept = default;
+    \\  constexpr unsigned line() const noexcept { return p ? p->_M_line : 0; } constexpr unsigned column() const noexcept { return p ? p->_M_column : 0; }
+    \\  constexpr const char *file_name() const noexcept { return p ? p->_M_file_name : ""; } constexpr const char *function_name() const noexcept { return p ? p->_M_function_name : ""; }
+    \\  constexpr const void *object() const { return p; }
+    \\}; } }
+    \\using location = std::source_location;
+    \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+    \\
+;
+
+test "std::source_location" {
+    try runs(own_location ++
+        \\#if !__has_builtin(__builtin_source_location)
+        \\#error it is missing
+        \\#endif
+        \\#line 100 "own.cc"
+        \\static_assert(location().line() == 0);
+        \\constexpr location outside = location::current();
+        \\static_assert(outside.line() == 101 && same(outside.file_name(), "own.cc") && same(outside.function_name(), "") && outside.column() != 0);
+        \\constexpr location log(int, location l = location::current()) { return l; }
+        \\constexpr location through(int x, location l = log(1)) { return l; }
+        \\constexpr bool inside(int) { return log(1).line() == 105 && same(log(2).function_name(), "bool inside(int)") && same(through(1).function_name(), "bool inside(int)"); }
+        \\static_assert(inside(1) && through(1).line() == 106);
+        \\constexpr bool columns(unsigned c = __builtin_COLUMN(), location l = location::current()) { return c == l.column(); }
+        \\static_assert(columns() &&    columns());
+        \\template <class T> const char *made(T) { constexpr location l = location::current(); return l.line() == 109 ? l.function_name() : ""; }
+        \\struct S { virtual const char *f() const { return location::current().function_name(); } static const char *g() { return location::current().function_name(); } };
+        \\location again() { return location::current(); }
+        \\int main() {
+        \\  if (outside.line() != 101 || !same(outside.file_name(), "own.cc")) return 1;
+        \\  location a = log(1), b = log(2);
+        \\  if (a.line() != 114 || !same(a.function_name(), "int main()") || a.column() == b.column()) return 2;
+        \\  if (through(1).line() != 116 || !same(through(1).function_name(), "int main()")) return 3;
+        \\  const char *i = made(1), *d = made(1.5);
+        \\  if (!same(i, "const char *made(T) [T = int]") || !same(d, "const char *made(T) [T = double]")) return 4;
+        \\  if (!same(S().f(), "const char *S::f() const") || !same(S::g(), "static const char *S::g()")) return 5;
+        \\  auto l = [] { return location::current().line(); };
+        \\  if (l() != 120 || again().object() != again().object() || again().object() == a.object()) return 6;
+        \\  return columns() ? 0 : 7;
+        \\}
+    , &.{});
+}
+
+test "std::source_location in the initializers of members" {
+    try runs(own_location ++
+        \\#line 200
+        \\struct A { int n; location l = location::current(); unsigned line = __builtin_LINE(); };
+        \\struct B { location l = location::current();
+        \\  B() {}
+        \\  B(int) {}
+        \\};
+        \\constexpr unsigned f(A a = A{1}) { return a.l.line() == a.line ? a.line : 0; }
+        \\constexpr A c{1}; static_assert(c.l.line() == 206 && c.line == 206);
+        \\static_assert(f() == 207);
+        \\int main() {
+        \\  A a{1};
+        \\  A b{2}; A m[2] = {{1},
+        \\    {2}};
+        \\  if (a.l.line() != 209 || a.line != 209 || b.l.line() != 210 || !same(b.l.function_name(), "int main()")) return 1;
+        \\  if (m[0].line != 210 || m[1].line != 211 || m[1].l.line() != 211) return 2;
+        \\  if (B().l.line() != 202 || B(1).l.line() != 203 || !same(B(1).l.function_name(), "B::B(int)")) return 3;
+        \\  static A s{3};
+        \\  if (s.line != 215 || !same(s.l.function_name(), "int main()")) return 4;
+        \\  if (f() != 217) return 5;
+        \\  return f() == 218 ? 0 : 6;
+        \\}
+    , &.{});
+}
+
+test "std::source_location that is not there" {
+    try refused("int main() { return __builtin_source_location() != nullptr; }", "include <source_location>");
+    try refused("namespace std { class source_location; } auto p = __builtin_source_location(); int main() { return 0; }", "include <source_location>");
+    try refused("namespace std { struct source_location { struct __impl { int line; }; }; } auto p = __builtin_source_location(); int main() { return 0; }", "other members");
+    try refused(own_location ++ "template <auto> struct N {}; N<__builtin_source_location()> n; int main() { return 0; }", "template argument");
+}
+
+test "traits by which a library chooses faster code" {
+    try runs(
+        \\#if !__has_builtin(__is_trivially_equality_comparable) || !__has_builtin(__builtin_lt_synthesizes_from_spaceship) || !__has_builtin(__builtin_is_virtual_base_of) || !__has_builtin(__builtin_is_implicit_lifetime)
+        \\#error one is missing
+        \\#endif
+        \\namespace std { struct strong_ordering { signed char v; static const strong_ordering less, equal, greater, equivalent;
+        \\  friend constexpr bool operator==(strong_ordering, strong_ordering) = default;
+        \\  friend constexpr bool operator==(strong_ordering a, int) { return a.v == 0; } friend constexpr bool operator<(strong_ordering a, int) { return a.v < 0; }
+        \\  friend constexpr bool operator<(int, strong_ordering a) { return a.v > 0; } };
+        \\  inline constexpr strong_ordering strong_ordering::less{-1}, strong_ordering::equal{0}, strong_ordering::greater{1}, strong_ordering::equivalent{0}; }
+        \\enum E { e }; template <class T> constexpr bool bytes = __is_trivially_equality_comparable(T);
+        \\static_assert(bytes<int> && bytes<char> && bytes<void *> && bytes<const long> && !bytes<float> && !bytes<E> && !bytes<int &> && !bytes<int[2]> && !bytes<void>);
+        \\struct A { int a, b; bool operator==(const A &) const = default; }; struct B { int a, b; bool operator==(const B &x) const { return a == x.a; } }; struct C { int a, b; };
+        \\struct D { char a; int b; bool operator==(const D &) const = default; }; struct F { float a; bool operator==(const F &) const = default; };
+        \\struct G { A a; int c[2]; friend bool operator==(const G &, const G &) = default; }; struct H { B a; bool operator==(const H &) const = default; };
+        \\struct I : A { int c; bool operator==(const I &) const = default; }; struct J { E a; bool operator==(const J &) const = default; };
+        \\struct K { int a; auto operator<=>(const K &) const = default; };
+        \\static_assert(bytes<A> && !bytes<B> && !bytes<C> && !bytes<D> && !bytes<F> && bytes<G> && !bytes<H> && bytes<I> && !bytes<J> && bytes<K>);
+        \\struct L { int a; bool operator<(const L &) const; std::strong_ordering operator<=>(const L &) const; };
+        \\template <class T, class U = T> constexpr bool ordered = __builtin_lt_synthesizes_from_spaceship(const T &, const U &);
+        \\static_assert(ordered<K> && !ordered<L> && !ordered<A> && !ordered<int> && !ordered<K, int>);
+        \\struct V {}; struct W : virtual V {}; struct X : W {}; struct Y : V {};
+        \\static_assert(__builtin_is_virtual_base_of(V, W) && __builtin_is_virtual_base_of(V, X) && !__builtin_is_virtual_base_of(W, X) && !__builtin_is_virtual_base_of(V, Y) && !__builtin_is_virtual_base_of(V, V) && !__builtin_is_virtual_base_of(int, V));
+        \\struct M { ~M(); int a; }; struct N { N(int); ~N() = default; }; struct O { O(); O(const O &); };
+        \\template <class T> constexpr bool implicit = __builtin_is_implicit_lifetime(T);
+        \\static_assert(implicit<int> && implicit<M[2]> && implicit<A> && !implicit<M> && implicit<N> && !implicit<O> && !implicit<void> && !implicit<int &> && !implicit<int()>);
+        \\int main() { return 0; }
+    , &.{});
+}
+
+test "__builtin_clear_padding" {
+    try runs(
+        \\typedef unsigned char u8;
+        \\struct A { char a; int b; short c; }; struct B { unsigned a : 3; unsigned : 7; unsigned b : 9; char c; }; struct C { A a[2]; char d; }; union U { char a; short b[3]; int c; };
+        \\template <class T> int count(T &x) { const u8 *p = (const u8 *)&x; int n = 0; for (unsigned i = 0; i < sizeof(T); i++) for (int k = 0; k < 8; k++) n += p[i] >> k & 1; return n; }
+        \\template <class T> int left() { T x; __builtin_memset(&x, 255, sizeof x); __builtin_clear_padding(&x); return count(x); }
+        \\constexpr int fixed() { A a{1, 2, 3}; __builtin_clear_padding(&a); return a.b; } static_assert(fixed() == 2);
+        \\int main() {
+        \\  if (left<int>() != 32 || left<A>() != 8 + 32 + 16 || left<B>() != 3 + 9 + 8) return 1;
+        \\  if (left<C>() != 2 * 56 + 8 || left<U>() != 48 || left<A[3]>() != 3 * 56) return 2;
+        \\  A a; __builtin_memset(&a, 255, sizeof a); a.a = 5; a.b = 0x01020304; a.c = 7; __builtin_clear_padding(&a);
+        \\  if (a.a != 5 || a.b != 0x01020304 || a.c != 7 || ((u8 *)&a)[1] || ((u8 *)&a)[3] || ((u8 *)&a)[11]) return 3;
+        \\  B b; __builtin_memset(&b, 255, sizeof b); b.a = 5; b.b = 300; b.c = 9; __builtin_clear_padding(&b);
+        \\  return b.a == 5 && b.b == 300 && b.c == 9 ? 0 : 4;
+        \\}
+    , &.{});
+    try refused("const int x = 1; int main() { __builtin_clear_padding(&x); return 0; }", "const");
+    try refused("struct S { S(const S &); char a; int b; }; void f(S *p) { __builtin_clear_padding(p); } int main() { return 0; }", "copied as bytes");
+}
+
+test "__builtin_is_within_lifetime" {
+    try runs(
+        \\template <class T> consteval bool lives(const T *p) { return __builtin_is_within_lifetime(p); }
+        \\union U { char a; int b; }; struct S { int x; U u; }; constexpr int one = 1; constexpr S s{1, {2}};
+        \\consteval int f() {
+        \\  U u{.a = 1}; int n = lives(&u.a) && !lives(&u.b) && lives(&u); u.b = 3; n += lives(&u.b) && !lives(&u.a);
+        \\  int *p; { int k = 1; p = &k; n += lives(p); } n += !lives(p);
+        \\  int *q = new int(4); n += lives(q); delete q; return n + !lives(q);
+        \\}
+        \\static_assert(f() == 6 && lives(&one) && lives(&s.x) && lives(&s.u) && lives(&s.u.a) && !lives(&s.u.b));
+        \\int main() { return 0; }
+    , &.{});
+    try refused("static_assert(__builtin_is_within_lifetime((int *)nullptr)); int main() { return 0; }", "null pointer");
+}
+
+test "switches with many cases" {
+    const pick =
+        \\int dense(int x) { switch (x) { case -2: return 1; case -1: return 20; case 0: return 3; case 1: case 2: return 40; case 3 ... 6: return 5; case 9: return 60; case 12: return 7; } return 0; }
+        \\int wide(long long x) { switch (x) { case 1LL << 40: return 1; case (1LL << 40) + 1: return 2; case (1LL << 40) + 2: return 3; case (1LL << 40) + 4: return 4; case (1LL << 40) + 5: return 5; case (1LL << 40) + 7: return 6; default: return 9; } }
+        \\int small(unsigned char c) { switch (c) { case 0: return 1; case 1: return 2; case 2: return 3; case 254: return 4; case 255: return 5; case 253: return 6; default: return 7; } }
+        \\bool space(char c) { switch (c) { case ' ': case '\t': case '\n': case '\r': case '\v': return true; } return false; }
+        \\int falls(unsigned x) { int n = 0; switch (x) { case 0: n++; case 1: n++; case 2: n++; break; default: n = 50; case 7: n += 5; case 5: n += 7; } return n; }
+        \\int mixed(int x) { switch (x) { case 0x7fffffff: return 1; case -0x7fffffff - 1: return 2; case 5: return 3; case 6: return 4; case 7: return 5; case 8: return 6; case 100000: return 7; } return 8; }
+        \\extern "C" void note(int);
+        \\int main() {
+        \\  int n = 0; for (int i = -5; i < 15; ++i) n = n * 3 + dense(i); note(n);
+        \\  n = 0; for (long long i = -1; i < 9; ++i) n = n * 3 + wide((1LL << 40) + i) + wide(i); note(n);
+        \\  n = 0; for (int i = 250; i < 260; ++i) n = n * 3 + small(i); note(n);
+        \\  n = 0; for (int i = -128; i < 128; ++i) n += space(i) * i; note(n);
+        \\  n = 0; for (int i = 0; i < 9; ++i) n = n * 3 + falls(i); note(n); note(falls(-1));
+        \\  note(mixed(0x7fffffff) * 1000 + mixed(-0x7fffffff - 1) * 100 + mixed(7) * 10 + mixed(9)); note(mixed(100000) * 10 + mixed(8));
+        \\  return 0;
+        \\}
+    ;
+    try runs(pick, &.{ 430731171, 458739, 204829, 75, 45719, 62, 1258, 76 });
 }

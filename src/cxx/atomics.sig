@@ -30,7 +30,6 @@ const Lower = lower.Lower;
 const Rep = lower.Rep;
 const Ref = lower.Ref;
 const Value = lower.Value;
-const i32_rep = lower.i32_rep;
 
 // ---- the names ----
 
@@ -213,7 +212,6 @@ fn suits(p: *Parser, f: *const Form, v: Type, where: u32) base.Error!void {
         };
         if (!right) return p.failAt(where, "atomic arithmetic on this type is not possible", none);
         if (k == .pointer and f.family == .c11) _ = try layout.sizeOf(u, t.pointee(v), where);
-        if (size > 8) return p.failAt(where, "atomic arithmetic on more than 8 bytes is not supported yet", none);
         if (k == .bitint and t.intBits(v) != 8 * size) return p.failAt(where, "atomic arithmetic on a _BitInt of this width is not supported yet", none);
     } else if (f.family != .c11 and !f.by_address and !(number or k == .pointer or k == .bool)) {
         return p.failAt(where, "this atomic operation is for integers and pointers; the one without _n takes others", none);
@@ -242,7 +240,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) 
         },
         .lock_free => {
             const n = try l.m.tryValue(args[0]) orelse return l.no(i, "this size must be a constant");
-            const free = n == .int and n.int >= 0 and n.int <= (if (l.hasEights() or l.m.arch == .x86) @as(i128, 8) else 4) and wordOf(@intCast(n.int)) != null;
+            const free = !u.target.locks and n == .int and n.int >= 0 and n.int <= (if (l.hasEights() or l.m.arch == .x86) @as(i128, 8) else 4) and wordOf(@intCast(n.int)) != null;
             return .{ .v = try l.con(.i8, @intFromBool(free)) };
         },
         .test_and_set, .clear => {
@@ -261,7 +259,6 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) 
     const size = try l.sizeOf(ty);
     const p = (try l.expr(args[0])).v;
     const word = wordOf(size) orelse {
-        if (f.what == .update) return l.no(i, "atomic arithmetic on this type is not supported yet");
         return try byLibrary(l, &f, args, p, ty, into);
     };
     switch (f.what) {
@@ -398,13 +395,13 @@ fn fromBits(l: *Lower, v: Type, word: Ty, bits: V, into: ?Ref) lower.Error!Value
 
 // The operations.
 
-fn loadBits(l: *Lower, word: Ty, p: V) lower.Error!V {
+pub fn loadBits(l: *Lower, word: Ty, p: V) lower.Error!V {
     const v = try l.add(.{ .op = .load, .ty = word, .a = p, .flags = .{ .@"volatile" = true, .ordered = true } });
     // The compiler moves nothing across it.
     _ = try l.add(.{ .op = .fence });
     return v;
 }
-fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
+pub fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
     if (strict and (l.m.arch == .x86_64 or l.m.arch == .x86)) {
         _ = try exchange(l, word, p, v);
         return;
@@ -412,11 +409,11 @@ fn storeBits(l: *Lower, word: Ty, p: V, v: V, strict: bool) lower.Error!void {
     _ = try l.add(.{ .op = .fence });
     _ = try l.add(.{ .op = .store, .ty = word, .a = p, .c = v, .flags = .{ .@"volatile" = true, .ordered = true } });
 }
-fn exchange(l: *Lower, word: Ty, p: V, v: V) lower.Error!V {
+pub fn exchange(l: *Lower, word: Ty, p: V, v: V) lower.Error!V {
     return l.add(.{ .op = .swap, .ty = word, .a = p, .c = v, .flags = .{ .ordered = true } });
 }
 /// Gives what was there.
-fn swapIf(l: *Lower, word: Ty, p: V, want: V, new: V) lower.Error!V {
+pub fn swapIf(l: *Lower, word: Ty, p: V, want: V, new: V) lower.Error!V {
     return l.add(.{ .op = .cas, .ty = word, .a = p, .b = new, .c = want, .flags = .{ .ordered = true } });
 }
 
@@ -487,7 +484,7 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const to: ?V = if (f.by_address) (try l.expr(args[2])).v else null;
             if (args.len > 2) _ = try order(l, args[@as(usize, if (f.by_address) 3 else 2)..]);
             const old = try room(l, ty);
-            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+            _ = try l.callNamed("__atomic_exchange", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(r) }, .{ .v = try l.addr(old) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
             if (to == null) return handOver(l, v, old, into);
             try l.copy(.{ .p = to.? }, old, try l.sizeOf(v));
             return .none;
@@ -502,10 +499,10 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             const new = try inMemory(l, f, args[2], ty);
             if (!sync) _ = try order(l, args[3..]);
             const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-            const r = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
+            const r = (try l.callNamed("__atomic_compare_exchange", l.intRep(), &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep(), l.intRep() })).v;
             // Without success `want` is what was there; with it, nothing has changed.
             if (f.gives_value) return handOver(l, v, want, into);
-            const same = try l.cmpc(.ne, .i32, r, 0);
+            const same = try l.cmpc(.ne, l.intRep().int.ty, r, 0);
             if (sync) return .{ .v = same };
             const differs = try l.newBlock();
             const end = try l.newBlock();
@@ -514,6 +511,12 @@ fn byLibrary(l: *Lower, f: *const Form, args: []const u32, p: V, ty: Type, into:
             try l.copy(expected, want, try l.sizeOf(v));
             try l.enter(end);
             return .{ .v = same };
+        },
+        .update => {
+            const c: Operation = .{ .op = f.op, .right = try l.expr(args[1]) };
+            if (args.len > 2) _ = try order(l, args[2..]);
+            const r = try changeLarge(l, p, ty, &c, operated);
+            return r[@intFromBool(f.after)];
         },
         .release => {
             const r = try room(l, ty);
@@ -527,7 +530,7 @@ fn bytes(l: *Lower, ty: Type) lower.Error!Value {
     return .{ .v = try l.con(l.ptr, @intCast(try l.sizeOf(ty))) };
 }
 fn strictest(l: *Lower) lower.Error!Value {
-    return .{ .v = try l.con(.i32, 5) };
+    return .{ .v = try l.con(l.intRep().int.ty, 5) };
 }
 /// Zeros of the object's size: the bytes that belong to no value have to be the same everywhere.
 fn room(l: *Lower, ty: Type) lower.Error!Ref {
@@ -550,11 +553,11 @@ fn handOver(l: *Lower, v: Type, r: Ref, into: ?Ref) lower.Error!Value {
 }
 fn loadLarge(l: *Lower, p: V, ty: Type) lower.Error!Ref {
     const t = try room(l, ty);
-    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+    _ = try l.callNamed("__atomic_load", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(t) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
     return t;
 }
 fn storeLarge(l: *Lower, p: V, from: Ref, ty: Type) lower.Error!void {
-    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep });
+    _ = try l.callNamed("__atomic_store", .none, &.{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(from) }, try strictest(l) }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep() });
 }
 
 // ---- _Atomic(T) without a function ----
@@ -568,19 +571,7 @@ pub fn change(l: *Lower, r: Ref, ty: Type, c: Change) lower.Error![2]Value {
     const p = try l.addr(r);
     const own = l.repOf(v);
     const word = wordOf(try l.sizeOf(ty)) orelse {
-        // The library gives what was there when somebody was faster.
-        const want = try loadLarge(l, p, ty);
-        const new = try room(l, ty);
-        const head = try l.newBlock();
-        const end = try l.newBlock();
-        try l.enter(head);
-        const y = try changed(l, v, &c, try l.read(v, want));
-        try l.write(v, new, y);
-        const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
-        const done = (try l.callNamed("__atomic_compare_exchange", i32_rep, &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), i32_rep, i32_rep })).v;
-        try l.branch(try l.cmpc(.ne, .i32, done, 0), end, head, 1);
-        l.cur = end;
-        return .{ try l.read(v, want), try l.read(v, new) };
+        return changeLarge(l, p, ty, &c, changed);
     };
     // Whole integers wrap around as the instruction does.
     const add: ?V = c.delta orelse blk: {
@@ -607,6 +598,47 @@ pub fn change(l: *Lower, r: Ref, ty: Type, c: Change) lower.Error![2]Value {
     l.cur = end;
     return .{ old, new };
 }
+/// The same for an object that only the library changes: `f` makes the new value from the old one.
+fn changeLarge(l: *Lower, p: V, ty: Type, c: anytype, comptime f: fn (*Lower, Type, @TypeOf(c), Value) lower.Error!Value) lower.Error![2]Value {
+    const v = l.u.types.unatomic(ty).bare();
+    // The library gives what was there when somebody was faster.
+    const want = try loadLarge(l, p, ty);
+    const new = try room(l, ty);
+    const head = try l.newBlock();
+    const end = try l.newBlock();
+    try l.enter(head);
+    const y = try f(l, v, c, try l.read(v, want));
+    try l.write(v, new, y);
+    const all = [_]Value{ try bytes(l, ty), .{ .v = p }, .{ .v = try l.addr(want) }, .{ .v = try l.addr(new) }, try strictest(l), try strictest(l) };
+    const done = (try l.callNamed("__atomic_compare_exchange", l.intRep(), &all, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep(), l.ptrRep(), l.intRep(), l.intRep() })).v;
+    try l.branch(try l.cmpc(.ne, l.intRep().int.ty, done, 0), end, head, 1);
+    l.cur = end;
+    return .{ try l.read(v, want), try l.read(v, new) };
+}
+
+/// `old op right` for the functions that are named after it.
+const Operation = struct { op: Op, right: Value };
+fn operated(l: *Lower, v: Type, c: *const Operation, old: Value) lower.Error!Value {
+    const rep = l.repOf(v);
+    switch (c.op) {
+        .add => return l.arith(.plus, rep, old, c.right),
+        .sub => return l.arith(.minus, rep, old, c.right),
+        .@"and" => return l.arith(.amp, rep, old, c.right),
+        .@"or" => return l.arith(.pipe, rep, old, c.right),
+        .xor => return l.arith(.caret, rep, old, c.right),
+        .nand, .max, .min => {},
+    }
+    if (rep != .wide) return error.Unsupported;
+    if (c.op == .nand) {
+        const ones = try l.con(.i64, -1);
+        return l.arith(.caret, rep, try l.arith(.amp, rep, old, c.right), .{ .pair = .{ ones, ones } });
+    }
+    const keeps = try l.compare(if (c.op == .max) .greater else .less, rep, old, c.right);
+    var r: [2]V = undefined;
+    for (&r, old.pair, c.right.pair) |*o, a, b| o.* = try l.sel(.i64, keeps, a, b);
+    return .{ .pair = r };
+}
+
 fn changed(l: *Lower, v: Type, c: *const Change, old: Value) lower.Error!Value {
     const own = l.repOf(v);
     const y = try l.arith(c.op, c.rep, try l.convert(old, own, c.rep), c.right);

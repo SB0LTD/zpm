@@ -125,8 +125,9 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     try run(f, s, conf, &r, sink);
 }
 
-/// Products and quotients as calls, for a processor without M. Changes no block.
-fn calls(f: *Func, lib: *const Lib) Error!void {
+/// Products and quotients as calls, for a processor without M. Changes no block. `generate` does it
+/// where `conf.lib` is given; whoever calls `select` and `run` alone does it before.
+pub fn calls(f: *Func, lib: *const Lib) Error!void {
     const Make = struct {
         f: *Func,
         lib: *const Lib,
@@ -181,10 +182,15 @@ fn calls(f: *Func, lib: *const Lib) Error!void {
                 const zeros = if (signed) none else try f.before(v, .{ .op = .iconst, .ty = i.ty });
                 const ah = if (signed) try m.one(v, .sar, i.ty, .void, a, top) else zeros;
                 const yh = if (signed) try m.one(v, .sar, i.ty, .void, y, top) else zeros;
-                const c = try m.call(v, lib.twice, i.ty, &.{ a, ah, y, yh });
-                // It stands right behind its call.
-                f.insts[v] = .{ .op = .callres, .ty = i.ty, .a = c, .loc = i.loc, .block = i.block, .prev = c, .next = i.next };
-                continue;
+                if (f.big) {
+                    // The upper half is the first of two registers, as it is in memory.
+                    x = try m.call(v, lib.twice, i.ty, &.{ ah, a, yh, y });
+                } else {
+                    const c = try m.call(v, lib.twice, i.ty, &.{ a, ah, y, yh });
+                    // It stands right behind its call.
+                    f.insts[v] = .{ .op = .callres, .ty = i.ty, .a = c, .loc = i.loc, .block = i.block, .prev = c, .next = i.next };
+                    continue;
+                }
             } else if (i.ty == .i32) {
                 a = try m.one(v, ext, .i64, .i32, a, 0);
                 y = try m.one(v, ext, .i64, .i32, y, 0);
@@ -880,7 +886,8 @@ fn halfOf(bits64: i64) ?u32 {
 }
 /// Where register `g` is saved, below what has been saved down to `off`.
 fn below(conf: Config, off: i64, g: u8) i64 {
-    const n: i64 = if (g < vec) conf.word().size() else if (conf.d) 8 else 4;
+    // The tables for unwinding count in words, also where floats have only half of one.
+    const n: i64 = if (g < vec or !conf.d) conf.word().size() else 8;
     return std.mem.alignBackward(i64, off - n, n);
 }
 fn loadOp(ty: Ty, signed: bool) Error!as.Op {
@@ -1267,6 +1274,7 @@ fn E(comptime Sink: type) type {
             // The loop has few enough instructions, all of the base set, to be sure to end.
             try e.imm(.andi, t0, a, -4);
             try e.imm(.slli, t1, a, 3);
+            if (e.f.big) try e.imm(.xori, t1, t1, if (i.ty == .i8) 24 else 16);
             try e.out(.{ .op = .lr_w, .d = d, .a = t0, .aq = o, .rl = o });
             var back: i64 = 1;
             var new = c;
@@ -1336,7 +1344,7 @@ fn E(comptime Sink: type) type {
                         for ([_]i64{ x, x >> 32 }, 0..) |half, k| {
                             const low32 = ir.signExtend(half, 32);
                             if (low32 != 0) try e.movImm(t1, low32);
-                            try e.access(.sw, if (low32 == 0) as.zero else t1, sp, e.scratch + 4 * @as(i64, @intCast(k)));
+                            try e.access(.sw, if (low32 == 0) as.zero else t1, sp, e.scratch + 4 * @as(i64, @intCast(if (e.f.big) 1 - k else k)));
                         }
                         return e.access(.fld, d, sp, e.scratch);
                     }
@@ -1632,8 +1640,9 @@ fn E(comptime Sink: type) type {
                         try e.addImm(.addi, fp, sp, e.size + e.top);
                     }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, full(f, ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, full(f, f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, full(f, f.insts[other].ty));
                     }
                     try e.flush();
                 },

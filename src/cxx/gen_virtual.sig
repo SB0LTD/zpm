@@ -14,6 +14,7 @@ const tables = @import("tables.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_gen = @import("ms_gen.sig");
 
 const V = opt.ir.V;
 const none = base.none;
@@ -42,11 +43,16 @@ pub fn isOpen(u: *const unit.Unit, f: u32) bool {
 
 /// Ends the life of an object by the destructor of the class it really has. `free`: its memory too.
 pub fn destroy(l: *Lower, f: u32, o: V, free: bool) Error!void {
+    if (l.u.target.msvc()) {
+        _ = try ms_gen.destroy(l, f, o, if (free) ms_gen.free_memory else 0);
+        return;
+    }
     const n = try vtable.slotOf(l.p, f) + @intFromBool(free);
     const to = try functionAt(l, o, n);
     const rep: Rep = if (l.returnsThis(f, if (free) .deleting else .complete)) l.ptrRep() else .none;
     const args = [_]Arg{.{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) }};
     l.nothrow = try gen_unwind.isQuiet(l, f, .basic(.void));
+    try l.convention(l.u.decl(f).ty, true);
     _ = try l.call(.{ .ptr = to }, false, rep, try l.abiRep(rep, 0), &args, false, null);
 }
 
@@ -65,6 +71,7 @@ pub fn related(l: *Lower, r: Ref, from: u32, to: u32) Error!Ref {
 
 /// Virtual base `v` of the object of class `d` at `r`, which may be a part of a larger one.
 pub fn virtualBase(l: *Lower, r: Ref, d: u32, v: u32) Error!Ref {
+    if (l.u.target.msvc()) return ms_gen.virtualBase(l, r, d, v);
     const place = try vtable.basePlace(l.p, d, v);
     const o = try l.addr(r);
     const t = try l.load(l.ptr, .{ .p = o }, false);
@@ -124,7 +131,7 @@ fn maybe(l: *Lower, p: V) Error!Maybe {
 /// Whether variant `v` of constructor or destructor `f` is given a VTT: that of a base whose virtual
 /// bases are somewhere else in every class.
 pub fn takesVtt(l: *Lower, f: u32, v: mangle.Variant) Error!bool {
-    if (v != .base) return false;
+    if (v != .base or l.u.target.msvc()) return false;
     const u = l.u;
     const role = u.funcOf(f).role;
     if (role != .constructor and role != .destructor) return false;
@@ -145,7 +152,7 @@ pub fn vttFor(l: *Lower) Error!V {
 /// Where the VTT of base `sub` at `off` begins in that of class `d`.
 pub fn partOf(l: *Lower, d: u32, sub: u32, off: u64) Error!u32 {
     try layout.layOut(l.u, sub);
-    if (l.u.classOf(sub).nvbases == 0) return 0;
+    if (l.u.classOf(sub).nvbases == 0 or l.u.target.msvc()) return 0;
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const t = try vtable.vtt(l.p, &l.m.work, d);
@@ -155,6 +162,7 @@ pub fn partOf(l: *Lower, d: u32, sub: u32, off: u64) Error!u32 {
 /// Sets the vtable pointers of the object of class `d` that is made or destroyed.
 pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
     const u = l.u;
+    if (u.target.msvc()) return ms_gen.setPointers(l, d);
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const list = try vtable.pointers(l.p, &l.m.work, d);
@@ -175,7 +183,12 @@ pub fn setPointers(l: *Lower, d: u32, v: mangle.Variant) Error!void {
         }
         // The first is the object's own: with it the way to the others is known.
         const r = if (is_part and x.through != none) at(try virtualBase(l, self, d, x.through), @intCast(x.offset)) else at(self, @intCast(x.at));
-        try l.store(l.ptr, r, value, false);
+        if (l.m.o.tsan) {
+            // Writing the pointer again that is there is no race with a call that reads it.
+            l.nothrow = true;
+            _ = try l.callNamed("__tsan_vptr_update", .none, &.{ .{ .v = try l.addr(r) }, .{ .v = value } }, &.{ l.ptrRep(), l.ptrRep() });
+            _ = try l.add(.{ .op = .store, .ty = l.ptr, .a = r.p, .c = value, .imm = r.off, .flags = .{ .constant = true } });
+        } else try l.store(l.ptr, r, value, false);
     }
 }
 
@@ -196,6 +209,7 @@ pub fn typeId(l: *Lower, x: *const Tree) Error!Ref {
     // Only of an object with virtual functions the program looks which class it has.
     if (y.category == .prvalue or d == null or !u.classOf(d.?).polymorphic) return .{ .p = try infoOf(l, y.ty) };
     const o = try l.address(e);
+    if (u.target.msvc()) return ms_gen.typeId(l, o, d.?, y.op == .unary and y.sub == @backingInt(lex.Kind.star));
     if (y.op == .unary and y.sub == @backingInt(lex.Kind.star)) {
         const bad = try l.newBlock();
         const good = try l.newBlock();
@@ -220,6 +234,12 @@ pub fn dynamicCast(l: *Lower, x: *const Tree) Error!V {
     const o = if (by_pointer) (try l.expr(x.a)).v else try l.address(x.a);
     const from = if (by_pointer) t.pointee(u.tree(x.a).ty) else u.tree(x.a).ty;
     const to = if (by_pointer) t.pointee(x.ty) else x.ty;
+    if (u.target.msvc()) {
+        if (!by_pointer) return ms_gen.dynamicCast(l, o, u.classType(from).?, to, true);
+        const m = try maybe(l, o);
+        try m.give(l, try ms_gen.dynamicCast(l, o, u.classType(from).?, if (t.kind(to) == .void) null else to, false));
+        return m.end(l);
+    }
     if (!by_pointer) {
         const r = try search(l, o, from, to);
         const bad = try l.newBlock();
@@ -246,32 +266,46 @@ fn search(l: *Lower, o: V, from: Type, to: Type) Error!V {
 
 // ---- thunks ----
 
+/// In a variadic function that is its own thunk: the object is the one of its class.
+pub fn moveThis(l: *Lower) Error!void {
+    return l.store(l.ptr, try l.slotRef(l.this_slot), try movedThis(l), false);
+}
+fn movedThis(l: *Lower) Error!V {
+    const g = l.g;
+    var o = try l.this();
+    if (g.this.fixed != 0) o = try l.binc(.add, l.ptr, o, g.this.fixed);
+    if (g.this.vcall != 0) o = try byTable(l, o, g.this.vcall);
+    return o;
+}
+/// The result `x` as the caller of a thunk expects it.
+pub fn movedResult(l: *Lower, x: V) Error!V {
+    const r = l.g.result orelse return x;
+    if (l.u.types.isRef(l.ret_ty)) return moved(l, x, r);
+    const y = try maybe(l, x);
+    try y.give(l, try moved(l, x, r));
+    return y.end(l);
+}
+
 /// The whole function `Lower.g`: `this` is moved, the function called, its result moved.
 pub fn thunk(l: *Lower) Error!void {
     const u = l.u;
     const g = l.g;
     const d = g.decl;
-    if (u.types.node(u.decl(d).ty).flags.variadic) return l.fail("a virtual function with '...' that is called for a base at another place is not supported yet");
     try l.parametersOf(d, true);
     const f = try l.m.functionOf(d, g.variant);
     const params = u.paramsOf(d);
     const args = try l.m.work.take(Arg, params.len + 1);
-    var o = try l.this();
-    if (g.this.fixed != 0) o = try l.binc(.add, l.ptr, o, g.this.fixed);
-    if (g.this.vcall != 0) o = try byTable(l, o, g.this.vcall);
-    args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
+    args[0] = .{ .x = .{ .v = try movedThis(l) }, .t = try l.abiRep(l.ptrRep(), 0) };
     for (params, args[1..]) |p, *a| {
         const r = try l.localRef(p) orelse return error.Unsupported;
         a.* = try gen_expr.passed(l, u.decl(p).ty, r);
     }
     const into: ?Ref = if (l.ret.kind == .pointer) .{ .p = try l.load(l.ptr, try l.slotRef(l.ret_slot), false) } else null;
+    try l.convention(u.decl(d).ty, true);
     const x = try l.call(.{ .sym = try l.m.calleeOf(f) }, false, l.result.rep, l.result.t, args, f.noreturn_, into);
-    const r = g.result orelse return l.returnValue(if (into != null) .none else x);
+    if (g.result == null) return l.returnValue(if (into != null) .none else x);
     if (x != .v) return error.Unsupported;
-    if (u.types.isRef(l.ret_ty)) return l.returnValue(.{ .v = try moved(l, x.v, r) });
-    const y = try maybe(l, x.v);
-    try y.give(l, try moved(l, x.v, r));
-    return l.returnValue(.{ .v = try y.end(l) });
+    return l.returnValue(.{ .v = try movedResult(l, x.v) });
 }
 /// `o` moved by what its vtable says at `place`.
 fn byTable(l: *Lower, o: V, place: i64) Error!V {

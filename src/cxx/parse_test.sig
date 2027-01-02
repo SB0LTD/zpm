@@ -25,6 +25,7 @@ const Program = struct {
         try x.bench.p.run("main.cc");
         try std.testing.expectEqual(0, x.bench.log.errors);
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, .{}, options.features, x.bench.p.out.slice(), .small);
+        x.u.lines = &x.bench.p;
         var p: parser.Parser = try .init(&x.arena, &x.u);
         try decls.translationUnit(&p);
     }
@@ -88,8 +89,10 @@ fn symbol(src: []const u8, name: []const u8, want: []const u8) !void {
         var m: mangle.Mangler = .init(&x.u, &buf);
         const s = try m.symbol(i, .plain);
         if (std.mem.eql(u8, s, want)) return;
-        std.debug.print("found {s}\n", .{s});
+        std.debug.print("found  {s}\n", .{s});
     }
+    // Without a name above: no such function has a body, its call was lost.
+    std.debug.print("wanted {s}\n", .{want});
     return error.TestUnexpectedResult;
 }
 
@@ -162,6 +165,10 @@ test "scopes and lookup by arguments" {
     );
     try bad("namespace a { int f(int); } int x = f(1);", "f");
     try bad("namespace a { int n; } namespace b { int n; } using namespace a; using namespace b; int x = n;", "");
+    try good("namespace a { typedef long o; struct q {}; typedef q r; } using namespace a; typedef a::o o; typedef a::r r; o f(o x) { return x; } int h(r) { return sizeof(o); }");
+    try bad("namespace a { typedef long o; } using namespace a; typedef int o; o f();", "");
+    try good("inline void *operator new(unsigned long, void *p) { return p; } struct alignas(64) C { int x; C(); }; C *m(void *p) { return new (p) C; }");
+    try good("template <class T> struct M { T a[4]; void f() { ::new (&a[1]) T(); } }; inline void *operator new(unsigned long, void *p) { return p; } void g(M<long> &m) { m.f(); }");
 }
 
 test "classes" {
@@ -540,6 +547,28 @@ test "concepts" {
     try bad("template<class T> concept I = __is_integral(T); template<I T> struct S {}; S<double> s;", "");
 }
 
+test "a template with the linkage of C++" {
+    try good(
+        \\extern "C++" template <class T, class U = T> struct Two; extern "C++" template <class T, class U> struct Two { T a; U b; };
+        \\static_assert(sizeof(Two<char>) == 2);
+    );
+}
+
+test "types without 'typename'" {
+    try good(
+        \\template<bool, class A, class B> struct Cond { using type = A; }; template<class T> struct In { using d = long; static const int v = 2; T t; };
+        \\template<bool C, class A, class B> using cond_t = typename Cond<C, A, B>::type;
+        \\template<class T> using id = T; template<class T> using a1 = cond_t<(sizeof(T) > 4), In<T>, In<T>>::d; template<class T> using a2 = id<In<T>>::d;
+        \\template<class T, class U = In<T>::d> struct Two { U u; T::d m; T::d f(T::d x, const T::d &y); operator T::d(); static constexpr T::d k = T::v; Two(T::d); enum E : T::d { e }; };
+        \\template<class T, class U> T::d Two<T, U>::f(T::d x, const T::d &y) { auto l = [](T::d z) -> T::d { return static_cast<T::d>(z); }; return l(x) + y + *new T::d(3); }
+        \\template<class T, class U> Two<T, U>::Two(T::d) {} template<class T, class U> Two<T, U>::operator T::d() { return m; }
+        \\template<class X> a1<X> f(X x) { return a1<id<X>>(x); } template<class X> a2<X> g(X x) noexcept(noexcept(a2<X>(x))); template<class T> T::d h();
+        \\template<class T> int old(T) { return T::v * 2; } int w = old(In<char>());
+        \\template<class T> auto back(T) -> T::d; static_assert(__is_same(decltype(back(In<int>())), long) && __is_same(decltype(f(1)), long) && __is_same(decltype(h<In<int>>()), long));
+        \\Two<In<int>> two(3); long z = two.f(1, 2) + long(two);
+    );
+}
+
 test "lambdas" {
     try good(
         \\constexpr auto twice = [](int x) { return 2 * x; };
@@ -638,7 +667,7 @@ test "names in the object file" {
 }
 
 test "what is not supported is said" {
-    try bad("int main() { __asm__ goto(\"nop\" :::: out); out: return 0; }", "not supported");
+    try good("int main() { __asm__ goto(\"nop\" :::: out); out: return 0; }");
     try bad("void f(__attribute__((vector_size(6))) int);", "multiple");
     try bad("struct S {}; typedef S v __attribute__((vector_size(16)));", "no vectors of this type");
     try bad("typedef int v4 __attribute__((vector_size(16))); typedef float f4 __attribute__((vector_size(16))); void f(v4 a, f4 b) { a + b; }", "do not fit");
@@ -655,4 +684,98 @@ test "what is not supported is said" {
         \\template<class T> A<n() + sizeof(T)> f(T); int f(...);
         \\int x = f(1);
     , "not supported");
+}
+
+test "names of constrained functions are those of Clang 18" {
+    const c = "template<class> concept C = true; template<class, class> concept D = true; template<class T> concept True = true; ";
+    // Constrained parameters, with and without arguments, for `auto`, and for constants.
+    try symbol(c ++ "template<C T> void f() {} void g() { f<int>(); }", "f", "_Z1fITk1CiEvv");
+    try symbol(c ++ "template<D<int> T> void f() {} void g() { f<int>(); }", "f", "_Z1fITk1DIiEiEvv");
+    try symbol(c ++ "namespace n { void f(C auto) {} } void g() { n::f(1); }", "f", "_ZN1n1fITk1CiEEvT_");
+    try symbol(c ++ "template<class T> void f(D<T> auto) {} void g() { f<int>(1); }", "f", "_Z1fIiTk1DIT_EiEvT0_");
+    try symbol(c ++ "template<auto> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDaLi0EEvv");
+    try symbol(c ++ "template<C auto> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDk1CLi0EEvv");
+    try symbol(c ++ "template<C decltype(auto)> void f() {} void g() { f<0>(); }", "f", "_Z1fITnDK1CLi0EEvv");
+    try symbol("template<class T, T v> void f() {} void g() { f<int, 3>(); }", "f", "_Z1fIiTnT_Li3EEvv");
+    try symbol(c ++ "template<class... Ts> requires (C<Ts> && ...) void f(Ts...) {} void g() { f(1); }", "f", "_Z1fIJiEQfraa1CIT_EEvDpS0_");
+    try symbol("namespace n { template<class T, class... Ts> concept C = true; } template<n::C<int, float> T> void f(T) {} void g() { f(1); }", "f", "_Z1fITkN1n1CIifEEiEvT_");
+    // What stands behind the parameters names them.
+    try symbol(c ++ "template<class T> void f(T t) requires C<decltype(t)> {} void g() { f(1); }", "f", "_Z1fIiEvT_Q1CIDtfp_EE");
+    try symbol(c ++ "template<class T> void f(T t, D<decltype(t)> auto) {} void g() { f(1, 2); }", "f", "_Z1fIiTk1DIDtfL0p_EEiEvT_T0_");
+    try symbol(c ++ "namespace n { template<class T> concept C = true; } template<class T> requires n::C<T> void f(T) {} void g() { f(1); }", "f", "_Z1fIiQsr1nE1CIT_EEvS0_");
+    try symbol("template<class T> void f(T a, decltype(a) b) {} void g() { f(1, 2); }", "f", "_Z1fIiEvT_DtfL0p_E");
+    // Requires-expressions.
+    try symbol(
+        \\template <typename T, int N> concept SmallerThan = sizeof(T) < N; template <typename T> concept Small = SmallerThan<T, 1000>;
+        \\template <typename T> struct X { using type = T; };
+        \\template <typename T> void f(int n) requires requires {
+        \\  T(); n; n == T(); {T() + 1} -> Small; {T() - 1} noexcept; {T() * 2} noexcept -> SmallerThan<1234>;
+        \\  typename T; typename X<T>; typename X<T>::type; typename X<decltype(n)>; requires SmallerThan<T, 256>;
+        \\} {}
+        \\void g() { f<int>(1); }
+    , "f", "_Z1fIiEviQrqXcvT__EXfp_Xeqfp_cvS0__EXplcvS0__ELi1ER5SmallXmicvS0__ELi1ENXmlcvS0__ELi2ENR11SmallerThanILi1234EETS0_T1XIS0_ETNS3_4typeETS2_IiEQ11SmallerThanIS0_Li256EEE");
+    try symbol("template <class T> void f(int n) requires requires (T m) { n + m; } {} void g() { f<int>(1); }", "f", "_Z1fIiEviQrQT__XplfL0p_fp_E");
+    // Template template parameters are written when the argument's header is another one.
+    const t = c ++ "template<typename T, T V> struct X {}; template<typename T, T V> requires C<T> struct Y {}; template<C T, T V> struct Z {}; ";
+    try symbol(t ++ "template<template<typename T, T> typename> void f() {} void g() { f<X>(); }", "f", "_Z1fI1XEvv");
+    try symbol(t ++ "template<template<typename T, T> typename> void f() {} void g() { f<Y>(); }", "f", "_Z1fITtTyTnTL0__E1YEvv");
+    try symbol(t ++ "template<template<typename T, T> requires C<T> typename> void f() {} void g() { f<X>(); }", "f", "_Z1fITtTyTnTL0__Q1CIS0_EE1XEvv");
+    try symbol(t ++ "template<template<typename T, T> requires C<T> typename> void f() {} void g() { f<Y>(); }", "f", "_Z1fI1YEvv");
+    try symbol(t ++ "template<template<C T, T> typename...> void f() {} void g() { f<X, Y>(); }", "f", "_Z1fITpTtTk1CTnTL0__EJ1X1YEEvv");
+    try symbol(t ++ "template<template<C T, T> typename...> void f() {} void g() { f<Z, X>(); }", "f", "_Z1fIJ1Z1XEEvv");
+    // Friends of an instance, and members: the parameters of the class are written.
+    const a = c ++ "template<class T> struct A { friend void f(...) requires True<T> {} template<class U = void> friend void g(...) requires True<T> && True<U> {} template<class U = void> friend void h(...) requires True<U> {} " ++
+        "template<class U = void> requires True<T> && True<U> friend void i(...) {} template<True U = void> requires True<T> friend void k(...) {} void m() requires True<T> {} template<class U> void n(U) requires True<U> {} }; A<int> a; ";
+    try symbol(a ++ "void use() { f(a); }", "f", "_ZN1AIiEF1fEzQ4TrueIT_E");
+    try symbol(a ++ "void use() { g(a); }", "g", "_ZN1AIiEF1gIvEEvzQaa4TrueIT_E4TrueITL0__E");
+    try symbol(a ++ "void use() { h(a); }", "h", "_Z1hIvEvzQ4TrueITL0__E");
+    try symbol(a ++ "void use() { i(a); }", "i", "_ZN1AIiEF1iIvQaa4TrueIT_E4TrueITL0__EEEvz");
+    try symbol(a ++ "void use() { k(a); }", "k", "_ZN1AIiEF1kITk4TruevQ4TrueIT_EEEvz");
+    try symbol(a ++ "void use() { a.m(); }", "m", "_ZN1AIiE1mEvQ4TrueIT_E");
+    try symbol(a ++ "void use() { a.n('c'); }", "n", "_ZN1AIiE1nIcEEvT_Q4TrueITL0__E");
+    // Lambdas say what they were written with, and are numbered among those that say the same.
+    const l = c ++ "template<class T> void f() { ([]<class U> requires C<T> && C<U> (auto x) requires C<decltype(x)> {}).template operator()<int>(0); ([]<class V> requires C<T> && C<V> (auto x) {}).template operator()<int>(0); ([]<class U>(auto x) {}).template operator()<int>(0); } void g() { f<int>(); }";
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyQaa1CIT_E1CITL0__ET0_E_clIiiEEDaS2_Q1CIDtfp_EE");
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyQaa1CIT_E1CITL0__ET0_E0_clIiiEEDaS2_");
+    try symbol(l, "operator()", "_ZZ1fIiEvvENKUlTyT0_E_clIiiEEDaS0_");
+    // Dependent names have the namespaces that were written.
+    try symbol("namespace n { template<class T> struct is { static const bool value = true; }; template<bool, class T = void> struct enable {}; template<class T> struct enable<true, T> { typedef T type; }; } template<class T> typename n::enable<n::is<T>::value>::type f(T) {} void g() { f(1); }", "f", "_Z1fIiEN1n6enableIXsr1n2isIT_EE5valueEvE4typeES2_");
+}
+
+test "a function of a system's header does not see what comes behind it" {
+    try good(
+        \\#pragma GCC system_header
+        \\namespace n { struct run { int a; }; } inline int f() { using namespace n; run x = {}; return x.a; }
+        \\struct S { int g() { using namespace n; run x = {1}; return x.a + h(); } int h() { return 1; } };
+        \\int run(int k) { return f() + S().g() + k; }
+    );
+    try bad(
+        \\#pragma GCC system_header
+        \\inline int f() { return late(1); }
+        \\int late(int); int run() { return f(); }
+    , "late");
+}
+
+test "where a call stands" {
+    try good(
+        \\constexpr bool same(const char *a, const char *b) { while (*a && *a == *b) ++a, ++b; return *a == *b; }
+        \\struct at { unsigned line; const char *file, *function;
+        \\  static consteval at here(unsigned l = __builtin_LINE(), const char *f = __builtin_FILE(), const char *g = __builtin_FUNCTION()) { return {l, f, g}; } };
+        \\constexpr at log(int, at a = at::here()) { return a; }
+        \\static_assert(log(1).line == 5 && __builtin_LINE() == 5);
+        \\static_assert(log(1).line == 6 && at::here().line == 6 && same(log(1).file, "main.cc") && same(log(1).function, ""));
+        \\constexpr bool inside() { return same(log(2).function, "inside") &&
+        \\  log(2).line == 8 && log(3).line == 8; }
+        \\static_assert(inside());
+        \\template <class T> constexpr unsigned made(T x) { return log(x).line; }
+        \\static_assert(made(1) == 10 && made('a') == 10);
+    );
+}
+
+test "traits of Visual C++'s library" {
+    try good(
+        \\struct B {}; struct D : B {}; struct N { N(); ~N(); }; struct L { constexpr L(int) {} }; struct U { U(int); };
+        \\static_assert(__is_convertible_to(D *, B *) && !__is_convertible_to(B *, D *) && __is_convertible_to(void, void));
+        \\static_assert(__is_literal_type(int) && __is_literal_type(B) && __is_literal_type(L[2]) && !__is_literal_type(N) && !__is_literal_type(U));
+    );
 }

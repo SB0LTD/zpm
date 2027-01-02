@@ -1150,8 +1150,9 @@ fn E(comptime Sink: type) type {
                     // The allocator kept the function's address away from the arguments' registers.
                     if (i.a != none) try e.out(.{ .op = .blx, .a = try e.reg(i.a) }) else try e.out(.{ .op = .bl, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) });
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) });
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) });
                     }
                     try e.flush();
                 },
@@ -1450,6 +1451,11 @@ fn pour(p: *Words, over: bool) Error!void {
         try p.put(.{ .n = 4 });
         if (x.op == .lit) {
             std.mem.writeInt(u32, p.b[at..][0..4], @truncate(@as(u64, @bitCast(x.imm))), .little);
+            if (p.data.len != 0) {
+                if (p.nd == p.data.len) return error.NoSpace;
+                p.data[p.nd] = at;
+                p.nd += 1;
+            }
             continue;
         }
         if (p.nr == p.refs.len) return error.NoSpace;
@@ -1524,4 +1530,30 @@ pub fn settled(p: *Words) Error!bool {
     }
     p.pool.done = true;
     return true;
+}
+
+test "where the numbers in the code are" {
+    var code: [16]u8 = undefined;
+    var labels: [1]u32 = .{none};
+    var starts: [4]u32 = undefined;
+    var jumps: [1]Words.Jump = undefined;
+    var refs: [1]Words.Ref = undefined;
+    var data: [2]u32 = undefined;
+    var p: Words = .{
+        .b = &code,
+        .isa = .{ .thumb = true, .thumb1 = true },
+        .labels = &labels,
+        .starts = &starts,
+        .jumps = &jumps,
+        .refs = &refs,
+        .sym_bytes = Words.Reach.absolute,
+        .data = &data,
+    };
+    // ldr r0, [pc]; bx lr; the number
+    try p.inst(.{ .op = .lit, .d = 0, .imm = 0x0102_0304 });
+    try p.inst(.{ .op = .bx, .a = as.lr });
+    try p.finish();
+    try std.testing.expectEqual(@as(usize, 1), p.nd);
+    try std.testing.expectEqual(@as(u32, 4), data[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1 }, code[4..8]);
 }

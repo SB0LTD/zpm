@@ -6,6 +6,8 @@ const std = @import("std");
 const ir = @import("ir.sig");
 const ra = @import("regalloc.sig");
 const select = @import("select.sig");
+const variables = @import("variables.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -13,6 +15,7 @@ const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const Op = enum(u8) {
     // general: d <- b, or d <- d op b; ty is the width
@@ -34,6 +37,7 @@ pub const Op = enum(u8) {
     shl, // d <- d shl b (imm or cl)
     shr,
     sar,
+    ror, // d <- d turned right by b (imm or cl)
     shlx, // d <- a shl b
     shrx,
     sarx,
@@ -62,6 +66,7 @@ pub const Op = enum(u8) {
     call_reg,
     ret, // the epilogue; imm 1: then a jump to the symbol aux, 2: to the address in a
     ud2,
+    endbr, // a target of indirect branches
     /// A jump to the instruction `jump_entry` number a (all 64 bits) of those that follow, imm in
     /// all. They are in no other's way: control never runs into one.
     jump_table,
@@ -82,7 +87,7 @@ pub const Op = enum(u8) {
     fxor,
     fsqrt,
     fround, // imm: mode
-    fma213, // d <- d * a + b
+    fma213, // d <- d * a + b; imm 1: -(d * a) + b, 2: d * a - b, 3: -(d * a) - b
     fcmp, // ucomis a, b
     cvt_int_float, // from: general type
     cvt_float_int, // from: float type
@@ -105,10 +110,16 @@ pub const Op = enum(u8) {
     vcmp, // the same for floats; imm: 0 equal, 1 less, 2 less or equal
     vandn, // d <- ~a & b
     vblend, // d <- b where the register imm is set, else a (AVX)
+    vbits, // general register d <- the top bit of each lane of a, whose type is `from`: never of 16 bits
+    vpack, // d <- the 8 lanes of 16 bits of a, then those of b, as 8 bits with a sign
     splat, // d <- lowest lane of a
     extract_half, // d <- upper 16 bytes of a
     shuffle, // d <- a shuffled by imm (pshufd)
+    lengthen, // d <- the lowest lanes of b, of type `from`, made as long as those of ty; imm 1: with the sign
+    unpack, // d <- a's and b's lower lanes in turns (16 bytes)
     zero,
+    vpairs, // d <- the sums of two neighbours of the products of the 16-bit lanes of a and b (pmaddwd)
+    bytes, // instructions as `M.bytes`, which is there only during the call; aux names them (x86_vector.Which)
 };
 
 pub const Mem = struct { base: u8 = ra.no_reg, index: u8 = ra.no_reg, scale: u8 = 0, disp: i32 = 0 };
@@ -127,6 +138,7 @@ pub const M = struct {
     imm: i64 = 0,
     aux: u32 = none,
     loc: u32 = 0,
+    bytes: ?*const x86_vector.Bytes = null,
 };
 
 pub const Frame = struct {
@@ -134,7 +146,39 @@ pub const Frame = struct {
     /// Alignment to force on the stack pointer; 0: it is right already.
     realign: u32,
     saved_gp: u32,
+    /// `size` when nothing but the return address and the saved registers is above, without the
+    /// frame pointer that `size` counts with.
+    bare: u32 = 0,
 };
+
+/// Something of the caller's stack is found from the frame pointer, or the program asks for it.
+pub fn namesFrame(f: *const Func) bool {
+    for (f.blocks[0..f.nb]) |*b| {
+        var v = b.first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            switch (i.op) {
+                .frame => return true,
+                .param => if (@as(ir.Loc, @bitCast(i.aux)).kind == .stack) return true,
+                .ret => {
+                    const to = f.rets(v);
+                    var k: usize = 1;
+                    while (k < to.len) : (k += 2) if (@as(ir.Loc, @bitCast(to[k])).kind == .stack) return true;
+                },
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+/// The stack pointer has to be right for something that is called.
+pub fn hasCall(f: *const Func) bool {
+    for (f.insts[0..f.n]) |*i| switch (i.op) {
+        .call, .memcpy, .memmove, .memset => return true,
+        else => {},
+    };
+    return false;
+}
 
 pub const Config = struct {
     regs: ra.Config,
@@ -143,10 +187,14 @@ pub const Config = struct {
     in_align: u32,
     call_align: u32,
     /// The function moves the stack pointer itself (alloca, arrays of variable length): its slots
-    /// are found from the frame pointer. No slot may ask for more than `in_align`.
+    /// are found from the frame pointer. overalign.sig sees to those that ask for more than `in_align`.
     dynamic: bool = false,
     /// Bytes the sink reserves between the saved registers and the frame, a multiple of 16.
     extra: u32 = 0,
+    /// Landing pads begin with `endbr`, and so does what follows a call if it may return again
+    /// (`twice`). The sink writes the one at the function's beginning, and its jump tables need none.
+    landing: bool = false,
+    twice: bool = false,
 };
 
 pub const Place = union(enum) { reg: u8, mem: Mem, imm: i64, addr: Mem };
@@ -163,8 +211,13 @@ fn E(comptime Sink: type) type {
         nm: usize = 0,
         loc: u32 = 0,
         frame: Frame,
+        cursor: variables.Cursor = .{},
 
+        pub fn point(e: *Self, n: u32, less: bool) !void {
+            if (comptime variables.knowsPoints(Sink)) try e.sink.point(n, less);
+        }
         fn out(e: *Self, m0: M) !void {
+            try e.cursor.out(e);
             var m = m0;
             m.loc = e.loc;
             try e.sink.inst(m);
@@ -259,6 +312,11 @@ fn E(comptime Sink: type) type {
                             try e.out(.{ .op = .movzx, .ty = .i32, .from = m.ty, .d = ra.scratch_gp, .b = .{ .mem = x } });
                             return e.out(.{ .op = .store, .ty = m.ty, .a = ra.scratch_gp, .b = .{ .mem = d } });
                         }
+                        if (e.conf.regs.general) {
+                            const it = w32(m.ty);
+                            try e.out(.{ .op = .mov, .ty = it, .d = ra.scratch_two, .b = .{ .mem = x } });
+                            return e.out(.{ .op = .store, .ty = it, .a = ra.scratch_two, .b = .{ .mem = d } });
+                        }
                         const ty: Ty = if (m.ty.isVec()) m.ty else if (m.ty.size() == 8) .f64 else .f32;
                         try e.out(.{ .op = .fload, .ty = ty, .d = ra.scratch_mem, .b = .{ .mem = x } });
                         try e.out(.{ .op = .fstore, .ty = ty, .a = ra.scratch_mem, .b = .{ .mem = d } });
@@ -279,6 +337,21 @@ fn E(comptime Sink: type) type {
         }
         fn exchange(e: *Self, x: u8, y: u8) !bool {
             try e.out(.{ .op = .xchg, .ty = .i64, .d = x, .a = y });
+            return true;
+        }
+        /// Exchanges two places of which one or both are in memory, where no vector register may help.
+        pub fn swap(e: *Self, x: Place, y: Place, ty: Ty) !bool {
+            if (!e.conf.regs.general or ty.size() < 4) return false;
+            const it = w32(ty);
+            if (x == .mem and y == .mem) {
+                try e.out(.{ .op = .mov, .ty = it, .d = ra.scratch_two, .b = .{ .mem = x.mem } });
+                try e.out(.{ .op = .xchg_mem, .ty = it, .d = ra.scratch_two, .b = .{ .mem = y.mem } });
+                try e.out(.{ .op = .store, .ty = it, .a = ra.scratch_two, .b = .{ .mem = x.mem } });
+                return true;
+            }
+            const g = if (x == .reg) x.reg else if (y == .reg) y.reg else return false;
+            const m = if (x == .mem) x.mem else if (y == .mem) y.mem else return false;
+            try e.out(.{ .op = .xchg_mem, .ty = it, .d = g, .b = .{ .mem = m } });
             return true;
         }
         fn place(e: *Self, v: V) ?Place {
@@ -431,6 +504,15 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = op, .ty = ty, .d = d, .b = .{ .reg = ra.rcx } });
                 },
+                .extr => if (i.b != none) {
+                    try e.push(.{ .reg = d }, .{ .reg = try e.reg(i.a) }, i.ty);
+                    try e.push(.{ .reg = ra.rcx }, .{ .reg = try e.reg(i.b) }, .i32);
+                    try e.flush();
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .reg = ra.rcx } });
+                } else {
+                    try e.copy(i.ty, d, try e.reg(i.a));
+                    try e.out(.{ .op = .ror, .ty = i.ty, .d = d, .b = .{ .imm = i.imm } });
+                },
                 .mulhu, .mulhs => {
                     try e.copy(i.ty, ra.rax, try e.reg(i.a));
                     const x = if (i.b == none) blk: {
@@ -475,6 +557,7 @@ fn E(comptime Sink: type) type {
                 .fmin => try e.fbinary(.fmin, i, d),
                 .fmax => try e.fbinary(.fmax, i, d),
                 .smin => try e.fbinary(.vmins, i, d),
+                .pairs => try e.fbinary(.vpairs, i, d),
                 .smax => try e.fbinary(.vmaxs, i, d),
                 .umin => try e.fbinary(.vminu, i, d),
                 .umax => try e.fbinary(.vmaxu, i, d),
@@ -510,9 +593,25 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .vand, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = m } });
                     try e.out(.{ .op = .vor, .ty = i.ty, .d = d, .a = d, .b = .{ .reg = t } });
                 },
+                .bits => {
+                    if (i.imm != 0) return error.Unsupported;
+                    const a = try e.reg(i.a);
+                    if (i.from.elem() != .i16) return e.out(.{ .op = .vbits, .ty = .i32, .from = i.from, .d = d, .a = a });
+                    // There is none for lanes of 16 bits: as bytes.
+                    const t = ra.scratch_mem;
+                    if (i.from == .v16i16) {
+                        try e.out(.{ .op = .extract_half, .ty = i.from, .d = t, .a = a });
+                        try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = a, .b = .{ .reg = t } });
+                        return e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    }
+                    if (!e.conf.feat.avx) try e.copy(.v8i16, t, a);
+                    try e.out(.{ .op = .vpack, .ty = .v8i16, .d = t, .a = if (e.conf.feat.avx) a else t, .b = .{ .reg = if (e.conf.feat.avx) a else t } });
+                    try e.out(.{ .op = .vbits, .ty = .i32, .from = .v16i8, .d = d, .a = t });
+                    try e.out(.{ .op = .movzx, .ty = .i32, .from = .i8, .d = d, .b = .{ .reg = d } });
+                },
                 .fma => {
                     try e.copy(i.ty, d, try e.reg(i.a));
-                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) } });
+                    try e.out(.{ .op = .fma213, .ty = i.ty, .d = d, .a = try e.reg(i.b), .b = .{ .reg = try e.reg(i.c) }, .imm = i.imm });
                 },
                 .fneg, .fabs => {
                     if (i.ty.isVec()) return error.Unsupported;
@@ -563,7 +662,17 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .cvt_int_float, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } });
                 },
                 .fptosi => try e.out(.{ .op = .cvt_float_int, .ty = w32(i.ty), .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } }),
-                .fpext, .fptrunc => try e.out(.{ .op = .cvt_float, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = try e.reg(i.a) } }),
+                .fpext, .fptrunc => {
+                    const a = try e.reg(i.a);
+                    // F16C: an f16 is an `.i16`, and an f32 on the other side.
+                    if (i.from == .i16) {
+                        try e.out(.{ .op = .gp_to_sse, .ty = .i32, .d = d, .b = .{ .reg = a } });
+                        return e.out(.{ .op = .cvt_float, .ty = i.ty, .from = .i16, .d = d, .b = .{ .reg = d } });
+                    }
+                    const t = if (i.ty == .i16) ra.scratch_mem else d;
+                    try e.out(.{ .op = .cvt_float, .ty = i.ty, .from = i.from, .d = t, .b = .{ .reg = a } });
+                    if (i.ty == .i16) try e.out(.{ .op = .sse_to_gp, .ty = .i32, .d = d, .a = t });
+                },
                 .splat => {
                     const a = try e.reg(i.a);
                     if (a < 16) {
@@ -571,6 +680,21 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .gp_to_sse, .ty = it, .d = ra.scratch_mem, .b = .{ .reg = a } });
                     }
                     try e.out(.{ .op = .splat, .ty = i.ty, .d = d, .b = .{ .reg = if (a < 16) ra.scratch_mem else a } });
+                },
+                .lengthen => {
+                    const a = try e.reg(i.a);
+                    if (e.conf.feat.avx or e.conf.feat.sse41) return e.out(.{ .op = .lengthen, .ty = i.ty, .from = i.from, .d = d, .b = .{ .reg = a }, .imm = i.imm });
+                    if (i.ty.size() != 16) return error.Unsupported;
+                    // Twice as long each time: what is above comes from a register of zeros or signs.
+                    const t = ra.scratch_mem;
+                    try e.copy(.v4i32, d, a);
+                    var n = i.from.size();
+                    while (n < i.ty.elem().size()) : (n *= 2) {
+                        const ty = Ty.vec(Ty.int(n), 16);
+                        try e.out(.{ .op = .zero, .ty = .v4i32, .d = t });
+                        if (i.imm != 0) try e.out(.{ .op = .vcmpgt, .ty = ty, .d = t, .a = t, .b = .{ .reg = d } });
+                        try e.out(.{ .op = .unpack, .ty = ty, .d = d, .a = d, .b = .{ .reg = t } });
+                    }
                 },
                 .extract => {
                     var a = try e.reg(i.a);
@@ -616,9 +740,11 @@ fn E(comptime Sink: type) type {
                     if (i.a != none) try e.move(.{ .reg = ra.scratch_gp }, i.a, .i64);
                     try e.flush();
                     if (i.a != none) try e.out(.{ .op = .call_reg, .a = ra.scratch_gp }) else try e.out(.{ .op = .call_sym, .aux = i.aux });
+                    if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .endbr });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.locReg(c.ret[0]) }, spillTy(i.ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.locReg(c.ret[1]) }, spillTy(f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.locReg(c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, spillTy(f.insts[other].ty));
                     }
                     try e.flush();
                 },
@@ -647,6 +773,12 @@ fn E(comptime Sink: type) type {
                     try e.flush();
                     try e.out(.{ .op = .ret, .imm = i.imm, .aux = if (i.imm == 1) i.info else none, .a = if (i.imm == 2) ra.scratch_gp else ra.no_reg });
                 },
+                .x86 => {
+                    var o: x86_vector.Bytes = .{};
+                    const r: x86_vector.Regs = .{ .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b), .c = try e.reg(i.c) };
+                    try x86_vector.write(&o, .of(i.aux), i.imm, r, .{ .vex = e.conf.feat.avx, .long = true, .s1 = ra.scratch_sse, .s2 = ra.scratch_mem });
+                    if (o.n != 0) try e.out(.{ .op = .bytes, .ty = i.ty, .d = d, .aux = i.aux, .bytes = &o });
+                },
                 .unreach => {},
                 .trap => try e.out(.{ .op = .ud2 }),
                 .brcc, .table => {},
@@ -674,7 +806,13 @@ pub fn parallel(e: anytype, comptime vec: u8) !void {
         // Cycles only.
         for (list) |*m| {
             if (m.done) continue;
-            if (m.d == .reg and m.s == .reg and m.d.reg < vec and try e.exchange(m.d.reg, m.s.reg)) {
+            const swapped = if (m.d == .reg and m.s == .reg)
+                m.d.reg < vec and try e.exchange(m.d.reg, m.s.reg)
+            else if (comptime @hasDecl(@TypeOf(e.*), "swap"))
+                try e.swap(m.d, m.s, m.ty)
+            else
+                false;
+            if (swapped) {
                 // After the exchange, whoever read m.d finds it in m.s.
                 const d = m.d;
                 const s = m.s;
@@ -706,7 +844,7 @@ pub fn clearsTop(f: *const Func, v: V) bool {
     const i = &f.insts[v];
     if (i.ty != .i32) return false;
     return switch (i.op) {
-        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi => true,
+        .add, .sub, .mul, .@"and", .@"or", .xor, .shl, .shr, .sar, .neg, .not, .bswap, .clz, .ctz, .popcnt, .lea, .load, .reload, .selcc, .zext, .sext, .fptosi, .extr => true,
         .bitcast => i.from == .f32,
         else => false,
     };
@@ -714,6 +852,11 @@ pub fn clearsTop(f: *const Func, v: V) bool {
 /// Narrow integers travel in whole registers.
 pub fn spillTy(ty: Ty) Ty {
     return if (ty == .i8 or ty == .i16) .i32 else ty;
+}
+
+/// Where a number of type `ty` is in the bytes of `spillTy(ty)`.
+pub fn inSpill(f: *const Func, ty: Ty) i32 {
+    return if (f.big) @intCast(spillTy(ty).size() - ty.size()) else 0;
 }
 
 pub const Layout = struct {
@@ -727,7 +870,8 @@ pub const Layout = struct {
 pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
     var need: u32 = 1;
     var has_call = false;
-    var max_moves: usize = 4;
+    // What a call returns moves as well.
+    var max_moves: usize = ir.Call.max_results;
     for (f.rpo[0..f.nr]) |b| {
         var np: usize = 0;
         var v = f.blocks[b].first;
@@ -752,11 +896,11 @@ pub fn layout(f: *Func, r: *const ra.Result) Error!Layout {
         max_moves = @max(max_moves, np);
     }
     var size: u32 = std.mem.alignForward(u32, f.out_args, 8);
-    for ([_]bool{ false, true }) |top| {
+    for (0..ir.Slot.ranks) |rank| {
         var lg: u8 = 8;
         while (lg > 0) {
             lg -= 1;
-            for (f.slots[0..f.ns]) |*x| if (x.used and x.top == top and (x.log2_align == lg or (lg == 7 and x.log2_align > 7))) {
+            for (f.slots[0..f.ns]) |*x| if (x.used and x.rank() == rank and (x.log2_align == lg or (lg == 7 and x.log2_align > 7))) {
                 if (x.log2_align > 7) return error.Unsupported;
                 const al = @as(u32, 1) << @intCast(lg);
                 need = @max(need, al);
@@ -787,6 +931,17 @@ fn knowsGuards(comptime S: type) bool {
     }, "guardBegin");
 }
 
+/// Which blocks the unwinder jumps to.
+pub fn landingPads(f: *const Func, s: *Scratch) Error![]const bool {
+    const pads = try s.take(bool, f.nb);
+    @memset(pads, false);
+    for (f.rpo[0..f.nr]) |b| {
+        const t = f.term(b);
+        if (t != none and f.insts[t].op == .invoke) pads[f.blocks[b].succ[1]] = true;
+    }
+    return pads;
+}
+
 /// Where a jump to each block really goes: past blocks that turned out empty.
 /// `e.edge` collects the copies of an edge, `e.nm` counts them.
 pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
@@ -813,8 +968,14 @@ pub fn forward(f: *const Func, s: *Scratch, e: anytype) Error![]B {
 }
 
 pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anytype) !Frame {
+    const placed = try placement.order(f, s);
+    variables.locate(ra.X86, f, s, r, placed);
     const mark = s.pos;
     defer s.pos = mark;
+    // Vectors that wait on the stack are read and written wherever they lie.
+    if (conf.dynamic) for (r.slot[0..f.n]) |x| if (x != none) {
+        f.slots[x].log2_align = @min(f.slots[x].log2_align, 4);
+    };
     const lay = try layout(f, r);
     const size = lay.size;
     const has_call = lay.has_call;
@@ -830,6 +991,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         } else {
             const above = 16 + 8 * @as(u32, @popCount(saved));
             frame.size = std.mem.alignForward(u32, above + size, need) - above;
+            frame.bare = std.mem.alignForward(u32, above - 8 + size, need) - (above - 8);
         }
     }
     try sink.begin(frame);
@@ -838,10 +1000,14 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     // rbp and rsp in DWARF.
     f.slots_at = if (conf.dynamic) .{ .reg = 6, .off = -(@as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp))) } else .{ .reg = 7 };
     f.frame_at = .{ .reg = 6 };
+    const pushed = 8 * @as(u32, @popCount(frame.saved_gp));
+    f.built = .{ .size = 8 + pushed + conf.extra + frame.size, .saved = pushed };
     const fwd = try forward(f, s, &e);
-    for (f.rpo[0..f.nr], 0..) |b, i| {
+    const pads: []const bool = if (conf.landing) try landingPads(f, s) else &.{};
+    for (placed, 0..) |b, i| {
         if (fwd[b] != b) continue;
         try sink.label(b);
+        if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
@@ -857,7 +1023,9 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
         const guarded = f.guarded(b);
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            if (f.insts[v].loc != 0) e.loc = f.insts[v].loc;
+            const loc = f.placeOf(f.insts[v].loc);
+            if (loc != 0) e.loc = loc;
+            try e.cursor.begin(&e, v);
             if (v == guarded) try guardBegin(sink);
             try e.inst(v);
             if (v == guarded) try guardEnd(sink, f.insts[f.term(b)].aux, f.blocks[b].succ[1]);
@@ -883,7 +1051,7 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (guarded == none or (p != none and f.insts[p].op == .phi)) return error.Unsupported;
         } else if (t.op != .br and t.op != .brcc) continue;
         var next: B = none;
-        for (f.rpo[i + 1 .. f.nr]) |n| if (fwd[n] == n) {
+        for (placed[i + 1 ..]) |n| if (fwd[n] == n) {
             next = n;
             break;
         };
@@ -907,5 +1075,6 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
             if (s1 != next) try e.out(.{ .op = .jmp, .aux = s1 });
         }
     }
+    try e.cursor.finish(&e);
     return frame;
 }

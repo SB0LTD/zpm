@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const ir = @import("ir.sig");
+const x86_vector = @import("x86_vector.sig");
 const Ty = ir.Ty;
 const B = ir.B;
 const none = ir.none;
@@ -133,6 +134,7 @@ pub const Op = enum(u8) {
     jmp_reg, // b: reg or mem
     ret, // imm: bytes of arguments to take off
     ud2,
+    endbr, // a target of indirect branches
     /// Touches every page from esp down to d, which is a whole number of them below.
     probe,
     /// d <- the address of symbol aux plus imm. Leaves the flags alone.
@@ -178,6 +180,8 @@ pub const Op = enum(u8) {
     fstp, // mem b <- st0, or nowhere
     fild,
     fistp,
+    /// Instructions as `M.bytes`, which is there only during the call.
+    bytes,
 };
 
 pub const M = struct {
@@ -193,6 +197,7 @@ pub const M = struct {
     aux: u32 = none,
     how: How = .absolute,
     loc: u32 = 0,
+    bytes: ?*const x86_vector.Bytes = null,
 };
 
 /// A place the linker writes.
@@ -360,7 +365,32 @@ fn isGeneral(x: Arg, ty: Ty) bool {
 pub fn encode(m: M) error{Unsupported}!Bytes {
     var e: Bytes = .{};
     const ty = m.ty;
+    if (ty.size() == 32 and m.op != .bytes) {
+        // Only what moves a value, with AVX.
+        const load = m.op == .fload or m.op == .fmov;
+        if (m.op != .fxor and !load and m.op != .fstore) return error.Unsupported;
+        const g = try vector(if (m.op == .fstore) m.a else m.d);
+        if (m.op == .fxor) {
+            // The lower half clears the upper one.
+            if (m.b != .reg or m.b.reg != m.d) return error.Unsupported;
+            e.code(&.{ 0xc5, @intCast(0x80 | ((~g & 15) << 3)), 0x57 });
+        } else {
+            if ((m.op == .fmov) != (m.b == .reg) or !isVector(m.b)) return error.Unsupported;
+            e.code(&.{ 0xc5, 0xfc, @as(u8, switch (m.op) {
+                .fmov => 0x28,
+                .fload => 0x10,
+                else => 0x11,
+            }) });
+        }
+        try e.rm(g, m.b);
+        return e;
+    }
     switch (m.op) {
+        .bytes => {
+            const b = (m.bytes orelse return error.Unsupported).slice();
+            if (b.len > e.b.len) return error.Unsupported;
+            e.code(b);
+        },
         .mov => {
             if (ty != .i32) return error.Unsupported;
             const d = try general(m.d, .i32);
@@ -667,6 +697,7 @@ pub fn encode(m: M) error{Unsupported}!Bytes {
             if (m.imm != 0) e.half(m.imm);
         },
         .ud2 => e.code(&.{ 0x0f, 0x0b }),
+        .endbr => e.code(&.{ 0xf3, 0x0f, 0x1e, 0xfb }),
         // sub esp, 4096; test [esp], esp; cmp esp, d; jne to the start
         .probe => e.code(&.{ 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x24, 0x24, 0x3b, @intCast(0xe0 | try general(m.d, .i32)), 0x75, 0xf3 }),
         .sym => {

@@ -65,19 +65,24 @@ const Pass = struct {
         for (f.rpo[f.blocks[b].order..f.nr]) |x| {
             if (!cfg.inLoop(f, b, x)) continue;
             var v = f.blocks[x].first;
-            while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
-                .store, .memcpy, .memmove, .memset => {
-                    if (m.n == max_writes) return .{};
-                    p.writes[m.first + m.n] = v;
-                    m.n += 1;
-                },
-                // Only a slot nobody else knows survives those.
-                else => |op| if (op == .call or op.isAtomic()) {
-                    if (m.n == max_writes) return .{};
-                    p.writes[m.first + m.n] = v;
-                    m.n += 1;
-                },
-            };
+            while (v != none) : (v = f.insts[v].next) {
+                // What was replaced in front of the loop: `clobbers` has to see the address itself.
+                var k: u32 = 0;
+                while (f.operand(v, k)) |y| : (k += 1) y.* = p.find(y.*);
+                switch (f.insts[v].op) {
+                    .store, .memcpy, .memmove, .memset => {
+                        if (m.n == max_writes) return .{};
+                        p.writes[m.first + m.n] = v;
+                        m.n += 1;
+                    },
+                    // Only a slot nobody else knows survives those.
+                    else => |op| if (op == .call or op.isAtomic()) {
+                        if (m.n == max_writes) return .{};
+                        p.writes[m.first + m.n] = v;
+                        m.n += 1;
+                    },
+                }
+            }
         }
         p.nw += m.n;
         return m;
@@ -149,7 +154,18 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
         while (v != none) {
             const nx = f.insts[v].next;
             var k: u32 = 0;
-            while (f.operand(v, k)) |x| : (k += 1) x.* = p.find(x.*);
+            while (f.operand(v, k)) |x| : (k += 1) {
+                x.* = p.find(x.*);
+                // A choice that was made on the way here.
+                if (x.* == none or f.insts[x.*].op != .select) continue;
+                const d = f.insts[x.*];
+                const at = if (f.insts[v].op == .phi) preds[k] else b;
+                if (f.insts[d.a].op == .iconst or f.insts[x.*].block == at) continue;
+                if (knownAt(f, at, d.a)) |truth| {
+                    x.* = p.find(if (truth) d.b else d.c);
+                    changed = true;
+                }
+            }
             if (try visitInst(&p, v)) changed = true;
             v = nx;
         }
@@ -165,6 +181,11 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
     }
     for (f.rpo[0..f.nr]) |b| {
         const t = f.term(b);
+        if (f.insts[t].op == .table and f.succs(b).len == 1) {
+            cfg.choose(f, b, 0);
+            changed = true;
+            continue;
+        }
         if (f.insts[t].op == .table) if (f.constOf(f.insts[t].a)) |x| {
             const list = f.entries(t);
             const at: u64 = @bitCast(ir.zeroExtend(x, f.insts[t].ty.bits()));
@@ -176,10 +197,23 @@ pub fn run(f: *Func, s: *Scratch) Error!bool {
         if (decided(f, b)) |k| {
             cfg.decide(f, b, k);
             changed = true;
+            continue;
+        }
+        // The program says that it never goes one of the ways.
+        const to = f.blocks[b].succ;
+        const never = [2]bool{ impossible(f, to[0]), impossible(f, to[1]) };
+        if (never[0] != never[1]) {
+            cfg.decide(f, b, @intFromBool(never[0]));
+            changed = true;
         }
     }
     if (try dce(f, s)) changed = true;
     return changed;
+}
+
+fn impossible(f: *const Func, b: B) bool {
+    const v = f.blocks[b].first;
+    return f.insts[v].op == .unreach;
 }
 
 /// Slots whose address goes anywhere but into a load, a store or an address computation.
@@ -192,8 +226,8 @@ pub fn escapes(f: *const Func, out: []bool) void {
             while (f.operand(v, k)) |p| : (k += 1) {
                 if (p.* == none or f.insts[p.*].op != .slot) continue;
                 switch (i.op) {
-                    .load => {},
-                    .store => if (k == 2) {
+                    // As the index of another address it is not seen as what is touched (`alias`).
+                    .load, .store => if (k != 0) {
                         out[f.insts[p.*].aux] = true;
                     },
                     .memcpy, .memmove, .memset => {},
@@ -208,8 +242,41 @@ pub fn escapes(f: *const Func, out: []bool) void {
 fn decided(f: *const Func, b: B) ?u1 {
     const t = &f.insts[f.term(b)];
     if (f.constOf(t.a)) |x| return if (x & 0xff != 0) 0 else 1;
-    const cond = t.a;
-    // A branch above on the same condition, or on its opposite.
+    if (knownAt(f, b, t.a)) |x| return if (x) 0 else 1;
+    return onlyOnce(f, b);
+}
+
+/// The branch at the end of `b` leaves its loop in the first round.
+fn onlyOnce(f: *const Func, b: B) ?u1 {
+    const h = f.blocks[b].header;
+    if (h == none) return null;
+    const out: u1 = for (f.blocks[b].succ, 0..) |x, k| {
+        if (!@import("cfg.sig").inLoop(f, h, x)) break @intCast(k);
+    } else return null;
+    const c = &f.insts[f.insts[f.term(b)].a];
+    if (c.op != .icmp or c.b != none or !c.ty.isInt()) return null;
+    const d = &f.insts[c.a];
+    var by: i64 = 0;
+    var x = c.a;
+    if (d.op == .add and d.b == none) {
+        by = d.imm;
+        x = d.a;
+    }
+    const i = &f.insts[x];
+    if (i.op != .phi or i.block != h) return null;
+    for (f.preds(h), f.inputs(x)) |p, y| {
+        if (f.dominates(h, p)) {
+            if (!f.dominates(b, p)) return null;
+            continue;
+        }
+        const first = f.constOf(y) orelse return null;
+        if (c.cc.eval(first +% by, c.imm, c.ty.bits()) != (out == 0)) return null;
+    }
+    return out;
+}
+
+/// Whether `cond` holds in `b`: a branch above on it, or on something that says it.
+pub fn knownAt(f: *const Func, b: B, cond: V) ?bool {
     var x = b;
     for (0..12) |_| {
         const d = f.blocks[x].idom;
@@ -218,15 +285,25 @@ fn decided(f: *const Func, b: B) ?u1 {
         if (preds.len == 1 and preds[0] == d) {
             const dt = &f.insts[f.term(d)];
             if (dt.op == .cbr and f.blocks[d].succ[0] != f.blocks[d].succ[1]) {
-                const taken: u1 = if (f.blocks[d].succ[0] == x) 0 else 1;
-                if (dt.a == cond) return taken;
-                if (dt.a != none and implied(f, dt.a, taken == 0, cond) != null)
-                    return if (implied(f, dt.a, taken == 0, cond).?) 0 else 1;
+                const truth = f.blocks[d].succ[0] == x;
+                if (dt.a == cond) return truth;
+                if (dt.a != none) if (implied(f, dt.a, truth, cond)) |y| return y;
             }
         }
         x = d;
     }
     return null;
+}
+
+/// The same for who goes from `p` to `b`.
+pub fn knownOn(f: *const Func, p: B, b: B, cond: V) ?bool {
+    const t = &f.insts[f.term(p)];
+    if (t.op == .cbr and f.blocks[p].succ[0] != f.blocks[p].succ[1]) {
+        const truth = f.blocks[p].succ[0] == b;
+        if (t.a == cond) return truth;
+        if (t.a != none) if (implied(f, t.a, truth, cond)) |y| return y;
+    }
+    return knownAt(f, p, cond);
 }
 
 /// Given that `known` is `truth`, the value of `cond`.
@@ -256,7 +333,36 @@ fn implied(f: *const Func, known: V, truth: bool, cond: V) ?bool {
         }
         return null;
     }
-    return null;
+    // `kc` leaves a range from `lo` to `hi`, in its own order: the same answer at both ends of it
+    // is the answer everywhere.
+    const signed = kc.isSigned();
+    if (c.cc != .eq and c.cc != .ne and c.cc.isSigned() != signed) return null;
+    const s: u6 = @intCast(64 - bits);
+    const least: i128 = if (signed) @as(i64, std.math.minInt(i64)) >> s else 0;
+    const top: i128 = if (signed) @as(i64, std.math.maxInt(i64)) >> s else @as(u64, std.math.maxInt(u64)) >> s;
+    const at = widest(k.imm, bits, signed);
+    const lo: i128 = switch (kc) {
+        .ugt, .sgt => at + 1,
+        .uge, .sge => at,
+        else => least,
+    };
+    const hi: i128 = switch (kc) {
+        .ult, .slt => at - 1,
+        .ule, .sle => at,
+        else => top,
+    };
+    if (lo > hi) return null;
+    const y = widest(c.imm, bits, signed);
+    return switch (c.cc) {
+        .eq, .ne => if (y < lo or y > hi) c.cc == .ne else if (lo == hi) c.cc == .eq else null,
+        .ult, .slt => if (hi < y) true else if (lo >= y) false else null,
+        .ule, .sle => if (hi <= y) true else if (lo > y) false else null,
+        .ugt, .sgt => if (lo > y) true else if (hi <= y) false else null,
+        .uge, .sge => if (lo >= y) true else if (hi < y) false else null,
+    };
+}
+fn widest(x: i64, bits: u32, signed: bool) i128 {
+    return if (signed) ir.signExtend(x, bits) else @as(u64, @bitCast(ir.zeroExtend(x, bits)));
 }
 /// bit 0: less, 1: equal, 2: greater
 fn relation(c: Cc) u3 {
@@ -321,6 +427,8 @@ pub fn alias(f: *const Func, escaped: []const bool, x: Range, y: Range) Alias {
     }
     if (bx.op == .slot and by.op == .slot) return if (bx.aux == by.aux) .may else .no;
     if (bx.op == .sym and by.op == .sym) return if (bx.aux == by.aux) .may else .no;
+    // Replaced by another value, which may be any address, before what uses it was visited.
+    if (bx.op == .nop or by.op == .nop) return .may;
     if ((bx.op == .slot and by.op == .sym) or (bx.op == .sym and by.op == .slot)) return .no;
     if (bx.op == .slot and !escaped[bx.aux]) return .no;
     if (by.op == .slot and !escaped[by.aux]) return .no;
@@ -380,9 +488,7 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
     var left: u32 = 100;
     for (0..48) |_| {
         if (c != none and p.at_load[c] == node) {
-            p.repl[v] = c;
-            f.remove(v);
-            return true;
+            return become(p, v, c);
         }
         const m = p.mem[node];
         if (m.v == none) {
@@ -403,17 +509,13 @@ fn visitMemory(p: *Pass, v: V) Error!bool {
                 if (f.typeOf(x) != i.ty) {
                     x = try f.before(v, .{ .op = .bitcast, .ty = i.ty, .from = f.typeOf(x), .a = x });
                 }
-                p.repl[v] = x;
-                f.remove(v);
-                return true;
+                return become(p, v, x);
             },
         }
         node = m.up;
     }
     if (c != none and f.insts[c].flags.constant and i.flags.constant) {
-        p.repl[v] = c;
-        f.remove(v);
-        return true;
+        return become(p, v, c);
     }
     if (try through(p, v, r)) return true;
     p.chain[v] = p.table[h];
@@ -449,9 +551,7 @@ fn part(p: *Pass, v: V, st: V, r: Range) Error!bool {
     if (it == .void) return false;
     if (it != from) x = try f.before(v, .{ .op = .trunc, .ty = it, .from = from, .a = x });
     if (it != ty) x = try f.before(v, .{ .op = .bitcast, .ty = ty, .from = it, .a = x });
-    p.repl[v] = x;
-    f.remove(v);
-    return true;
+    return become(p, v, x);
 }
 
 /// A load of bytes that were all copied from one other place, piece by piece, is a load from
@@ -547,6 +647,7 @@ fn isPow2(x: i64) ?u6 {
 /// Replaces `v` by the value `x`.
 fn become(p: *Pass, v: V, x: V) bool {
     p.repl[v] = x;
+    p.f.replaced(v, x);
     p.f.remove(v);
     return true;
 }
@@ -644,6 +745,14 @@ fn step(p: *Pass, v: V) Error!bool {
                     .add => {
                         if (y == 0) return become(p, v, i.a);
                         const d = &f.insts[i.a];
+                        // ~x + 1 is -x.
+                        if (y == 1 and d.op == .not) {
+                            i.op = .neg;
+                            i.a = d.a;
+                            i.imm = 0;
+                            i.flags = .{};
+                            return true;
+                        }
                         if (d.op == .add and d.b == none) {
                             const z = ir.signExtend(d.imm +% y, bits);
                             if (z >= std.math.minInt(i32) and z <= std.math.maxInt(i32)) {
@@ -691,6 +800,7 @@ fn step(p: *Pass, v: V) Error!bool {
                             i.imm = y & d.imm;
                             return true;
                         }
+                        if (try lowest(p, v)) return true;
                         // Bits that a zero-extension or a shift already cleared.
                         const known = knownZero(f, i.a, 0);
                         const keep: u64 = @bitCast(ir.zeroExtend(y, bits));
@@ -705,9 +815,72 @@ fn step(p: *Pass, v: V) Error!bool {
                             i.imm = d.imm + y;
                             return true;
                         }
+                        if (i.op == .shl and try field(p, v)) return true;
+                        if (i.op == .shr and y > 0 and y < bits) {
+                            const all: u64 = @bitCast(ir.zeroExtend(-1, bits));
+                            const up = all >> @intCast(y);
+                            // What was put there by a shift.
+                            if (d.op == .shl and d.b == none and d.imm == y) {
+                                if (~knownZero(f, d.a, 0) & all & ~up == 0) return become(p, v, d.a);
+                            }
+                            // A small bit field: a mask, which fits an instruction everywhere, takes it out.
+                            if (d.op == .shl and d.b == none and d.imm > 0 and d.imm <= y and up <= 2047) {
+                                const from = d.a;
+                                const less = y - d.imm;
+                                const low = if (less == 0) from else try f.before(v, .{ .op = .shr, .ty = i.ty, .a = from, .imm = less });
+                                const j = &f.insts[v];
+                                j.op = .@"and";
+                                j.a = low;
+                                j.imm = ir.signExtend(@bitCast(up), bits);
+                                j.flags = .{};
+                                return true;
+                            }
+                            if (d.op == .@"or") {
+                                const high = all & ~(@as(u64, @bitCast(ir.zeroExtend(-1, bits))) >> @intCast(bits - @as(u32, @intCast(y))));
+                                if (~knownZero(f, d.a, 0) & high == 0) {
+                                    if (rhs(f, d)) |k| return becomeConst(p, v, @bitCast(@as(u64, @bitCast(ir.zeroExtend(k, bits))) >> @intCast(y)));
+                                    i.a = d.b;
+                                    return true;
+                                }
+                                if (d.b != none and ~knownZero(f, d.b, 0) & high == 0) {
+                                    i.a = d.a;
+                                    return true;
+                                }
+                            }
+                            if (~knownZero(f, i.a, 0) & all & ~((@as(u64, 1) << @intCast(y)) - 1) == 0) return becomeConst(p, v, 0);
+                            // One of two numbers, whose upper parts are known.
+                            if (d.op == .select) {
+                                var part2: [2]i64 = undefined;
+                                const both = for ([_]V{ d.b, d.c }, &part2) |w, *to| {
+                                    if (f.constOf(w)) |k| {
+                                        to.* = @bitCast(@as(u64, @bitCast(ir.zeroExtend(k, bits))) >> @intCast(y));
+                                    } else if (~knownZero(f, w, 0) & all & ~((@as(u64, 1) << @intCast(y)) - 1) == 0) {
+                                        to.* = 0;
+                                    } else break false;
+                                } else true;
+                                if (both) {
+                                    const w = i.*;
+                                    const cond = d.a;
+                                    const k1 = try f.before(v, .{ .op = .iconst, .ty = w.ty, .imm = ir.signExtend(part2[0], bits) });
+                                    const k2 = try f.before(v, .{ .op = .iconst, .ty = w.ty, .imm = ir.signExtend(part2[1], bits) });
+                                    const j = &f.insts[v];
+                                    j.op = .select;
+                                    j.a = cond;
+                                    j.b = k1;
+                                    j.c = k2;
+                                    j.imm = 0;
+                                    j.flags = .{};
+                                    return true;
+                                }
+                            }
+                        }
                     },
                     else => {},
                 };
+            } else if (i.op == .sub and apart(f, i.a, i.b) != null) {
+                return becomeConst(p, v, apart(f, i.a, i.b).?);
+            } else if (i.op == .sub and addend(f, i.a, i.b) != none) {
+                return become(p, v, addend(f, i.a, i.b));
             } else if (i.a == i.b) switch (i.op) {
                 .sub, .xor => return becomeConst(p, v, 0),
                 .@"and", .@"or" => return become(p, v, i.a),
@@ -726,6 +899,19 @@ fn step(p: *Pass, v: V) Error!bool {
                     return true;
                 }
             }
+        },
+        .mulhu => {
+            if (!i.ty.isInt() or i.b == none) return false;
+            if (f.constOf(i.a) != null and f.constOf(i.b) == null) std.mem.swap(V, &i.a, &i.b);
+            const y: u64 = @bitCast(ir.zeroExtend(f.constOf(i.b) orelse return false, bits));
+            if (y <= 1) return becomeConst(p, v, 0);
+            if (isPow2(@bitCast(y))) |n| {
+                i.op = .shr;
+                i.b = none;
+                i.imm = bits - n;
+                return true;
+            }
+            if (f.constOf(i.a)) |x| if (bits == 64) return becomeConst(p, v, @bitCast(@as(u64, @truncate((@as(u128, @as(u64, @bitCast(x))) * y) >> 64))));
         },
         .neg => if (f.constOf(i.a)) |x| return becomeConst(p, v, 0 -% x),
         .not => if (f.constOf(i.a)) |x| return becomeConst(p, v, ~x),
@@ -767,6 +953,25 @@ fn step(p: *Pass, v: V) Error!bool {
                         return true;
                     }
                     const d = f.insts[i.a];
+                    if (zero and (i.cc == .eq or i.cc == .ne) and d.op == .@"or") if (rhs(f, &d)) |k| if (ir.zeroExtend(k, bits) != 0) {
+                        const r = i.cc == .ne;
+                        i.ty = .i8;
+                        return becomeConst(p, v, @intFromBool(r));
+                    };
+                    // One of two constants against a third.
+                    if (d.op == .select) if (f.constOf(d.b)) |x1| if (f.constOf(d.c)) |x2| {
+                        const r1 = i.cc.eval(x1, y, bits);
+                        if (r1 == i.cc.eval(x2, y, bits)) {
+                            i.ty = .i8;
+                            return becomeConst(p, v, @intFromBool(r1));
+                        }
+                        const by = f.insts[d.a].op;
+                        if (by == .icmp or by == .fcmp) {
+                            if (r1) return become(p, v, d.a);
+                            i.* = .{ .op = .xor, .ty = .i8, .a = d.a, .imm = 1, .loc = i.loc, .block = i.block, .prev = i.prev, .next = i.next };
+                            return true;
+                        }
+                    };
                     // (a <c> b) != 0, == 0
                     if ((i.cc == .ne or i.cc == .eq) and i.ty == .i8 and (d.op == .icmp or d.op == .fcmp) and (zero or y == 1)) {
                         const keep = (i.cc == .ne) == zero;
@@ -777,6 +982,18 @@ fn step(p: *Pass, v: V) Error!bool {
                             i.a = d.a;
                             i.b = d.b;
                             i.imm = d.imm;
+                            return true;
+                        }
+                    }
+                    // A narrowed value that has nothing above: the same test of the wide one.
+                    if (d.op == .trunc and d.from.isInt() and (!i.cc.isSigned())) {
+                        const all: u64 = @bitCast(ir.zeroExtend(-1, d.from.bits()));
+                        const low: u64 = @bitCast(ir.zeroExtend(-1, bits));
+                        const to = ir.zeroExtend(y, bits);
+                        if (fits(to) and ~knownZero(f, d.a, 0) & all & ~low == 0) {
+                            i.ty = d.from;
+                            i.a = d.a;
+                            i.imm = to;
                             return true;
                         }
                     }
@@ -791,6 +1008,10 @@ fn step(p: *Pass, v: V) Error!bool {
                         }
                     }
                 }
+            } else if ((i.cc == .eq or i.cc == .ne) and i.a != i.b and apart(f, i.a, i.b) != null) {
+                const r = (ir.zeroExtend(apart(f, i.a, i.b).?, bits) == 0) == (i.cc == .eq);
+                i.ty = .i8;
+                return becomeConst(p, v, @intFromBool(r));
             } else if (i.a == i.b) {
                 const r = i.cc.eval(0, 0, 8);
                 i.ty = .i8;
@@ -832,6 +1053,22 @@ fn step(p: *Pass, v: V) Error!bool {
                 else => ir.signExtend(x, i.from.bits()),
             });
             const d = f.insts[i.a];
+            if (d.op == .select) if (f.constOf(d.b)) |x1| if (f.constOf(d.c)) |x2| {
+                const w = i.*;
+                var y: [2]V = undefined;
+                for (&y, [_]i64{ x1, x2 }) |*to, x| to.* = try f.before(v, .{ .op = .iconst, .ty = w.ty, .imm = ir.signExtend(switch (w.op) {
+                    .zext => ir.zeroExtend(x, w.from.bits()),
+                    else => ir.signExtend(x, w.from.bits()),
+                }, bits) });
+                const j = &f.insts[v];
+                j.op = .select;
+                j.from = .void;
+                j.a = d.a;
+                j.b = y[0];
+                j.c = y[1];
+                j.flags = .{};
+                return true;
+            };
             if (i.op == .trunc) {
                 if (d.op == .zext or d.op == .sext or d.op == .trunc) {
                     if (d.op != .trunc and d.from == i.ty) return become(p, v, d.a);
@@ -847,8 +1084,32 @@ fn step(p: *Pass, v: V) Error!bool {
                         return true;
                     }
                 }
-                // Narrow the operation instead of its result, when its inputs are wide only for it.
+                const low: u64 = @bitCast(ir.zeroExtend(-1, bits));
+                if (~knownZero(f, i.a, 0) & low == 0) return becomeConst(p, v, 0);
+                // Only one side puts something there.
+                if (d.op == .@"or") {
+                    if (~knownZero(f, d.a, 0) & low == 0) {
+                        if (rhs(f, &d)) |k| return becomeConst(p, v, k);
+                        i.a = d.b;
+                        return true;
+                    }
+                    if ((if (d.b == none) ir.zeroExtend(d.imm, bits) == 0 else ~knownZero(f, d.b, 0) & low == 0)) {
+                        i.a = d.a;
+                        return true;
+                    }
+                }
             } else {
+                // Narrow and wide again, and nothing is lost.
+                if (i.op == .zext and d.op == .trunc and d.from == i.ty) {
+                    const low: u64 = @bitCast(ir.zeroExtend(-1, i.from.bits()));
+                    const all: u64 = @bitCast(ir.zeroExtend(-1, bits));
+                    if (~knownZero(f, d.a, 0) & all & ~low == 0) return become(p, v, d.a);
+                }
+                // No number below zero.
+                if (i.op == .sext and (knownZero(f, i.a, 0) >> @intCast(i.from.bits() - 1)) & 1 != 0) {
+                    i.op = .zext;
+                    return true;
+                }
                 if (d.op == .zext or (d.op == .sext and i.op == .sext)) {
                     i.op = d.op;
                     i.from = d.from;
@@ -965,8 +1226,125 @@ fn extreme(f: *const Func, cond: V, x: V, y: V) ?Op {
     return null;
 }
 
+/// A number as others and a constant: `a` + (`b` << `scale`) + `off`.
+const Sum = struct {
+    a: V,
+    b: V = none,
+    scale: u8 = 0,
+    off: i64 = 0,
+
+    fn of(f: *const Func, v: V) Sum {
+        var x: Sum = .{ .a = v };
+        for (0..8) |_| {
+            const d = &f.insts[x.a];
+            switch (d.op) {
+                .add => if (d.b == none) {
+                    x.off +%= d.imm;
+                    x.a = d.a;
+                    continue;
+                } else if (x.b == none) {
+                    x.a = d.a;
+                    x.b = d.b;
+                    continue;
+                },
+                .lea => if (d.b == none or x.b == none) {
+                    x.off +%= d.imm;
+                    x.a = d.a;
+                    if (d.b != none) {
+                        x.b = d.b;
+                        x.scale = d.scale;
+                    }
+                    continue;
+                },
+                else => {},
+            }
+            break;
+        }
+        return x;
+    }
+};
+/// What was added to `b` to make `a`; none: it was not made so.
+fn addend(f: *const Func, a: V, b: V) V {
+    const d = &f.insts[a];
+    if (d.b == none or (d.op != .add and (d.op != .lea or d.scale != 0 or d.imm != 0))) return none;
+    return if (d.a == b) d.b else if (d.b == b) d.a else none;
+}
+/// `a` - `b`, where both are the same but for a constant.
+fn apart(f: *const Func, a: V, b: V) ?i64 {
+    const ty = f.insts[a].ty;
+    if (!ty.isInt() or f.insts[b].ty != ty) return null;
+    const x: Sum = .of(f, a);
+    const y: Sum = .of(f, b);
+    const p = &f.insts[x.a];
+    const q = &f.insts[y.a];
+    const off = x.off -% y.off;
+    if (x.b == y.b and x.scale == y.scale) {
+        if (x.a == y.a) return off;
+        // Two places in the same object.
+        if (((p.op == .slot and q.op == .slot) or (p.op == .sym and q.op == .sym)) and p.aux == q.aux) return off +% p.imm -% q.imm;
+    }
+    return if (x.scale == 0 and y.scale == 0 and x.b != none and x.b == y.a and x.a == y.b) off else null;
+}
+
 fn fits(x: i64) bool {
     return x >= std.math.minInt(i32) and x <= std.math.maxInt(i32);
+}
+
+/// `and` with a mask of the lowest bits: the operand needs no such mask in its own operand, when
+/// its lowest bits come from nothing higher.
+fn lowest(p: *Pass, v: V) Error!bool {
+    const f = p.f;
+    const i = &f.insts[v];
+    if (i.imm <= 0 or i.imm & (i.imm + 1) != 0) return false;
+    const d = f.insts[i.a];
+    switch (d.op) {
+        .add, .sub, .mul, .@"or", .xor, .neg, .not => {},
+        else => return false,
+    }
+    if (!d.ty.isInt()) return false;
+    const a = unmasked(f, d.a, i.imm);
+    const b = if (d.b == none) none else unmasked(f, d.b, i.imm);
+    if (a == d.a and b == d.b) return false;
+    var w = d;
+    w.a = a;
+    w.b = b;
+    w.flags = .{};
+    f.insts[v].a = try f.before(v, w);
+    return true;
+}
+/// `((x >> a) & m) << b`, widened in between or not, is `(x >> (a - b)) & (m << b)`.
+fn field(p: *Pass, v: V) Error!bool {
+    const f = p.f;
+    const i = f.insts[v];
+    // A smaller shift is part of an address.
+    if (i.imm <= 3 or i.imm >= i.ty.bits()) return false;
+    const by: u6 = @intCast(i.imm);
+    const wide = f.insts[i.a].op == .zext;
+    var d = f.insts[if (wide) f.insts[i.a].a else i.a];
+    if (!d.ty.isInt() or d.ty.size() < 4) return false;
+    const all: u64 = @bitCast(ir.zeroExtend(-1, d.ty.bits()));
+    var mask = all;
+    if (d.op == .@"and" and d.b == none) {
+        mask = @bitCast(ir.zeroExtend(d.imm, d.ty.bits()));
+        d = f.insts[d.a];
+    }
+    if (d.op != .shr or d.b != none or d.imm < by or d.imm >= d.ty.bits()) return false;
+    mask &= all >> @intCast(d.imm);
+    const up = mask << by;
+    if (up > all >> 1 or up >> by != mask or up > std.math.maxInt(i32)) return false;
+    const low = if (d.imm == by) d.a else try f.before(v, .{ .op = .shr, .ty = d.ty, .a = d.a, .imm = d.imm - by });
+    const part_ = if (wide) try f.before(v, .{ .op = .@"and", .ty = d.ty, .a = low, .imm = @bitCast(up) }) else low;
+    const j = &f.insts[v];
+    j.op = if (wide) .zext else .@"and";
+    j.a = part_;
+    j.imm = if (wide) 0 else @bitCast(up);
+    if (wide) j.from = d.ty;
+    j.flags = .{};
+    return true;
+}
+fn unmasked(f: *const Func, x: V, mask: i64) V {
+    const d = &f.insts[x];
+    return if (d.op == .@"and" and d.b == none and d.imm & mask == mask) d.a else x;
 }
 
 /// Bits of `v` (as its type's unsigned value) that are surely 0.
@@ -977,10 +1355,14 @@ pub fn knownZero(f: *const Func, v: V, depth: u32) u64 {
     return ~all | switch (i.op) {
         .iconst => ~@as(u64, @bitCast(i.imm)),
         .icmp, .fcmp => return ~@as(u64, 1),
+        .bits => if (i.imm == 0 and i.from.isVec() and i.from.lanes() < 64) all << @intCast(i.from.lanes()) else 0,
+        .ctz, .clz, .popcnt => ~@as(u64, 127),
+        .trunc => if (i.from.isInt()) knownZero(f, i.a, depth + 1) else 0,
         .zext => knownZero(f, i.a, depth + 1),
         .@"and" => if (i.b == none) ~@as(u64, @bitCast(i.imm)) | knownZero(f, i.a, depth + 1) else knownZero(f, i.a, depth + 1) | knownZero(f, i.b, depth + 1),
         .@"or", .xor => if (i.b == none) ~@as(u64, @bitCast(i.imm)) & knownZero(f, i.a, depth + 1) else knownZero(f, i.a, depth + 1) & knownZero(f, i.b, depth + 1),
-        .shr => if (i.b == none) ~(all >> @intCast(i.imm & 63)) else 0,
+        .shr => if (i.b == none) ~(all >> @intCast(i.imm & 63)) | (knownZero(f, i.a, depth + 1) >> @intCast(i.imm & 63)) else 0,
+        .shl => if (i.b == none) (knownZero(f, i.a, depth + 1) << @intCast(i.imm & 63)) | ((@as(u64, 1) << @intCast(i.imm & 63)) - 1) else 0,
         .select => knownZero(f, i.b, depth + 1) & knownZero(f, i.c, depth + 1),
         else => 0,
     };

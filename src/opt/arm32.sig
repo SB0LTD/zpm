@@ -3,8 +3,8 @@
 //! the register allocator has to know, and the output as arm32_asm.sig's instructions.
 //! The order of the steps is that of arm64.sig.
 //!
-//! From ARMv6 on, and Thumb-2 (ARMv7, ARMv8-M mainline). Little-endian, and loads and stores of
-//! integers may be unaligned. The small processors that have no Thumb-2 (`Config.thumb1`) are in
+//! From ARMv6 on, and Thumb-2 (ARMv7, ARMv8-M mainline). Loads and stores of integers may be
+//! unaligned. With the highest byte first (`Func.big`) there is no NEON. The small processors that have no Thumb-2 (`Config.thumb1`) are in
 //! arm32_thumb1.sig from the selection on.
 
 const std = @import("std");
@@ -18,6 +18,7 @@ const split64 = @import("split64.sig");
 pub const softfloat = @import("softfloat32.sig");
 pub const as = @import("arm32_asm.sig");
 pub const thumb1 = @import("arm32_thumb1.sig");
+pub const vector = @import("arm32_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -115,10 +116,14 @@ pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !void {
     if (conf.neon) try unaligned(f, s);
     const ns = f.ns;
     const r = try ra.For(Target).run(f, s, conf);
-    // Vectors on the stack: aligned as the stack is, or every function that spills one had to
-    // align it further.
-    for (f.slots[ns..f.ns]) |*x| x.log2_align = @min(x.log2_align, 3);
+    spilled(f, ns);
     try run(f, s, conf, &r, sink);
+}
+
+/// Vectors on the stack, in the slots from `ns` on that the register allocator made: aligned as the
+/// stack is, or every function that spills one had to align it further.
+pub fn spilled(f: *Func, ns: u32) void {
+    for (f.slots[ns..f.ns]) |*x| x.log2_align = @min(x.log2_align, 3);
 }
 
 /// Slots that nothing names any more (the vectorizer's) ask for nothing.
@@ -146,7 +151,7 @@ pub fn narrow(f: *Func, s: *Scratch, conf: Config) Error!void {
     if (conf.thumb1) {
         if (!conf.thumb or conf.fpu != .none) return error.Unsupported;
     } else if (conf.thumb and !conf.v7) return error.Unsupported;
-    if (conf.neon and conf.fpu != .double) return error.Unsupported;
+    if (conf.neon and (conf.fpu != .double or f.big)) return error.Unsupported;
     if (conf.fpu != .double) try softfloat.run(f, conf.soft orelse return error.Unsupported);
     try places(f);
     try split64.run(f, s);
@@ -165,6 +170,12 @@ fn inGeneral(loc: u32) bool {
     return @as(Loc, @bitCast(loc)).kind == .gp;
 }
 
+/// Where the lower and the upper half of a double are whose first register is `loc`: as in memory.
+fn halvesAt(f: *const Func, loc: u32) Error![2]u32 {
+    const next = try split64.upper(loc);
+    return if (f.big) .{ next, loc } else .{ loc, next };
+}
+
 /// `Loc.sse(32 + k)` is the register s`k`. Values have whole d registers here, so what shares
 /// one is packed into it; and floats in general registers become integers.
 fn places(f: *Func) Error!void {
@@ -178,12 +189,13 @@ fn places(f: *Func) Error!void {
                 if (i.ty != .f32) return error.Unsupported;
                 at[k] = v;
             } else if (inGeneral(i.aux)) {
-                const lo = try f.make(.{ .op = .param, .ty = .i32, .aux = i.aux });
+                const two: [2]u32 = if (i.ty == .f32) .{ i.aux, none } else try halvesAt(f, i.aux);
+                const lo = try f.make(.{ .op = .param, .ty = .i32, .aux = two[0] });
                 f.linkFirst(0, lo);
                 if (i.ty == .f32) {
                     turn(f, v, .{ .op = .bitcast, .ty = .f32, .from = .i32, .a = lo });
                 } else {
-                    const hi = try f.make(.{ .op = .param, .ty = .i32, .aux = try split64.upper(i.aux) });
+                    const hi = try f.make(.{ .op = .param, .ty = .i32, .aux = two[1] });
                     f.linkFirst(0, hi);
                     turn(f, v, .{ .op = .pack, .ty = .f64, .from = .i32, .a = lo, .b = hi });
                 }
@@ -256,9 +268,11 @@ fn sent(f: *Func, v: V, old: []const u32, new: []u32) Error!u32 {
             if (ty == .f32) {
                 y = try f.before(v, .{ .op = .bitcast, .ty = .i32, .from = .f32, .a = x });
             } else {
+                const two = try halvesAt(f, loc);
                 y = try f.before(v, .{ .op = .unpack, .ty = .i32, .from = .f64, .a = x, .imm = 0 });
+                to = two[0];
                 new[2 * n] = try f.before(v, .{ .op = .unpack, .ty = .i32, .from = .f64, .a = x, .imm = 1 });
-                new[2 * n + 1] = try split64.upper(loc);
+                new[2 * n + 1] = two[1];
                 n += 1;
             }
         }
@@ -278,6 +292,7 @@ fn got(f: *Func, v: V) Error!void {
         c.ret[1] = Loc.sse(r >> 1);
     };
     if (!ty.isSse()) return;
+    if (single(c.ret[0]) != null and c.more[0] != none) return gotMany(f, v);
     const nx = f.insts[v].next;
     const second: V = if (nx != none and f.insts[nx].op == .callres) nx else none;
     if (single(c.ret[0])) |r| {
@@ -302,12 +317,33 @@ fn got(f: *Func, v: V) Error!void {
         f.linkAfter(v, x);
         return rename(f, v, x, none);
     }
-    c.ret[1] = try split64.upper(c.ret[0]);
+    c.ret = try halvesAt(f, c.ret[0]);
     const hi = try f.make(.{ .op = .callres, .ty = .i32, .a = v, .loc = loc });
     f.linkAfter(v, hi);
     const x = try f.make(.{ .op = .pack, .ty = .f64, .from = .i32, .a = v, .b = hi, .loc = loc });
     f.linkAfter(hi, x);
     rename(f, v, x, hi);
+}
+/// Three or four f32, from s0 on: two of them are the halves of each f64 that is a result then.
+fn gotMany(f: *Func, v: V) Error!void {
+    const c = f.call(v);
+    const loc = f.insts[v].loc;
+    var n: u32 = 0;
+    while (n < ir.Call.max_results and c.place(n) != none) : (n += 1) if (single(c.place(n)) != n) return error.Unsupported;
+    if (n > 4 or f.insts[v].ty != .f32) return error.Unsupported;
+    const hi = try f.make(.{ .op = .callres, .ty = .f64, .a = v, .loc = loc });
+    const first = try f.make(.{ .op = .unpack, .ty = .f32, .from = .f64, .a = v, .imm = 0, .loc = loc });
+    rename(f, v, first, none);
+    var x = f.insts[v].next;
+    while (x != none and f.insts[x].op == .callres) : (x = f.insts[x].next) {
+        const k = f.insts[x].imm + 1;
+        turn(f, x, .{ .op = .unpack, .ty = .f32, .from = .f64, .a = if (k < 2) v else hi, .imm = k & 1 });
+    }
+    f.insts[v].ty = .f64;
+    f.linkAfter(v, hi);
+    f.linkAfter(hi, first);
+    c.ret = .{ Loc.sse(0), Loc.sse(1) };
+    c.more = @splat(none);
 }
 /// Everybody else reads `to` for `from`.
 fn rename(f: *Func, from: V, to: V, but: V) void {
@@ -355,6 +391,7 @@ pub const Target = struct {
             .fma => k <= 1,
             .fmin, .fmax => f.insts[v].ty.isVec() and k <= 1,
             .blend => k >= 1,
+            .machine => k >= 1 and vector.isTied(f.insts[v].imm),
             .call => k == 0,
             // The target of a jump to another function, whose arguments are in place by then.
             .ret => f.insts[v].imm == 2 and k + 1 == f.rets(v).len / 2,
@@ -390,6 +427,7 @@ pub const Target = struct {
                         tie(r, v, i.c, w);
                     },
                     .fma => tie(r, v, i.c, w),
+                    .machine => if (vector.isTied(i.imm)) tie(r, v, i.a, w),
                     .ret => if (i.imm == 2) for (0..4) |g| r.hold(@intCast(g), .{ .start = r.pos[v] + ra.late, .end = r.pos[v] + ra.late, .next = 0 }),
                     .memcpy, .memmove, .memset => return error.Unsupported,
                     else => {},
@@ -625,6 +663,7 @@ fn expand(f: *Func, conf: Conf) Error!void {
                     if (conf.fpu == .none or (conf.fpu == .single and (i.ty == .f64 or i.from == .f64))) return error.Unsupported;
                 },
                 .fround => if (!conf.round) return error.Unsupported,
+                .machine => if (!conf.neon or !vector.known(i.imm)) return error.Unsupported,
                 else => {},
             }
             const ty = f.typeOf(v);
@@ -1223,7 +1262,7 @@ fn E(comptime Sink: type) type {
             } else if (e.r.reg[v] != ra.no_reg) {
                 s = .{ .reg = e.r.reg[v] };
             } else if (e.r.slot[v] != none) {
-                s = .{ .mem = e.slotMem(e.r.slot[v], 0) };
+                s = .{ .mem = e.slotMem(e.r.slot[v], emit.inSpill(e.f, ty)) };
             } else return error.Unsupported;
             try e.push(d, s, ty);
         }
@@ -1418,6 +1457,36 @@ fn E(comptime Sink: type) type {
             if (i.b != none) return e.out(.{ .op = if (add) .adc else .sbc, .s = s, .d = d, .a = try e.reg(i.a), .b = try e.reg(i.b) });
             const straight = as.fits(i.imm, e.conf.thumb);
             try e.out(.{ .op = if (add == straight) .adc else .sbc, .s = s, .d = d, .a = try e.reg(i.a), .imm = if (straight) i.imm else ~i.imm });
+        }
+        /// An instruction of arm32_vector.sig.
+        fn vectorOp(e: *Self, i: *const ir.Inst, d: u8) !void {
+            if (!vector.known(i.imm)) return error.Unsupported;
+            const form = vector.rowOf(i.imm).form;
+            var x: [3]u8 = @splat(as.no);
+            for ([_]V{ i.a, i.b, i.c }, &x) |o, *g| g.* = try e.reg(o);
+            if (vector.isTied(i.imm)) {
+                if (x[1] == d or (i.c != none and x[2] == d)) return error.Unsupported;
+                try e.copy(i.ty, d, x[0]);
+                x[0] = d;
+            }
+            // 8 bytes from half to half: `imm` as `vword` has it, 1 the upper one of d, 2 that of a.
+            const n: i64 = i.scale;
+            switch (form) {
+                .halves, .zip => {
+                    try e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 0 });
+                    try e.out(.{ .op = .vword, .d = d, .a = x[1], .imm = 1 });
+                    if (form == .halves) return;
+                },
+                .copy_d => return e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 2 * n }),
+                .copy_q => {
+                    // The half that is read comes last: it may be one of these.
+                    try e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = (1 - n) | (2 * n) });
+                    return e.out(.{ .op = .vword, .d = d, .a = x[0], .imm = 3 * n });
+                },
+                .put_d => return e.out(.{ .op = .vword, .d = d, .a = x[1], .imm = (n & 1) | (2 * (n >> 4)) }),
+                else => {},
+            }
+            try e.out(.{ .op = .machine, .ty = i.ty, .d = d, .a = x[0], .b = x[1], .c = x[2], .imm = i.imm, .shift = i.scale });
         }
         fn barrier(e: *Self) !void {
             if (e.conf.v7) return e.out(.{ .op = .dmb });
@@ -1650,6 +1719,7 @@ fn E(comptime Sink: type) type {
                     // The lower half of the register that comes out is all that counts.
                     try e.out(.{ .op = .vdup_lane, .ty = ty, .d = d, .a = a, .imm = i.imm });
                 },
+                .machine => try e.vectorOp(i, d),
                 .fma => {
                     const a = try e.reg(i.a);
                     const b = try e.reg(i.b);
@@ -1769,8 +1839,9 @@ fn E(comptime Sink: type) type {
                     // The allocator kept the function's address away from the arguments' registers.
                     if (i.a != none) try e.out(.{ .op = .blx, .a = try e.reg(i.a) }) else try e.out(.{ .op = .bl, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, emit.spillTy(f.insts[other].ty));
                     }
                     try e.flush();
                 },
@@ -1831,10 +1902,11 @@ fn E(comptime Sink: type) type {
                     const args = e.above();
                     var v = f.blocks[0].first;
                     while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {
-                        const p = e.place(v) orelse continue;
+                        var p = e.place(v) orelse continue;
                         const ty = f.insts[v].ty;
                         const loc: Loc = @bitCast(f.insts[v].aux);
                         if (loc.kind == .stack) {
+                            if (p == .mem) p.mem.disp += emit.inSpill(f, ty);
                             try e.push(p, .{ .mem = .{ .base = args.base, .disp = args.disp + @as(i32, @intCast(loc.n)) } }, ty);
                         } else try e.push(p, .{ .reg = ra.regOf(Target, f.insts[v].aux) }, emit.spillTy(ty));
                     }
@@ -1982,6 +2054,10 @@ pub const Words = struct {
     /// Where the code of another place in the source begins (`M.loc`); empty: nobody asks.
     lines: []Line = &.{},
     nl: usize = 0,
+    /// Room for the places of the numbers of four bytes in Thumb-1 code, which stand between its
+    /// instructions with the lowest byte first; empty: nobody asks. Those of `refs` are not here.
+    data: []u32 = &.{},
+    nd: usize = 0,
 
     pub const Jump = struct { at: u32, nr: u32, m: M };
     /// In Thumb-1 `at` is, for a `sym`, where the number stands. `near`: with `relative` and
@@ -2066,6 +2142,7 @@ pub const Words = struct {
         p.nr = 0;
         p.nu = 0;
         p.nl = 0;
+        p.nd = 0;
         p.pool = .{ .tries = p.pool.tries };
         p.lost_lr = false;
         @memset(p.labels, none);

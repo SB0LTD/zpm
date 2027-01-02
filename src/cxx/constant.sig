@@ -1,14 +1,15 @@
 //! @zpm/cxx: the values of constant expressions: checked trees are carried out, constexpr
 //! functions included. Objects are kept as cells, one for every number, pointer and reference in
 //! them, found by their place; so members, bases and elements are read and written like variables.
-//! Memory of `new` and the search for whole objects are in memory.sig. Not supported yet, and an
-//! error where a constant is needed: _Atomic classes. Vectors and complex numbers are in wide.sig.
+//! Memory of `new` and the search for whole objects are in memory.sig, vectors and complex numbers in wide.sig.
 
 const std = @import("std");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
+const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const layout = @import("layout.sig");
 const vectors = @import("vectors.sig");
 const decls = @import("decl.sig");
@@ -24,6 +25,8 @@ const classes = @import("class.sig");
 const traits = @import("traits.sig");
 const template = @import("template.sig");
 const check = @import("check.sig");
+const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
 const convert_ = @import("convert.sig");
 const bindings = @import("bindings.sig");
 
@@ -31,6 +34,7 @@ const none = base.none;
 const Error = base.Error;
 const Kind = lex.Kind;
 const Parser = parser.Parser;
+const blocks = @import("blocks.sig");
 const Type = types.Type;
 
 pub const Address = struct {
@@ -49,6 +53,8 @@ pub const Address = struct {
         type_info,
         /// `x`: the place in `Parser.heap`. It never is in a finished constant.
         heap,
+        /// `x`: in `Unit.records`.
+        record,
     } = .nothing,
     x: u32 = none,
     /// Of a local one, or one from `new`: which it was. Its place is used again after its end.
@@ -79,6 +85,13 @@ pub const Value = union(enum) {
     address: Address,
     nothing,
 };
+
+/// A weak function or variable has the address 0 when nobody defines it.
+fn mayBeMissing(u: *const unit.Unit, a: Address) bool {
+    if (a.base != .decl or a.offset != 0) return false;
+    const d = u.decl(a.x);
+    return d.flags.weak and (d.kind == .function or d.kind == .variable);
+}
 
 /// One number, pointer or reference in an object.
 pub const Cell = struct {
@@ -173,6 +186,45 @@ pub fn objectMade(p: *Parser, e: u32) Error!u32 {
         try memory.allBack(&r, e, m.heap);
     }
     return o;
+}
+
+/// Whether the conditions of `enable_if` hold for a call of `f` with `args`: with what of those is
+/// not known they do not.
+pub fn enabled(p: *Parser, f: u32, args: []const u32) Error!bool {
+    const u = p.u;
+    const conditions = u.funcOf(f).conditions;
+    if (conditions == none) return true;
+    const params = u.paramsOf(f);
+    const tys = u.types.params_of(u.decl(f).ty);
+    const n = @min(args.len, params.len, tys.len);
+    var places: [64]u32 = undefined;
+    if (n > places.len) return false;
+    const m: Mark = .of(p);
+    defer m.back(p);
+    // That something is not constant is no error here.
+    const refused = u.log.refused;
+    u.log.quiet += 1;
+    defer {
+        u.log.quiet -= 1;
+        u.log.refused = refused;
+    }
+    var r: Runner = .{ .p = p, .frame = m.locals, .floor = m.heap };
+    for (0..n) |k| {
+        const ty = u.types.params_of(u.decl(f).ty)[k];
+        const at = r.newLocal(u.tree(args[k]).loc, none, ty) catch |x| return if (x == error.NoSpace) x else false;
+        places[k] = at.x;
+        const e = convert_.into(p, args[k], ty, .{}) catch |x| if (x == error.NoSpace) return x else continue;
+        r.init(e, at, ty) catch |x| if (x == error.NoSpace) return x;
+    }
+    // Only now they have names: the arguments may have those of a caller that is the same function.
+    for (u.paramsOf(f)[0..n], places[0..n]) |d, i| p.locals.at(i).decl = d;
+    const l = u.list(conditions);
+    var k: usize = 0;
+    while (k < l.len) : (k += 3) {
+        const v = r.eval(u.list(conditions)[k]) catch |x| return if (x == error.NoSpace) x else false;
+        if (v != .int or v.int == 0) return false;
+    }
+    return true;
 }
 
 pub fn integer(p: *Parser, e: u32) Error!i128 {
@@ -284,7 +336,11 @@ pub const Runner = struct {
         switch (t.kind(ty)) {
             .array => {
                 const of = t.node(ty).a;
-                if (t.node(ty).flags.unknown) return p.failAt(where, "an array of unknown length in a constant", none);
+                if (t.node(ty).flags.unknown) {
+                    // A flexible array member: rules.sig refuses values for it.
+                    if (u.options.c) return;
+                    return p.failAt(where, "an array of unknown length in a constant", none);
+                }
                 const len = t.arrayLen(ty);
                 const size = (try layout.sizeOf(u, of, where)).size;
                 if (len > 1 << 24) return p.failAt(where, "this object is too large for a constant", none);
@@ -306,7 +362,7 @@ pub const Runner = struct {
                 for (0..v.n) |k| try r.cell(where, v.of, at + v.place(@intCast(k)), if (v.bits) 1 else v.size * 8, shared, v.bits);
             },
             .atomic => {
-                if (wide.isObject(t, t.node(ty).a)) return p.failAt(where, "an _Atomic class in a constant is not supported yet", none);
+                if (wide.isObject(t, ty)) return r.shape(where, t.node(ty).a, at, shared);
                 try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false);
             },
             else => try r.cell(where, ty, at, (try layout.sizeOf(u, ty, where)).size * 8, shared, false),
@@ -382,6 +438,22 @@ pub const Runner = struct {
         p.locals.len = mark;
     }
 
+    /// Whether a static object of C may use the value of a variable of type `ty`: Clang reads those that
+    /// are const.
+    fn isFixed(r: *const Runner, ty: Type) bool {
+        const cv = r.p.u.types.cvOf(ty);
+        return r.p.folding and r.p.u.options.c and cv.is_const and !cv.is_volatile;
+    }
+    /// The same for variable `d`. What static data has from an object `(T){...}` outside of functions is what
+    /// that begins with.
+    fn isFixedVariable(r: *const Runner, d: u32) bool {
+        const u = r.p.u;
+        const x = u.decl(d);
+        if (r.isFixed(x.ty)) return true;
+        if (!r.p.folding or !u.options.c or x.asm_name == none or u.types.cvOf(x.ty).is_volatile) return false;
+        return std.mem.startsWith(u8, u.text(x.asm_name), rules.literal_prefix);
+    }
+
     /// The cells of the object `a` points into.
     pub fn cellsOf(r: *Runner, i: u32, a: Address, writes: bool) Error![]Cell {
         const p = r.p;
@@ -391,6 +463,7 @@ pub const Runner = struct {
             .nothing => return r.fail(i, "a null pointer is followed"),
             .string => return r.fail(i, "a string is no object that can be used here"),
             .type_info => return r.fail(i, "what a std::type_info has in it is no constant"),
+            .record => return r.fail(i, "what is in an object of the runtime is no constant"),
             .local => {
                 if (a.x >= p.locals.len or p.locals.at(a.x).serial != a.serial) return r.fail(i, "an object is used after its end");
                 const l = p.locals.at(a.x);
@@ -404,7 +477,7 @@ pub const Runner = struct {
             .object, .decl => {
                 if (a.base == .decl) {
                     if (u.decl(a.x).kind != .variable) return r.fail(i, "this is no constant");
-                    if (!u.decl(a.x).flags.constexpr) return r.fail(i, "this variable is no constant");
+                    if (!u.decl(a.x).flags.constexpr and !r.isFixedVariable(a.x)) return r.fail(i, "this variable is no constant");
                 }
                 const o = u.objects.at(if (a.base == .object) a.x else try r.objectOf(i, a.x)).*;
                 return u.constants.items[o.first..][0..o.n];
@@ -454,16 +527,33 @@ pub const Runner = struct {
             const k = u.types.kind(d.ty);
             if (d.kind == .variable and !wide.isObject(&u.types, d.ty)) {
                 const plain = d.ty.is_const and !d.ty.is_volatile and (u.types.isInteger(d.ty) or k == .enum_);
-                if (!d.flags.constexpr and !plain) return r.fail(i, "this variable is no constant");
+                if (!d.flags.constexpr and !plain and !r.isFixedVariable(a.x)) return r.fail(i, "this variable is no constant");
                 if (d.init == none) return r.fail(i, "the value of this variable is not known here");
                 if (a.offset != 0) return r.fail(i, "this is outside of the object");
                 if (!d.ty.sameBare(ty)) return r.fail(i, "the variable is read as another type than its own");
                 return r.outside(i, d.init);
             }
         }
+        if (a.base == .decl) if (try r.inLarge(i, a, ty)) |x| return x;
         const c = try r.find(i, try r.cellsOf(i, a, false), a, ty);
         if (!c.set) return r.fail(i, "a variable without a value is read");
         return c.value;
+    }
+    /// The value of type `ty` at `a`, in a variable that is too large for cells; null: the cells have it.
+    fn inLarge(r: *Runner, i: u32, a: Address, ty: Type) Error!?Value {
+        const u = r.p.u;
+        const d = u.decl(a.x).*;
+        if (d.kind != .variable or d.x != none or d.init == none or a.offset < 0 or a.bit != 0) return null;
+        if (!d.flags.constexpr and !r.isFixedVariable(a.x)) return null;
+        switch (u.tree(d.init).op) {
+            .bytes => {},
+            .braced, .construct => if ((try layout.sizeOf(u, d.ty, d.loc)).size <= number_table.large) return null,
+            else => return null,
+        }
+        return switch (try number_table.find(r.p, d.init, d.ty, @intCast(a.offset), ty) orelse return null) {
+            .value => |v| v,
+            .tree => |e| try r.outside(i, e),
+        };
     }
 
     /// The value of an expression that belongs to no function being run.
@@ -587,9 +677,10 @@ pub const Runner = struct {
     // ---- making objects ----
 
     /// Gives the object, number or reference of type `ty` at `at` the value of tree `e`; none: it keeps none.
-    pub fn init(r: *Runner, e: u32, at: Address, ty: Type) Error!void {
+    pub fn init(r: *Runner, e: u32, at: Address, to: Type) Error!void {
         if (e == none) return;
         const t = &r.p.u.types;
+        const ty = wide.valueType(t, to);
         switch (t.kind(ty)) {
             .record, .array => return r.make(e, at, ty),
             else => {
@@ -638,7 +729,21 @@ pub const Runner = struct {
                     return;
                 }
                 const from = u.tree(x.a);
-                if (from.category != .prvalue or !from.ty.sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
+                if (!wide.valueType(&u.types, from.ty).sameBare(ty)) return r.fail(e, "this cast in a constant is not supported yet");
+                if (from.category != .prvalue) {
+                    if (u.options.c and p.folding) {
+                        // `(T){ ... }` as the value of a member, and a copy of an object that is const.
+                        if (rules.literalValue(p, x.a, ty)) |v| return r.make(v, at, ty);
+                        const v = try r.eval(x.a);
+                        if (v != .address) return r.fail(e, "this is no constant");
+                        return r.copyCells(e, at, v.address, ty);
+                    }
+                    // The value of an _Atomic object.
+                    if (u.types.kind(from.ty) != .atomic) return r.fail(e, "this cast in a constant is not supported yet");
+                    const v = try r.eval(x.a);
+                    if (v != .address) return r.fail(e, "this is no constant");
+                    return r.copyPart(e, false, false, at, v.address, ty, false);
+                }
                 return r.make(x.a, at, ty);
             },
             .lambda => for (u.list(x.b), 0..) |v, k| {
@@ -665,6 +770,14 @@ pub const Runner = struct {
             .string => for (0..len) |k| {
                 const v: Value = if (k * size < x.b) try r.load(e, .{ .address = .{ .base = .string, .x = e, .offset = @intCast(k * size) } }, of) else .{ .int = 0 };
                 try r.store(e, .{ .address = at.plus(k * size) }, of, v);
+            },
+            .bytes => {
+                const inner = number_table.elementOf(u, ty);
+                const width = (try layout.sizeOf(u, inner, x.loc)).size;
+                for (0..@intCast(len * size / width)) |k| {
+                    const v = number_table.valueAt(r.p, x, inner, width, k) orelse try r.eval(x.c);
+                    try r.store(e, .{ .address = at.plus(k * width) }, inner, v);
+                }
             },
             .braced => {
                 const xs = u.list(x.b);
@@ -746,7 +859,7 @@ pub const Runner = struct {
 
     /// `int a = 3;` in the class of the object at `at`.
     fn memberDefault(r: *Runner, e: u32, d: u32, at: Address) Error!void {
-        const v = try check.fieldDefault(r.p, d, r.p.u.tree(e).loc);
+        const v = try check.fieldDefault(r.p, d, site_.ofList(r.p.u.tree(e)));
         const saved = r.*;
         r.self = at;
         r.making = none;
@@ -761,10 +874,12 @@ pub const Runner = struct {
         return r.clearAs(i, at, ty, false);
     }
     /// `part`: a base, which leaves its virtual bases to the whole object.
-    fn clearAs(r: *Runner, i: u32, at: Address, ty: Type, part: bool) Error!void {
+    fn clearAs(r: *Runner, i: u32, at: Address, whole_: Type, part: bool) Error!void {
         const u = r.p.u;
+        const ty = wide.valueType(&u.types, whole_);
         switch (u.types.kind(ty)) {
             .array => {
+                if (u.types.node(ty).flags.unknown) return;
                 const of = u.types.node(ty).a;
                 const size = (try layout.sizeOf(u, of, u.tree(i).loc)).size;
                 for (0..@intCast(u.types.arrayLen(ty))) |k| try r.clear(i, at.plus(k * size), of);
@@ -906,8 +1021,9 @@ pub const Runner = struct {
         }
         if (!assigns) try r.begins(i, to, class);
     }
-    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, ty: Type, part: bool) Error!void {
+    fn copyPart(r: *Runner, i: u32, assigns: bool, moves: bool, to: Address, from: Address, whole_: Type, part: bool) Error!void {
         const u = r.p.u;
+        const ty = wide.valueType(&u.types, whole_);
         switch (u.types.kind(ty)) {
             .array => {
                 const of = u.types.node(ty).a;
@@ -989,8 +1105,9 @@ pub const Runner = struct {
         const p = r.p;
         const u = p.u;
         try r.step(i);
-        const t = u.tree(i).*;
+        var t = u.tree(i).*;
         if (t.flags.dependent) return r.fail(i, "this value depends on a template parameter");
+        if (t.category == .prvalue) t.ty = wide.valueType(&u.types, t.ty);
         if (t.op == .postfix or (t.op == .assign and t.category == .prvalue)) if (u.types.kind(u.tree(t.a).ty) == .atomic) return r.fail(i, "changing an _Atomic object in a constant is not supported yet");
         const is_object = u.types.kind(t.ty) == .record or u.types.kind(t.ty) == .array;
         if (is_object and t.category == .prvalue and t.op != .paren and t.op != .throw) {
@@ -1007,7 +1124,7 @@ pub const Runner = struct {
             .int => return .{ .int = wrap(p, t.ty, @bitCast(exprs.integerOf(&t))) },
             .real => return .{ .real = u.reals.at(t.a).* },
             .null_ptr => return .{ .address = .{} },
-            .label_address => return .{ .address = .{ .offset = t.a } },
+            .label_address => return .{ .address = .{ .offset = u.decl(t.a).x } },
             .string => return .{ .address = .{ .base = .string, .x = i } },
             .paren => return r.eval(t.a),
             .name => return r.name(i, t.a),
@@ -1017,7 +1134,8 @@ pub const Runner = struct {
                 if (u.decl(t.b).kind != .field) return r.name(i, t.b);
                 const o = try r.eval(t.a);
                 if (o != .address) return r.fail(i, "this is no constant");
-                if (o.address.isNull()) return r.fail(i, "a null pointer is followed");
+                // `(size_t)&((T *)0)->x` only counts; nothing is read there.
+                if (o.address.isNull() and !((u.options.c or p.folding) and !u.types.isRef(u.decl(t.b).ty))) return r.fail(i, "a null pointer is followed");
                 return r.fieldOf(i, o.address, t.b);
             },
             .unary => return r.unary(i, &t),
@@ -1067,6 +1185,9 @@ pub const Runner = struct {
                 try r.store(i, .{ .address = at }, ty, v);
                 return .{ .address = at };
             },
+            .record => return .{ .address = .{ .base = .record, .x = t.a } },
+            .block_literal => return if (blocks.isGlobal(u, t.a)) .{ .address = .{ .base = .record, .x = try u.record(.block_literal, t.a, 0) } } else r.fail(i, "a block that captures something is no constant"),
+            .compound_literal => return if (u.decl(t.a).flags.static) .{ .address = .{ .base = .decl, .x = t.a } } else r.fail(i, "this is no constant"),
             .default_arg => return r.eval(u.decl(t.a).init),
             .call => return r.call(i, &t, null),
             // Of type void: an empty pack over a comma.
@@ -1085,7 +1206,8 @@ pub const Runner = struct {
                 const mark = p.locals.len;
                 try r.statements(i, &t);
                 const v: Value = if (t.a == none) .nothing else try r.eval(t.a);
-                try r.end(i, mark);
+                // A vector is somewhere among them, until the whole expression ends.
+                if (!vectors.isWide(&u.types, t.ty)) try r.end(i, mark);
                 return v;
             },
             else => return r.fail(i, "this is no constant"),
@@ -1161,6 +1283,7 @@ pub const Runner = struct {
         const v = try r.eval(i);
         return switch (v) {
             .int => |x| x != 0,
+            .address => |a| if (mayBeMissing(r.p.u, a)) r.fail(i, "whether this weak symbol is there is known only when the program runs") else !a.isNull() or a.offset != 0,
             else => r.fail(i, "this is no constant"),
         };
     }
@@ -1187,19 +1310,25 @@ pub const Runner = struct {
     pub fn whole(r: *Runner, i: u32, ty: Type, x: i128) Error!Value {
         const y = wrap(r.p, ty, x);
         const v = check.valueType(r.p, ty);
-        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4) return r.fail(i, "this overflows");
+        // In C it is only a bad idea: the value is what the processor gives.
+        if (r.p.u.types.isSigned(v) and y != x and r.p.u.types.rank(v) >= 4 and !r.p.u.options.c) return r.fail(i, "this overflows");
         return .{ .int = y };
     }
 
     pub fn round(r: *const Runner, ty: Type, x: f128) f128 {
         return switch (r.p.u.types.kind(ty)) {
-            .float16 => @floatCast(@as(f16, @floatCast(x))),
+            .fp16, .float16 => @floatCast(@as(f16, @floatCast(x))),
             .float => @floatCast(@as(f32, @floatCast(x))),
-            .double => @floatCast(@as(f64, @floatCast(x))),
+            .double => if (r.p.u.target.doubleSize() == 4) @floatCast(@as(f32, @floatCast(x))) else @floatCast(@as(f64, @floatCast(x))),
             .ldouble => switch (r.p.u.target.longDoubleBits()) {
+                32 => @floatCast(@as(f32, @floatCast(x))),
                 64 => @floatCast(@as(f64, @floatCast(x))),
                 80 => @floatCast(@as(f80, @floatCast(x))),
-                else => x,
+                else => if (r.p.u.target.twoDoubles()) blk: {
+                    const high: f64 = @floatCast(x);
+                    if (!std.math.isFinite(high)) break :blk high;
+                    break :blk @as(f128, high) + @as(f64, @floatCast(x - high));
+                } else x,
             },
             else => x,
         };
@@ -1287,7 +1416,10 @@ pub const Runner = struct {
     pub fn arithmetic(r: *Runner, i: u32, k: Kind, a: Value, b: Value, ty: Type, result: Type) Error!Value {
         const p = r.p;
         const u = p.u;
-        if (a == .address or b == .address) return r.pointers(i, k, a, b, ty);
+        if (a == .address or b == .address) {
+            if (u.types.isInteger(ty) or u.types.kind(ty) == .enum_) return r.linked(i, k, a, b, result);
+            return r.pointers(i, k, a, b, ty);
+        }
         if (a == .real and b == .real) {
             const x = a.real;
             const y = b.real;
@@ -1295,7 +1427,8 @@ pub const Runner = struct {
                 .plus => x + y,
                 .minus => x - y,
                 .star => x * y,
-                .slash => if (y == 0) return r.fail(i, "a division by zero") else x / y,
+                // Static data has what the processor gives: infinity, or no number.
+                .slash => if (y == 0 and !p.folding) return r.fail(i, "a division by zero") else x / y,
                 .equal_equal => return .{ .int = @intFromBool(x == y) },
                 .bang_equal => return .{ .int = @intFromBool(x != y) },
                 .less => return .{ .int = @intFromBool(x < y) },
@@ -1330,8 +1463,10 @@ pub const Runner = struct {
             },
             .less_less, .greater_greater => {
                 const bits = u.types.intBits(check.valueType(p, result));
-                if (y < 0 or y >= bits) return r.fail(i, "a shift by more bits than the number has");
-                const n: u7 = @intCast(y);
+                const far = y < 0 or y >= bits;
+                // As Clang has it in static data of C.
+                if (far and !(u.options.c and p.folding and std.math.isPowerOfTwo(bits))) return r.fail(i, "a shift by more bits than the number has");
+                const n: u7 = @intCast(if (far) y & (bits - 1) else y);
                 if (k == .less_less) return .{ .int = wrap(p, result, @bitCast(ux << n)) };
                 return .{ .int = if (isUnsigned128(p, result)) @bitCast(ux >> n) else x >> n };
             },
@@ -1350,6 +1485,48 @@ pub const Runner = struct {
         }
     }
 
+    /// `a` and `b` are integers, and at least one is an address: see `folded`.
+    fn linked(r: *Runner, i: u32, k: Kind, a: Value, b: Value, result: Type) Error!Value {
+        const p = r.p;
+        const t = &p.u.types;
+        if (a == .address and b == .address) {
+            if (!a.address.sameObject(b.address)) return r.fail(i, "how far apart these addresses are is no constant");
+            const x = a.address.offset;
+            const y = b.address.offset;
+            return .{ .int = switch (k) {
+                .minus => wrap(p, result, @as(i128, x) - y),
+                .caret => if (x == y) 0 else return r.fail(i, "this is no constant"),
+                .equal_equal => @intFromBool(x == y),
+                .bang_equal => @intFromBool(x != y),
+                .less => @intFromBool(x < y),
+                .less_equal => @intFromBool(x <= y),
+                .greater => @intFromBool(x > y),
+                .greater_equal => @intFromBool(x >= y),
+                else => return r.fail(i, "this is no constant"),
+            } };
+        }
+        const at = if (a == .address) a.address else b.address;
+        const other = if (a == .address) b else a;
+        if (other != .int) return r.fail(i, "this is no constant");
+        const n: i64 = @truncate(wrap(p, t.differenceType(), other.int));
+        var x = at;
+        switch (k) {
+            .plus => x.offset +%= n,
+            .minus => if (a == .address) {
+                x.offset -%= n;
+            } else return r.fail(i, "this is no constant"),
+            .pipe, .caret => if (n != 0) return r.fail(i, "the bits of an address are no constant"),
+            .star => if (n != 1) return r.fail(i, "this is no constant"),
+            .equal_equal, .bang_equal => {
+                if (n != 0 or at.offset != 0) return r.fail(i, "this is no constant");
+                if (mayBeMissing(p.u, at)) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
+                return .{ .int = @intFromBool(k == .bang_equal) };
+            },
+            else => return r.fail(i, "this is no constant"),
+        }
+        return .{ .address = x };
+    }
+
     fn pointers(r: *Runner, i: u32, k: Kind, a: Value, b: Value, ty: Type) Error!Value {
         const u = r.p.u;
         const where = u.tree(i).loc;
@@ -1359,6 +1536,7 @@ pub const Runner = struct {
             const same = x.sameObject(y);
             switch (k) {
                 .equal_equal, .bang_equal => {
+                    if ((x.isNull() and mayBeMissing(u, y)) or (y.isNull() and mayBeMissing(u, x))) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                     const equal = same and x.offset == y.offset;
                     return .{ .int = @intFromBool(equal == (k == .equal_equal)) };
                 },
@@ -1391,8 +1569,17 @@ pub const Runner = struct {
         const p = r.p;
         const u = p.u;
         const t = &u.types;
-        const from = t.unatomic(from_);
-        const to = t.unatomic(to_);
+        const from = t.valueOf(from_);
+        const to = t.valueOf(to_);
+        const stored = t.unatomic(to_);
+        if (t.kind(stored) == .other_pointer) {
+            var x = try r.convert(i, v, from, to);
+            if (x != .address) return x;
+            if (!x.address.isNull()) return r.fail(i, "an address in a constant pointer of another width is not supported");
+            const low: u32 = @truncate(@as(u64, @bitCast(x.address.offset)));
+            x.address.offset = if (t.node(stored).flags.unsigned) low else @as(i32, @bitCast(low));
+            return x;
+        }
         if (from.sameBare(to)) return v;
         if (t.kind(to) == .void) return .nothing;
         if (vectors.isWide(t, from)) return wide.number(r, i, v, from, to);
@@ -1411,6 +1598,7 @@ pub const Runner = struct {
                 if (t.kind(to) == .bool) return .{ .int = @intFromBool(x != 0) };
                 if (integral) {
                     const y = @trunc(x);
+                    if (u.options.c and p.folding) return .{ .int = nearest(p, to, y) };
                     if (!(y > -0x1p127 and y < 0x1p127)) return r.fail(i, "this number is out of range");
                     const n: i128 = @intFromFloat(y);
                     if (wrap(p, to, n) != n) return r.fail(i, "this number is out of range");
@@ -1418,6 +1606,7 @@ pub const Runner = struct {
                 }
             },
             .address => |a| {
+                if (t.kind(to) == .bool and mayBeMissing(u, a)) return r.fail(i, "whether this weak symbol is there is known only when the program runs");
                 if (t.kind(to) == .bool) return .{ .int = @intFromBool(!a.isNull() or a.offset != 0) };
                 if (t.kind(to) == .pointer or t.kind(to) == .nullptr or t.kind(to) == .member_ptr) return v;
             },
@@ -1426,11 +1615,27 @@ pub const Runner = struct {
         return r.fail(i, "this conversion in a constant is not supported");
     }
 
+    /// The number of type `ty` next to `x`, a whole one; 0 for what is no number.
+    fn nearest(p: *const Parser, ty: Type, x: f128) i128 {
+        const v = check.valueType(p, ty);
+        const signed = p.u.types.isSigned(v);
+        const bits: u8 = @intCast(@min(p.u.types.intBits(v) - @intFromBool(signed), 127));
+        const high = @as(i128, @intCast((@as(u128, 1) << @intCast(bits)) - 1));
+        const low = if (signed) -high - 1 else 0;
+        if (std.math.isNan(x)) return 0;
+        if (x >= @as(f128, @floatFromInt(high))) return high;
+        if (x <= @as(f128, @floatFromInt(low))) return low;
+        return @intFromFloat(x);
+    }
+
     fn cast(r: *Runner, i: u32, t: *const unit.Tree) Error!Value {
         const u = r.p.u;
         if (t.sub == @backingInt(unit.CastKind.bit)) return memory.bitCast(r, i, t, null);
         const from = u.tree(t.a);
         const v = try r.eval(t.a);
+        if ((r.p.folding or u.options.c) and from.category == .prvalue and t.category == .prvalue) {
+            if (try r.folded(v, from.ty, t.ty, t.sub == @backingInt(unit.CastKind.reinterpret))) |x| return x;
+        }
         if (t.sub == @backingInt(unit.CastKind.reinterpret) or t.sub == @backingInt(unit.CastKind.dynamic)) return r.fail(i, "this cast is not allowed in a constant");
         if (u.types.kind(t.ty) == .void) return .nothing;
         // Arrays and functions become pointers.
@@ -1443,7 +1648,37 @@ pub const Runner = struct {
         }
         // Lvalues stay where they are, or give their value.
         if (t.category != .prvalue) return r.moved(i, v, from.ty, t.ty);
+        if (r.p.folding and u.options.c) if (rules.literalValue(r.p, t.a, from.ty)) |e| return r.convert(i, try r.eval(e), from.ty, t.ty);
         return r.convert(i, try r.load(t.a, v, from.ty), from.ty, t.ty);
+    }
+
+    /// The casts between numbers and pointers that need no code: `(void *)-1`, `(long)(void *)1`,
+    /// and with `again` those from one pointer to another. Null: another cast.
+    ///
+    /// An address may also be an integer as wide as a pointer, but only in static data, `Parser.folding`:
+    /// there the linker writes it. It stays an `address` then, and `linked` computes with it.
+    fn folded(r: *Runner, v: Value, from: Type, to: Type, again: bool) Error!?Value {
+        const p = r.p;
+        const t = &p.u.types;
+        const pointer = t.kind(to) == .pointer;
+        switch (v) {
+            .int => |x| {
+                if (!pointer or !(t.isInteger(from) or t.kind(from) == .enum_)) return null;
+                return .{ .address = .{ .offset = @truncate(wrap(p, t.differenceType(), x)) } };
+            },
+            .address => |a| {
+                const number = t.isInteger(from) or t.kind(from) == .enum_;
+                if (t.kind(from) != .pointer and !number) return null;
+                if (pointer) return if (again or number) v else null;
+                if (t.kind(to) == .bool or !(t.isInteger(to) or t.kind(to) == .enum_)) return null;
+                if (!a.isNull()) {
+                    // What it is is known to the linker only.
+                    return if (p.folding and t.intBits(check.valueType(p, to)) == @as(u32, p.u.target.word()) * 8) v else null;
+                }
+                return .{ .int = wrap(p, to, wrap(p, t.sizeType(), a.offset)) };
+            },
+            else => return null,
+        }
     }
 
     /// An address of a `from`, now of a `to`: a base, a class made from it, or the same with other qualifiers.
@@ -1516,6 +1751,7 @@ pub const Runner = struct {
         const args = u.list(l);
         if (x.deleted) return r.fail(i, "a deleted function is called");
         // A lambda as a pointer to a function.
+        if (lambdas.wayOf(u, f)) |way| if (way != .usual and way != u.types.funcInfo(u.decl(u.decl(f).a).ty).convention) return r.fail(i, "this is no constant");
         if (x.synthesized and x.role == .conversion) return .{ .address = .{ .base = .decl, .x = u.decl(f).a } };
         const inherited = u.decl(f).a != none;
         if (x.synthesized and !inherited and classes.isCopyLike(u, f)) {
@@ -1546,7 +1782,7 @@ pub const Runner = struct {
         const p = r.p;
         const u = p.u;
         const where = u.tree(i).loc;
-        if (!u.decl(f).flags.constexpr) return p.failAt(where, "'{s}' is not constexpr", u.decl(f).name);
+        if (!u.decl(f).flags.constexpr) return p.failAt(where, if (u.options.c) "a call of '{s}' is no constant" else "'{s}' is not constexpr", u.decl(f).name);
         if (r.depth >= max_depth) return r.fail(i, "functions call each other too deeply in this constant");
         try template.define(p, f, where);
         if (u.funcOf(f).body == none) try stmts.functionBody(p, f);
@@ -1634,6 +1870,7 @@ pub const Runner = struct {
         const args = u.list(t.b);
         if (builtins.has(b)) return builtins.value(r, i, t, b);
         if (try wide.reduce(r, i, t, b)) |v| return v;
+        if (b == .general_function) return wide.elementwise(r, i, t, null);
         if (b == .__builtin_add_overflow or b == .__builtin_sub_overflow or b == .__builtin_mul_overflow) return overflow.value(r, i, t, b);
         switch (b) {
             .__builtin_is_constant_evaluated => return .{ .int = 1 },
@@ -1668,7 +1905,7 @@ pub const Runner = struct {
                 // Those that take instructions alone; atomics.sig.
                 const n = try r.eval(args[0]);
                 if (n != .int) return r.fail(i, "this is no constant");
-                return .{ .int = @intFromBool(n.int == 1 or n.int == 2 or n.int == 4 or n.int == 8) };
+                return .{ .int = @intFromBool(!r.p.u.target.locks and (n.int == 1 or n.int == 2 or n.int == 4 or n.int == 8)) };
             },
             .__builtin_strlen => {
                 const v = try r.eval(args[0]);
@@ -1736,6 +1973,8 @@ pub const Runner = struct {
                 return .{ .int = @ctz(x) };
             },
             .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll => return .{ .int = @popCount(x) },
+            .__builtin_parity, .__builtin_parityl, .__builtin_parityll => return .{ .int = @popCount(x) & 1 },
+            .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => return .{ .int = if (x == 0) 0 else @as(i128, @ctz(x)) + 1 },
             else => return r.fail(i, "this function is no constant"),
         }
     }

@@ -25,6 +25,7 @@ const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
 const sel = @import("select.sig");
 pub const as = @import("wasm_asm.sig");
+pub const vector = @import("wasm_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -873,8 +874,8 @@ fn layout(f: *Func, conf: *const Config, uses: []const u32) Error!Layout {
         };
     }
     var size: u64 = 0;
-    for ([_]bool{ false, true }) |top| for (f.slots[0..f.ns]) |*x| {
-        if (!x.used or x.top != top) continue;
+    for (0..ir.Slot.ranks) |rank| for (f.slots[0..f.ns]) |*x| {
+        if (!x.used or x.rank() != rank) continue;
         const a = @as(u32, 1) << @intCast(x.log2_align);
         r.@"align" = @max(r.@"align", a);
         size = std.mem.alignForward(u64, size, a);
@@ -2113,6 +2114,24 @@ fn Shape(comptime Sink: type) type {
                     try e.op(.v128_bitselect);
                 },
 
+                .machine => {
+                    const what = vector.opOf(i.imm);
+                    if (what == .v128_const) {
+                        const lo = &f.insts[i.a];
+                        const hi = &f.insts[i.b];
+                        if (lo.op != .iconst or hi.op != .iconst) return e.conf.no("a vector out of two numbers");
+                        return e.out(.{ .op = what, .imm = lo.imm, .high = hi.imm });
+                    }
+                    for ([_]V{ i.a, i.b, i.c }) |x| if (x != none) try e.value(x);
+                    switch (as.immOf(what)) {
+                        .lane => try e.out(.{ .op = what, .aux = i.scale }),
+                        .lanes => {
+                            const x = vector.lanes(i);
+                            try e.out(.{ .op = what, .imm = x[0], .high = x[1] });
+                        },
+                        else => try e.op(what),
+                    }
+                },
                 .lea => _ = try e.address(i, true),
                 .load => {
                     const off = try e.address(i, false);

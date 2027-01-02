@@ -189,12 +189,13 @@ const Expander = struct {
                 .riscv64, .riscv32 => try x.riscvOperand(q, m),
                 .s390x => try x.zOperand(q, m),
                 .mips, .mipsel, .mips64, .mips64el => try x.mipsOperand(q, m),
-                .loongarch64 => try x.loongarchOperand(q, m),
+                .loongarch64, .loongarch32 => try x.loongarchOperand(q, m),
                 .arm, .thumb => try x.arm32Operand(q, m),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try x.ppcOperand(q, m),
                 .sparc64, .sparc => try x.sparcOperand(q, m),
                 .avr => try x.avrOperand(q, m),
                 .m68k => try x.m68kOperand(q, m),
+                .bpfel, .bpfeb => try x.bpfOperand(q, m),
                 .wasm32, .wasm64 => try x.wasmOperand(q, m),
             }
         }
@@ -298,6 +299,7 @@ const Expander = struct {
                         8 => "qword ptr ",
                         16 => "xmmword ptr ",
                         32 => "ymmword ptr ",
+                        64 => "zmmword ptr ",
                         else => "",
                     });
                     if (mem.segment.len > 0) try x.print("{s}:", .{mem.segment});
@@ -374,9 +376,14 @@ const Expander = struct {
                     if (vec) return x.fail("'{s}' cannot hold an address", .{name});
                     return x.print("[x{d}]", .{n});
                 }
+                // The second of two registers.
+                if (m == 'H') {
+                    if (n > @as(u8, if (vec) 30 else 29)) return x.fail("no register follows '{s}'", .{name});
+                    return x.print("{c}{d}", .{ @as(u8, if (vec) 'v' else 'x'), n + 1 });
+                }
                 // Without a modifier all of the register, whatever the size of the value.
                 const letter: u8 = if (m == 0) (if (vec) 'v' else 'x') else m;
-                const known: []const u8 = if (vec) "bhsdq" else "wx";
+                const known: []const u8 = if (vec) "bhsdqz" else "wx";
                 if (m != 0 and std.mem.indexOfScalar(u8, known, m) == null) return x.fail("'{s}' has no modifier '{c}'", .{ name, m });
                 try x.print("{c}{d}", .{ letter, n });
             },
@@ -487,6 +494,12 @@ const Expander = struct {
             .reg => |name| switch (m) {
                 0, 'z' => try x.put(name),
                 'i' => {},
+                // The second of two registers.
+                'N' => {
+                    const n = @import("riscv.sig").dwarf(name) orelse return x.fail("'{s}' is not a register", .{name});
+                    if (n & 31 == 31) return x.fail("no register follows '{s}'", .{name});
+                    try x.print("{c}{d}", .{ @as(u8, if (n < 32) 'x' else if (n < 64) 'f' else 'v'), (n & 31) + 1 });
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -515,16 +528,18 @@ const Expander = struct {
                 const n = @import("mips.sig").register(name, wide) orelse return x.fail("'{s}' is not a register", .{name});
                 switch (m) {
                     0, 'z' => try x.put(name),
+                    // The register of MSA whose first half it is.
+                    'w' => if (n < 32) return x.fail("the modifier 'w' needs a register for floats", .{}) else try x.print("$w{d}", .{n - 32}),
                     // The parts of a number in two registers.
                     'D' => try x.print("${d}", .{n + 1}),
-                    'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.arch.isBig())}),
-                    'M' => try x.print("${d}", .{n + @intFromBool(!x.o.target.arch.isBig())}),
+                    'L' => try x.print("${d}", .{n + @intFromBool(x.o.target.isBig())}),
+                    'M' => try x.print("${d}", .{n + @intFromBool(!x.o.target.isBig())}),
                     else => return x.fail("a register has no modifier '{c}'", .{m}),
                 }
             },
             .mem => |mem| {
                 if (mem.index.len > 0 or mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
-                const big = x.o.target.arch.isBig();
+                const big = x.o.target.isBig();
                 const more: i64 = switch (m) {
                     0 => 0,
                     'D' => 4,
@@ -550,7 +565,13 @@ const Expander = struct {
             },
             .symbol => |s| try x.symbol(s.name, s.addend),
             .reg => |name| switch (m) {
-                0, 'r' => try x.print("%{s}", .{name}),
+                // H, L: the upper and the lower half of a number in two registers.
+                0, 'r', 'H' => try x.print("%{s}", .{name}),
+                'L', 'R' => {
+                    const n = @import("sparc64.sig").general(name) orelse return x.fail("the modifier '{c}' needs a general register", .{m});
+                    if (n & 1 != 0) return x.fail("'%{s}' is not the first of two registers", .{name});
+                    try x.print("%{c}{d}", .{ "goli"[n / 8], (n & 7) + 1 });
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -583,6 +604,11 @@ const Expander = struct {
                     const n = @import("s390x.sig").register(name) orelse return x.fail("the modifier 'N' needs a register", .{});
                     try x.print("%{c}{d}", .{ name[0], n + 1 });
                 },
+                // The register for vectors that a float is in.
+                'v' => {
+                    if (name.len < 2 or (name[0] != 'f' and name[0] != 'v')) return x.fail("the modifier 'v' needs a register for vectors", .{});
+                    try x.print("%v{s}", .{name[1..]});
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -591,6 +617,8 @@ const Expander = struct {
                     0 => if (mem.index.len > 0) try x.print("{d}(%{s},%{s})", .{ mem.disp, mem.index, mem.base }) else try x.print("{d}(%{s})", .{ mem.disp, mem.base }),
                     // The parts of an address, for an instruction with a length.
                     'O' => try x.print("{d}", .{mem.disp}),
+                    // The second half of 16 bytes.
+                    'N' => try x.print("{d}(%{s})", .{ mem.disp + 8, mem.base }),
                     'R' => try x.print("%{s}", .{mem.base}),
                     'S' => try x.print("{d}(%{s})", .{ mem.disp, mem.base }),
                     else => return x.fail("a place in memory has no modifier '{c}'", .{m}),
@@ -614,6 +642,12 @@ const Expander = struct {
             .reg => |name| switch (m) {
                 0, 'z' => try x.put(name),
                 'i' => {},
+                // The register of LSX and of LASX whose first part it is.
+                'w', 'u' => {
+                    const n = @import("loongarch.sig").dwarf(name) orelse 0;
+                    if (n < 32 or n > 63) return x.fail("the modifier '{c}' needs a register for floats", .{m});
+                    try x.print("${c}r{d}", .{ @as(u8, if (m == 'w') 'v' else 'x'), n - 32 });
+                },
                 else => return x.fail("a register has no modifier '{c}'", .{m}),
             },
             .mem => |mem| {
@@ -729,6 +763,31 @@ const Expander = struct {
         }
     }
 
+    // ------------------------------------------------------------------- BPF
+
+    /// w: the lower half of a register. A place in memory is `(r1 + 8)`.
+    fn bpfOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
+        const number = @import("bpf.sig").register;
+        switch (q.value) {
+            .label => |name| try x.put(name),
+            .imm => |v| if (m == 0) try x.print("{d}", .{v}) else return x.fail("a number has no modifier '{c}'", .{m}),
+            .symbol => |s| if (m == 0) try x.symbol(s.name, s.addend) else return x.fail("an address has no modifier '{c}'", .{m}),
+            .reg => |name| {
+                const n = number(name) orelse return x.fail("'{s}' is not a register", .{name});
+                switch (m) {
+                    0 => try x.put(name),
+                    'w' => try x.print("w{d}", .{n}),
+                    else => return x.fail("a register has no modifier '{c}'", .{m}),
+                }
+            },
+            .mem => |mem| {
+                if (m != 0) return x.fail("a place in memory has no modifier '{c}'", .{m});
+                if (mem.index.len > 0 or mem.symbol.len > 0 or number(mem.base) == null) return x.fail("this address is not supported", .{});
+                try x.print("({s} {c} {d})", .{ mem.base, @as(u8, if (mem.disp < 0) '-' else '+'), @abs(mem.disp) });
+            },
+        }
+    }
+
     // --------------------------------------------------------------- PowerPC
 
     fn ppcOperand(x: *Expander, q: *const Operand, m: u8) Error!void {
@@ -742,8 +801,14 @@ const Expander = struct {
                 else => return x.fail("a number has no modifier '{c}'", .{m}),
             },
             .symbol => |s| try x.symbol(s.name, s.addend),
+            // A number alone, or `v5`: a register for vectors, which is one of the upper half of VSX's.
             .reg => |name| switch (m) {
-                0 => try x.put(name),
+                0 => try x.put(if (name.len > 1 and name[0] == 'v') name[1..] else name),
+                'x' => {
+                    const v = name.len > 1 and name[0] == 'v';
+                    const n = @import("powerpc.sig").register(name) orelse (std.fmt.parseInt(u32, name[@intFromBool(v)..], 10) catch return x.fail("the modifier 'x' needs a register", .{}));
+                    try x.print("{d}", .{(n & 31) + @as(u32, if (v) 32 else 0)});
+                },
                 'I' => {},
                 // The second one of a pair.
                 'L' => {
@@ -758,6 +823,8 @@ const Expander = struct {
                 if (mem.base.len == 0 or mem.symbol.len > 0) return x.fail("this address is not supported", .{});
                 switch (m) {
                     0 => if (mem.index.len > 0) return x.fail("an index needs an instruction of its own", .{}) else try x.print("{d}({s})", .{ mem.disp, mem.base }),
+                    // The second word.
+                    'L' => if (mem.index.len > 0) return x.fail("an index needs an instruction of its own", .{}) else try x.print("{d}({s})", .{ mem.disp + 4, mem.base }),
                     'y' => if (mem.index.len > 0) try x.print("{s},{s}", .{ mem.base, mem.index }) else if (mem.disp == 0) try x.print("0,{s}", .{mem.base}) else return x.fail("this address is not supported", .{}),
                     // `lwz%U1%X1`: with update, with an index.
                     'U' => {},
@@ -897,6 +964,31 @@ test "operands of ARM64" {
     };
     try expectText("mov w3, x3", "mov %w0, %0", &ops, .{ .target = elf });
     try expectText("fmov d7, xzr; ldr q7, [x1, #16]; mov v7.16b, #0", "fmov %d1, %x3; ldr %q1, %2; mov %1.16b, #%3", &ops, .{ .target = elf });
+}
+
+test "values in two registers" {
+    const Case = struct { types.Arch, []const u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ .aarch64, "x4", "ldp %0, %H0", "ldp x4, x5" },
+        .{ .arm, "r4", "ldrd %Q0, %R0, %H0", "ldrd r4, r5, r5" },
+        .{ .riscv32, "x10", "lw %0; lw %N0", "lw x10; lw x11" },
+        .{ .mips, "$4", "%0 %D0 %L0 %M0", "$4 $5 $5 $4" },
+        .{ .mipsel, "$4", "%0 %D0 %L0 %M0", "$4 $5 $4 $5" },
+        .{ .powerpc, "4", "lwz %L0", "lwz 5" },
+        .{ .powerpc64le, "v4", "vor %0; xxlor %x0", "vor 4; xxlor 36" },
+        .{ .powerpc64le, "4", "fmr %0; xxlor %x0", "fmr 4; xxlor 4" },
+        .{ .s390x, "r4", "mlgr %0,%N0", "mlgr %r4,%r5" },
+        .{ .sparc, "o0", "%H0 %L0 %R0", "%o0 %o1 %o1" },
+        .{ .m68k, "d2", "%0:%R0", "%d2:%d3" },
+        // The same register for a float and for a vector.
+        .{ .aarch64, "v4", "%z0.s %q0", "z4.s q4" },
+        .{ .loongarch64, "$f4", "%0 %w0 %u0", "$f4 $vr4 $xr4" },
+        .{ .mips64el, "$f4", "%0 %w0", "$f4 $w4" },
+        .{ .s390x, "f4", "%0 %v0", "%f4 %v4" },
+        .{ .s390x, "v20", "%0 %v0", "%v20 %v20" },
+        .{ .x86_64, "zmm20", "%x0 %t0 %g0", "%xmm20 %ymm20 %zmm20" },
+        .{ .x86_64, "k3", "%{%0%}", "{%k3}" },
+    }) |c| try expectText(c[3], c[2], &.{.{ .value = .{ .reg = c[1] }, .size = 8 }}, .{ .target = .{ .arch = c[0], .format = .elf } });
 }
 
 test "assembled in place" {

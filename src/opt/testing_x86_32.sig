@@ -425,8 +425,9 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
             .mfence => {},
             .push => try c.push(try c.arg(i.b, .i32)),
             .pop => {
-                if (i.b != .reg) return error.Unsupported;
-                try c.set(i.b.reg, .i32, try c.pop());
+                const x = try c.pop();
+                // The address counts from where the stack pointer is now.
+                if (i.b == .mem) try c.m.store(c.addr(i.b.mem), .i32, .{ x, 0, 0, 0 }) else if (i.b == .reg) try c.set(i.b.reg, .i32, x) else return error.Unsupported;
             },
             .probe => {
                 const to = try c.reg(i.d, .i32);
@@ -492,6 +493,7 @@ pub fn simulate(p: *const Program, s: *ir.Scratch, conf: x86.Config, conv: Conve
                 };
             },
             .ud2 => return error.Trap,
+            .endbr => {},
             .sym => try c.set(i.d, .i32, c.symbol(i.aux) +% @as(u32, @truncate(@as(u64, @bitCast(i.imm))))),
 
             .fmov => (try c.vec(i.d)).* = try c.vector(i.b, i.ty),
@@ -658,6 +660,8 @@ pub fn check(mem: []align(16) u8, seed: u64, stats: *testing.Stats, w: ?*std.Io.
         .popcnt = more,
         .lzcnt = more,
         .bmi = more,
+        .landing = more,
+        .twice = more,
         .in_align = if (windows) 4 else 16,
         .call_align = if (windows) 4 else 16,
         .pop = if (conv.pops) Convention.param_size else 0,

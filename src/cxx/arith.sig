@@ -6,12 +6,16 @@ const std = @import("std");
 const opt = @import("opt");
 const lex = @import("lex.sig");
 const lower = @import("lower.sig");
+const ubsan = @import("ubsan.sig");
+const half16 = @import("half.sig");
+const long_soft = @import("long_soft.sig");
+const twin = @import("twin.sig");
 const ir = opt.ir;
 const V = ir.V;
 const Ty = ir.Ty;
 const Cc = ir.Cc;
 const Loc = ir.Loc;
-const none = ir.none;
+const m68k_long = opt.m68k_long;
 const Kind = lex.Kind;
 const Lower = lower.Lower;
 const Error = lower.Error;
@@ -38,14 +42,15 @@ pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
             const v = try l.conv(.fptosi, wide, t, x.v);
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
-        .x87 => return l.wrap(try l.x87ToInt(x.at, to), to, null),
+        .x87 => return l.wrap(if (long_soft.on(l)) try long_soft.toInt(l, x, to) else if (l.m.arch == .m68k) try m68k_long.toInt(l, x.at, to.ty, to.signed, try l.temp(8, 8)) else try l.x87ToInt(x.at, to), to, null),
         .quad => {
             const name = if (to.ty.size() == 8) (if (to.signed) "__fixtfdi" else "__fixunstfdi") else if (to.signed or to.ty.size() < 4) "__fixtfsi" else "__fixunstfsi";
             const r: Rep = if (to.ty.size() == 8) i64_rep else i32_rep;
             const v = (try l.callNamed(name, r, &.{x}, &.{.quad})).v;
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
-        .half => return l.toInt(.{ .v = try l.halfToFloat(x.v) }, .{ .flt = .f32 }, to),
+        .twin => return l.wrap(try twin.toInt(l, x, to), to, null),
+        .half => return l.toInt(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
         .none, .mem => return error.Unsupported,
     }
 }
@@ -74,7 +79,7 @@ pub fn toWide(l: *Lower, x: Value, from: Rep, to: Int) Error![2]V {
             return l.wrapWide(.{ lo, if (i.signed) try l.binc(.sar, .i64, lo, 63) else try l.con(.i64, 0) }, to);
         },
         .wide => return l.wrapWide(x.pair, to),
-        .flt, .x87, .quad => {
+        .flt, .x87, .quad, .twin => {
             const name = switch (from) {
                 .flt => |t| if (t == .f32) (if (to.signed) "__fixsfti" else "__fixunssfti") else if (to.signed) "__fixdfti" else "__fixunsdfti",
                 .x87 => if (to.signed) "__fixxfti" else "__fixunsxfti",
@@ -82,6 +87,7 @@ pub fn toWide(l: *Lower, x: Value, from: Rep, to: Int) Error![2]V {
             };
             return l.wrapWide((try l.callNamed(name, .{ .wide = to }, &.{x}, &.{from})).pair, to);
         },
+        .half => return l.toWide(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
         else => return error.Unsupported,
     }
 }
@@ -121,10 +127,7 @@ pub fn u64ToFloat(l: *Lower, x: V, t: Ty) Error!V {
     return l.load(t, try l.slotRef(slot), false);
 }
 
-pub fn halfToFloat(l: *Lower, x: V) Error!V {
-    _ = x;
-    return l.fail("arithmetic with 16-bit floats is not supported yet");
-}
+// ---- from any to any ----
 
 pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
     switch (to) {
@@ -140,19 +143,33 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .wide => |i| return l.callNamed(if (t == .f32) (if (i.signed) "__floattisf" else "__floatuntisf") else if (i.signed) "__floattidf" else "__floatuntidf", to, &.{x}, &.{from}),
             .flt => |s| return .{ .v = if (s == t) x.v else try l.conv(if (t == .f64) .fpext else .fptrunc, t, s, x.v) },
             .x87 => {
+                if (long_soft.on(l)) return long_soft.toFloat(l, x, t);
+                if (l.m.arch == .m68k) return .{ .v = try m68k_long.toFloat(l, t, x.at, try l.temp(8, 8)) };
                 const d = try l.temp(8, 8);
                 try l.x87(if (t == .f32) "\tfldt (%rcx)\n\tfstps (%rax)\n" else "\tfldt (%rcx)\n\tfstpl (%rax)\n", d, x.at, null);
                 return .{ .v = try l.load(t, d, false) };
             },
             .quad => return l.callNamed(if (t == .f32) "__trunctfsf2" else "__trunctfdf2", to, &.{x}, &.{from}),
-            .half => return .{ .v = try l.halfToFloat(x.v) },
+            .twin => return .{ .v = try twin.toFloat(l, x, t) },
+            .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
             else => return error.Unsupported,
         },
-        .half => switch (from) {
-            .half => return x,
-            else => return .{ .v = try l.halfToFloat(none) },
-        },
+        .half => return .{ .v = try half16.narrow(l, x, from) },
         .x87 => {
+            if (long_soft.on(l)) if (try long_soft.from(l, x, from)) |r| return r;
+            if (l.m.arch == .m68k) {
+                if (from == .x87) return x;
+                const d = try l.temp(12, 4);
+                const s = try l.temp(8, 8);
+                switch (from) {
+                    .flt => |t| try m68k_long.fromFloat(l, t, x.v, s, d),
+                    .int => |i| try m68k_long.fromInt(l, try l.resize(x.v, i, .i64), i.signed or i.ty != .i64, s, d),
+                    .wide => |i| return l.callNamed(if (i.signed) "__floattixf" else "__floatuntixf", to, &.{x}, &.{from}),
+                    .quad => return l.callNamed("__trunctfxf2", to, &.{x}, &.{from}),
+                    else => return error.Unsupported,
+                }
+                return .{ .at = d };
+            }
             const d = try l.temp(16, 16);
             switch (from) {
                 .x87 => return x,
@@ -172,12 +189,15 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 },
                 .wide => |i| return l.callNamed(if (i.signed) "__floattixf" else "__floatuntixf", to, &.{x}, &.{from}),
                 .quad => return l.callNamed("__trunctfxf2", to, &.{x}, &.{from}),
+                .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
                 else => return error.Unsupported,
             }
             return .{ .at = d };
         },
+        .twin => return twin.from(l, x, from),
         .quad => switch (from) {
             .quad => return x,
+            .twin => return l.callNamed("__trunctfkf2", to, &.{x}, &.{from}),
             .flt => |t| return l.callNamed(if (t == .f32) "__extendsftf2" else "__extenddftf2", to, &.{x}, &.{from}),
             .x87 => return l.callNamed("__extendxftf2", to, &.{x}, &.{from}),
             .int => |i| {
@@ -187,6 +207,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
                 return l.callNamed(if (wide) (if (signed) "__floatditf" else "__floatunditf") else if (signed) "__floatsitf" else "__floatunsitf", to, &.{.{ .v = v }}, &.{if (wide) i64_rep else i32_rep});
             },
             .wide => |i| return l.callNamed(if (i.signed) "__floattitf" else "__floatuntitf", to, &.{x}, &.{from}),
+            .half => return l.convert(.{ .v = try half16.widen(l, x.v) }, .{ .flt = .f32 }, to),
             else => return error.Unsupported,
         },
         .mem => return error.Unsupported,
@@ -232,6 +253,7 @@ pub fn truth(l: *Lower, x: Value, rep: Rep) Error!V {
             try l.clear(zero, 16);
             break :blk l.compare(.bang_equal, rep, x, .{ .at = zero });
         },
+        .twin => twin.truth(l, x),
         .none, .mem => error.Unsupported,
     };
 }
@@ -250,6 +272,18 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
         }, t, a.v, b.v) },
         .wide => |i| return .{ .pair = try l.wideArith(op, i, a.pair, b.pair) },
         .x87 => {
+            if (long_soft.on(l)) return long_soft.arith(l, op, a, b);
+            if (l.m.arch == .m68k) {
+                const d = try l.temp(12, 4);
+                try m68k_long.arith(l, switch (op) {
+                    .plus => .add,
+                    .minus => .sub,
+                    .star => .mul,
+                    .slash => .div,
+                    else => return error.Unsupported,
+                }, a.at, b.at, d);
+                return .{ .at = d };
+            }
             const d = try l.temp(16, 16);
             const ins = switch (op) {
                 .plus => "fadd",
@@ -270,14 +304,26 @@ pub fn arith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
             .slash => "__divtf3",
             else => return error.Unsupported,
         }, .quad, &.{ a, b }, &.{ .quad, .quad }),
-        .half => return .{ .v = try l.halfToFloat(none) },
+        .twin => return twin.arith(l, op, a, b),
+        .half => return half16.arith(l, op, a, b),
         .none, .mem => return error.Unsupported,
     }
 }
 
+/// `arith` for an operation of the source, whose operands may be products of the same expression.
+pub fn sourceArith(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!Value {
+    if (rep == .flt and (op == .plus or op == .minus) and l.m.o.contract != .none and
+        // `target("no-fma")` of this function.
+        (l.m.arch != .x86_64 or l.m.features.fma))
+    {
+        if (opt.fuse.join(l.f, if (op == .plus) .fadd else .fsub, rep.flt, a.v, b.v, l.m.o.contract == .all)) |i| return .{ .v = try l.add(i) };
+    }
+    return l.arith(op, rep, a, b);
+}
+
 pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
-    const checked = l.m.o.trap_undefined and i.signed and i.bits == ty.bits() and ty.size() >= 4;
+    const checked = l.site != null and opt.ubsan.overflowCheck(l, i.signed) != null;
     const o: ir.Op = switch (op) {
         .plus => .add,
         .minus => .sub,
@@ -286,30 +332,19 @@ pub fn intArith(l: *Lower, op: Kind, i: Int, a: V, b: V) Error!V {
         .pipe => return l.bin(.@"or", ty, a, b),
         .caret => return l.bin(.xor, ty, a, b),
         .slash, .percent => {
-            if (l.m.o.trap_undefined) {
-                try l.check(try l.cmpc(.eq, ty, b, 0));
-                if (i.signed) {
-                    const low = try l.cmp(.eq, ty, a, try l.con(ty, @as(i64, std.math.minInt(i64)) >> @intCast(64 - ty.bits())));
-                    try l.check(try l.bin(.@"and", .i8, low, try l.cmpc(.eq, ty, b, -1)));
-                }
+            if (l.site) |t| {
+                try opt.ubsan.division(l, i, a, b, t);
+                if (l.traces(.divide)) try opt.coverage.divided(l, i, b);
             }
             const div = op == .slash;
             return l.wrap(try l.bin(if (i.signed) (if (div) .sdiv else .srem) else if (div) .udiv else .urem, ty, a, b), i, null);
         },
-        .less_less => {
-            if (l.m.o.trap_undefined) try l.check(try l.cmpc(.uge, ty, b, i.bits));
-            const r = try l.bin(.shl, ty, a, b);
-            if (checked) try l.check(try l.cmp(.ne, ty, try l.bin(.sar, ty, r, b), a));
-            return l.wrap(r, i, null);
-        },
-        .greater_greater => {
-            if (l.m.o.trap_undefined) try l.check(try l.cmpc(.uge, ty, b, i.bits));
-            return l.bin(if (i.signed) .sar else .shr, ty, a, b);
-        },
+        .less_less => return l.wrap(try l.bin(.shl, ty, a, b), i, null),
+        .greater_greater => return l.bin(if (i.signed) .sar else .shr, ty, a, b),
         else => return error.Unsupported,
     };
-    const r = try l.add(.{ .op = o, .ty = ty, .a = a, .b = b, .flags = .{ .nsw = i.signed and i.bits == ty.bits() and !l.m.o.wrapv and !checked } });
-    if (checked) try l.check(try l.overflows(op, i, a, b, r));
+    const r = try l.add(.{ .op = o, .ty = ty, .a = a, .b = b, .flags = .{ .nsw = i.signed and i.bits == ty.bits() and !l.m.o.wrapv and opt.ubsan.overflowCheck(l, true) == null } });
+    if (checked) try ubsan.result(l, op, i, a, b, r, l.site.?);
     return l.wrap(r, i, null);
 }
 
@@ -430,6 +465,8 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             return l.sel(.i8, same, try l.cmp(low, .i64, a.pair[0], b.pair[0]), try l.cmp(cc, .i64, a.pair[1], b.pair[1]));
         },
         .x87 => {
+            if (long_soft.on(l)) return long_soft.compare(l, cc, a, b);
+            if (l.m.arch == .m68k) return m68k_long.compare(l, cc, a.at, b.at);
             try l.needX87();
             // Unordered sets carry: only "above" and "above or equal" are safe.
             const swap = cc == .ult or cc == .ule;
@@ -456,7 +493,8 @@ pub fn compare(l: *Lower, op: Kind, rep: Rep, a: Value, b: Value) Error!V {
             // Those of SPARC say yes or no.
             return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
-        .half => return l.halfToFloat(none),
+        .twin => return twin.compare(l, cc, a, b),
+        .half => return l.compare(op, .{ .flt = .f32 }, .{ .v = try half16.widen(l, a.v) }, .{ .v = try half16.widen(l, b.v) }),
         .none, .mem => return error.Unsupported,
     }
 }
@@ -477,6 +515,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);
             return .{ .at = d };
         },
+        .twin => return twin.negate(l, x),
         .half => return .{ .v = try l.binc(.xor, .i16, x.v, -0x8000) },
         .none, .mem => return error.Unsupported,
     }

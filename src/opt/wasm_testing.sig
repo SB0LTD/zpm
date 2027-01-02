@@ -8,6 +8,7 @@ const t = @import("testing.sig");
 const ir = opt.ir;
 const wasm = opt.wasm;
 const as = wasm.as;
+const vector_sim = @import("wasm_vector_sim.sig");
 const Ty = ir.Ty;
 const V = ir.V;
 const B = ir.B;
@@ -57,7 +58,7 @@ const Reader = struct {
     const Bad = error{BadCode};
     const known = blk: {
         @setEvalBranchQuota(10_000);
-        var list: [0x400]?as.Op = @splat(null);
+        var list: [0x420]?as.Op = @splat(null);
         for (std.enums.values(as.Op)) |x| if (@backingInt(x) < list.len) {
             list[@backingInt(x)] = x;
         };
@@ -122,7 +123,7 @@ const Reader = struct {
             .i64 => m.imm = try r.signed(64),
             .f32 => m.imm = @bitCast(try r.little(4)),
             .f64 => m.imm = @bitCast(try r.little(8)),
-            .v128 => {
+            .v128, .lanes => {
                 m.imm = @bitCast(try r.little(8));
                 m.high = @bitCast(try r.little(8));
             },
@@ -690,8 +691,34 @@ fn compute(m: as.M, a: t.Val, b: t.Val, c: t.Val) Failure!t.Val {
         .f64x2_div => t.alu(.fdiv, .v2f64, a, b, c),
         .f64x2_pmin => t.alu(.fmin, .v2f64, b, a, c),
         .f64x2_pmax => t.alu(.fmax, .v2f64, b, a, c),
-        else => error.Unsupported,
+        else => {
+            const whole = struct {
+                fn f(x: t.Val) u128 {
+                    return x[0] | (@as(u128, x[1]) << 64);
+                }
+            }.f;
+            const r = try vector_sim.run(m.op, m.aux, @as(u64, @bitCast(m.imm)) | (@as(u128, @as(u64, @bitCast(m.high))) << 64), whole(a), whole(b), whole(c));
+            return .{ @truncate(r), @truncate(r >> 64), 0, 0 };
+        },
     };
+}
+
+/// Runs `f`, which takes an address and gives 0, with vectors, and says what is in memory then.
+pub fn vectors(f: *ir.Func, s: *ir.Scratch) ![t.globals]u8 {
+    const params = [1]Val{wasm.valOf(f.ptr).?};
+    var code: Code = try .init(s, f, &params);
+    var why: []const u8 = "";
+    wasm.generate(f, s, .{ .params = &params, .simd = true, .sat_convert = true, .sign_ext = true, .bulk_memory = true, .why = &why }, &code) catch |e| {
+        if (e == error.Unsupported) std.debug.print("refused: {s}\n", .{why});
+        return e;
+    };
+    var k: Machine = try .init(s, &code, &.{.i64}, .{ .args = &.{}, .two = false });
+    try k.validate(s);
+    fresh(k.m);
+    var trace: u64 = 1;
+    const r = try k.run(&.{.{ @bitCast(base), 0, 0, 0 }}, &trace, 10_000);
+    if (r[0] != 0) return error.WrongMachineCode;
+    return k.m.b[0..t.globals].*;
 }
 
 fn fresh(m: *t.Mem) void {
@@ -1107,7 +1134,7 @@ fn landing(f: *ir.Func, slots: bool) ir.Error!void {
         fn call(g: *ir.Func, b: B, sym: u32, arg: V) ir.Error!V {
             const n: u32 = @intFromBool(arg != none);
             const info = try g.newExtra(ir.Call.words + 2 * n);
-            g.extra[info..][0..ir.Call.words].* = .{ 0, 0, ir.Loc.gp(0), none, 0, 0, 0, n };
+            g.extra[info..][0..ir.Call.words].* = .{ 0, 0, ir.Loc.gp(0), none, 0, 0, 0, none, none, none, none, none, none, n };
             if (n != 0) g.extra[info + ir.Call.words ..][0..2].* = .{ arg, ir.Loc.gp(0) };
             g.has_call = true;
             return g.append(b, .{ .op = .call, .ty = .i64, .aux = sym, .info = info });

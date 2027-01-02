@@ -1,11 +1,12 @@
 //! Instructions of x86-64 and i386, in AT&T and in Intel syntax. x86_table.sig says which forms
 //! each instruction has; the shortest that fits the operands is taken, as the GNU assembler does.
-//! AVX-512 is not in the table and is refused.
+//! What needs an EVEX prefix (AVX-512) is in x86_evex.sig. APX is refused.
 
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
 const table = @import("x86_table.sig");
+const evex = @import("x86_evex.sig");
 
 const Asm = core.Asm;
 const Lex = core.Lex;
@@ -16,12 +17,21 @@ const none = types.none;
 const eql = std.mem.eql;
 const startsWith = std.mem.startsWith;
 
-pub const Prefixes = struct {};
+/// {vex}, {vex3} or {evex} before an instruction.
+pub const Prefixes = struct { form: enum { any, vex, vex3, evex } = .any };
+
+/// `w` is one of those, with its braces.
+pub fn pseudoPrefix(a: *Asm, w: []const u8) Error!void {
+    var buf: [32]u8 = undefined;
+    const n = lower(w, &buf);
+    a.x86_prefix.form = if (eql(u8, n, "{vex}") or eql(u8, n, "{vex2}")) .vex else if (eql(u8, n, "{vex3}")) .vex3 else if (eql(u8, n, "{evex}")) .evex else return a.unsupported("the prefix '{s}' is not supported", .{w});
+}
 
 // -------------------------------------------------------------------- registers
 
-const Class = enum { gp, high, seg, cr, dr, st, mm, xmm, ymm, ip, iz };
-const Reg = struct { class: Class, num: u8, size: u8 };
+/// mask: k0 to k7; tmm: the tiles of AMX
+pub const Class = enum { gp, high, seg, cr, dr, st, mm, xmm, ymm, zmm, mask, tmm, ip, iz };
+pub const Reg = struct { class: Class, num: u8, size: u8 };
 
 const legacy = [8]*const [2]u8{ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" };
 const segments = [6]*const [2]u8{ "es", "cs", "ss", "ds", "fs", "gs" };
@@ -68,7 +78,8 @@ fn byName(w: []const u8) ?Reg {
         return if (n >= 8 and n <= 15) .{ .class = .gp, .num = n, .size = size } else null;
     }
     const banks = [_]struct { []const u8, Class, u8, u8 }{
-        .{ "xmm", .xmm, 16, 16 }, .{ "ymm", .ymm, 32, 16 }, .{ "mm", .mm, 8, 8 },
+        .{ "xmm", .xmm, 16, 32 }, .{ "ymm", .ymm, 32, 32 }, .{ "zmm", .zmm, 64, 32 },
+        .{ "mm", .mm, 8, 8 },     .{ "k", .mask, 8, 8 },    .{ "tmm", .tmm, 64, 8 },
         .{ "cr", .cr, 8, 16 },    .{ "dr", .dr, 8, 16 },    .{ "db", .dr, 8, 16 },
         .{ "st", .st, 10, 8 },
     };
@@ -105,7 +116,9 @@ pub fn dwarf(a: *Asm, w: []const u8) ?u32 {
             return if (long) ([_]u32{ 0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 })[x] else x;
         },
         .ip => return if (long) 16 else 8,
-        .xmm => return (if (long) @as(u32, 17) else 21) + x,
+        // The upper 16 and the masks came later.
+        .xmm, .ymm, .zmm => return if (x > 15) 67 + x - 16 else (if (long) @as(u32, 17) else 21) + x,
+        .mask => return (if (long) @as(u32, 118) else 93) + x,
         .st => return (if (long) @as(u32, 33) else 11) + x,
         .mm => return (if (long) @as(u32, 41) else 29) + x,
         .seg => return (if (long) @as(u32, 50) else 40) + x,
@@ -115,8 +128,8 @@ pub fn dwarf(a: *Asm, w: []const u8) ?u32 {
 
 // -------------------------------------------------------------------- operands
 
-const no_reg: u8 = 0xff;
-const Mem = struct {
+pub const no_reg: u8 = 0xff;
+pub const Mem = struct {
     /// The prefix, 0 without.
     seg: u8 = 0,
     base: u8 = no_reg,
@@ -131,6 +144,10 @@ const Mem = struct {
     mod: Mod = .none,
     /// Bytes, 0 when not said.
     size: u8 = 0,
+    /// The index is a vector register of so many bytes; 0: it is a general one.
+    vector: u8 = 0,
+    /// N of {1toN}
+    copies: u8 = 0,
     /// Intel: neither brackets nor a size; for a jump, where it goes.
     bare: bool = false,
 
@@ -138,11 +155,27 @@ const Mem = struct {
         return m.base == no_reg and m.index == no_reg and !m.rip;
     }
 };
-const Imm = struct { expr: u32, val: ?i64 };
-const Operand = struct {
+pub const Imm = struct { expr: u32, val: ?i64 };
+/// {rn-sae}, {rd-sae}, {ru-sae}, {rz-sae} and {sae}
+pub const Round = enum(u8) { nearest, down, up, zero, sae, none };
+pub const Operand = struct {
     star: bool = false,
+    /// {k1} to {k7}
+    mask: u8 = 0,
+    /// {z}
+    zero: bool = false,
+    /// Of the whole instruction; only in the first operand.
+    round: Round = .none,
     v: union(enum) { reg: Reg, mem: Mem, imm: Imm },
 
+    /// Something that only instructions with an EVEX prefix have.
+    fn special(o: *const Operand) bool {
+        return o.mask != 0 or o.zero or o.round != .none or switch (o.v) {
+            .reg => |r| r.class == .zmm or ((r.class == .xmm or r.class == .ymm) and r.num > 15),
+            .mem => |*m| m.copies != 0 or m.vector == 64 or (m.vector != 0 and m.index > 15),
+            .imm => false,
+        };
+    }
     fn isMem(o: *const Operand) bool {
         return o.v == .mem;
     }
@@ -177,7 +210,6 @@ fn readReg(a: *Asm, l: *Lex) Error!?Reg {
     var buf: [32]u8 = undefined;
     const w = lower(l.word(), &buf);
     var r = byName(w) orelse {
-        if (startsWith(u8, w, "zmm") and small(w[3..]) != null) return a.unsupported("AVX-512 is not supported", .{});
         l.i = save;
         return null;
     };
@@ -189,7 +221,8 @@ fn readReg(a: *Asm, l: *Lex) Error!?Reg {
     }
     const long_only = switch (r.class) {
         .gp => r.size == 8 or r.num > 7 or (r.size == 1 and r.num > 3),
-        .xmm, .ymm, .cr, .dr => r.num > 7,
+        .xmm, .ymm, .zmm, .cr, .dr => r.num > 7,
+        .tmm => true,
         .ip, .iz => r.size == 8,
         else => false,
     };
@@ -219,14 +252,18 @@ fn setBase(a: *Asm, m: *Mem, r: Reg) Error!void {
     m.addr = r.size;
 }
 fn setIndex(a: *Asm, m: *Mem, r: Reg, scale: i64) Error!void {
-    if (m.addr != 0 and m.addr != r.size) return a.fail("the registers of an address must have the same size", .{});
-    if (r.class != .iz) {
-        if (r.class != .gp) return if (r.class == .xmm or r.class == .ymm) a.unsupported("addresses with vector registers are not supported", .{}) else a.fail("this register cannot be part of an address", .{});
+    const vector = r.class == .xmm or r.class == .ymm or r.class == .zmm;
+    if (!vector and m.addr != 0 and m.addr != r.size) return a.fail("the registers of an address must have the same size", .{});
+    if (vector) {
+        m.index = r.num;
+        m.vector = r.size;
+    } else if (r.class != .iz) {
+        if (r.class != .gp) return a.fail("this register cannot be part of an address", .{});
         if (r.size < 4) return a.unsupported("16-bit addresses are not supported", .{});
         if (r.num == 4) return a.fail("the stack pointer cannot be an index", .{});
         m.index = r.num;
     }
-    m.addr = r.size;
+    if (!vector) m.addr = r.size;
     m.scale = switch (scale) {
         1 => 0,
         2 => 1,
@@ -255,11 +292,9 @@ fn attOperand(a: *Asm, l: *Lex) Error!Operand {
             l.i += 1;
             m.seg = segment_prefix[r.num];
         },
-        '{' => return a.unsupported("AVX-512 is not supported", .{}),
         else => {},
     }
     if (!opensAddress(l)) try setDisp(a, &m, try a.expr(l));
-    if (l.peek() == '{') return a.unsupported("AVX-512 is not supported", .{});
     if (l.eat('(')) {
         if (l.eat('%')) {
             const r = try needReg(a, l);
@@ -278,10 +313,41 @@ fn attOperand(a: *Asm, l: *Lex) Error!Operand {
         }
         if (!l.eat(')')) return a.fail("missing ')' in the address", .{});
     }
-    if (l.peek() == '{') return a.unsupported("AVX-512 is not supported", .{});
     try checkMem(a, &m);
     m.bare = m.absolute() and m.seg == 0;
     return .{ .star = star, .v = .{ .mem = m } };
+}
+/// What stands in braces after an operand, or between two of them: {k1}{z}, {1to16}, {rn-sae}.
+fn decorate(a: *Asm, l: *Lex, operand: ?*Operand, round: *Round) Error!void {
+    while (l.eat('{')) {
+        _ = l.eat('%');
+        var buf: [32]u8 = undefined;
+        const w = lower(l.word(), &buf);
+        if (l.eat('-')) {
+            const way: Round = if (eql(u8, w, "rn")) .nearest else if (eql(u8, w, "rd")) .down else if (eql(u8, w, "ru")) .up else if (eql(u8, w, "rz")) .zero else return a.fail("not a rounding: '{s}'", .{w});
+            if (!l.eatWord("sae")) return a.fail("not a rounding: '{s}'", .{w});
+            if (round.* != .none) return a.fail("the rounding is said twice", .{});
+            round.* = way;
+        } else if (eql(u8, w, "sae")) {
+            if (round.* != .none) return a.fail("the rounding is said twice", .{});
+            round.* = .sae;
+        } else {
+            const o = operand orelse return a.fail("'{{{s}}}' belongs after an operand", .{w});
+            if (eql(u8, w, "z")) {
+                o.zero = true;
+            } else if (startsWith(u8, w, "1to")) {
+                const n = small(w[3..]) orelse return a.fail("not a number of copies: '{s}'", .{w});
+                if (o.v != .mem or @popCount(n) != 1 or n < 2 or n > 32) return a.fail("'{{{s}}}' does not belong here", .{w});
+                o.v.mem.copies = n;
+            } else {
+                const r = byName(w) orelse return a.fail("not a mask: '{s}'", .{w});
+                if (r.class != .mask or r.num == 0) return a.fail("not a mask: '{s}'", .{w});
+                if (o.mask != 0) return a.fail("an operand has one mask only", .{});
+                o.mask = r.num;
+            }
+        }
+        if (!l.eat('}')) return a.fail("missing '}}'", .{});
+    }
 }
 /// Whether `(` begins the registers of an address and not an expression.
 fn opensAddress(l: *Lex) bool {
@@ -294,7 +360,7 @@ fn opensAddress(l: *Lex) bool {
 const sizes = [_]struct { []const u8, u8 }{
     .{ "byte", 1 },     .{ "word", 2 },    .{ "dword", 4 },   .{ "fword", 6 },
     .{ "qword", 8 },    .{ "tbyte", 10 },  .{ "oword", 16 },  .{ "xmmword", 16 },
-    .{ "ymmword", 32 }, .{ "mmword", 8 },
+    .{ "ymmword", 32 }, .{ "mmword", 8 },  .{ "zmmword", 64 },
 };
 
 fn intelOperand(a: *Asm, l: *Lex) Error!Operand {
@@ -382,6 +448,11 @@ fn intelOperand(a: *Asm, l: *Lex) Error!Operand {
     return .{ .v = .{ .mem = m } };
 }
 fn addReg(a: *Asm, m: *Mem, r: Reg) Error!void {
+    if (m.index != no_reg and m.base == no_reg and !m.rip) return setBase(a, m, r);
+    if (r.class == .xmm or r.class == .ymm or r.class == .zmm) {
+        if (m.index != no_reg) return a.fail("an address has at most two registers", .{});
+        return setIndex(a, m, r, 1);
+    }
     if (m.base == no_reg and !m.rip) {
         const old = m.addr;
         try setBase(a, m, r);
@@ -428,10 +499,10 @@ fn plainSize(k: table.Kind) u8 {
 /// Bytes of memory of this kind.
 fn memSize(k: table.Kind) u8 {
     return switch (k) {
-        .rm8, .m8, .r32_m8, .xmm_m8 => 1,
-        .rm16, .m16, .r32_m16, .r64_m16, .xmm_m16 => 2,
-        .rm32, .m32, .xmm_m32 => 4,
-        .rm64, .m64, .xmm_m64, .mm_m64 => 8,
+        .rm8, .m8, .r32_m8, .xmm_m8, .k_m8 => 1,
+        .rm16, .m16, .r32_m16, .r64_m16, .xmm_m16, .k_m16 => 2,
+        .rm32, .m32, .xmm_m32, .k_m32, .vx32, .vy32 => 4,
+        .rm64, .m64, .xmm_m64, .mm_m64, .k_m64, .vx64, .vy64 => 8,
         .m80 => 10,
         .m128, .xmm_m128 => 16,
         .m256, .ymm_m256 => 32,
@@ -439,11 +510,13 @@ fn memSize(k: table.Kind) u8 {
     };
 }
 
-const Hint = struct {
+pub const Hint = struct {
     /// From the suffix; 0 without.
     size: u8 = 0,
     /// movabs: a full address or a full number.
     full: bool = false,
+    /// Bytes of the vector, from the suffix x, y or z; 0 without.
+    length: u8 = 0,
 };
 
 fn general(r: Reg, size: u8) bool {
@@ -469,16 +542,26 @@ fn fits(a: *Asm, row: *const table.Row, k: table.Kind, o: *const Operand, h: Hin
             .st => r.class == .st,
             .st0 => r.class == .st and r.num == 0,
             .mm, .mm_m64 => r.class == .mm,
-            .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => r.class == .xmm,
+            .k, .k_m8, .k_m16, .k_m32, .k_m64 => r.class == .mask,
+            .tmm => r.class == .tmm,
+            // Those from 16 on need an EVEX prefix.
+            .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => r.class == .xmm and r.num < 16,
             .xmm0 => r.class == .xmm and r.num == 0,
-            .ymm, .ymm_m256 => r.class == .ymm,
+            .ymm, .ymm_m256 => r.class == .ymm and r.num < 16,
             else => false,
         },
         .mem => |*m| {
-            if (k == .m) return true;
+            const vector: u8 = switch (k) {
+                .vx32, .vx64 => 16,
+                .vy32, .vy64 => 32,
+                else => 0,
+            };
+            if (m.vector != vector) return false;
+            if (k == .m or k == .msib) return true;
             if (k == .moffs) return m.absolute() and (h.full or a.code32);
             const size = memSize(k);
             if (size == 0 or h.full) return false;
+            if (vector != 0) return m.size == 0 or m.size == size;
             if (m.size != 0) return m.size == size;
             return h.size == 0 or plainSize(k) == 0 or h.size == size;
         },
@@ -530,23 +613,25 @@ fn hintFits(a: *Asm, row: *const table.Row, h: Hint) bool {
 }
 
 /// Memory of a size nobody has said: what these take. 0: that is an error.
-fn usualSize(a: *Asm, name: []const u8) u8 {
+pub fn usualSize(a: *Asm, name: []const u8) u8 {
     const native: u8 = if (a.code32) 4 else 8;
     for ([_][]const u8{ "push", "pop", "call", "jmp" }) |x| if (eql(u8, x, name)) return native;
-    for ([_][]const u8{ "cvtsi2sd", "cvtsi2ss", "vcvtsi2sd", "vcvtsi2ss", "nop", "ptwrite" }) |x| if (eql(u8, x, name)) return 4;
+    for ([_][]const u8{ "cvtsi2sd", "cvtsi2ss", "vcvtsi2sd", "vcvtsi2ss", "vcvtsi2sh", "vcvtusi2sd", "vcvtusi2ss", "vcvtusi2sh", "nop", "ptwrite" }) |x| if (eql(u8, x, name)) return 4;
     if (name[0] == 'f' and !a.intel) return if (name[1] == 'i') 2 else 4;
     return 0;
 }
 
-const Code = struct {
+pub const Code = struct {
     b: [24]u8 = undefined,
     n: u8 = 0,
+    /// Has a VEX prefix.
+    vex: bool = false,
     fix: [3]FixAt = undefined,
     fixes: u8 = 0,
 
     const FixAt = struct { at: u8, kind: Fix, expr: u32, adj: i32 = 0 };
 
-    fn put(c: *Code, v: u64, size: u8) void {
+    pub fn put(c: *Code, v: u64, size: u8) void {
         var x = v;
         for (0..size) |_| {
             c.b[c.n] = @truncate(x);
@@ -554,7 +639,7 @@ const Code = struct {
             c.n += 1;
         }
     }
-    fn need(c: *Code, kind: Fix, e: u32) void {
+    pub fn need(c: *Code, kind: Fix, e: u32) void {
         c.fix[c.fixes] = .{ .at = c.n, .kind = kind, .expr = e };
         c.fixes += 1;
     }
@@ -565,7 +650,27 @@ const Code = struct {
 };
 
 /// The shortest form of `name` for these operands; null when none fits.
-fn try_(a: *Asm, name: []const u8, ops: []const Operand, h0: Hint) Error!?Code {
+fn try_(a: *Asm, name: []const u8, ops: []const Operand, h: Hint) Error!?Code {
+    const wide = for (ops) |*o| {
+        if (o.special()) break true;
+    } else false;
+    switch (a.x86_prefix.form) {
+        .evex => return evex.encode(a, name, ops, h),
+        .vex, .vex3 => {
+            if (wide) return null;
+            const c = try plain(a, name, ops, h) orelse return null;
+            if (!c.vex) return a.fail("'{s}' has no VEX prefix with these operands", .{name});
+            return c;
+        },
+        .any => {},
+    }
+    if (!wide and !evex.first(name)) if (try plain(a, name, ops, h)) |c| return c;
+    if (try evex.encode(a, name, ops, h)) |c| return c;
+    if (wide or !evex.first(name)) return null;
+    return plain(a, name, ops, h);
+}
+/// The same without EVEX prefixes.
+fn plain(a: *Asm, name: []const u8, ops: []const Operand, h0: Hint) Error!?Code {
     const n = find(name) orelse return null;
     var h = h0;
     var best: ?Code = null;
@@ -592,6 +697,10 @@ fn try_(a: *Asm, name: []const u8, ops: []const Operand, h0: Hint) Error!?Code {
                 if (size != 0 and size != s) again = true;
                 size = s;
             };
+            if (row.en == .rmv and ops[0].isReg(.tmm)) {
+                const t = [_]u8{ ops[0].v.reg.num, ops[1].v.reg.num, ops[2].v.reg.num };
+                if (t[0] == t[1] or t[0] == t[2] or t[1] == t[2]) return a.fail("'{s}' needs three different tiles", .{name});
+            }
             const c = try encode(a, row, ops);
             if (best == null or c.n < best.?.n) best = c;
         }
@@ -625,7 +734,8 @@ fn encode(a: *Asm, row: *const table.Row, ops: []const Operand) Error!Code {
                 if (r.class == .high) high = true;
                 if (r.class == .gp and r.size == 1 and r.num >= 4) rex = true;
                 switch (role) {
-                    'r' => if (i == 3) {
+                    // The second one is in the upper half of a last byte.
+                    'r' => if (i > 1 and en[0] == 'r') {
                         is4 = r.num;
                     } else {
                         reg = r.num;
@@ -668,7 +778,7 @@ fn encode(a: *Asm, row: *const table.Row, ops: []const Operand) Error!Code {
     var opc = row.opc[0..row.len];
     var has_rex = false;
     switch (row.mode) {
-        .none, .short, .long, .wait => {
+        .none, .short, .long, .wait, .now => {
             if (row.mode == .short) c.put(0x66, 1);
             if (opc.len > 1 and (opc[0] == 0x66 or opc[0] == 0xf2 or opc[0] == 0xf3)) {
                 c.put(opc[0], 1);
@@ -683,6 +793,8 @@ fn encode(a: *Asm, row: *const table.Row, ops: []const Operand) Error!Code {
             for (opc) |y| c.put(y, 1);
         },
         else => {
+            const xop = row.mode == .xop_128_w0 or row.mode == .xop_128_w1 or row.mode == .xop_256_w0 or row.mode == .xop_256_w1;
+            c.vex = !xop;
             var pp: u8 = 0;
             switch (opc[0]) {
                 0x66 => pp = 1,
@@ -691,28 +803,28 @@ fn encode(a: *Asm, row: *const table.Row, ops: []const Operand) Error!Code {
                 else => {},
             }
             if (pp != 0) opc = opc[1..];
-            // 0f, 0f38, 0f3a
-            var map: u8 = 1;
+            // 0f, 0f38, 0f3a; of XOP the number itself, 8 to 10
+            var map: u8 = if (xop) opc[0] else 1;
             opc = opc[1..];
-            if (opc.len > 1) {
+            if (!xop and opc.len > 1 and (opc[0] == 0x38 or opc[0] == 0x3a)) {
                 map = if (opc[0] == 0x38) 2 else 3;
                 opc = opc[1..];
             }
             const w: u8 = switch (row.mode) {
-                .vex_128_w1, .vex_256_w1, .vex_lig_w1, .vex_lz_w1 => 1,
+                .vex_128_w1, .vex_256_w1, .vex_lig_w1, .vex_lz_w1, .xop_128_w1, .xop_256_w1 => 1,
                 else => 0,
             };
             const l: u8 = switch (row.mode) {
-                .vex_256_w0, .vex_256_w1, .vex_256_wig => 1,
+                .vex_256_w0, .vex_256_w1, .vex_256_wig, .xop_256_w0, .xop_256_w1 => 1,
                 else => 0,
             };
             const r = reg >> 3;
             const last = ((~vvvv & 15) << 3) | (l << 2) | pp;
-            if (map == 1 and w == 0 and x == 0 and b == 0) {
+            if (map == 1 and w == 0 and x == 0 and b == 0 and a.x86_prefix.form != .vex3) {
                 c.put(0xc5, 1);
                 c.put(((r ^ 1) << 7) | last, 1);
             } else {
-                c.put(0xc4, 1);
+                c.put(if (xop) 0x8f else 0xc4, 1);
                 c.put(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | map, 1);
                 c.put((w << 7) | last, 1);
             }
@@ -723,9 +835,22 @@ fn encode(a: *Asm, row: *const table.Row, ops: []const Operand) Error!Code {
     const opcode = c.b[c.n - 1];
     if (rm) |o| switch (o.v) {
         .reg => |r| c.put(0xc0 | ((reg & 7) << 3) | (r.num & 7), 1),
-        .mem => |*m| try address(a, &c, m, reg & 7, row, opcode, has_rex),
+        .mem => |*m| {
+            const got = m.mod == .gotpcrel and row.opc[0] != 0x0f and switch (opcode) {
+                0x8b, 0x85, 0x03, 0x0b, 0x13, 0x1b, 0x23, 0x2b, 0x33, 0x3b => true,
+                0xff => row.ext == 2 or row.ext == 4,
+                0xf7 => row.ext == 0,
+                else => false,
+            };
+            const sib = for (row.ops) |k| {
+                if (k == .msib) break true;
+            } else false;
+            try address(a, &c, m, reg & 7, .{ .relax = got, .rex = has_rex, .sib = sib });
+        },
         .imm => {},
-    };
+    } else if (en.len == 1 and en[0] == 'r') c.put(0xc0 | ((reg & 7) << 3), 1);
+    // 3DNow! has the number of the instruction at the end.
+    if (row.mode == .now) c.put(row.ext, 1);
     if (offs) |m| {
         const size = if (m.addr != 0) m.addr else a.pointerSize();
         if (m.val) |v| c.put(@bitCast(v), if (a.code32) 4 else size) else {
@@ -775,7 +900,16 @@ fn isGot(a: *Asm, e: u32) Error!bool {
     return v.plus != none and v.minus == none and v.mod == .none and eql(u8, a.symbols.at(v.plus).name, "_GLOBAL_OFFSET_TABLE_");
 }
 
-fn address(a: *Asm, c: *Code, m: *const Mem, reg: u8, row: *const table.Row, opcode: u8, has_rex: bool) Error!void {
+const Addressing = struct {
+    /// The linker may turn the access to the GOT into something shorter.
+    relax: bool = false,
+    rex: bool = false,
+    /// Always with a byte for the index.
+    sib: bool = false,
+    /// What a displacement of one byte counts in.
+    unit: u8 = 1,
+};
+pub fn address(a: *Asm, c: *Code, m: *const Mem, reg: u8, how: Addressing) Error!void {
     const r = reg << 3;
     if (m.mod == .tlscall) {
         // call *x@tlscall(%rax): the relocation only marks the instruction.
@@ -786,24 +920,19 @@ fn address(a: *Asm, c: *Code, m: *const Mem, reg: u8, row: *const table.Row, opc
         return;
     }
     if (m.rip) {
+        if (how.sib) return a.fail("this instruction has no addresses relative to the instruction pointer", .{});
         c.put(r | 5, 1);
         if (m.val) |v| return displacement(a, c, v);
         var e = m.disp;
         if (try isGot(a, e)) e = try a.node(.{ .op = .wrap, .a = e, .mod = .gotpc });
-        const relax = m.mod == .gotpcrel and row.opc[0] != 0x0f and switch (opcode) {
-            0x8b, 0x85, 0x03, 0x0b, 0x13, 0x1b, 0x23, 0x2b, 0x33, 0x3b => true,
-            0xff => row.ext == 2 or row.ext == 4,
-            0xf7 => row.ext == 0,
-            else => false,
-        };
-        c.need(if (!relax) .x_rip32 else if (has_rex) .x_rip32_rex_relax else .x_rip32_relax, e);
+        c.need(if (!how.relax) .x_rip32 else if (how.rex) .x_rip32_rex_relax else .x_rip32_relax, e);
         c.put(0, 4);
         return;
     }
     const fix: Fix = if (a.code32 or m.addr == 4) .x_abs32 else .x_abs32s;
     if (m.base == no_reg) {
         if (m.index == no_reg) {
-            if (a.code32) c.put(r | 5, 1) else {
+            if (a.code32 and !how.sib) c.put(r | 5, 1) else {
                 c.put(r | 4, 1);
                 c.put(0x25, 1);
             }
@@ -819,15 +948,15 @@ fn address(a: *Asm, c: *Code, m: *const Mem, reg: u8, row: *const table.Row, opc
     const base = m.base & 7;
     var v = m.val;
     if (v != null and (a.code32 or m.addr == 4) and v.? > 0x7fff_ffff and v.? <= 0xffff_ffff) v = v.? - (1 << 32);
-    const mod: u8 = if (v) |d| (if (d == 0 and base != 5) 0 else if (d >= -128 and d <= 127) 1 else 2) else 2;
-    if (m.index != no_reg or base == 4) {
+    const mod: u8 = if (v) |d| (if (d == 0 and base != 5) 0 else if (@mod(d, how.unit) == 0 and @divFloor(d, how.unit) >= -128 and @divFloor(d, how.unit) <= 127) 1 else 2) else 2;
+    if (m.index != no_reg or base == 4 or how.sib) {
         c.put((mod << 6) | r | 4, 1);
         const index: u8 = if (m.index == no_reg) 4 else m.index & 7;
         c.put((m.scale << 6) | (index << 3) | base, 1);
     } else c.put((mod << 6) | r | base, 1);
     if (v) |d| switch (mod) {
         0 => {},
-        1 => c.put(@as(u8, @bitCast(@as(i8, @intCast(d)))), 1),
+        1 => c.put(@as(u8, @bitCast(@as(i8, @intCast(@divFloor(d, how.unit))))), 1),
         else => try displacement(a, c, d),
     } else {
         c.need(fix, m.disp);
@@ -936,9 +1065,15 @@ pub fn instruction(a: *Asm, w0: []const u8, l: *Lex) Error!void {
     if (try branch(a, name, l)) return;
 
     var s: State = .{};
+    var round: Round = .none;
     while (!l.done()) {
-        if (s.n == 5) return a.fail("too many operands", .{});
-        s.add(if (a.intel) try intelOperand(a, l) else try attOperand(a, l));
+        if (l.peek() == '{') {
+            try decorate(a, l, null, &round);
+        } else {
+            if (s.n == 5) return a.fail("too many operands", .{});
+            s.add(if (a.intel) try intelOperand(a, l) else try attOperand(a, l));
+            try decorate(a, l, &s.ops[s.n - 1], &round);
+        }
         if (!l.eat(',')) break;
     }
     if (!l.done()) return a.fail("unexpected '{s}' after the operands", .{l.rest()});
@@ -947,6 +1082,10 @@ pub fn instruction(a: *Asm, w0: []const u8, l: *Lex) Error!void {
             if (!o.isImm()) break false;
         } else true;
         if (!numbers) std.mem.reverse(Operand, s.ops[0..s.n]);
+    }
+    if (round != .none) {
+        if (s.n == 0) return a.fail("'{s}' has no operands", .{name});
+        s.ops[0].round = round;
     }
     if (try far(a, name, &s)) return;
     if (try string(a, name, s.slice())) return;
@@ -957,7 +1096,8 @@ pub fn instruction(a: *Asm, w0: []const u8, l: *Lex) Error!void {
     try c.emit(a);
 }
 fn known(name: []const u8) bool {
-    if (find(name) != null or (name.len > 2 and find(name[0 .. name.len - 1]) != null)) return true;
+    if (find(name) != null or evex.known(name)) return true;
+    if (name.len > 2 and (find(name[0 .. name.len - 1]) != null or evex.known(name[0 .. name.len - 1]))) return true;
     for (aliases) |x| if (eql(u8, x[0], name)) return true;
     return startsWith(u8, name, "movabs");
 }
@@ -1021,12 +1161,13 @@ fn choose(a: *Asm, name: []const u8, s: *State) Error!?Code {
                 size = 8;
             }
             if (size != 0) if (try try_(a, base, s.slice(), .{ .size = size })) |c| return c;
-        } else if (startsWith(u8, nm, "vcvt") and (last == 'x' or last == 'y')) {
+        } else if ((startsWith(u8, nm, "vcvt") or startsWith(u8, nm, "vfpclass")) and (last == 'x' or last == 'y' or last == 'z')) {
+            const size: u8 = if (last == 'x') 16 else if (last == 'y') 32 else 64;
             for (s.ops[0..s.n]) |*o| switch (o.v) {
-                .mem => |*m| m.size = if (last == 'x') 16 else 32,
+                .mem => |*m| m.size = size,
                 else => {},
             };
-            if (try try_(a, base, s.slice(), .{})) |c| return c;
+            if (try try_(a, base, s.slice(), .{ .length = size })) |c| return c;
         } else {
             const size = suffix(last);
             if (size != 0) if (try try_(a, base, s.slice(), .{ .size = size })) |c| return c;
@@ -1047,6 +1188,21 @@ fn choose(a: *Asm, name: []const u8, s: *State) Error!?Code {
         full[5] = kind[1];
         s.add(.{ .v = .{ .imm = .{ .expr = none, .val = @intCast(p) } } });
         return try_(a, full[@intFromBool(!vex)..], s.slice(), .{});
+    }
+    // vpcmpltud, vpcomgeb: the same for whole numbers
+    const masks = startsWith(u8, nm, "vpcmp");
+    if (masks or startsWith(u8, nm, "vpcom")) {
+        const kinds: []const []const u8 = if (masks) &.{ "eq", "lt", "le", "false", "neq", "nlt", "nle", "true" } else &.{ "lt", "le", "gt", "ge", "eq", "neq", "false", "true" };
+        for (kinds, 0..) |k, i| if (startsWith(u8, nm[5..], k)) {
+            const rest = nm[5 + k.len ..];
+            if (rest.len == 0 or rest.len > 2) continue;
+            var full: [7]u8 = "vpcmp??".*;
+            @memcpy(full[0..5], nm[0..5]);
+            @memcpy(full[5..][0..rest.len], rest);
+            if (!known(full[0 .. 5 + rest.len])) continue;
+            s.add(.{ .v = .{ .imm = .{ .expr = none, .val = @intCast(i) } } });
+            return try_(a, full[0 .. 5 + rest.len], s.slice(), .{});
+        };
     }
     return null;
 }

@@ -31,16 +31,36 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 |---|---|
 | `cfg.sig` | block order, predecessors, dominators, loops, merging of blocks |
 | `inline.sig` | puts a callee's body in place of a call; the front end decides which |
+| `whole.sig` | which callees are worth a copy, by size, known arguments, loops and rare places, and larger ones with a single call; nothing stays behind a call that never returns; for all front ends |
+| `lto.sig` | functions as checked bytes with a version, for copies between the files of a program |
 | `mem2reg.sig` | stack slots, and the fields of structs in them, become values |
 | `simplify.sig` | constants, algebra, divisions by constants as multiplications, repeated work, loads already known (also from before a branch or a loop that does not touch them), copies seen through, branches with known results, small branches to selects, minimum and maximum of floats |
 | `loops.sig` | loop rotation, moving fixed work out of loops, products of a counter as counters of their own, values that one round leaves in memory for the next kept in registers |
-| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane |
+| `dse.sig` | stores that are overwritten in the same block, or that go to a local nobody reads again, are left out |
+| `combine.sig` | a number read or written byte by byte, in either order, becomes one access (`Options.unaligned`) |
+| `counters.sig` | loop counters of 32 bits that index memory get 64 |
+| `pointers.sig` | loops that walk with pointers, or count down, get one counter; taken back when the loop does not become vectors |
+| `shape.sig` | what C wrote as `if (c) sum += x`, or computes in `int` for bytes, in the form vectors want |
+| `vector.sig` | counting loops over arrays run on 16 or 32 byte vectors, with overlap checked at run time; choices between two values become masks (`Options.masks`), sums, minima and maxima are gathered per lane; loads of shorter elements are lengthened (`Options.widen`), sums of products of short numbers use `pairs` (`Options.dot`, x86-64) |
+| `slp.sig` | neighbours that are written one after the other with the same computation: one vector of 16 bytes (x86-64, ARM64) |
+| `fuse.sig` | a product and a sum in one step: within an expression when the front end asks (`join`), or of operations marked `fast` (`Options.fma`) |
+| `tails.sig` | blocks that do the same and go on to the same place become one |
+| `passes.sig` | names of the passes that `Options.off` leaves out; the Sig compiler reads them from the environment: `SIG_OPT_OFF=slp,tails` |
+| `placement.sig` | code that runs rarely stands last and weighs less in the choice of registers (x86-64, ARM64: the order; all: the weight) |
+| `protect.sig` | the stack protector, for a function with `Func.canary`: a value above its variables, looked at before every return (tail calls too) and, where asked, before calls that only an exception leaves. It chooses the functions as `-fstack-protector`, `-strong` or `-all` do, by what is still in memory, and puts arrays (`Slot.holds`) next to the value |
+| (`landing`, `twice`, `sign` of a processor's `Config`) | `endbr` on x86 and `bti` on ARM64 wherever an indirect branch may go; return addresses signed on ARM64 |
 | `select.sig` | x86-64: addressing modes, operations on memory, compare and branch |
+| `x86_vector.sig` | the operation `x86`: one instruction with vectors, as a row of `x86_rows.sig` says: its operands, whether it is pure, its encoding for SSE, VEX and EVEX |
+| `x86_lower.sig` | for front ends: what `__builtin_ia32_` functions (`x86_builtins.sig`), the operators of vectors, shuffles and conversions are in such instructions, by the features (`x86_features.sig`) of the function |
 | `regalloc.sig` | registers by weight over live ranges, for both processors; a loop's variable and its next value share one; spilling |
 | `emit.sig` | block layout, parallel moves; x86-64: frame, instructions |
 | `arm64.sig` | ARM64: addresses and constants made to fit, selection (an index may be the lower half of a register), accesses that touch moved together, frame, `ldp`/`stp`, pre- and post-increment, instructions |
 | `arm64_asm.sig` | ARM64: encoding |
-| `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
+| `arm64_vector.sig` | ARM64: the table of vector instructions for `Op.machine`, their operands and words (`arm64_vector_sim.sig`: what they do, for the tests) |
+| `arm32_vector.sig` | the same for NEON on 32-bit ARM, by the names of ARM64 (`arm32_vector_sim.sig`: the few that ARM64 does not have) |
+| `wasm_vector.sig` | the same for WebAssembly, whose table is `wasm_asm.sig` (`wasm_vector_sim.sig`: what they do, for the tests) |
+| `machine.sig` | recipes: a function of a header (`arm_neon.h`, `wasm_simd128.h`) as a few of these instructions, written in its assembly label |
+| `loongarch64.sig` | LoongArch, 64 and 32 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `loongarch64_asm.sig` | LoongArch: encoding and decoding |
 | `ppc64.sig` | PowerPC, 64 bits (ELFv2) and 32, either order of bytes: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `ppc64_asm.sig` | PowerPC: encoding and decoding |
@@ -59,7 +79,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `x86_32.sig` | 32-bit x86 with SSE2: selection, what the allocator has to know, frame, instructions; needs `split64.sig` |
 | `x86_32_asm.sig` | 32-bit x86: encoding, short and long jumps, what the linker fills in |
 | `testing_x86_32.sig` | the random functions on a simulated 32-bit x86 |
-| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF version 3 and the Linux kernel's eBPF): selection for ten registers and two operands, output, encoding, decoding |
+| `bpf.sig`, `bpf_asm.sig` | BPF (Solana's sBPF versions 0 to 3 and the Linux kernel's eBPF versions 1 to 4, `Config.sbpf` and `Config.ebpf`): selection for ten registers and two operands, output, encoding, decoding |
 | `wasm.sig`, `wasm_asm.sig` | WebAssembly with 32- and 64-bit addresses: values on the operand stack, locals shared by values that are not needed at the same time, blocks, loops and ifs from the control-flow graph (loops with several entries get one); encoding, and what each instruction takes and leaves |
 | `softfloat.sig` | processors without floating point: f32 and f64 become integers, their operations calls of compiler_rt |
 
@@ -144,19 +164,22 @@ big-endian.
 `riscv64_testing.sig` does the same, without vectors, on a simulated RISC-V processor of 64 and of 32 bits.
 `testing32.sig` does the same with addresses of 32 bits: programs before and after `split64`, and on
 a simulated ARM in both instruction sets, with 64-bit, 32-bit and no float registers.
-`bpf_testing.sig` does the same for BPF, on the bytes, after the checks of Solana's loader.
+`bpf_testing.sig` does the same for all eight versions of BPF, on the bytes, after the checks of a loader.
 `wasm_testing.sig` does the same for WebAssembly, on the bytes, after the specification's check of the operand
 stack, and with random control-flow graphs of any shape.
+`x86_vector_test.sig` checks encodings and what front ends get for the x86's vector instructions.
 
 ## Not there yet
 
-- LoongArch: vectors (LSX, LASX), 32 bits.
+- x86: vectors of 64 bytes, AMX, AVX10.2, AVX512-FP16, XOP.
+- LoongArch: vectors (LSX, LASX).
 - PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
 - z/Architecture: vectors, operands in memory, 128-bit floats in registers.
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.
 - Other processors than x86, ARM, RISC-V, LoongArch, PowerPC, z/Architecture, BPF and WebAssembly.
 - WebAssembly: exceptions, vectors other than those of loops, relaxed SIMD.
-- Vector shifts by amounts that differ; comparisons in vector loops of elements of another size
-  than the values they choose; vector loops with more than one block.
+- Vector shifts by amounts that differ; elements of 8 bits
+  lengthened to 64 with 16-byte vectors; `pmaddwd` and dot-product instructions; vector loops with more than one block.
+- Constants, unused arguments and `noreturn` are not passed on between functions other than by copies.
 - 128-bit values in the IR: the front end splits an integer into two halves. A 16-byte atomic is a call
   (`Sym.cas16` or compiler_rt).

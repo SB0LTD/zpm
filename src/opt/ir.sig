@@ -32,7 +32,8 @@
 //!                                                variable arguments has stored right below those on the
 //!                                                stack (where the processor's `Config.varargs` asks for it)
 //!   call             target    -        -        extra (see Call); aux: symbol when target is none
-//!   callres          call      -        -        the call's second result
+//!   callres          call      -        -        the call's second result; imm 1, 2..: the third, the fourth..,
+//!                                                in their order right behind the call
 //!   phi              -         -        -        aux: extra index of the inputs, one per predecessor
 //!   br               -         -        -        successor 0 of the block
 //!   cbr              cond      -        -        successor 0 when cond != 0, else successor 1
@@ -62,8 +63,29 @@
 //!                                                and .ule for floats, none of which holds for a NaN
 //!   blend            mask      x        y        in each lane x where the mask is set, else y. The mask may
 //!                                                come from lanes of another type of the same size
-//!                                                These six are for vectors only, and only `vector.run` makes
-//!                                                them, for processors with `Options.masks`
+//!                                                These six are for vectors only, and only for processors with
+//!                                                `Options.masks`
+//!   bits             mask      -        -        what each lane of a mask says, as a number; from: the mask's
+//!                                                type. imm 0: a bit for each lane, lane 0 the lowest, in an i32.
+//!                                                imm 1: four bits for each byte, in an i64 (ARM64, where that
+//!                                                is shorter and enough to know whether any or all are set)
+//!   lengthen         x         -        -        the lowest lanes of x, integers of type `from`, each longer:
+//!                                                as many as `ty` has. imm: 0 with zeros above, 1 with the sign.
+//!                                                x is an f32, an f64 or a vector of 16 bytes: just that many
+//!                                                bytes. Only `vector.run` makes it, with `Options.widen`
+//!   pairs            x         y        -        x and y are vectors of i16 of the size of `ty`, whose elements are
+//!                                                i32: each is the sum of two products of neighbours, as numbers with
+//!                                                a sign. Only `vector.run` makes it, with `Options.dot`
+//!   machine          x         y        z        one instruction of the processor that no other operation
+//!                                                means, mostly on vectors. imm: which one, an index of the
+//!                                                processor's table (ARM64: arm64_vector.sig); scale: the
+//!                                                number it carries (a lane, a shift). It reads its operands
+//!                                                and gives `ty`, nothing else: no memory, no flags. Vectors
+//!                                                of 8 bytes are f64, those of 16 v16i8, single elements f32
+//!                                                or f64. Front ends make it, mostly by machine.sig
+//!   x86              x         y        z        one machine instruction of an x86 with operands in registers,
+//!                                                some of which may be absent. aux: which (x86_vector.sig), imm: its
+//!                                                immediate, ty: of the result, and the only thing the passes know
 //!   ret              -         -        -        aux: extra index: count, then (value, location) pairs
 //!                                                imm != 0: a tail call. After everything a return does the
 //!                                                processor jumps instead: 1: to the symbol `info`, 2: to the
@@ -84,6 +106,7 @@
 //!   unpack           f64       -        -        imm: 0 the lower half, 1 the upper one; ty: i32 or f32
 
 const std = @import("std");
+const variables = @import("variables.sig");
 
 pub const Error = error{ NoSpace, Unsupported };
 
@@ -220,7 +243,7 @@ pub const Op = enum(u8) {
     fdiv,
     fmin, // x86 minps: b when either is NaN
     fmax,
-    fma, // a * b + c, one rounding
+    fma, // a * b + c, one rounding. x86-64, ARM64: imm 1: -(a * b) + c, 2: a * b - c, 3: both
     fneg,
     fabs,
     fsqrt,
@@ -281,7 +304,7 @@ pub const Op = enum(u8) {
     spill, // a: the value, aux: the spilled value
     copy,
     madd, // c + a * b (ARM64)
-    extr, // the bits of a:b from imm up (ARM64)
+    extr, // the bits of a:b from imm up (ARM64); x86-64: a turned right by imm bits, or by b where there is one. ARM64: imm -1: a turned right by b
     msub, // c - a * b
     // carries between halves (ARM32): the next adc or sbb without operand c takes the flags
     addf, // add, and the flags
@@ -296,8 +319,15 @@ pub const Op = enum(u8) {
     umax,
     mask,
     blend,
+    machine,
+    bits,
     // control
     invoke,
+    // vectors
+    lengthen,
+    pairs,
+    // one instruction of an x86 (x86_vector.sig)
+    x86,
 
     pub fn isTerm(op: Op) bool {
         return switch (op) {
@@ -307,7 +337,7 @@ pub const Op = enum(u8) {
     }
     pub fn commutes(op: Op) bool {
         return switch (op) {
-            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax => true,
+            .add, .mul, .@"and", .@"or", .xor, .mulhu, .mulhs, .fadd, .fmul, .smin, .smax, .umin, .umax, .pairs => true,
             else => false,
         };
     }
@@ -425,7 +455,8 @@ pub const Flags = packed struct(u8) {
     nsw: bool = false,
     /// Float operation may be reassociated and contracted (`@setFloatMode(.optimized)`).
     fast: bool = false,
-    /// The memory read never changes while the function runs.
+    /// The memory read never changes while the function runs. Of a store: ThreadSanitizer has been
+    /// told already.
     constant: bool = false,
     mark: bool = false,
     /// Other threads see a load before everything after it, a store after everything before it.
@@ -450,7 +481,8 @@ pub const Inst = struct {
     info: u32 = none,
     imm: i64 = 0,
     /// Where it is from: a number for the front end that the passes only carry along, 0 for none.
-    /// A front end that inlines makes it one more than an index into `Func.places`.
+    /// A front end that inlines makes it one more than an index into `Func.places`. While
+    /// `Func.vars.on` it is another number; `Func.placeOf` gives this one.
     loc: u32 = 0,
     block: B = none,
     prev: V = none,
@@ -502,6 +534,24 @@ pub const Slot = struct {
     /// It lies above the slots without this, next to the saved registers: what runs over the end
     /// of another one reaches it first.
     top: bool = false,
+    /// The variable of the source it holds, a number of the front end that is not 0, if `Func.vars`
+    /// is to say where that is in optimized code.
+    name: u32 = 0,
+    /// Some of its bytes are values now: what is in memory there says nothing.
+    apart: bool = false,
+    /// What the front end put there: something that a program may run over the end of. `buffer`: one
+    /// of characters that is large enough for the oldest kind of stack protector to care.
+    holds: enum(u8) { value, array, buffer } = .value,
+    /// overalign.sig: it lies somewhere in this one, and the slot `at` has the address. none: it does not.
+    at: u32 = none,
+    /// protect.sig: how close to the `top` ones it lies.
+    near: u8 = 0,
+
+    /// Slots with a greater one lie above those with a smaller one.
+    pub fn rank(x: *const Slot) u8 {
+        return if (x.top) ranks - 1 else x.near;
+    }
+    pub const ranks = 5;
 };
 
 /// Where a parameter, argument or result lives, as `u32`.
@@ -532,9 +582,19 @@ pub const Call = struct {
     /// what a function with variable arguments is told, 1: no float is in a register, 2: some are.
     /// SPARC of 32 bits: the size of the result in memory, which stands behind the call.
     pop: u32 = 0,
+    /// Where the third result and those behind it are: equal floats of a structure, or the elements of
+    /// a vector. None of them is an integer of 64 bits where registers have 32.
+    more: [max_results - 2]u32 = @splat(none),
+    /// The last word: `args` looks for it there.
     nargs: u32,
 
-    pub const words = 8;
+    pub const max_results = 8;
+    pub const words = 8 + max_results - 2;
+
+    /// Where result `r` is.
+    pub fn place(c: *const Call, r: usize) u32 {
+        return if (r < 2) c.ret[r] else c.more[r - 2];
+    }
 };
 
 /// What a 32-bit processor's front end offers for integers of 64 bits (split64.sig).
@@ -590,6 +650,76 @@ pub const Threads = struct {
     sse_clobber: u32,
     /// Bytes of stack they want.
     stack: u32 = 0,
+    /// Not set: only atomic operations are announced, and where the function begins and ends.
+    accesses: bool = true,
+    /// Null: what is atomic is a call of the library already.
+    atomic: ?Atomic = null,
+
+    /// The operations for 1, 2, 4 and 8 bytes. All of them are as strict as can be.
+    pub const Atomic = struct {
+        /// address, order
+        load: [4]u32,
+        /// address, value, order
+        store: [4]u32,
+        exchange: [4]u32,
+        fetch_add: [4]u32,
+        /// address, what is expected, the new value, order, order where it fails; what was there
+        compare_exchange_val: [4]u32,
+        /// order
+        thread_fence: u32,
+        /// Where numbers go, and where one comes back.
+        args: [5]u32,
+        ret: u32,
+        /// Numbers of 32 bits have copies of their sign above them in a register.
+        extends: bool,
+    };
+};
+
+/// Which functions get a value between their variables and what the caller needs again, and how they
+/// look whether it is still there before they return (protect.sig).
+pub const Canary = struct {
+    which: enum {
+        /// Those with a `buffer`, or with memory from the stack whose size only the program knows.
+        buffers,
+        /// Those with any array, or a variable whose address goes anywhere.
+        strong,
+        all,
+    },
+    /// The function moves its stack pointer.
+    dynamic: bool = false,
+    /// Where the value comes from.
+    from: union(enum) {
+        /// The caller's symbol: a variable of the program.
+        variable: u32,
+        /// The caller's symbol: called, it leaves the value in the register `ret`, and changes only
+        /// what is in `gp_clobber`.
+        code: struct { sym: u32, ret: u32, gp_clobber: u32 },
+    },
+    /// The value in the frame is mixed with the frame's address.
+    mixed: bool = false,
+    /// The function that ends the program.
+    fail: struct {
+        sym: u32,
+        argument: enum {
+            none,
+            /// What was in the frame, without the frame's address.
+            value,
+            /// The address of an empty text.
+            text,
+        } = .none,
+        /// Where the argument goes.
+        loc: u32 = none,
+        /// Bytes of stack for arguments, and how many of them the function takes off.
+        stack: u32 = 0,
+        pop: u32 = 0,
+        gp_clobber: u32,
+        sse_clobber: u32,
+    },
+    /// Calls that do not return, but through which an exception may leave the function, look too.
+    noreturn_: bool = false,
+    /// The caller's symbol of code in front of returns that gives the frame back: the look comes
+    /// before it.
+    last: u32 = none,
 };
 
 /// Memory carved front to back; `mark` and `reset` give it back.
@@ -609,6 +739,21 @@ pub const Scratch = struct {
         const r = try s.take(T, n);
         @memset(r, x);
         return r;
+    }
+};
+
+/// Bytes the prologue takes from the stack below the return address or where that was, and those of
+/// them for registers that are given back. Only of processors Windows runs on.
+pub const Built = struct { size: u32, saved: u32 };
+
+/// The front end's symbols of `memcpy` and `memmove`, and of `memset`.
+pub const Copiers = struct {
+    copy: [4]u32 = @splat(none),
+    fill: [2]u32 = @splat(none),
+
+    pub fn any(x: *const Copiers) bool {
+        for (x.copy ++ x.fill) |s| if (s != none) return true;
+        return false;
     }
 };
 
@@ -641,12 +786,21 @@ pub const Func = struct {
     /// A load or store of an address that is no multiple of its size fails: the front end makes
     /// none, and no pass may.
     strict: bool = false,
+    /// The processor knows `table`, as `Options.tables`.
+    tables: bool = false,
     /// For split64.sig.
     halves: ?*const Halves = null,
     /// Every access to memory is announced to this library.
     threads: ?*const Threads = null,
+    /// `optimize` protects the function with it.
+    canary: ?*const Canary = null,
+    /// For copies.sig.
+    copiers: Copiers = .{},
     /// A division costs what a multiplication costs: leave it one.
     cheap_div: bool = false,
+    /// Calls and traps from different places of the source stay two, for whoever reads a trace. Not for
+    /// front ends that know the places only with debug information: the code would depend on it.
+    apart: bool = true,
     /// For the lines of debug information; both may stay empty. When they are full, code just
     /// looks as if it stood at the call around it.
     places: []Place = &.{},
@@ -657,6 +811,8 @@ pub const Func = struct {
     /// slots that are `used`, and this is what `frame` with the number 1 gives.
     slots_at: Anchor = .{},
     frame_at: Anchor = .{},
+    built: ?Built = null,
+    vars: variables.Vars = .{},
 
     pub fn init(s: *Scratch, caps: Caps) Error!Func {
         return .{
@@ -767,7 +923,17 @@ pub const Func = struct {
     }
     pub fn remove(f: *Func, v: V) void {
         f.unlink(v);
+        // variables.sig may still want to know what it was.
+        f.insts[v].scale = @backingInt(f.insts[v].op);
         f.insts[v].op = .nop;
+    }
+    /// `x` takes the place of `v` everywhere.
+    pub fn replaced(f: *Func, v: V, x: V) void {
+        if (v < f.vars.became.len) f.vars.became[v] = x;
+    }
+    /// The front end's place of an instruction with this `loc`.
+    pub fn placeOf(f: *const Func, loc: u32) u32 {
+        return if (loc == 0 or !f.vars.on) loc else f.vars.places[loc - 1];
     }
 
     pub fn call(f: *const Func, v: V) *align(4) Call {

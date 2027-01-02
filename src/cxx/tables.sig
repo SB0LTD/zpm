@@ -13,6 +13,7 @@ const mangle = @import("mangle.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const ms_tables = @import("ms_tables.sig");
 
 const none = base.none;
 const Error = module.Error;
@@ -31,6 +32,8 @@ fn whereOf(m: *Module, d: u32) Error!Where {
     if (m.isTemplated(d) or m.insideFunction(d)) return .{ .binding = .once };
     const f = vtable.keyFunction(m.u, d);
     if (f == none) return .{ .binding = .once };
+    // Every file that has the inline function has the tables too.
+    if (m.u.funcOf(f).inline_later and try m.hasBody(f)) return .{ .binding = .once };
     return .{ .binding = .external, .defined = try m.hasBody(f) };
 }
 
@@ -106,7 +109,7 @@ pub fn needWith(m: *Module, f: u32) Error!void {
     const list = try vtable.thunks(m.p, &m.work, f);
     for (list.slice()) |*s| try m.need(try thunkOf(m, s));
     const d = u.memberOf(f).?;
-    if (m.isTemplated(d) or vtable.keyFunction(u, d) != f) return;
+    if (m.isTemplated(d) or vtable.keyFunction(u, d) != f or u.funcOf(f).inline_later) return;
     try m.need(try vtableOf(m, d));
     if (u.classOf(d).nvbases != 0) try m.need(try vttOf(m, d));
     if (!std.mem.eql(u8, u.text(u.decl(d).name), "__fundamental_type_info")) return;
@@ -157,11 +160,15 @@ fn isIncomplete(m: *const Module, ty: Type) bool {
 /// The std::type_info of a type; const and volatile do not count.
 pub fn infoOf(m: *Module, of: Type) Error!*Global {
     const u = m.u;
-    const ty = try u.types.withoutCv(of);
+    if (u.target.msvc()) return ms_tables.descriptorOf(m, of);
+    const ty = try u.types.withoutCv(try u.types.plain(of));
     const key = Module.keyOf(.type_info, ty.id, 0);
     if (m.known.get(key)) |g| return m.globals.at(g);
     var w: Where = .{ .binding = .once };
     if (isFundamental(m, ty)) {
+        // `long double` and `__float128` may be one type for the ABI: then they have one of these.
+        const link = try linkFor(m, .typeinfo, ty, false);
+        if (m.links.get(try u.symbols.intern(link))) |g| return m.globals.at(g);
         w = .{ .binding = .external, .defined = m.fundamentals };
     } else {
         const class = try convert_.needClass(m.p, ty, 0);
@@ -182,7 +189,7 @@ fn nameOf(m: *Module, ty: Type) Error!*Global {
     const info = (try infoOf(m, ty)).*;
     const local = info.binding == .local;
     const link = try linkFor(m, .typeinfo_name, ty, local);
-    const prefix = if (m.format == .macho) "__ZTS" else "_ZTS";
+    const prefix = if (m.isPrefixed()) "__ZTS" else "_ZTS";
     // A type without a name in the ABI has that of its symbol.
     const name = if (std.mem.startsWith(u8, link, prefix)) link[prefix.len..] else link;
     return m.add(key, .{ .link = link, .name = u.text(try u.symbols.intern(name)), .kind = .variable, .what = .type_name, .ty = ty, .binding = info.binding, .defined = true });
@@ -209,7 +216,7 @@ const Out = struct {
     fn halves(o: *Out, x: u32, y: ?u32) void {
         if (o.m.wordSize() == 8) {
             const z: u64 = y orelse 0;
-            return o.word(@bitCast(if (o.m.arch.isBig()) (@as(u64, x) << 32) | z else x | (z << 32)));
+            return o.word(@bitCast(if (o.m.u.target.isBig()) (@as(u64, x) << 32) | z else x | (z << 32)));
         }
         o.word(x);
         if (y) |z| o.word(z);
@@ -442,6 +449,20 @@ const Pointers = struct {
                     if (c.set and c.at == at * 8 and c.ty.sameBare(ty)) break;
                 } else return;
             }
+            if (u.target.msvc()) try ms_tables.pointersIn(m, x.relocs, d, at) else try x.tables(d, at);
+        }
+        const inside = shared or u.classOf(d).key == .@"union";
+        try x.inFields(d, at, inside);
+        const c = u.classOf(d).*;
+        for (0..c.nvbases) |k| {
+            const v = u.extra.items[c.vbases + 3 * k];
+            try x.inFields(v, at + layout.virtualBase(u, d, v).?, inside);
+        }
+    }
+    fn tables(x: *Pointers, d: u32, at: u64) Error!void {
+        const m = x.m;
+        const u = m.u;
+        {
             const mark = m.work.pos;
             defer m.work.pos = mark;
             const g = try vtable.group(m.p, &m.work, d);
@@ -455,13 +476,6 @@ const Pointers = struct {
                 } else false;
                 if (!old) _ = try x.relocs.add(.{ .at = at + y.at, .link = table.link, .add = point });
             }
-        }
-        const inside = shared or u.classOf(d).key == .@"union";
-        try x.inFields(d, at, inside);
-        const c = u.classOf(d).*;
-        for (0..c.nvbases) |k| {
-            const v = u.extra.items[c.vbases + 3 * k];
-            try x.inFields(v, at + layout.virtualBase(u, d, v).?, inside);
         }
     }
     fn inFields(x: *Pointers, d: u32, at: u64, shared: bool) Error!void {

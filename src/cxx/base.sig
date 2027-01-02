@@ -10,12 +10,53 @@ pub const Error = error{ NoSpace, Invalid };
 
 pub const none: u32 = 0xffff_ffff;
 
+/// Makes memory usable that is only reserved so far; twice is harmless. false: there is none.
+pub const Commit = *const fn (memory: []u8) bool;
+
 /// Memory given out front to back.
 pub const Arena = struct {
     mem: []align(16) u8,
     pos: usize = 0,
+    /// The memory is only reserved: every part is committed before it is used, that of lists when they
+    /// grow. Tables are made for large files, and most files are small.
+    commit: ?Commit = null,
+    /// A part that is committed without a hole.
+    sure: [2]usize = .{ 0, 0 },
+
+    const step = 1 << 16;
 
     pub fn take(a: *Arena, comptime T: type, n: usize) Error![]T {
+        const r = try a.reserve(T, n);
+        const start = @intFromPtr(r.ptr) - @intFromPtr(a.mem.ptr);
+        try a.use(start, start + n * @sizeOf(T));
+        return r;
+    }
+    fn use(a: *Arena, start: usize, end: usize) Error!void {
+        const commit = a.commit orelse return;
+        const inside = start >= a.sure[0] and start <= a.sure[1];
+        if (end == start or (inside and end <= a.sure[1])) return;
+        const to = @min(a.mem.len, std.mem.alignForward(usize, end, step));
+        if (!commit(a.mem[start..to])) return error.NoSpace;
+        a.sure = .{ if (inside) a.sure[0] else start, to };
+    }
+    /// All that is left, to use as one likes.
+    pub fn rest(a: *Arena) Error![]align(16) u8 {
+        const start = @min(std.mem.alignForward(usize, a.pos, 16), a.mem.len);
+        try a.use(start, a.mem.len);
+        return @alignCast(a.mem[start..]);
+    }
+    /// The next `n` bytes, or what there is: whoever uses some moves `pos`.
+    pub fn ahead(a: *Arena, n: usize) Error![]u8 {
+        const end = a.pos + @min(n, a.mem.len - a.pos);
+        try a.use(a.pos, end);
+        return a.mem[a.pos..end];
+    }
+    /// What is left, for another arena with the same `commit`.
+    pub fn left(a: *const Arena) []align(16) u8 {
+        return @alignCast(a.mem[@min(std.mem.alignForward(usize, a.pos, 16), a.mem.len)..]);
+    }
+    /// Not committed.
+    pub fn reserve(a: *Arena, comptime T: type, n: usize) Error![]T {
         const start = std.mem.alignForward(usize, a.pos, @alignOf(T));
         const len = std.math.mul(usize, n, @sizeOf(T)) catch return error.NoSpace;
         if (start > a.mem.len or len > a.mem.len - start) return error.NoSpace;
@@ -35,22 +76,45 @@ pub fn List(comptime T: type) type {
     return struct {
         items: []T,
         len: u32 = 0,
+        /// The last elements, whose memory is not committed.
+        away: u32 = 0,
+        commit: ?Commit = null,
 
         const Self = @This();
 
         pub fn init(a: *Arena, cap: usize) Error!Self {
+            if (a.commit == null or cap * @sizeOf(T) <= Arena.step or cap > std.math.maxInt(u32)) return .{ .items = try a.take(T, cap) };
+            return .{ .items = try a.reserve(T, cap), .away = @intCast(cap), .commit = a.commit };
+        }
+        /// For lists that are also used from their end.
+        pub fn full(a: *Arena, cap: usize) Error!Self {
             return .{ .items = try a.take(T, cap) };
+        }
+        /// The next `n` elements, which are not in the list yet: whoever writes some raises `len`.
+        pub fn ahead(l: *Self, n: usize) Error![]T {
+            if (n > l.items.len - l.away - l.len) try l.need(n);
+            return l.items[l.len..][0..n];
+        }
+        /// Room for `n` more.
+        fn need(l: *Self, n: usize) Error!void {
+            @branchHint(.unlikely);
+            if (n > l.items.len - l.len) return error.NoSpace;
+            const have = l.items.len - l.away;
+            // Half as much again each time.
+            const to = @min(l.items.len, @max(l.len + n, have + have / 2 + Arena.step / @sizeOf(T) + 1));
+            if (!l.commit.?(std.mem.sliceAsBytes(l.items[have..to]))) return error.NoSpace;
+            l.away = @intCast(l.items.len - to);
         }
         /// The index of the new element.
         pub fn add(l: *Self, x: T) Error!u32 {
-            if (l.len == l.items.len) return error.NoSpace;
+            if (l.len == l.items.len - l.away) try l.need(1);
             l.items[l.len] = x;
             l.len += 1;
             return l.len - 1;
         }
         /// Room for `n` elements, not written; the index of the first.
         pub fn grow(l: *Self, n: usize) Error!u32 {
-            if (n > l.items.len - l.len) return error.NoSpace;
+            if (n > l.items.len - l.away - l.len) try l.need(n);
             const first = l.len;
             l.len += @intCast(n);
             return first;
@@ -84,7 +148,8 @@ pub const Symbols = struct {
         hash: u32,
         /// `ident`, or the keyword or operator this word is.
         kind: Kind = .ident,
-        /// pp.sig: the macro of this name; the loaded file of this path.
+        /// pp.sig: the macro of this name; the loaded file of this path, or the
+        /// number of the table that a token `table` is.
         macro: u32 = none,
         file: u32 = none,
     };
@@ -167,6 +232,8 @@ pub const Message = struct {
 pub const Log = struct {
     list: List(Message),
     errors: u32 = 0,
+    /// Up to this many errors have the notes about instances behind them (trace.sig).
+    traced: u32 = 0,
     quiet: u32 = 0,
     /// Quiet messages that name something this compiler does not support yet: then the failure
     /// says nothing about the program. `blame` makes it an error after all.

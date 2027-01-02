@@ -42,7 +42,7 @@ pub fn write(out: *const Output, target: Target, buffer: []u8) Error![]const u8 
         if (!std.math.isPowerOfTwo(@max(s.alignment, 1))) return error.Invalid;
         if (s.link) |i| if (i >= out.sections.len) return error.Invalid;
     }
-    var w: Writer = .{ .buf = buffer, .top = buffer.len, .order = if (target.arch.isBig()) .big else .little };
+    var w: Writer = .{ .buf = buffer, .top = buffer.len, .order = if (target.isBig()) .big else .little };
     if (target.arch.isWasm()) {
         if (target.format != .elf) return error.Unsupported;
         try wasm_object.write(out, target, &w);
@@ -157,7 +157,7 @@ fn offsetOk(s: *const Section, r: *const Reloc, bytes: usize) Error!usize {
 fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     const wide = target.arch.is64();
     const rela = switch (target.arch) {
-        .x86, .arm, .thumb => false,
+        .x86, .arm, .thumb, .bpfel, .bpfeb => false,
         else => true,
     };
     const machine: u16 = switch (target.arch) {
@@ -168,7 +168,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .riscv64, .riscv32 => 243,
         .s390x => 22,
         .mips, .mipsel, .mips64, .mips64el => 8,
-        .loongarch64 => 258,
+        .loongarch64, .loongarch32 => 258,
         .powerpc64, .powerpc64le => 21,
         .powerpc, .powerpcle => 20,
         .sparc64 => 43,
@@ -176,6 +176,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .sparc => if (out.flags & 0x100 != 0) 18 else 2,
         .avr => 83,
         .m68k => 4,
+        .bpfel, .bpfeb => 247,
         .wasm32, .wasm64 => return error.Unsupported,
     };
     const word: usize = if (wide) 8 else 4;
@@ -348,7 +349,11 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
                     try w.int(u32, symbol);
                     try w.int(u32, @byteSwap(r.kind));
                 } else try w.int(u64, (@as(u64, symbol) << 32) | r.kind);
-                try w.int(i64, r.addend);
+                if (rela) try w.int(i64, r.addend) else {
+                    // BPF. It stands in the instruction, or where the address will be.
+                    const place = offsets[i] + at;
+                    try @import("bpf.sig").putAddend(r.kind, w.buf[place..][0..@intCast(s.size - r.offset)], r.addend, target.isBig());
+                }
             } else {
                 if (symbol >= (1 << 24) or r.kind > 255) return error.Unsupported;
                 try w.int(u32, try w.small(at));
@@ -359,7 +364,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
                     // It stands where the number will be.
                     const place = offsets[i] + at;
                     if (target.arch.isArm32()) {
-                        try arm32.putAddend(r.kind, w.buf[place..][0..@intCast(s.size - r.offset)], r.addend);
+                        try arm32.putAddend(r.kind, w.buf[place..][0..@intCast(s.size - r.offset)], r.addend, w.order);
                     } else if (target.arch != .x86) return error.Unsupported else switch (r.kind) {
                         20, 21 => {
                             _ = try offsetOk(s, r, 2);
@@ -431,7 +436,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     });
     for (out.sections, 0..) |*s, i| {
         if (s.reloc_count == 0) continue;
-        const size: u64 = if (wide) 24 else if (rela) 12 else 8;
+        const size: u64 = if (wide) (if (rela) 24 else 16) else if (rela) 12 else 8;
         try elfSection(w, wide, .{
             .name = name_offsets[i] - @as(u32, @intCast(prefix.len)),
             .kind = if (rela) 4 else 9,
@@ -449,7 +454,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
     try elfSection(w, wide, .{ .name = at_shstrtab, .kind = 3, .offset = section_names, .size = section_names_size, .alignment = 1 });
 
     // The header.
-    @memcpy(w.buf[header..][0..7], &[7]u8{ 0x7f, 'E', 'L', 'F', if (wide) 2 else 1, if (target.arch.isBig()) 2 else 1, 1 });
+    @memcpy(w.buf[header..][0..7], &[7]u8{ 0x7f, 'E', 'L', 'F', if (wide) 2 else 1, if (target.isBig()) 2 else 1, 1 });
     w.set(u16, header + 16, 1);
     w.set(u16, header + 18, machine);
     w.set(u32, header + 20, 1);

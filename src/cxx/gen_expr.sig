@@ -4,7 +4,7 @@
 //!
 //! gen_virtual.sig has what needs a vtable, vectors.sig vectors and complex numbers.
 //!
-//! Not done, with an error at its place: statements as expressions, setjmp.
+//! Not done, with an error at its place: statements as expressions.
 
 const std = @import("std");
 const opt = @import("opt");
@@ -12,6 +12,7 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const layout = @import("layout.sig");
 const features = @import("features.sig");
 const classes = @import("class.sig");
@@ -21,15 +22,30 @@ const lower = @import("lower.sig");
 const gen_object = @import("gen_object.sig");
 const gen_virtual = @import("gen_virtual.sig");
 const gen_unwind = @import("gen_unwind.sig");
+const ms_gen = @import("ms_gen.sig");
+const ms_member = @import("ms_member.sig");
+const ms_intrinsics = @import("ms_intrinsics.sig");
 const vtable = @import("vtable.sig");
 const variadic = @import("variadic.sig");
 const atomics = @import("atomics.sig");
 const builtins = @import("builtins.sig");
 const overflow = @import("overflow.sig");
 const vectors = @import("vectors.sig");
+const twin = @import("twin.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const gen_stmt = @import("gen_stmt.sig");
 const gen_coroutine = @import("gen_coroutine.sig");
+const gen_block = @import("gen_block.sig");
+const gen_arc = @import("gen_arc.sig");
+const objc = @import("objc.sig");
+const blocks = @import("blocks.sig");
 const bindings = @import("bindings.sig");
+const recipes = @import("recipes.sig");
+const sve = @import("sve.sig");
+const ubsan = @import("ubsan.sig");
+const registers = @import("registers.sig");
+const state = @import("state_builtins.sig");
+const cpu = @import("cpu.sig");
 
 const ir = opt.ir;
 const cabi = opt.cabi;
@@ -51,6 +67,8 @@ const LVal = lower.LVal;
 const Arg = lower.Arg;
 const at = lower.at;
 const i32_rep = lower.i32_rep;
+const bpf_calls = @import("bpf_calls.sig");
+const mem_calls = @import("mem_calls.sig");
 
 fn enterTree(l: *Lower, i: u32) Error!Tree {
     const x = l.u.tree(i).*;
@@ -61,11 +79,20 @@ fn enterTree(l: *Lower, i: u32) Error!Tree {
 
 // ---- values ----
 
+/// The value of the lvalue `i`, which the program asks for.
+fn readAt(l: *Lower, i: u32) Error!Value {
+    const p = try l.place(i);
+    try ubsan.reach(l, i, .load, p);
+    const v = try l.get(p);
+    try ubsan.loaded(l, p, v);
+    return v;
+}
+
 /// The value of a prvalue; of an object the temporary it was made in.
 pub fn expr(l: *Lower, i: u32) Error!Value {
     const u = l.u;
     const x = try enterTree(l, i);
-    if (x.category != .prvalue) return l.get(try l.place(i));
+    if (x.category != .prvalue) return readAt(l, i);
     if (l.isObject(x.ty) and x.op != .paren) return .{ .at = (try l.place(i)).ref };
     switch (x.op) {
         .int => return integer(l, x.ty, exprs.integerOf(&x)),
@@ -78,7 +105,10 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .postfix => {
             const up = x.sub == @backingInt(Kind.plus_plus);
             if (u.types.kind(u.tree(x.a).ty) == .atomic) return (try atomicStep(l, try l.place(x.a), up)).old;
-            return (try step(l, try l.place(x.a), up)).old;
+            const p = try l.place(x.a);
+            try ubsan.reach(l, x.a, .store, p);
+            if (x.loc != 0) l.loc = x.loc;
+            return (try step(l, p, up)).old;
         },
         // Of an _Atomic object the new value.
         .assign => return atomicAssign(l, i, &x),
@@ -86,8 +116,8 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
         .index => return vectors.elementOf(l, &x),
         .binary => return binary(l, i, &x),
         .conditional => return conditional(l, &x),
-        .cast => return cast(l, i, &x),
-        .call => return call(l, i, &x, null),
+        .cast => return try gen_arc.cast(l, i, &x) orelse cast(l, i, &x),
+        .call => return if (gen_arc.isCounted(l, x.ty)) gen_arc.kept(l, i) else call(l, i, &x, null),
         // Of type void: nothing.
         .construct => return .none,
         .new => return gen_object.new(l, i, &x),
@@ -104,9 +134,17 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
             return .none;
         },
         .va_arg => return variadic.next(l, i, &x),
-        .label_address => return .{ .v = try l.con(l.ptr, x.a) },
+        .block_literal => return gen_block.literal(l, &x),
+        .byref_record => return gen_block.recordValue(l, &x),
+        .record => {
+            const rec = u.records.at(x.a).*;
+            if (rec.kind == .library) return .{ .v = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.outside(u.text(rec.a)) }) };
+            return .{ .v = try l.addr(try l.global(try l.m.recordOf(x.a))) };
+        },
+        .label_address => return .{ .v = try l.con(l.ptr, l.u.decl(x.a).x) },
         .co_await => return l.expr(try gen_coroutine.wait(l, &x)),
         .statement_expr => {
+            if (x.a != none and gen_arc.isCounted(l, x.ty)) return gen_arc.kept(l, i);
             const w = try gen_stmt.enter(l, i, &x);
             var v: Value = .none;
             if (x.a != none) if (u.types.kind(x.ty) == .void) try l.discard(x.a) else {
@@ -121,6 +159,7 @@ pub fn expr(l: *Lower, i: u32) Error!Value {
 
 pub fn integer(l: *Lower, ty: Type, v: u128) Error!Value {
     const low: i64 = @bitCast(@as(u64, @truncate(v)));
+    if (l.u.target.msvc() and l.u.types.kind(ty) == .member_ptr) return ms_member.make(l, ty, none);
     return switch (l.repOf(ty)) {
         .int => |n| .{ .v = try l.con(n.ty, low) },
         .wide => .{ .pair = .{ try l.con(.i64, low), try l.con(.i64, @bitCast(@as(u64, @truncate(v >> 64)))) } },
@@ -135,7 +174,7 @@ pub fn real(l: *Lower, ty: Type, v: f128) Error!Value {
     switch (l.repOf(ty)) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) std.mem.readInt(u32, b[0..4], .little) else std.mem.readInt(u64, b[0..8], .little)) },
         .half => return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) },
-        .x87, .quad => {
+        .x87, .quad, .twin => {
             const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;
             l.m.ordered(b[0..size]);
             return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b[0..size], 16) }) } };
@@ -193,6 +232,7 @@ pub fn discard(l: *Lower, i: u32) Error!void {
             l.full.conditional -= 1;
             return l.enter(end);
         },
+        .call => if (x.category == .prvalue and gen_arc.isCounted(l, x.ty)) return gen_arc.unused(l, i, &x),
         else => {},
     }
     if (x.category != .prvalue) {
@@ -207,13 +247,85 @@ pub fn discard(l: *Lower, i: u32) Error!void {
 
 /// The address of what an lvalue names, or of the temporary a prvalue is made in.
 pub fn address(l: *Lower, i: u32) Error!V {
+    return l.addr(try addressed(l, i));
+}
+/// The same, with what is known about its alignment.
+pub fn addressed(l: *Lower, i: u32) Error!Ref {
     const p = try l.place(i);
     if (p.bits != null) return l.no(i, "a bit-field has no address");
-    return l.addr(p.ref);
+    if (p.register != none) return l.no(i, "a register has no address");
+    return p.ref;
 }
 
-pub fn place(l: *Lower, i: u32) Error!LVal {
+/// What the object that tree `i` names is a multiple of, if its members say less than its type; as
+/// `Ref.loose`, and looked for without making code.
+fn looseAt(l: *Lower, i: u32) Error!u32 {
+    if (!l.m.o.strict_align and !l.m.arch.isArm()) return 0;
     const u = l.u;
+    const x = u.tree(i).*;
+    var r: Ref = .{ .p = none, .loose = x.ty.loose.bytes() };
+    switch (x.op) {
+        .paren => return looseAt(l, x.a),
+        // The same object, as a base or with other qualifiers.
+        .cast => if (x.category != .prvalue and u.tree(x.a).category != .prvalue) {
+            const inside = try looseAt(l, x.a);
+            if (inside != 0) r = l.placed(r, inside);
+        },
+        .member => {
+            if (u.decl(x.b).kind != .field or u.types.isRef(u.decl(x.b).ty)) return r.loose;
+            const around = if (x.flags.arrow) try looseBehind(l, x.a) else try looseAt(l, x.a);
+            if (around != 0) r = l.placed(r, around);
+            const class = u.memberOf(x.b).?;
+            const c = u.classOf(class);
+            if (c.objc != none) return r.loose;
+            try layout.layOut(u, class);
+            r = inPacked(l, c.is_packed or c.pack != 0, c.full_align, r, u.fieldOf(x.b).offset);
+        },
+        .unary => if (x.sub == @backingInt(Kind.star)) {
+            const behind = try looseBehind(l, x.a);
+            if (behind != 0) r = l.placed(r, behind);
+        },
+        else => {},
+    }
+    return r.loose;
+}
+/// The same for what the pointer `i` points to: its type, or an array that became one.
+fn looseBehind(l: *Lower, i: u32) Error!u32 {
+    if (!l.m.o.strict_align and !l.m.arch.isArm()) return 0;
+    const u = l.u;
+    const t = &u.types;
+    const said = if (t.kind(u.tree(i).ty) == .pointer) t.pointee(u.tree(i).ty).loose.bytes() else 0;
+    var e = i;
+    while (true) {
+        const x = u.tree(e).*;
+        switch (x.op) {
+            .paren => e = x.a,
+            .cast => {
+                const from = u.tree(x.a).ty;
+                if (t.kind(from) != .array or t.kind(x.ty) != .pointer or !t.node(from).a.sameBare(t.pointee(x.ty))) return said;
+                const own = try looseAt(l, x.a);
+                return if (own == 0) said else l.placed(.{ .p = none, .loose = said }, own).loose;
+            },
+            .binary => {
+                if (x.sub != @backingInt(Kind.plus) and x.sub != @backingInt(Kind.minus)) return said;
+                e = if (t.kind(u.tree(x.a).ty) == .pointer) x.a else x.b;
+                if (t.kind(u.tree(e).ty) != .pointer) return said;
+            },
+            else => return said,
+        }
+    }
+}
+
+/// Where an lvalue is, or the temporary a prvalue is made in.
+pub fn place(l: *Lower, i: u32) Error!LVal {
+    var p = try placeOf(l, i);
+    if (p.ty.loose != .none and p.register == none) p.ref = l.placed(p.ref, p.ty.loose.bytes());
+    return p;
+}
+fn placeOf(l: *Lower, i: u32) Error!LVal {
+    const u = l.u;
+    const edge = l.edge;
+    l.edge = false;
     const x = try enterTree(l, i);
     switch (x.op) {
         .paren => return l.place(x.a),
@@ -235,13 +347,21 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 try l.discard(x.a);
                 return named(l, i, x.b, x.ty);
             }
-            const o: Ref = if (x.flags.arrow) .{ .p = (try l.expr(x.a)).v } else (try l.place(x.a)).ref;
+            const o: Ref = if (x.flags.arrow) .{ .p = (try l.expr(x.a)).v, .loose = try looseBehind(l, x.a) } else (try l.place(x.a)).ref;
+            if (!l.san.on.empty()) try ubsan.object(l, x.a, x.flags.arrow, .member_access, try l.addr(o));
             return through(l, try l.field(o, x.b), x.ty);
         },
         .unary => switch (@as(Kind, @fromBackingInt(x.sub))) {
-            .star => return .{ .ref = .{ .p = (try l.expr(x.a)).v }, .ty = x.ty },
+            .star => {
+                var e = x.a;
+                while (u.tree(e).op == .paren) e = u.tree(e).a;
+                l.used = !edge and u.tree(e).op == .binary and u.tree(e).category == .prvalue;
+                return .{ .ref = .{ .p = (try l.expr(x.a)).v, .loose = try looseBehind(l, x.a) }, .ty = x.ty };
+            },
             .plus_plus, .minus_minus => {
                 const p = try l.place(x.a);
+                try ubsan.reach(l, x.a, .store, p);
+                if (x.loc != 0) l.loc = x.loc;
                 _ = try step(l, p, x.sub == @backingInt(Kind.plus_plus));
                 return p;
             },
@@ -250,6 +370,29 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
         },
         .assign => return assign(l, i, &x),
         .index => return vectors.elementAt(l, &x, (try l.place(x.a)).ref),
+        .byref => return gen_block.placeOf(l, x.a, x.b),
+        .compound_literal => {
+            const v = u.decl(x.a).*;
+            if (!v.flags.static) {
+                const ends = lower.needsDestroying(u, v.ty);
+                if (ends and !objc.isManaged(u, v.ty)) return l.no(i, "a compound literal whose object has to be destroyed is not supported");
+                if (ends) {
+                    // It lives as long as the block around it.
+                    const z = try l.measure(v.ty);
+                    const slot = try l.newSlot(z.size, z.alignment);
+                    try l.setLocal(x.a, .{ .slot = slot });
+                    try l.initialize(v.init, .{ .ref = try l.slotRef(slot), .ty = v.ty });
+                    try l.later(slot, v.ty, true);
+                    return named(l, i, x.a, x.ty);
+                }
+                if (try l.localRef(x.a) == null) {
+                    const z = try l.measure(v.ty);
+                    try l.setLocal(x.a, .{ .slot = try l.newSlot(z.size, z.alignment) });
+                }
+                try l.initialize(v.init, .{ .ref = (try l.localRef(x.a)).?, .ty = v.ty });
+            }
+            return named(l, i, x.a, x.ty);
+        },
         .cast => {
             const kind: unit.CastKind = @fromBackingInt(x.sub);
             if (kind == .dynamic) return .{ .ref = .{ .p = try gen_virtual.dynamicCast(l, &x) }, .ty = x.ty };
@@ -257,6 +400,7 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
             if (kind != .reinterpret) if (try gen_virtual.differ(l, p.ty, x.ty)) |c| {
                 p.ref = try gen_virtual.related(l, p.ref, c[0], c[1]);
             };
+            if (kind != .reinterpret and !l.san.on.empty()) try ubsan.downcast(l, i, false, try l.addr(p.ref), p.ty, x.ty);
             p.ty = x.ty;
             return p;
         },
@@ -282,7 +426,12 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
                 try l.enter(end);
             }
             l.full.conditional -= 1;
-            return .{ .ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) }, .ty = x.ty };
+            var r: Ref = .{ .p = try l.load(l.ptr, try l.slotRef(slot), false) };
+            for ([_]u32{ x.b, x.c }) |e| {
+                const loose = if (u.tree(e).op == .throw) 0 else try looseAt(l, e);
+                if (loose != 0) r = l.placed(r, loose);
+            }
+            return .{ .ref = r, .ty = x.ty };
         },
         .binary => switch (@as(Kind, @fromBackingInt(x.sub))) {
             .comma => {
@@ -291,7 +440,9 @@ pub fn place(l: *Lower, i: u32) Error!LVal {
             },
             .dot_star, .arrow_star => {
                 const o: Ref = if (x.sub == @backingInt(Kind.arrow_star)) .{ .p = (try l.expr(x.a)).v } else (try l.place(x.a)).ref;
-                const m = (try l.expr(x.b)).v;
+                const y = try l.expr(x.b);
+                if (u.target.msvc()) return .{ .ref = try ms_member.place(l, try l.addr(o), u.tree(x.b).ty, y), .ty = x.ty };
+                const m = y.v;
                 return .{ .ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(o), m) }, .ty = x.ty };
             },
             else => {},
@@ -324,9 +475,11 @@ fn named(l: *Lower, i: u32, d: u32, ty: Type) Error!LVal {
                 // A constant of the function around a lambda, or one whose declaration was jumped over.
                 if (x.init == none or !(x.flags.constexpr or x.ty.is_const or u.types.isRef(x.ty))) return l.no(i, "a variable of another function is used here");
                 if (u.types.isRef(x.ty)) return l.place(x.init);
+                if (u.tree(x.init).op == .bytes and u.tree(x.init).c == none) return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.numbers(x.init, try l.sizeOf(x.ty)) }) }, .ty = ty };
                 if (l.isObject(x.ty)) return .{ .ref = try l.global(try l.m.objectOf(try constant.object(l.p, d))), .ty = ty };
                 return .{ .ref = try l.inMemory(ty.bare(), try l.expr(x.init)), .ty = ty };
             }
+            if (registers.isRegister(u, d)) return .{ .ref = .{ .p = none }, .ty = ty, .register = d };
             return .{ .ref = try l.variable(d), .ty = ty };
         },
         .binding => {
@@ -351,6 +504,16 @@ pub fn field(l: *Lower, r: Ref, d: u32) Error!LVal {
     const c = u.classOf(class);
     const f = u.fieldOf(d).*;
     const ty = u.decl(d).ty;
+    if (c.objc != none) {
+        // The runtime says where it is: the class above may have grown.
+        const g = try l.m.recordOf(try u.record(.ivar_offset, d, 0));
+        const wide = l.m.arch == .x86_64;
+        const off = try l.load(if (wide) .i64 else .i32, try l.global(g), false);
+        const long = if (wide or l.ptr == .i32) off else try l.conv(.sext, .i64, .i32, off);
+        const to: Ref = .{ .p = try l.bin(.add, l.ptr, try l.addr(r), long) };
+        if (!f.is_bits) return .{ .ref = to, .ty = ty };
+        return .{ .ref = to, .ty = ty, .bits = .{ .shift = @intCast((8 * f.offset + f.bit) % 8), .width = f.bits, .unit = .void } };
+    }
     const packed_ = c.is_packed or c.pack != 0;
     if (!f.is_bits) return .{ .ref = inPacked(l, packed_, c.full_align, at(r, @intCast(f.offset)), f.offset), .ty = ty };
     if (f.bits == 0) return error.Unsupported;
@@ -389,7 +552,12 @@ fn unary(l: *Lower, i: u32, x: *const Tree) Error!Value {
         .kw___real__, .kw___imag__ => return l.get(try vectors.halfAt(l, x, (try l.expr(x.a)).at)),
         .plus_plus, .minus_minus => return (try atomicStep(l, try l.place(x.a), k == .plus_plus)).new,
         .plus => return l.expr(x.a),
-        .minus => return l.negate(rep, try l.expr(x.a)),
+        .minus => {
+            const v = try l.expr(x.a);
+            if (x.loc != 0) l.loc = x.loc;
+            try opt.ubsan.negation(l, .{ .x = v, .rep = rep }, x.ty);
+            return l.negate(rep, v);
+        },
         .tilde => {
             const v = try l.expr(x.a);
             switch (rep) {
@@ -406,7 +574,11 @@ fn unary(l: *Lower, i: u32, x: *const Tree) Error!Value {
                 const t = u.tree(e);
                 return memberPointer(l, x.ty, if (t.op == .member) t.b else t.a);
             }
-            return .{ .v = try l.address(x.a) };
+            // The address behind the last element is one too.
+            var e = x.a;
+            while (u.tree(e).op == .paren) e = u.tree(e).a;
+            l.edge = u.tree(e).op == .unary;
+            return .{ .v = try l.address(e) };
         },
         else => return l.no(i, "code for this operator is not supported yet"),
     }
@@ -423,13 +595,17 @@ fn step(l: *Lower, p: LVal, up: bool) Error!Step {
     if (l.u.types.kind(p.ty) == .pointer) {
         const size: i64 = @intCast(try l.sizeOf(l.u.types.pointee(p.ty)));
         y = .{ .v = try l.binc(.add, l.ptr, old.v, if (up) size else -size) };
+        if (size != 0) try opt.ubsan.offset(l, old.v, y.v, if (up) .up else .down, none);
     } else if (l.u.types.kind(p.ty) == .bool) {
         y = .{ .v = try l.con(.i8, @intFromBool(up)) };
     } else {
         // Small numbers are counted as an int.
         const wide: Rep = if (rep == .int and rep.int.ty.size() < 4) i32_rep else rep;
         const one = try l.convert(.{ .v = try l.con(.i32, 1) }, i32_rep, wide);
-        y = try l.convert(try l.arith(op, wide, try l.convert(old, rep, wide), one), wide, rep);
+        const from = try l.convert(old, rep, wide);
+        // Those that are counted as an int never leave that.
+        const sum = if (rep == .int and rep.int.ty.size() < 4) try l.arith(op, wide, from, one) else try ubsan.arith(l, op, wide, from, one, p.ty.bare());
+        y = try l.convert(sum, wide, rep);
     }
     return .{ .old = old, .new = try l.set(p, y) };
 }
@@ -466,9 +642,18 @@ fn atomicAssign(l: *Lower, i: u32, x: *const Tree) Error!Value {
 /// The right side is computed first.
 fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const k: Kind = @fromBackingInt(x.sub);
+    if (k == .equal) if (objc.ownership(l.u, l.u.tree(x.a).ty)) |o| return gen_arc.assign(l, x, o);
+    if (k == .equal) if (sve.of(&l.u.types, l.u.tree(x.a).ty)) |s| if (l.u.tree(x.a).op == .name and sve.isRecipe(l.u, x.b)) {
+        // It reads its arguments before it writes.
+        const to = try l.place(x.a);
+        try sve.make(l, s, x.b, to.ref);
+        return to;
+    };
     const v = try l.expr(x.b);
     const p = try l.place(x.a);
     if (l.isObject(p.ty)) return l.no(i, "an object is assigned by a function");
+    try ubsan.reach(l, x.a, .store, p);
+    if (x.loc != 0) l.loc = x.loc;
     if (k == .equal) {
         _ = try l.set(p, v);
         return p;
@@ -481,23 +666,34 @@ fn assign(l: *Lower, i: u32, x: *const Tree) Error!LVal {
     const old = try l.get(p);
     const from = l.u.tree(x.b).ty;
     if (l.u.types.kind(p.ty) == .pointer) {
-        _ = try l.set(p, .{ .v = try pointerAdd(l, old.v, v, from, l.u.types.pointee(p.ty), op == .minus) });
+        _ = try l.set(p, .{ .v = try pointerAdd(l, x.a, old.v, v, from, l.u.types.pointee(p.ty), op == .minus, false) });
         return p;
     }
     // check.sig left the common type in `c`.
     const common: Type = .of(x.c);
     const rep = l.repOf(common);
     const a = try convertTo(l, i, old, p.ty, common, .implicit);
-    const b = try l.convert(v, l.repOf(from), rep);
-    _ = try l.set(p, try convertTo(l, i, try l.arith(op, rep, a, b), common, p.ty, .implicit));
+    const r = if (op == .less_less or op == .greater_greater)
+        try shifted(l, op, rep, a, v, common, from)
+    else
+        try ubsan.arith(l, op, rep, a, try l.convert(v, l.repOf(from), rep), common);
+    _ = try l.set(p, try convertTo(l, i, r, common, p.ty, .implicit));
     return p;
 }
 
-/// `p` plus or minus `n` (of type `from`) elements of type `of`.
-fn pointerAdd(l: *Lower, p: V, n: Value, from: Type, of: Type, minus: bool) Error!V {
+/// `a << n` and `a >> n`; `ty` and `by` are the types of the two.
+fn shifted(l: *Lower, op: Kind, rep: Rep, a: Value, n: Value, ty: Type, by: Type) Error!Value {
+    if (rep == .int or rep == .wide) return ubsan.shift(l, op, rep, a, n, ty, by);
+    return error.Unsupported;
+}
+/// `p`, the value of tree `e`, plus or minus `n` (of type `from`) elements of type `of`. `used`: as
+/// the address of an element.
+fn pointerAdd(l: *Lower, e: u32, p: V, n: Value, from: Type, of: Type, minus: bool, used: bool) Error!V {
     const k = try l.toInt(n, l.repOf(from), l.ptrDiff());
-    const size = try l.sizeOf(of);
-    return l.bin(if (minus) .sub else .add, l.ptr, p, try times(l, k, size));
+    const by = try times(l, k, try l.sizeOf(of));
+    const r = try l.bin(if (minus) .sub else .add, l.ptr, p, by);
+    try ubsan.moved(l, e, p, r, k, by, n, from, of, minus, !used);
+    return r;
 }
 pub fn times(l: *Lower, k: V, size: u64) Error!V {
     if (size == 1) return k;
@@ -507,6 +703,8 @@ pub fn times(l: *Lower, k: V, size: u64) Error!V {
 }
 
 fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
+    const used = l.used;
+    l.used = false;
     const u = l.u;
     const t = &u.types;
     const k: Kind = @fromBackingInt(x.sub);
@@ -533,28 +731,34 @@ fn binary(l: *Lower, i: u32, x: *const Tree) Error!Value {
     const ta = u.tree(x.a).ty;
     const tb = u.tree(x.b).ty;
     const a = try l.expr(x.a);
+    if (t.kind(ta) == .vector) if (try x86_vectors.shift(l, k, a.at, ta, x.b)) |v| return v;
     const b = try l.expr(x.b);
     if (x.loc != 0) l.loc = x.loc;
     if (vectors.isWide(t, ta) or vectors.isWide(t, tb)) return vectors.binaryCode(l, k, ta, a, tb, b, x.ty);
     const rep = l.repOf(ta);
     switch (k) {
         .equal_equal, .bang_equal => {
+            if (u.target.msvc() and t.kind(ta) == .member_ptr) return .{ .v = try ms_member.compare(l, ta, a, b, k == .equal_equal) };
             if (rep == .mem) return .{ .v = try sameFunction(l, a.at, b.at, k == .equal_equal) };
+            if (rep == .int and l.traces(.compare)) try opt.coverage.compared(l, rep.int, a.v, b.v);
             return .{ .v = try l.compare(k, rep, a, b) };
         },
-        .less, .less_equal, .greater, .greater_equal => return .{ .v = try l.compare(k, rep, a, b) },
+        .less, .less_equal, .greater, .greater_equal => {
+            if (rep == .int and l.traces(.compare)) try opt.coverage.compared(l, rep.int, a.v, b.v);
+            return .{ .v = try l.compare(k, rep, a, b) };
+        },
         else => {},
     }
     if (t.kind(ta) == .pointer) {
         const of = t.pointee(ta);
-        if (t.kind(tb) != .pointer) return .{ .v = try pointerAdd(l, a.v, b, tb, of, k == .minus) };
+        if (t.kind(tb) != .pointer) return .{ .v = try pointerAdd(l, x.a, a.v, b, tb, of, k == .minus, used) };
         const size = try l.sizeOf(of);
         const d = try l.bin(.sub, l.ptr, a.v, b.v);
         const n = if (size <= 1) d else if (std.math.isPowerOfTwo(size)) try l.binc(.sar, l.ptr, d, std.math.log2_int(u64, size)) else try l.bin(.sdiv, l.ptr, d, try l.con(l.ptr, @intCast(size)));
         return l.convert(.{ .v = n }, .{ .int = l.ptrDiff() }, l.repOf(x.ty));
     }
-    // Shifts have sides of different types.
-    return l.arith(k, rep, a, try l.convert(b, l.repOf(tb), rep));
+    if (k == .less_less or k == .greater_greater) return shifted(l, k, rep, a, b, ta, tb);
+    return ubsan.arith(l, k, rep, a, try l.convert(b, l.repOf(tb), rep), ta);
 }
 
 /// `a ? b : c` for values.
@@ -629,6 +833,7 @@ fn nullFunction(l: *Lower) Error!Ref {
     return r;
 }
 fn memberPointer(l: *Lower, ty: Type, d: u32) Error!Value {
+    if (l.u.target.msvc()) return ms_member.make(l, ty, d);
     const w = try l.m.memberPointer(ty, d, l.loc);
     if (l.repOf(ty) != .mem) return .{ .v = try l.con(l.ptr, w.offset) };
     const r = try l.temp(16, 8);
@@ -685,16 +890,25 @@ fn cast(l: *Lower, i: u32, x: *const Tree) Error!Value {
     if (t.kind(from) == .array or t.kind(from) == .func) return .{ .v = try l.address(x.a) };
     // The object of a member: the pointer to it is not null.
     if (x.flags.alt and t.kind(from) == .pointer and t.kind(x.ty) == .pointer) if (try gen_virtual.differ(l, t.pointee(from), t.pointee(x.ty))) |c| {
-        const p = if (u.tree(x.a).category == .prvalue) try l.expr(x.a) else try l.get(try l.place(x.a));
+        const p = if (u.tree(x.a).category == .prvalue) try l.expr(x.a) else try readAt(l, x.a);
         return .{ .v = try gen_virtual.relatedPointer(l, p.v, c[0], c[1], true) };
     };
+    // `x / 3`: the number is known, and exact as a float.
+    if (u.tree(x.a).op == .int and (t.kind(x.ty) == .float or t.kind(x.ty) == .double) and exprs.integerOf(u.tree(x.a)) <= 1 << 24) {
+        if (try l.m.tryValue(i)) |v| if (try known(l, v, x.ty)) |n| return n;
+    }
     if (u.tree(x.a).category != .prvalue) {
         if (try constantRead(l, x.a)) |v| return convertTo(l, i, v, from, x.ty, kind);
-        var v = try l.get(try l.place(x.a));
+        var v = try readAt(l, x.a);
         // The variable may change before the value is used.
         if (v == .at) {
             const own = try l.tempFor(from);
-            try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), try l.sizeOf(from));
+            if (sve.of(t, from)) |s| {
+                try sve.copy(l, s, own, v.at);
+                return .{ .at = own };
+            }
+            const size = try l.sizeOf(from);
+            if (!try recipes.copy(l, from, own, v.at, size)) try l.copy(try l.objectAt(from, own), try l.objectAt(from, v.at), size);
             v = .{ .at = own };
         }
         return convertTo(l, i, v, from, x.ty, kind);
@@ -731,7 +945,18 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     const a = t.kind(from);
     const b = t.kind(to);
     if (a == .atomic or b == .atomic) return convertTo(l, i, x, t.unatomic(from), t.unatomic(to), kind);
+    if (a == .other_pointer) {
+        if (from.sameBare(to)) return x;
+        if (t.isInteger(to)) return l.convert(x, l.repOf(from), l.repOf(to));
+        return convertTo(l, i, try l.convert(x, l.repOf(from), l.ptrRep()), t.node(from).a, to, kind);
+    }
+    if (b == .other_pointer) {
+        var rep = l.ptrInt();
+        rep.signed = !t.node(to).flags.unsigned;
+        return l.convert(try convertTo(l, i, x, from, t.node(to).a, kind), .{ .int = rep }, l.repOf(to));
+    }
     if (vectors.isWide(t, from) or vectors.isWide(t, to)) return vectors.convert(l, x, from, to, kind);
+    if (b == .member_ptr and u.target.msvc()) return if (a != .member_ptr) ms_member.make(l, to, none) else ms_member.convert(l, x, from, to, kind == .reinterpret);
     if (b == .member_ptr) {
         if (a != .member_ptr) return if (l.repOf(to) == .mem) .{ .at = try nullFunction(l) } else .{ .v = try l.con(l.ptr, -1) };
         if (kind == .reinterpret) return x;
@@ -746,6 +971,7 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
         return .{ .at = r };
     }
     if (b == .bool and a != .bool) {
+        if (a == .member_ptr and u.target.msvc()) return .{ .v = try ms_member.isSome(l, from, x) };
         if (a == .member_ptr) {
             if (l.repOf(from) != .mem) return .{ .v = try l.cmpc(.ne, l.ptr, x.v, -1) };
             const zero = try nullFunction(l);
@@ -756,48 +982,74 @@ fn convertTo(l: *Lower, i: u32, x: Value, from: Type, to: Type, kind: unit.CastK
     }
     if (a == .pointer and b == .pointer) {
         if (kind == .reinterpret) return x;
-        const c = try gen_virtual.differ(l, t.pointee(from), t.pointee(to)) orelse return x;
-        return .{ .v = try gen_virtual.relatedPointer(l, x.v, c[0], c[1], false) };
+        const c = try gen_virtual.differ(l, t.pointee(from), t.pointee(to));
+        const p = if (c) |k| try gen_virtual.relatedPointer(l, x.v, k[0], k[1], false) else x.v;
+        try ubsan.downcast(l, i, true, p, t.pointee(from), t.pointee(to));
+        return .{ .v = p };
     }
     if (from.sameBare(to)) return x;
-    return l.convert(x, l.repOf(from), l.repOf(to));
+    const rf = l.repOf(from);
+    const rt = l.repOf(to);
+    if (l.u.tree(i).loc != 0) l.loc = l.u.tree(i).loc;
+    try ubsan.conversion(l, x, rf, rt, from, to);
+    return l.convert(x, rf, rt);
 }
 
 // ---- calls ----
 
 /// The arguments of a function with these parameters, from `first` in the result on.
-pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize) Error![]Arg {
+pub fn arguments(l: *Lower, fty: Type, list: u32, first: usize, is_method: bool) Error![]Arg {
+    return argumentsIn(l, fty, list, first, is_method, false);
+}
+/// `backwards`: the last one is computed first.
+fn argumentsIn(l: *Lower, fty: Type, list: u32, first: usize, is_method: bool, backwards: bool) Error![]Arg {
     const u = l.u;
     const params = u.types.params_of(fty);
     const xs = u.list(list);
     const args = try l.m.work.take(Arg, first + xs.len);
-    for (xs, args[first..], 0..) |e, *a, k| {
-        const ty = if (k < params.len) params[k] else u.tree(e).ty.bare();
-        a.* = try argument(l, e, ty);
+    const offs = try l.m.work.take(?u32, xs.len);
+    const tys = try l.m.work.take(Type, xs.len);
+    for (tys, 0..) |*t, k| t.* = if (k < params.len) params[k] else u.tree(xs[k]).ty.bare();
+    const block = try ms_member.block(l, fty, is_method, tys, params.len, offs);
+    for (0..xs.len) |i| {
+        const k = if (backwards) xs.len - 1 - i else i;
+        const ty = tys[k];
+        const a = &args[first + k];
+        if (block) |b| if (offs[k]) |off| {
+            const to: Ref = .{ .p = b.p, .off = off };
+            try l.make(xs[k], to, ty.bare());
+            try gen_unwind.keepPlace(l, to, ty, .complete, 0);
+            a.* = .{ .x = .none, .ty = ty, .t = try l.abiType(ty, false), .named = k < params.len, .block = b, .place = off };
+            continue;
+        };
+        a.* = try argument(l, xs[k], ty);
         a.named = k < params.len;
     }
     return args;
 }
 
 fn argument(l: *Lower, e: u32, ty: Type) Error!Arg {
-    if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try l.address(e) }, .t = try l.abiRep(l.ptrRep(), 0) };
+    if (l.u.types.isRef(ty)) return .{ .x = .{ .v = try ubsan.bound(l, e) }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (l.u.types.kind(ty) == .record) {
         const z = try l.measure(ty);
-        const slot = try l.newSlot(z.size, @max(8, z.alignment));
+        const slot = try l.marked(try l.newSlot(z.size, @max(8, z.alignment)), ty);
         try l.make(e, try l.slotRef(slot), ty.bare());
-        // The caller destroys it.
-        try l.later(slot, ty, false);
+        // The caller destroys it; of Visual C++ the function called does.
+        if (l.u.target.msvc()) try gen_unwind.keepPlace(l, try l.slotRef(slot), ty, .complete, 0) else try l.later(slot, ty, false);
         return passed(l, ty, try l.slotRef(slot));
     }
+    if (sve.passed(&l.u.types, ty)) |s| return .{ .x = try sve.argument(l, s, e), .ty = ty, .t = try l.abiRep(.none, 0) };
+    if (gen_arc.lends(l, e)) |k| return .{ .x = .{ .v = try gen_arc.lend(l, k) }, .ty = ty, .t = try l.abiType(ty, false) };
     return .{ .x = try l.expr(e), .ty = ty, .t = try l.abiType(ty, false) };
 }
 /// The object, reference or value of type `ty` at `r` as an argument.
 pub fn passed(l: *Lower, ty: Type, r: Ref) Error!Arg {
     if (l.u.types.isRef(ty) or try l.byAddress(ty)) return .{ .x = .{ .v = try l.addr(r) }, .t = try l.abiRep(l.ptrRep(), 0) };
+    if (try ms_member.inPlace(l, ty)) return l.fail("an object of a class with a copy constructor that is passed on is not supported here on 32-bit Windows");
     const t = try l.abiType(ty, false);
     if (t.size == 0) return .{ .x = .none, .t = t };
     // An empty class that takes a register is a byte of any value.
-    if (l.u.types.kind(ty) == .record and t.leaves.len == 1 and !t.aggregate) return .{ .x = .{ .v = try l.con(.i8, 0) }, .t = t };
+    if (l.u.types.kind(ty) == .record and t.leaves.len == 1 and !t.aggregate and t.vector == .none) return .{ .x = .{ .v = try l.con(.i8, 0) }, .t = t };
     return .{ .x = try l.read(ty.bare(), r), .ty = ty, .t = t };
 }
 
@@ -860,43 +1112,93 @@ fn escalates(l: *const Lower) bool {
 
 /// The call `i`. `into`: where an object goes that the function returns.
 pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
+    const mark = l.nbacks;
+    const v = try plainCall(l, i, x, into);
+    if (l.nbacks != mark) try gen_arc.writeBack(l, mark);
+    return v;
+}
+fn plainCall(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
     const u = l.u;
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     var e = x.a;
     while (u.tree(e).op == .paren) e = u.tree(e).a;
     const c = u.tree(e).*;
-    if (c.op == .nothing) return builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))), into);
+    if (c.op == .nothing) return fitted(l, try builtin(l, i, x, @fromBackingInt(@as(u8, @intCast(c.a))), into), x.ty);
     var f: u32 = none;
     var self: ?V = null;
     var target: lower.Target = undefined;
     var fty = c.ty;
+    // Of an overloaded `=`: they are computed before the object.
+    var before: ?[]Arg = null;
+    // How much there was to clean up before them.
+    var depth = l.m.cleanups.len;
     if (c.op == .name and u.decl(c.a).kind == .function) {
         f = c.a;
         if (try immediate(l, i, f, into)) |v| return v;
+        if (recipes.of(u, f)) |r| return recipes.call(l, i, f, r, x.b, into);
     } else if (c.op == .member and u.decl(c.b).kind == .function) {
         f = c.b;
         if (try immediate(l, i, f, into)) |v| return v;
         if (!lower.hasThis(u, f)) {
             try l.discard(c.a);
-        } else self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
+        } else {
+            const plain = x.flags.alt and copiesPlainly(u, f);
+            const from = if (plain) try addressed(l, u.list(x.b)[0]) else null;
+            if (x.flags.alt and !plain) before = try arguments(l, u.decl(f).ty, x.b, 1, true);
+            self = if (c.flags.arrow) (try l.expr(c.a)).v else try l.address(c.a);
+            try ubsan.object(l, c.a, c.flags.arrow, .member_call, self.?);
+            if (from) |r| {
+                try gen_object.copyObject(l, .{ .p = self.?, .loose = if (c.flags.arrow) try looseBehind(l, c.a) else try looseAt(l, c.a) }, r, u.decl(u.memberOf(f).?).ty, true);
+                return .{ .v = self.? };
+            }
+        }
     } else if (c.op == .binary and u.types.kind(c.ty) == .bound_member) {
         const o = if (c.sub == @backingInt(Kind.arrow_star)) (try l.expr(c.a)).v else try l.address(c.a);
-        const m = (try l.expr(c.b)).at;
-        const r = try boundFunction(l, o, m);
+        const m = try l.expr(c.b);
+        try ubsan.object(l, c.a, c.sub == @backingInt(Kind.arrow_star), .member_call, o);
+        const r = if (u.target.msvc()) try ms_member.function(l, o, u.tree(c.b).ty, m) else try boundFunction(l, o, m.at);
         self = r[0];
         target = .{ .ptr = r[1] };
         fty = u.types.node(u.tree(c.b).ty).a;
+    } else if (c.op == .record and u.records.at(c.a).kind == .library) {
+        return libraryCall(l, x, &c, into);
+    } else if (blocks.functionOf(u, c.ty)) |of| {
+        // The block is the first argument of its function.
+        self = (try l.expr(e)).v;
+        target = .{ .ptr = try gen_block.invokeOf(l, self.?) };
+        fty = of;
+    } else if (try bpf_calls.numberOf(l, e)) |n| {
+        target = .{ .ptr = try l.con(l.ptr, n) };
+        if (u.types.kind(c.ty) == .pointer) fty = u.types.pointee(c.ty);
     } else if (u.types.kind(c.ty) == .pointer) {
         target = .{ .ptr = (try l.expr(e)).v };
         fty = u.types.pointee(c.ty);
     } else target = .{ .ptr = try l.address(e) };
     var noreturn_ = false;
     if (f != none) {
-        fty = u.decl(f).ty;
+        // A function of C whose parameters nobody said is called as the arguments are (old_c.sig).
+        const as_said = !(c.op == .name and c.flags.alt);
+        fty = if (as_said) u.decl(f).ty else c.ty;
+        if (self == null) if (try ms_intrinsics.code(l, f, u.list(x.b))) |v| return asDeclared(l, v, u.types.node(fty).a);
         if (self) |o| if (try special(l, f, o, x.b, c.flags.qualified)) |v| return v;
-        if (u.memberOf(f) == null and returnsTwice(u.text(u.decl(f).name))) return l.no(i, "setjmp is not supported yet");
-        if (self != null and !c.flags.qualified and gen_virtual.isOpen(u, f)) {
+        if (as_said) if (try x86_vectors.library(l, i, x, f)) |v| return v;
+        if (as_said and self == null) if (try mem_calls.call(l, i, f, u.list(x.b))) |v| return v;
+        try x86_vectors.checkCall(l, x.loc, f);
+        if (u.memberOf(f) == null and returnsTwice(u, f)) {
+            if (u.target.msvc()) return l.no(i, "setjmp is not supported yet");
+            try state.twice(l, i);
+        }
+        if (self != null and u.target.msvc() and u.funcOf(f).virtual) {
+            if (!c.flags.qualified and gen_virtual.isOpen(u, f)) {
+                const y = try ms_gen.functionAt(l, f, self.?);
+                self = y[0];
+                target = .{ .ptr = y[1] };
+            } else {
+                self = try ms_gen.selfFor(l, f, self.?);
+                target = .{ .sym = try l.m.calleeOf(try l.m.functionOf(f, .plain)) };
+            }
+        } else if (self != null and !c.flags.qualified and gen_virtual.isOpen(u, f)) {
             target = .{ .ptr = try gen_virtual.functionAt(l, self.?, try vtable.slotOf(l.p, f)) };
         } else {
             const g = try l.m.functionOf(f, .plain);
@@ -904,17 +1206,69 @@ pub fn call(l: *Lower, i: u32, x: *const Tree, into: ?Ref) Error!Value {
             target = .{ .sym = try l.m.calleeOf(g) };
         }
     }
-    const args = try arguments(l, fty, x.b, if (self != null) 1 else 0);
+    if (before == null) depth = l.m.cleanups.len;
+    const args = before orelse try argumentsIn(l, fty, x.b, if (self != null) 1 else 0, self != null, x.flags.alt);
+    // From here on objects given by value are the function's.
+    if (u.target.msvc()) gen_unwind.finish(l, depth);
     if (self) |o| args[0] = .{ .x = .{ .v = o }, .t = try l.abiRep(l.ptrRep(), 0) };
     if (x.loc != 0) l.loc = x.loc;
-    const r = try l.resultOf(u.types.node(fty).a);
+    try ubsan.arguments(l, f, args, self != null);
+    if (target == .ptr and l.traces(.indirect)) try opt.coverage.called(l, target.ptr);
+    const r = try l.resultFor(u.types.node(fty).a, self != null);
     l.nothrow = try gen_unwind.isQuiet(l, f, fty);
-    return l.call(target, u.types.node(fty).flags.variadic, r.rep, r.t, args, noreturn_, into);
+    try l.convention(fty, self != null);
+    try sve.announce(l, fty, if (f != none and target == .sym) try l.m.functionOf(f, .plain) else null);
+    return ms_member.call(l, target, u.types.node(fty).flags.variadic, &r, args, noreturn_, into);
 }
 
-fn returnsTwice(name: []const u8) bool {
-    for ([_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "vfork", "getcontext" }) |x| if (std.mem.eql(u8, x, name)) return true;
+/// A call of a function of the runtime of Objective-C, by its name.
+fn libraryCall(l: *Lower, x: *const Tree, c: *const Tree, into: ?Ref) Error!Value {
+    const u = l.u;
+    const rec = u.records.at(c.a).*;
+    const fty = u.types.pointee(c.ty);
+    const args = try arguments(l, fty, x.b, 0, false);
+    if (x.loc != 0) l.loc = x.loc;
+    const result = u.types.node(fty).a;
+    const r = try l.resultOf(result);
+    const many = u.types.node(fty).flags.variadic;
+    var name = u.text(rec.a);
+    var at_ = into;
+    if (rec.b != 0) {
+        var s = l.newState(many);
+        const how = s.ret(r.t);
+        const memory = how.kind == .pointer;
+        if (l.m.arch == .x86_64) {
+            // The runtime has one for each way that a result comes back which it has to clear for nil.
+            const kind = u.types.kind(result);
+            if (memory) {
+                name = if (rec.b == 2) "objc_msgSendSuper2_stret" else "objc_msgSend_stret";
+            } else if (rec.b == 1 and kind == .ldouble) {
+                name = "objc_msgSend_fpret";
+            } else if (rec.b == 1 and kind == .complex and u.types.kind(u.types.node(result).a) == .ldouble) name = "objc_msgSend_fp2ret";
+        }
+        // A message to nil writes nothing there.
+        if (memory and rec.b == 1) {
+            const z = try l.measure(result);
+            if (at_ == null) at_ = try l.tempFor(result);
+            try l.clear(at_.?, z.size);
+        }
+    }
+    l.nothrow = u.types.node(fty).flags.noexcept;
+    return l.call(.{ .sym = try l.m.library(name) }, many, r.rep, r.t, args, false, at_);
+}
+
+/// Found by name, as compilers do, or by attribute.
+fn returnsTwice(u: *const unit.Unit, f: u32) bool {
+    if (u.linkageOf(f)) |k| if (k.returns_twice) return true;
+    const name = u.text(u.decl(f).name);
+    for ([_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "savectx", "vfork", "getcontext" }) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
+}
+
+/// Whether `f` is an assignment that copies the bytes.
+fn copiesPlainly(u: *const unit.Unit, f: u32) bool {
+    const x = u.funcOf(f);
+    return x.role == .operator and x.op == .equal and x.synthesized and x.trivial and classes.isCopyLike(u, f);
 }
 
 /// Members that need no call: what is trivial. Null: it is called.
@@ -930,10 +1284,10 @@ fn special(l: *Lower, f: u32, o: V, args: u32, qualified: bool) Error!?Value {
         if (!u.classOf(class).trivial_destructor) try l.callMember(f, .complete, o, &.{});
         return .none;
     }
-    if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a))) };
-    if (x.role == .operator and x.op == .equal and x.synthesized and x.trivial and classes.isCopyLike(u, f)) {
-        const from = try l.address(u.list(args)[0]);
-        try gen_object.copyObject(l, .{ .p = o }, .{ .p = from }, u.decl(class).ty, true);
+    if (x.role == .conversion and x.synthesized) return .{ .v = try l.addr(try l.global(try l.m.invokerOf(u.decl(f).a, lambdas.wayOf(u, f).?))) };
+    if (copiesPlainly(u, f)) {
+        const from = try addressed(l, u.list(args)[0]);
+        try gen_object.copyObject(l, .{ .p = o }, from, u.decl(class).ty, true);
         return .{ .v = o };
     }
     return null;
@@ -961,6 +1315,26 @@ fn boundFunction(l: *Lower, o: V, m: Ref) Error![2]V {
 
 // ---- built-in functions ----
 
+/// The result of instructions as the function whose place they take was declared: old C has some
+/// that nobody declared, and they give an `int`.
+fn asDeclared(l: *Lower, v: Value, ty: Type) Error!Value {
+    const rep = l.repOf(ty);
+    if (rep == .none) return .none;
+    if (v != .v or rep != .int) return v;
+    const from = l.f.typeOf(v.v);
+    if (!from.isInt() or from == rep.int.ty) return v;
+    return .{ .v = try l.resize(v.v, .{ .ty = from, .bits = @intCast(from.bits()), .signed = false }, rep.int.ty) };
+}
+
+/// Those that give an `int` have it with 32 bits, which it has nearly everywhere.
+fn fitted(l: *Lower, v: Value, ty: Type) Error!Value {
+    if (l.m.arch != .avr or v != .v) return v;
+    const from = l.f.typeOf(v.v);
+    const rep = l.repOf(ty);
+    if (rep != .int or !from.isInt() or from == rep.int.ty) return v;
+    return .{ .v = try l.resize(v.v, .{ .ty = from, .bits = @intCast(from.bits()), .signed = true }, rep.int.ty) };
+}
+
 /// `into`: where an object goes that it gives.
 fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) Error!Value {
     const u = l.u;
@@ -977,7 +1351,7 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
         .__builtin_addressof => return .{ .v = try l.address(args[0]) },
         .__builtin_assume => return .none,
         .__builtin_unreachable => {
-            try l.stop(.unreach);
+            try opt.ubsan.never(l, .@"unreachable");
             return .none;
         },
         .__builtin_trap => {
@@ -1000,39 +1374,81 @@ fn builtin(l: *Lower, i: u32, x: *const Tree, b: features.Builtin, into: ?Ref) E
             for (args[1..]) |a| try l.discard(a);
             return v;
         },
-        .__builtin_prefetch, .__builtin_assume_dereferenceable => {
+        .__builtin_assume_dereferenceable => {
             for (args) |a| try l.discard(a);
+            return .none;
+        },
+        .__builtin_prefetch => {
+            const p = (try l.expr(args[0])).v;
+            var how: opt.prefetch.How = .{};
+            for (args[1..], 0..) |a, k| {
+                try l.discard(a);
+                const n = switch (try l.m.tryValue(a) orelse continue) {
+                    .int => |n| n,
+                    else => continue,
+                };
+                if (k == 0) how.write = n == 1 else if (k == 1 and n >= 0 and n < 3) how.locality = @intCast(n);
+            }
+            var buffer: [80]u8 = undefined;
+            // SPARC V8 has no such instruction.
+            const line = if (l.m.arch == .sparc) null else opt.prefetch.line(&buffer, l.m.arch, how) catch unreachable;
+            if (line) |y| _ = try l.blob(y[1], &.{.{ p, Loc.gp(y[0]) }}, .{});
             return .none;
         },
         .__builtin_frame_address, .__builtin_return_address => {
             const level = try l.m.tryValue(args[0]) orelse return l.no(i, "the level must be a constant");
-            if (level != .int or level.int != 0) return l.no(i, "only the function itself is supported here");
-            return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) }) };
+            if (level != .int) return l.no(i, "the level must be a constant");
+            if (level.int != 0) return .{ .v = try state.frameOf(l, i, level.int, b == .__builtin_return_address) };
+            if (b == .__builtin_return_address and l.m.arch.isBpf()) return l.no(i, "no function knows its return address on this processor");
+            const v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = @intFromBool(b == .__builtin_frame_address) });
+            if (b == .__builtin_frame_address or !l.m.o.signed_returns) return .{ .v = v };
+            // The signature is between bit 48 and the top, but for bit 55, which says what all of
+            // them were: programs have addresses of 48 bits.
+            const above: i64 = -1 << 48;
+            const top = try l.binc(.sar, .i64, try l.binc(.shl, .i64, v, 8), 63);
+            return .{ .v = try l.bin(.@"or", .i64, try l.binc(.@"and", .i64, v, ~above), try l.binc(.@"and", .i64, top, above)) };
+        },
+        .__builtin_thread_pointer => {
+            const text = if (l.m.format == .elf) cpu.threadPointer(l.m.arch) else null;
+            return .{ .v = (try l.blob(text orelse return l.no(i, "__builtin_thread_pointer is not supported on this target"), &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0] };
         },
         .__builtin_alloca => return .{ .v = try l.allocate((try l.expr(args[0])).v, 16) },
-        .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => return library(l, x, @tagName(b)["__builtin_".len..], args),
+        .__builtin_memcpy, .__builtin_memmove, .__builtin_memset, .__builtin_memcmp, .__builtin_memchr, .__builtin_strlen => {
+            const name = @tagName(b)["__builtin_".len..];
+            return try mem_calls.code(l, i, name, args) orelse library(l, x, name, args);
+        },
         .__builtin_operator_new => return library(l, x, gen_object.newName(l, false), args),
-        .__builtin_operator_delete => return library(l, x, "_ZdlPv", args),
+        .__builtin_operator_delete => return library(l, x, if (u.target.msvc()) ms_gen.memoryName(l, .delete, false, false) else "_ZdlPv", args),
         .__builtin_bswap16, .__builtin_bswap32, .__builtin_bswap64 => {
             const v = (try l.expr(args[0])).v;
             const ty = l.f.typeOf(v);
             if (ty == .i16) return .{ .v = try l.bin(.@"or", .i16, try l.binc(.shl, .i16, v, 8), try l.binc(.shr, .i16, v, 8)) };
             return .{ .v = try l.un(.bswap, ty, v) };
         },
-        .__builtin_clz, .__builtin_clzl, .__builtin_clzll, .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll, .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll => {
+        .__builtin_clz, .__builtin_clzl, .__builtin_clzll, .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll, .__builtin_popcount, .__builtin_popcountl, .__builtin_popcountll, .__builtin_parity, .__builtin_parityl, .__builtin_parityll, .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => {
             const v = (try l.expr(args[0])).v;
             const ty = l.f.typeOf(v);
+            switch (b) {
+                .__builtin_clz, .__builtin_clzl, .__builtin_clzll => try opt.ubsan.zeros(l, .clz, v),
+                .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll => try opt.ubsan.zeros(l, .ctz, v),
+                else => {},
+            }
             const r = switch (b) {
                 .__builtin_clz, .__builtin_clzl, .__builtin_clzll => try leadingZeros(l, ty, v),
                 .__builtin_ctz, .__builtin_ctzl, .__builtin_ctzll => try l.un(.ctz, ty, v),
+                // The place of the lowest bit from 1, and 0 when there is none.
+                .__builtin_ffs, .__builtin_ffsl, .__builtin_ffsll => try l.sel(ty, try l.cmpc(.eq, ty, v, 0), v, try l.binc(.add, ty, try l.un(.ctz, ty, v), 1)),
+                .__builtin_parity, .__builtin_parityl, .__builtin_parityll => try l.binc(.@"and", ty, try bitCount(l, ty, v), 1),
                 else => try bitCount(l, ty, v),
             };
             return .{ .v = if (ty == .i64) try l.conv(.trunc, .i32, .i64, r) else r };
         },
         .__builtin_va_start, .__builtin_va_end, .__builtin_va_copy => return variadic.code(l, i, x, b),
         .__builtin_coro_resume, .__builtin_coro_destroy, .__builtin_coro_done, .__builtin_coro_promise, .__builtin_coro_noop, .__builtin_coro_frame, .__builtin_coro_size => return gen_coroutine.builtin(l, i, x),
-        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, i, x, b),
+        .__builtin_add_overflow, .__builtin_sub_overflow, .__builtin_mul_overflow => return overflow.code(l, x, b),
         .__builtin_shufflevector, .__builtin_reduce_add, .__builtin_reduce_mul, .__builtin_reduce_and, .__builtin_reduce_or, .__builtin_reduce_xor, .__builtin_reduce_max, .__builtin_reduce_min => return vectors.builtinCode(l, x, b),
+        .ia32_function => return x86_vectors.builtin(l, i, x),
+        .general_function => return x86_vectors.generalCode(l, i, x),
         else => return if (builtins.has(b)) builtins.code(l, i, x, b) else try atomics.code(l, i, x, b, into) orelse l.no(i, "code for this built-in function is not supported yet"),
     }
 }
@@ -1045,7 +1461,9 @@ pub fn library(l: *Lower, x: *const Tree, name: []const u8, args: []const u32) E
         values[k] = try l.expr(a);
         reps[k] = l.repOf(l.u.tree(a).ty);
     }
-    return l.callNamed(name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
+    if (x.loc != 0) l.loc = x.loc;
+    try ubsan.libraryArguments(l, name, values[0..args.len]);
+    return l.callNamed(if (try twin.libraryName(l, name, l.repOf(x.ty), reps[0..args.len])) |n| n else name, l.repOf(x.ty), values[0..args.len], reps[0..args.len]);
 }
 
 pub fn leadingZeros(l: *Lower, ty: Ty, v: V) Error!V {

@@ -9,6 +9,7 @@ const layout = @import("layout.sig");
 const check = @import("check.sig");
 const constant = @import("constant.sig");
 const wide = @import("wide.sig");
+const twin = @import("twin.sig");
 const template = @import("template.sig");
 const dealloc = @import("dealloc.sig");
 const classes = @import("class.sig");
@@ -237,8 +238,11 @@ pub fn isLibrary(u: *const Unit, f: u32) ?bool {
 /// A void* to `a` becomes a pointer to `to`: memory without a type is an array of them from now on.
 pub fn typed(r: *Runner, i: u32, a: Address, to: Type) Error!void {
     if (a.base != .heap) return;
-    const u = r.p.u;
-    const m = try at(r, i, a);
+    const p = r.p;
+    const u = p.u;
+    // A pointer may be asked about, and given on, after the memory.
+    if (a.x >= p.heap.len or p.heap.at(a.x).serial != a.serial) return;
+    const m = p.heap.at(a.x);
     if (m.ty != types.no_type or u.types.kind(to) == .void or u.types.kind(to) == .func) return;
     if (u.classType(u.types.cvOf(to))) |c| try template.complete(r.p, c, u.tree(i).loc);
     const size = (try layout.sizeOf(u, to, u.tree(i).loc)).size;
@@ -458,7 +462,7 @@ const Bits = struct {
                     32 => @as(u32, @bitCast(@as(f32, @floatCast(x)))),
                     64 => @as(u64, @bitCast(@as(f64, @floatCast(x)))),
                     80 => @as(u80, @bitCast(@as(f80, @floatCast(x)))),
-                    else => @bitCast(x),
+                    else => if (t.kind(ty) == .ldouble and t.target.twoDoubles()) twin.bitsOf(x, b.big) else @bitCast(x),
                 });
             },
             // The bits of a nullptr_t have no values.
@@ -479,7 +483,7 @@ const Bits = struct {
                 32 => @as(f32, @bitCast(@as(u32, @truncate(x)))),
                 64 => @as(f64, @bitCast(@as(u64, @truncate(x)))),
                 80 => @as(f80, @bitCast(@as(u80, @truncate(x)))),
-                else => @bitCast(x),
+                else => if (t.kind(ty) == .ldouble and t.target.twoDoubles()) twin.valueOf(x, b.big) else @bitCast(x),
             } };
         }
         if (!t.isInteger(ty) and t.kind(ty) != .enum_) return r.fail(i, "a pointer has no bits in a constant");
@@ -495,9 +499,9 @@ const Bits = struct {
     fn realBits(b: *const Bits, r: *Runner, i: u32, ty: Type) Error!u32 {
         const u = r.p.u;
         const n: u32 = switch (u.types.kind(ty)) {
-            .float16 => 16,
+            .fp16, .float16 => 16,
             .float => 32,
-            .double => 64,
+            .double => 8 * u.target.doubleSize(),
             .ldouble => u.target.longDoubleBits(),
             else => 128,
         };

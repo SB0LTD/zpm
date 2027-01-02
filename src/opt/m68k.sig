@@ -26,6 +26,7 @@ const sel = @import("select.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
+const overalign = @import("overalign.sig");
 pub const as = @import("m68k_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
@@ -61,10 +62,12 @@ pub const Config = struct {
     /// A frame record even where nothing needs it.
     frame: bool = false,
     /// Text in the function moves the stack pointer: variables are found from the frame pointer.
-    /// Not with one that has to be at a multiple of more than `in_align`.
+    /// overalign.sig sees to those that have to be at a multiple of more than `in_align`.
     dynamic: bool = false,
     /// Nothing but the body: no frame, no return, every register as it comes.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
     /// Receives the operation there is no code for when the function is refused because of one.
@@ -87,6 +90,7 @@ const Conf = Config;
 /// frame(Unwind.Op).
 pub fn generate(f: *Func, s: *Scratch, conf0: Config, sink: anytype) !void {
     var conf = conf0;
+    if (conf.dynamic) try overalign.run(f, conf.in_align);
     try select(f, s, &conf);
     conf.prefer = try s.fill(f32, f.insts.len, 0);
     const r = try ra.For(Target).run(f, s, conf);
@@ -1125,7 +1129,17 @@ fn E(comptime Sink: type) type {
         fn enter(e: *Self) !void {
             if (!e.record) return;
             const at = e.savedPlaces();
-            try e.out(.{ .op = .link, .d = reg_(fp), .imm = @as(i64, at[1]) - e.size });
+            const whole: i64 = if (e.conf.probe) e.size & ~@as(i64, 4095) else 0;
+            try e.out(.{ .op = .link, .d = reg_(fp), .imm = @as(i64, at[1]) - (if (whole != 0) 0 else e.size) });
+            if (whole != 0) {
+                try e.op2(.move, .l, reg_(sp), reg_(d1));
+                try e.op2(.sub, .l, .{ .imm = whole }, reg_(d1));
+                try e.addImm(sp, sp, -4096);
+                try e.out(.{ .op = .tst, .size = .b, .d = top });
+                try e.op2(.cmp, .l, reg_(sp), reg_(d1));
+                try e.out(.{ .op = .bcc, .size = .b, .cc = as.cond(.ne), .imm = -3 });
+                if (whole != e.size) try e.addImm(sp, sp, -(e.size - whole));
+            }
             try e.frame(.{ .cfa = .{ .reg = fp, .off = 8 } });
             try e.frame(.{ .saved = .{ .reg = fp, .off = -8 } });
             if (e.saved_gp != 0) try e.out(.{ .op = .movem_out, .d = .{ .mem = .{ .base = fp, .disp = at[0] } }, .imm = e.saved_gp });
@@ -1620,8 +1634,9 @@ fn E(comptime Sink: type) type {
             // The callee took its arguments off; this frame keeps the room.
             if (c.pop != 0) try e.addImm(sp, sp, -@as(i64, c.pop));
             if (e.place(v)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(i.ty));
-            if (i.next != none and f.insts[i.next].op == .callres) {
-                if (e.place(i.next)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
+            var next = i.next;
+            while (next != none and f.insts[next].op == .callres) : (next = f.insts[next].next) {
+                if (e.place(next)) |p| try e.push_(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[next].imm)))) }, emit.spillTy(f.insts[next].ty));
             }
             try e.flush();
         }

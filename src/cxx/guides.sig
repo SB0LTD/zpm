@@ -14,9 +14,9 @@
 //! it is asked for, with the types of the first bases and members. Members whose types are classes
 //! declared inside of the class give none, and neither do inner braces that are left out.
 //!
-//! The name of an alias template: the arguments are found for the class it stands for; then the alias has
-//! to be able to give that class. Not done, with an error at its place: an alias that says some of the
-//! arguments of the class otherwise than the class would find them.
+//! The name of an alias template: the guides are those of the class it stands for. What the alias says of the
+//! arguments of the class counts as written, or is added when its own arguments are known, and a guide
+//! whose class the alias cannot give is left out (`deduce.Alias`).
 
 const std = @import("std");
 const base = @import("base.sig");
@@ -64,8 +64,14 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
     const u = p.u;
     const t = u.types.classToFind(ty).?;
     if (u.templateOf(t).kind == .alias) return throughAlias(p, t, ty, args, how, where);
+    return findFor(p, t, ty, args, how, null, where);
+}
+
+fn findFor(p: *Parser, t: u32, ty: Type, args: []const u32, how: How, alias: ?deduce.Alias, where: u32) Error!Type {
+    const u = p.u;
+    const called = u.decl(if (alias) |a| a.t else t).name;
     // Another object of the same template in braces is copied.
-    if (how.braces and args.len == 1) if (u.classType(u.tree(args[0]).ty)) |c| if (u.decl(c).from == t) {
+    if (how.braces and args.len == 1) if (u.classType(u.tree(args[0]).ty)) |c| if (u.decl(c).from == t and (alias == null or try deduce.fitsAlias(p, alias.?, u.decl(c).ty, where))) {
         return u.types.withCv(u.decl(c).ty, ty.is_const, ty.is_volatile);
     };
     try makeAll(p, t);
@@ -75,7 +81,7 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
     while (d != none) : (d = u.decl(d).next) _ = try u.stack.add(d);
     const more = try ofAggregate(p, t, args);
     if (more != none) _ = try u.stack.add(more);
-    var c: convert.Call = .{ .candidates = u.stack.from(mark), .args = args, .where = where, .no_explicit = !how.explicit };
+    var c: convert.Call = .{ .candidates = u.stack.from(mark), .args = args, .where = where, .no_explicit = !how.explicit, .alias = alias };
     var r: convert.Result = .none;
     if (how.braces and args.len != 0) {
         // Those that take a std::initializer_list come first, with the whole list.
@@ -95,13 +101,13 @@ pub fn find(p: *Parser, ty: Type, args: []const u32, how: How, where: u32) Error
     if (r == .none) r = try convert.choose(p, c);
     switch (r) {
         .decl => |f| {
-            if (u.funcOf(f).deleted) return p.failAt(where, "the deduction guide of '{s}' for these values is deleted", u.decl(t).name);
+            if (u.funcOf(f).deleted) return p.failAt(where, "the deduction guide of '{s}' for these values is deleted", called);
             const found = u.types.node(u.decl(f).ty).a;
-            if (u.classType(found) == null or u.types.isDependent(found)) return p.failAt(where, "the deduction guide of '{s}' does not lead to a class", u.decl(t).name);
+            if (u.classType(found) == null or u.types.isDependent(found)) return p.failAt(where, "the deduction guide of '{s}' does not lead to a class", called);
             return u.types.withCv(found, ty.is_const, ty.is_volatile);
         },
-        .ambiguous => return p.failAt(where, "the arguments of the template '{s}' cannot be found: more than one constructor or guide fits", u.decl(t).name),
-        else => return p.failAt(where, "the arguments of the template '{s}' cannot be found from these values", u.decl(t).name),
+        .ambiguous => return p.failAt(where, "the arguments of the template '{s}' cannot be found: more than one constructor or guide fits", called),
+        else => return p.failAt(where, "the arguments of the template '{s}' cannot be found from these values", called),
     }
 }
 
@@ -114,12 +120,8 @@ fn throughAlias(p: *Parser, t: u32, ty: Type, args: []const u32, how: How, where
     const n = u.types.node(pattern).*;
     if (n.kind != .template_id or u.decl(n.b).kind != .template) return p.failAt(where, "the template '{s}' needs arguments", u.decl(t).name);
     const open = try u.types.withCv(try u.types.classOf(n.b), ty.is_const or pattern.is_const, ty.is_volatile or pattern.is_volatile);
-    const found = try find(p, open, args, how, where);
-    const c = u.classType(found).?;
-    if (u.decl(c).from == n.b) if (try deduce.aliasArgs(p, t, n.hi, u.decl(c).args)) |own| {
-        if ((try template.aliasFor(p, t, own, where)).sameBare(found)) return found;
-    };
-    return p.failAt(where, "finding the arguments of the alias template '{s}' from these values is not supported yet", u.decl(t).name);
+    if (u.templateOf(n.b).kind != .class) return p.failAt(where, "the template '{s}' needs arguments", u.decl(t).name);
+    return findFor(p, n.b, open, args, how, .{ .t = t, .class = n.b, .args = n.hi }, where);
 }
 
 /// Whether the first parameter of a guide is a std::initializer_list.
@@ -606,7 +608,7 @@ fn members(p: *Parser, t: u32, self: Type, scope: u32) Error!u32 {
 fn aliased(p: *Parser, a: *decls.Attributes) Error!Type {
     try decls.attributes(p, a);
     if (!p.eat(.equal)) return types.no_type;
-    return decls.typeId(p);
+    return decls.typeAlone(p);
 }
 
 fn typedefs(p: *Parser, scope: u32) Error!void {

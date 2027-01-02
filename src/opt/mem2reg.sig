@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ir = @import("ir.sig");
+const variables = @import("variables.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
@@ -16,12 +17,15 @@ const Var = struct { first: u32, ty: ir.Ty };
 
 /// Needs cfg.analyze. Values keep their places; replaced loads are resolved everywhere.
 pub fn run(f: *Func, s: *Scratch) Error!void {
-    if (try round(f, s)) std.debug.assert(!try round(f, s));
+    // Splitting one copy can show the next one what its parts are.
+    for (0..12) |k| if (!try round(f, s, k < 10)) return;
+    unreachable;
 }
 
 /// Returns whether slots were only prepared: accesses to eight bytes that others know as
-/// two times four became two, and reads of a vector's lanes became reads of the vector.
-fn round(f: *Func, s: *Scratch) Error!bool {
+/// two times four became two, copies of sixteen bytes became two where the parts have names
+/// (`pieces`), and reads of a vector's lanes became reads of the vector.
+fn round(f: *Func, s: *Scratch, pieces: bool) Error!bool {
     if (f.ns == 0) return false;
     const mark = s.pos;
     defer s.pos = mark;
@@ -70,12 +74,27 @@ fn round(f: *Func, s: *Scratch) Error!bool {
         }
     }.less);
 
+    if (pieces and !f.big and f.ptr == .i64 and try copies(f, s, list)) return true;
+
     var split = false;
     var g: usize = 0;
     while (g < n) {
         const j = group(list, g);
         if (halved(f, list[g..j])) {
             for (list[g..j]) |a| if (a.size == 8) try halve(f, a.v);
+            split = true;
+        } else if (short(f, list[g..j])) {
+            for (list[g..j]) |a| if (a.size == 16) {
+                const i = f.insts[a.v];
+                const x = try f.before(a.v, .{ .op = .load, .ty = .i64, .a = i.a, .imm = i.imm });
+                const y = try f.before(a.v, .{ .op = .splat, .ty = .v2i64, .from = .i64, .a = x });
+                const d = &f.insts[a.v];
+                d.op = if (i.ty == .v2i64) .copy else .bitcast;
+                d.from = if (i.ty == .v2i64) .void else .v2i64;
+                d.a = y;
+                d.imm = 0;
+                d.flags = .{};
+            };
             split = true;
         } else if (lanes(f, list[g..j])) |ty| {
             for (list[g..j]) |a| if (f.insts[a.v].ty != ty) {
@@ -104,8 +123,19 @@ fn round(f: *Func, s: *Scratch) Error!bool {
         .phis = try s.take(V, f.nb),
     };
     var i: usize = 0;
+    var last: u32 = none;
+    var bulk = false;
     while (i < n) {
         const j = group(list, i);
+        if (list[i].slot != last) {
+            last = list[i].slot;
+            bulk = onlyMoved(f, list[i..]) > max_moved;
+        }
+        // No register is free for so many at once: they would go to memory again, one by one.
+        if (bulk and moved(f, list[i..j])) {
+            i = j;
+            continue;
+        }
         const whole = for (list[i..j]) |a| {
             if (a.off != list[i].off or a.size != list[i].size) break false;
         } else true;
@@ -131,6 +161,132 @@ fn group(list: []const Access, i: usize) usize {
     return j;
 }
 
+/// Sixteen bytes that are only moved, while others name parts of eight or four of them: two moves of
+/// eight. Returns whether there were any.
+fn copies(f: *Func, s: *Scratch, list: []const Access) Error!bool {
+    var any = false;
+    for (list) |a| if (a.size == 16) {
+        any = true;
+    };
+    if (!any) return false;
+    const mark = s.pos;
+    defer s.pos = mark;
+    // Loads that something else than a store uses.
+    const before = f.n;
+    const used = try s.fill(bool, before, false);
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            var k: u32 = 0;
+            while (f.operand(v, k)) |x| : (k += 1) if (x.* != none) {
+                if (!(i.op == .store and x == &i.c and plain(i) and i.ty == f.insts[x.*].ty)) used[x.*] = true;
+            };
+        }
+    }
+    const wanted = try s.fill(bool, before, false);
+    any = false;
+    var g: usize = 0;
+    while (g < list.len) {
+        const j = group(list, g);
+        defer g = j;
+        var large = false;
+        var small = false;
+        const fine = for (list[g..j]) |a| {
+            const at = a.off - list[g].off;
+            switch (a.size) {
+                16 => {
+                    if (at % 8 != 0) break false;
+                    const v = movedBy(f, a.v);
+                    if (v == none or used[v]) break false;
+                    large = true;
+                },
+                8 => {
+                    if (at % 8 != 0) break false;
+                    small = true;
+                },
+                4 => {
+                    if (at % 4 != 0) break false;
+                    small = true;
+                },
+                else => break false,
+            }
+        } else true;
+        if (!fine or !large or !small) continue;
+        for (list[g..j]) |a| if (a.size == 16) {
+            wanted[movedBy(f, a.v)] = true;
+            any = true;
+        };
+    }
+    if (!any) return false;
+    const parts = try s.fill([2]V, before, .{ none, none });
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) {
+            const next = f.insts[v].next;
+            defer v = next;
+            if (v >= before) continue;
+            const i = f.insts[v];
+            if (i.op == .iconst and wanted[v]) {
+                for (&parts[v]) |*y| y.* = try f.before(v, .{ .op = .iconst, .ty = .i64 });
+            } else if (i.op == .load and wanted[v]) {
+                for (&parts[v], 0..) |*y, k| y.* = try f.before(v, .{ .op = .load, .ty = .i64, .a = i.a, .imm = i.imm + 8 * @as(i64, @intCast(k)), .flags = i.flags });
+            }
+        }
+    }
+    // A store may stand in a block that comes before its load's in the order only if it is never
+    // reached from it: all loads are done.
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) {
+            const next = f.insts[v].next;
+            defer v = next;
+            if (v >= before) continue;
+            const i = f.insts[v];
+            if (i.op != .store or i.c == none or i.c >= before or !wanted[i.c]) continue;
+            for (parts[i.c], 0..) |y, k| _ = try f.before(v, .{ .op = .store, .ty = .i64, .a = i.a, .c = y, .imm = i.imm + 8 * @as(i64, @intCast(k)), .flags = i.flags });
+            f.remove(v);
+        }
+    }
+    for (wanted, 0..) |w, v| if (w) f.remove(@intCast(v));
+    return true;
+}
+/// Parts of sixteen bytes of one slot that are only copied.
+const max_moved = 8;
+/// How many parts of the slot that `list` starts with are only copied from place to place.
+fn onlyMoved(f: *const Func, list: []const Access) u32 {
+    var n: u32 = 0;
+    var i: usize = 0;
+    while (i < list.len and list[i].slot == list[0].slot) {
+        const j = group(list, i);
+        n += @intFromBool(moved(f, list[i..j]));
+        i = j;
+    }
+    return n;
+}
+/// This part is copied from somewhere and to somewhere. What nobody reads goes away.
+fn moved(f: *const Func, list: []const Access) bool {
+    var read = false;
+    for (list) |a| {
+        if (a.size != 16 or movedBy(f, a.v) == none) return false;
+        if (f.insts[a.v].op == .load) read = true;
+    }
+    return read;
+}
+fn plain(i: *const ir.Inst) bool {
+    return i.b == none and !i.flags.@"volatile" and !i.flags.ordered;
+}
+/// The load or the zero that an access of sixteen bytes moves.
+fn movedBy(f: *const Func, v: V) V {
+    const i = &f.insts[v];
+    if (!i.ty.isVec() or !plain(i)) return none;
+    if (i.op == .load) return if (i.from == .void) v else none;
+    const x = &f.insts[i.c];
+    if (x.ty != i.ty) return none;
+    if (x.op == .iconst and x.imm == 0) return i.c;
+    return if (x.op == .load and plain(x) and x.from == .void) i.c else none;
+}
+
 /// Integers of eight bytes and parts of four, and nothing else.
 fn halved(f: *const Func, list: []const Access) bool {
     var four = false;
@@ -141,8 +297,24 @@ fn halved(f: *const Func, list: []const Access) bool {
     }
     return four and eight;
 }
+/// Vectors read where only the first eight bytes are ever written: what the rest is does not matter.
+fn short(f: *const Func, list: []const Access) bool {
+    if (f.big or f.ptr != .i64) return false;
+    var any = false;
+    for (list) |a| {
+        if (a.off != list[0].off) return false;
+        const i = &f.insts[a.v];
+        if (a.size == 16) {
+            if (i.op != .load or !i.ty.isVec() or i.from != .void) return false;
+            any = true;
+        } else if (a.size != 8) return false;
+    }
+    return any and list.len > 1;
+}
 /// One vector type, and reads of single lanes of it.
 fn lanes(f: *const Func, list: []const Access) ?ir.Ty {
+    // The lanes have another order then.
+    if (f.big) return null;
     const ty = for (list) |a| {
         if (f.insts[a.v].ty.isVec()) break f.insts[a.v].ty;
     } else return null;
@@ -280,7 +452,11 @@ const Promote = struct {
         for (list) |a| if (f.insts[a.v].op == .load) {
             loads += 1;
         };
+        const slot = list[0].slot;
+        const follows = variables.follows(f, slot);
+        if (f.slots[slot].name != 0) f.slots[slot].apart = true;
         if (loads == 0) {
+            if (follows) unread(f, list);
             for (list) |a| f.remove(a.v);
             return;
         }
@@ -365,12 +541,17 @@ const Promote = struct {
                 }
             }
             p.in[b] = cur;
+            var from: u32 = if (follows) f.vars.ends[b][0] else 0;
             var v = f.blocks[b].first;
             while (v != none) {
                 const nx = f.insts[v].next;
                 if (f.insts[v].flags.mark) {
                     const i = &f.insts[v];
                     if (i.op == .store) {
+                        if (follows) {
+                            variables.track(f, slot, list[0].off, list[0].size, from, i.loc + 1, cur);
+                            from = i.loc + 1;
+                        }
                         cur = p.find(i.c);
                         if (f.typeOf(cur) != ty) {
                             cur = try f.before(v, .{ .op = .bitcast, .ty = ty, .from = f.typeOf(cur), .a = cur });
@@ -378,6 +559,7 @@ const Promote = struct {
                         f.remove(v);
                     } else if (i.ty == ty) {
                         p.repl[v] = cur;
+                        f.replaced(v, cur);
                         f.remove(v);
                     } else {
                         i.* = .{ .op = .bitcast, .ty = i.ty, .from = ty, .a = cur, .block = b, .prev = i.prev, .next = i.next, .loc = i.loc, .flags = .{ .mark = true } };
@@ -386,6 +568,7 @@ const Promote = struct {
                 v = nx;
             }
             p.out[b] = cur;
+            if (follows) variables.track(f, slot, list[0].off, list[0].size, from, f.vars.ends[b][1] + 1, cur);
         }
         for (p.phis[0..np]) |v| {
             const in = f.inputs(v);
@@ -412,11 +595,28 @@ const Promote = struct {
                 } else {
                     if (only == none) continue;
                     p.repl[v] = only;
+                    f.replaced(v, only);
                     f.remove(v);
                     changed = true;
                 }
             }
         }
+    }
+
+    /// What is stored in a variable that nobody reads: a debugger may.
+    fn unread(f: *Func, list: []const Access) void {
+        for (list) |a| f.insts[a.v].flags.mark = true;
+        for (list) |a| {
+            const i = &f.insts[a.v];
+            var end = f.vars.ends[i.block][1] + 1;
+            var v = i.next;
+            while (v != none) : (v = f.insts[v].next) if (f.insts[v].flags.mark) {
+                end = f.insts[v].loc + 1;
+                break;
+            };
+            variables.track(f, a.slot, a.off, a.size, i.loc + 1, end, i.c);
+        }
+        for (list) |a| f.insts[a.v].flags.mark = false;
     }
 
     /// Never stored: any value will do.

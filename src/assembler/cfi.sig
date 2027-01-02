@@ -10,6 +10,7 @@ const arm64 = @import("arm64.sig");
 const riscv = @import("riscv.sig");
 const s390x = @import("s390x.sig");
 const avr = @import("avr.sig");
+const bpf = @import("bpf.sig");
 const m68k = @import("m68k.sig");
 const mips = @import("mips.sig");
 const loongarch = @import("loongarch.sig");
@@ -103,12 +104,13 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .riscv64, .riscv32 => riscv.dwarf(w),
         .s390x => s390x.dwarf(w),
         .mips, .mipsel, .mips64, .mips64el => mips.dwarf(w, a.arch().is64()),
-        .loongarch64 => loongarch.dwarf(w),
+        .loongarch64, .loongarch32 => loongarch.dwarf(w),
         .arm, .thumb => arm.dwarf(a, w),
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dwarf(w),
         .sparc64, .sparc => sparc64.dwarf(w),
         .avr => avr.dwarf(w),
         .m68k => m68k.dwarf(w),
+        .bpfel, .bpfeb => bpf.dwarf(w),
         .wasm32, .wasm64 => null,
     } orelse return a.fail("not a register: '{s}'", .{w});
 }
@@ -131,13 +133,15 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .x86 => 8,
                 .aarch64 => 30,
                 .arm, .thumb => 14,
-                .riscv64, .riscv32, .loongarch64 => 1,
+                .riscv64, .riscv32, .loongarch64, .loongarch32 => 1,
                 .s390x => 14,
                 .mips, .mipsel, .mips64, .mips64el => 31,
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => 65,
                 .sparc64, .sparc => 15,
                 .avr => 36,
                 .m68k => m68k.return_column,
+                // No register has it: the machine keeps it.
+                .bpfel, .bpfeb => 11,
                 .wasm32, .wasm64 => unreachable,
             },
             .simple = simple,
@@ -337,7 +341,7 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .riscv64, .riscv32 => try a.bytes(&.{ 0x0c, 2, 0 }),
                 .s390x => try a.bytes(&.{ 0x0c, 15, 0xa0, 1 }), // CFA = r15 + 160
                 .mips, .mipsel, .mips64, .mips64el => try a.bytes(&.{ 0x0c, 29, 0 }),
-                .loongarch64 => try a.bytes(&.{ 0x0c, 3, 0 }),
+                .loongarch64, .loongarch32 => try a.bytes(&.{ 0x0c, 3, 0 }),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try a.bytes(&.{ 0x0c, 1, 0 }),
                 .sparc64 => try a.bytes(&.{ 0x0c, 14, 0xff, 0x0f }), // CFA = %sp + 2047
                 .sparc => try a.bytes(&.{ 0x0c, 14, 0 }),
@@ -346,7 +350,8 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .avr => try a.bytes(&.{ 0x0c, 32, 3, 0x80 | 36, 2 }),
                 // The return address is on top of the stack: CFA = %sp + 4.
                 .m68k => try a.bytes(&.{ 0x0c, 15, 4, 0x80 | m68k.return_column, 1 }),
-                // Has no frames in memory to describe.
+                // Have no frames in memory to describe; here the CFA is r10.
+                .bpfel, .bpfeb => try a.bytes(&.{ 0x0c, 10, 0 }),
                 .wasm32, .wasm64 => {},
             };
             try a.alignTo(ptr, 0, 1, 0);
@@ -556,12 +561,13 @@ pub const SehFrame = struct {
     except: bool = false,
     written: u32 = none,
     line: u32,
-    /// ARM64: where the epilogues begin, and their operations.
-    epilogues: [32]Epilogue = undefined,
+    /// ARM64: its own of `Asm.seh_epilogues`.
+    epilogues_first: u32 = 0,
     epilogues_len: u32 = 0,
     in_epilogue: bool = false,
 };
-const Epilogue = struct { at: u32, first: u32, count: u32 = 0 };
+/// Where it begins, its operations, and the place of their codes.
+pub const Epilogue = struct { at: u32, first: u32, count: u32 = 0, index: u32 = 0 };
 
 fn amount(a: *Asm, l: *Lex, multiple: i64, max: i64) Error!u32 {
     _ = l.eat('#');
@@ -758,15 +764,17 @@ fn writePdata(a: *Asm, f: *SehFrame) Error!void {
 fn armOp(a: *Asm, f: *SehFrame, d: []const u8, w: []const u8, l: *Lex) Error!void {
     if (eql(u8, d, "startepilogue")) {
         if (f.in_epilogue) return a.fail("{s} inside of an epilogue", .{w});
-        if (f.epilogues_len == f.epilogues.len) return a.unsupported("a function with more than {d} epilogues is not supported", .{f.epilogues.len});
-        f.epilogues[f.epilogues_len] = .{ .at = try a.here(), .first = a.seh_ops.len };
+        // The header has 16 bits for their number.
+        if (f.epilogues_len == 0xffff) return a.unsupported("a function with more than 65535 epilogues is not supported", .{});
+        const at = try a.seh_epilogues.add(&a.arena, .{ .at = try a.here(), .first = a.seh_ops.len });
+        if (f.epilogues_len == 0) f.epilogues_first = at;
         f.epilogues_len += 1;
         f.in_epilogue = true;
         return;
     }
     if (eql(u8, d, "endepilogue")) {
         if (!f.in_epilogue) return a.fail("{s} without .seh_startepilogue", .{w});
-        const e = &f.epilogues[f.epilogues_len - 1];
+        const e = a.seh_epilogues.at(f.epilogues_first + f.epilogues_len - 1);
         e.count = a.seh_ops.len - e.first;
         f.in_epilogue = false;
         return;
@@ -863,16 +871,15 @@ fn armInfo(a: *Asm, f: *SehFrame) Error!void {
         try addCode(a, &codes, &n, i);
     }
     try addByte(a, &codes, &n, 0xe4);
-    const prologue = n;
-    var index: [32]u32 = undefined;
-    for (f.epilogues[0..f.epilogues_len], 0..) |e, k| {
+    for (0..f.epilogues_len) |k| {
+        const e = a.seh_epilogues.at(f.epilogues_first + @as(u32, @intCast(k)));
         const from = n;
         for (e.first..e.first + e.count) |x| try addCode(a, &codes, &n, @intCast(x));
         try addByte(a, &codes, &n, 0xe4);
-        index[k] = @intCast(from);
-        // The same as the prologue's: use those.
-        if (n - from == prologue and eql(u8, codes[from..n], codes[0..prologue])) {
-            index[k] = 0;
+        e.index = @intCast(from);
+        // They are read from the first to the one for the end: what is there already does as well.
+        if (std.mem.indexOf(u8, codes[0..from], codes[from..n])) |there| {
+            e.index = @intCast(there);
             n = from;
         }
     }
@@ -885,9 +892,10 @@ fn armInfo(a: *Asm, f: *SehFrame) Error!void {
     const length = try a.combine(.shr, try lines.difference(a, f.end, f.start), try a.constant(2));
     try a.data(try a.combine(.@"or", length, try a.constant(head)), 4);
     if (long) try a.int(f.epilogues_len | (words << 16), 4);
-    for (f.epilogues[0..f.epilogues_len], 0..) |e, k| {
+    for (0..f.epilogues_len) |k| {
+        const e = a.seh_epilogues.at(f.epilogues_first + @as(u32, @intCast(k)));
         const at = try a.combine(.shr, try lines.difference(a, e.at, f.start), try a.constant(2));
-        try a.data(try a.combine(.@"or", at, try a.constant(index[k] << 22)), 4);
+        try a.data(try a.combine(.@"or", at, try a.constant(e.index << 22)), 4);
     }
     try a.bytes(codes[0..n]);
 }

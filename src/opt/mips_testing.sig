@@ -880,6 +880,27 @@ test "the arguments of a variadic function lie in a row" {
     conf.varargs = .above;
     try std.testing.expectEqual(99, try small(conf, false, &.{ .i64, .i64, .i64 }, &.{ 5, 6, 99 }, .i64, F.third));
 }
+test "a large frame touches its pages" {
+    const F = struct {
+        fn far(comptime size: u32) *const fn (f: *ir.Func, b: B, x: []const ir.V) ir.Error!ir.V {
+            return struct {
+                fn body(f: *ir.Func, b: B, x: []const ir.V) ir.Error!ir.V {
+                    const a = try f.append(b, .{ .op = .slot, .ty = f.ptr, .aux = try f.newSlot(size, 3) });
+                    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = a, .c = x[0], .flags = .{ .@"volatile" = true } });
+                    _ = try f.append(b, .{ .op = .store, .ty = .i32, .a = a, .c = x[1], .imm = size - 8, .flags = .{ .@"volatile" = true } });
+                    return f.append(b, .{ .op = .load, .ty = .i32, .a = a, .flags = .{ .@"volatile" = true } });
+                }
+            }.body;
+        }
+    };
+    inline for (.{ 2000, 4096, 5000, 9000, 12288, 14000 }) |size| {
+        for (all()) |c| {
+            var conf = c;
+            conf.probe = true;
+            try std.testing.expectEqual(77, try small(conf, true, &.{ .i32, .i32 }, &.{ 77, 5 }, .i32, F.far(size)));
+        }
+    }
+}
 test "a tail call gives its frame back and jumps" {
     for (0..3) |kind| {
         const indirect = kind == 2;
@@ -949,6 +970,37 @@ test "how to undo the frame" {
     // addiu sp; sw ra; sw fp; addiu fp; move v0; lw ra; lw fp; (addiu sp) jr
     try std.testing.expectEqual(9, c.n);
     try std.testing.expectEqual(36, c.len);
+}
+test "both halves of a saved float are found again" {
+    for ([_]bool{ false, true }) |big| for ([_]u8{ 2, 6 }) |release| {
+        var s: ir.Scratch = .{ .mem = &test_mem };
+        var f: ir.Func = try .init(&s, .{ .insts = 2000, .blocks = 40, .extra = 200, .slots = 40 });
+        f.ptr = .i32;
+        f.big = big;
+        const b = try f.newBlock();
+        const at = try f.newExtra(ir.Call.words);
+        const v = try f.append(b, .{ .op = .call, .aux = 3, .info = at });
+        // It writes to $f20, which the caller wants back.
+        f.call(v).* = .{ .gp_clobber = 0, .sse_clobber = 1 << 20, .ret = .{ none, none }, .stack_size = 0, .noreturn_ = 0, .nargs = 0 };
+        f.has_call = true;
+        _ = try f.append(b, .{ .op = .unreach });
+        try opt.optimize(&f, &s, .{});
+        var conf = conf32;
+        conf.release = release;
+        var c = try code(&s, conf, big);
+        c.unwind = try s.take(mips.Unwind, 100);
+        try mips.generate(&f, &s, conf, &c);
+        try c.finish();
+        var off: [2]?i64 = .{ null, null };
+        for (c.unwind[0..c.nu]) |u| switch (u.op) {
+            .saved => |x| if (x.reg == 52 or x.reg == 53) {
+                off[x.reg - 52] = x.off;
+            },
+            else => {},
+        };
+        const low = off[0] orelse return error.NotSaved;
+        if (release == 6) try std.testing.expectEqual(null, off[1]) else try std.testing.expectEqual(if (big) low - 4 else low + 4, off[1]);
+    };
 }
 test "a naked function is its body" {
     var s: ir.Scratch = .{ .mem = &test_mem };

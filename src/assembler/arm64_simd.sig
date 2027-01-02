@@ -224,6 +224,8 @@ const rows = [_]Row{
     .{ "fcvtzu", .two_floats, 0x2ea1b800, 0, 1, no_operands },
     .{ "frsqrte", .two_floats, 0x2ea1d800, 0, 1, no_operands },
     .{ "fsqrt", .two_floats, 0x2ea1f800, 0, 0, no_operands },
+    // Of scalars only.
+    .{ "frecpx", .two_floats, 0x0ea1f800, 2, 1, no_operands },
     // Not for halves; those have no bit pattern here.
     .{ "frint32z", .two_floats, 0x0e21e800, 1, 0, no_operands },
     .{ "frint64z", .two_floats, 0x0e21f800, 1, 0, no_operands },
@@ -658,7 +660,8 @@ fn form(i: *Inst, r: *const Row) Error!?u32 {
             var w = b;
             if (fp) {
                 if (v == null and s == 0) return null;
-                if (m != 0 and d.e == 1) return null;
+                if (m == 1 and d.e == 1) return null;
+                if (m == 2 and v != null) return null;
                 w = floatBits(b, d.e, false) orelse return null;
             } else if (r[1] == .two_bytes) {
                 if (v == null or d.e != 0) return null;
@@ -1006,7 +1009,8 @@ fn exactly(i: *const Inst, k: usize, t: T) ?u32 {
         .sh => scalarOf(i, k, 1),
         .ss => scalarOf(i, k, 2),
         .sd => scalarOf(i, k, 3),
-        .sq => scalarOf(i, k, 4),
+        // Operands of inline assembly are v0 without a word about lanes, which Apple's names take too.
+        .sq => scalarOf(i, k, 4) orelse if (i.arr != .none and k < i.n and i.ops[k].kind == .vec and i.ops[k].index == arm64.no_index and !said(i, k)) i.ops[k].num else null,
         .none, .i6, .h2, .b4 => null,
     };
 }

@@ -3,13 +3,16 @@
 //! `sequence` says how an expression would become a type and how good that is, without changing
 //! anything; `apply` does it. `resolve` picks the function of a call and converts the arguments.
 //!
-//! Not looked at: access (private, protected). Conversion function templates are not candidates.
+//! Access is asked about when the choice is made (access.sig): it has no part in it. Conversion function templates are not candidates.
 
 const std = @import("std");
+const access = @import("access.sig");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
+const site_ = @import("site.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const lambdas = @import("lambda.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
@@ -22,6 +25,10 @@ const deduce = @import("deduce.sig");
 const constant = @import("constant.sig");
 const layout = @import("layout.sig");
 const check = @import("check.sig");
+const rules = @import("rules.sig");
+const number_table = @import("number_table.sig");
+const gnu = @import("gnu.sig");
+const objc = @import("objc.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -49,6 +56,10 @@ pub const Conv = struct {
     /// The constructor or conversion function of a user-defined conversion; the rank of what follows it.
     by: u32 = none,
     then: Rank = .exact,
+    /// One that only C has: rules.sig.
+    loose: ?rules.Loose = null,
+    /// `&error` where a function wants to leave an object: objc.writesBack.
+    write_back: bool = false,
 
     pub fn good(c: Conv) bool {
         return c.rank != .bad;
@@ -62,7 +73,7 @@ pub const How = struct {
     explicit: bool = false,
 };
 
-fn isNullConstant(p: *const Parser, e: u32) bool {
+pub fn isNullConstant(p: *const Parser, e: u32) bool {
     const t = p.u.tree(e);
     return t.op == .int and exprs.integerOf(t) == 0 and p.u.types.isInteger(t.ty) and p.u.types.kind(t.ty) != .bool;
 }
@@ -112,14 +123,14 @@ fn qualifies(p: *Parser, from: Type, to: Type) bool {
             .pointer, .member_ptr => if (k == .member_ptr and t.node(a).b != t.node(b).b) return false,
             .array => if (t.node(a).b != t.node(b).b and !t.node(b).flags.unknown) return false,
             // A function that does not throw is also one that may.
-            .func => return isNoexceptOf(p, a, b),
+            .func => return t.same(a.bare(), b.bare()) or isNoexceptOf(p, a, b),
             else => return false,
         }
         a = t.node(a).a;
         b = t.node(b).a;
         const x = t.cvOf(a);
         const y = t.cvOf(b);
-        if (!y.covers(x)) return false;
+        if (!y.covers(x) or objc.ownersDiffer(p.u, a, b)) return false;
         if (x.is_const != y.is_const or x.is_volatile != y.is_volatile) {
             if (!all_const) return false;
         }
@@ -131,15 +142,23 @@ fn isNoexceptOf(p: *const Parser, from: Type, to: Type) bool {
     const t = &p.u.types;
     const a = t.node(from);
     const b = t.node(to);
-    return a.flags.noexcept and !b.flags.noexcept and a.a == b.a and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref;
+    return a.flags.noexcept and !b.flags.noexcept and t.same(a.a, b.a) and a.b == b.b and a.cv == b.cv and a.flags.variadic == b.flags.variadic and a.flags.ref == b.flags.ref and a.convention == b.convention;
 }
 
 /// Conversions between types that are no classes: `from` has decayed already.
-fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
+fn standard(p: *Parser, e: u32, from: Type, to: Type, where: u32) Error!Conv {
+    var c = try strict(p, e, from, to, where);
+    if (c.good() or !p.u.options.c) return c;
+    const t = &p.u.types;
+    c.loose = rules.loosely(p, t.valueOf(from).bare(), t.valueOf(to).bare()) orelse return c;
+    c.rank = .conversion;
+    return c;
+}
+fn strict(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
     const t = &p.u.types;
     // An _Atomic object is read, and what is written to one becomes its value first.
-    const from = t.unatomic(from_).bare();
-    const to = t.unatomic(to_).bare();
+    const from = t.valueOf(from_).bare();
+    const to = t.valueOf(to_).bare();
     const f = t.kind(from);
     const k = t.kind(to);
     var c: Conv = .{ .to = to_ };
@@ -157,7 +176,7 @@ fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
         if (t.isArithmetic(from) or enum_from) {
             const promoted = try check.promoted(p, from);
             const is_promotion = (t.isInteger(from) or enum_from) and promoted.sameBare(to) and !promoted.sameBare(from);
-            const float_up = f == .float and k == .double;
+            const float_up = (f == .float and k == .double) or (f == .fp16 and k == .float);
             c.rank = if (is_promotion or float_up) .promotion else .conversion;
             return c;
         }
@@ -174,10 +193,23 @@ fn standard(p: *Parser, e: u32, from_: Type, to_: Type, where: u32) Error!Conv {
                 return c;
             }
             if (f != .pointer) return c;
+            if (p.u.options.objc) if (objc.fit(p.u, from, to)) |how| {
+                if (how == .unrelated and !p.u.options.c) return c;
+                c.rank = if (how == .exact) .exact else .conversion;
+                // `id` is as far as void*.
+                if (how == .up and objc.isId(p.u, to)) c.up = 255;
+                c.loose = .{ .warning = if (how == .unrelated) "this object becomes one of another class" else "" };
+                return c;
+            };
             const a = t.pointee(from);
             const b = t.pointee(to);
             if (qualifies(p, from, to)) {
                 c.rank = .exact;
+                return c;
+            }
+            if (objc.writesBack(p.u, a, b)) {
+                c.rank = .conversion;
+                c.write_back = true;
                 return c;
             }
             if (!t.cvOf(b).covers(t.cvOf(a))) return c;
@@ -226,6 +258,8 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         if (try pickByType(p, e, to)) |_| return .{ .rank = .exact, .to = to, .binds = if (t.kind(to) == .lref) .lref else if (t.kind(to) == .rref) .rref else .no };
         // `if (weak_function)`
         if (t.kind(to) == .bool and isOneFunction(p, e)) return .{ .rank = .conversion, .to = to };
+        // In C it may also become a `void *` or a pointer to another function.
+        if (u.options.c and isOneFunction(p, e)) return sequence(p, try check.single(p, e), to, how);
         return .{};
     }
     if (readsAtomic(p, &x, to)) return sequence(p, try rvalue(p, e), to, how);
@@ -236,6 +270,7 @@ pub fn sequence(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         return c;
     }
     if (t.kind(to) == .record) {
+        if (u.options.c and try gnu.memberFor(p, e, to) != none) return .{ .rank = .conversion, .to = to };
         if (try baseSteps(p, x.ty, to, x.loc)) |n| return .{ .rank = if (n == 0) .exact else .conversion, .up = n, .to = to };
         return if (how.user) userDefined(p, e, to, how) else .{};
     }
@@ -268,11 +303,11 @@ fn reference(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
     const cv_from = t.cvOf(x.ty);
     const cv_to = t.cvOf(r);
     // Related: the same class or a base, or types that differ in qualifiers.
-    const same = (try t.withoutCv(x.ty)) == (try t.withoutCv(r));
+    const same = t.same(try t.withoutCv(x.ty), try t.withoutCv(r));
     const steps: ?u8 = if (same) 0 else try baseSteps(p, x.ty, r, x.loc);
     const similar = steps == null and (qualifies(p, x.ty.bare(), r.bare()) and t.kind(r) != .record);
     if (steps != null or similar) {
-        const fits = cv_to.covers(cv_from);
+        const fits = cv_to.covers(cv_from) and !objc.ownersDiffer(u, cv_from, cv_to);
         const is_func = t.kind(x.ty) == .func;
         const direct = if (is_l) x.category == .lvalue else (x.category != .lvalue or is_func);
         if (direct and fits) {
@@ -427,7 +462,7 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
         for (0..u.stack.len - mark) |i| {
             const f = u.stack.items[mark + i];
             if (u.funcOf(f).explicit and !how.explicit) continue;
-            const object = try objectConv(p, f, u.tree(e), false);
+            const object = if (u.funcOf(f).explicit_this) try sequence(p, e, u.types.params_of(u.decl(f).ty)[0], .{ .user = false }) else try objectConv(p, f, u.tree(e), false);
             if (!object.good()) continue;
             const r = t.node(u.decl(f).ty).a;
             const after = try resultTo(p, r, to, where);
@@ -445,7 +480,16 @@ fn userDefined(p: *Parser, e: u32, to: Type, how: How) Error!Conv {
             const order = compare(p, &object, &best_object);
             const second = @as(i8, @intFromBool(@backingInt(after.rank) < @backingInt(best.then))) - @as(i8, @intFromBool(@backingInt(after.rank) > @backingInt(best.then)));
             // A function is preferred to one made from a template.
-            const third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            var third = @as(i8, @intFromBool(u.decl(best.by).args != none)) - @as(i8, @intFromBool(u.decl(f).args != none));
+            if (third == 0 and order == 0 and second == 0 and u.decl(f).args != none and f != best.by) {
+                const own = u.decl(f).from;
+                const other = u.decl(best.by).from;
+                if (own != none and other != none and u.decl(own).kind == .template and u.decl(other).kind == .template) third = try deduce.moreSpecialized(p, own, other);
+            }
+            // That of a lambda which goes without saying.
+            if (third == 0) if (lambdas.wayOf(u, f)) |mine| if (lambdas.wayOf(u, best.by)) |its| {
+                third = @as(i8, @intFromBool(mine == .usual)) - @as(i8, @intFromBool(its == .usual));
+            };
             const total = if (order != 0) order else if (second != 0) second else third;
             if (total > 0) {
                 best = c;
@@ -491,6 +535,8 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
         if (a.by == none and (a.to == types.no_type or b.to == types.no_type or !t.deref(a.to).sameBare(t.deref(b.to)))) return 0;
         if (a.then != b.then) return if (@backingInt(a.then) < @backingInt(b.then)) 1 else -1;
     }
+    // What only C converts is the last choice.
+    if ((a.loose == null) != (b.loose == null)) return if (a.loose == null) 1 else -1;
     if (a.to_bool != b.to_bool) return if (b.to_bool) 1 else -1;
     if (a.up != b.up and a.rank == .conversion) return if (a.up < b.up) 1 else -1;
     // An rvalue prefers &&; a function name &.
@@ -503,7 +549,7 @@ pub fn compare(p: *Parser, a: *const Conv, b: *const Conv) i8 {
         const x = t.deref(a.to);
         const y = t.deref(b.to);
         if (t.isRef(a.to) and t.isRef(b.to)) {
-            const same = (t.withoutCv(x) catch x) == (t.withoutCv(y) catch y);
+            const same = t.same(t.withoutCv(x) catch x, t.withoutCv(y) catch y);
             const cx = t.cvOf(x);
             const cy = t.cvOf(y);
             if (same) {
@@ -585,6 +631,8 @@ pub const Call = struct {
     /// argument in `Parser.convs` from here, `args.len` each.
     builtin: u32 = none,
     builtins: u32 = 0,
+    /// Guides for a class by the name of this alias.
+    alias: ?deduce.Alias = null,
 };
 
 pub const Result = union(enum) {
@@ -614,7 +662,8 @@ fn takes(p: *const Parser, f: u32, n: usize) bool {
     const u = p.u;
     const params = u.paramsOf(f);
     const first: usize = @intFromBool(u.funcOf(f).explicit_this);
-    if (n + first > params.len and !u.types.node(u.decl(f).ty).flags.variadic) return false;
+    const flags = u.types.node(u.decl(f).ty).flags;
+    if (n + first > params.len and !flags.variadic and !flags.unknown) return false;
     if (n + first < params.len) for (params[n + first ..]) |x| {
         if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
     };
@@ -664,13 +713,14 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
         var from: u32 = none;
         if (u.decl(d).kind == .template) {
             from = d;
-            f = try deduce.deduceCall(p, d, c.explicit_args, if (explicit) with_object else behind, c.where) orelse continue;
+            f = try deduce.deduceCall(p, d, c.explicit_args, if (explicit) with_object else behind, c.where, c.alias) orelse continue;
         } else if (c.explicit_args != none) continue;
         if (u.decl(f).kind != .function) continue;
         if (!takes(p, f, behind.len)) continue;
         if (u.decl(f).flags.hidden and u.funcOf(f).implicit) continue;
         if (c.no_explicit and u.funcOf(f).explicit) continue;
         if (!try traits.constraintsHold(p, f)) continue;
+        if (c.alias) |a| if (!try deduce.fitsAlias(p, a, u.types.node(u.decl(f).ty).a, c.where)) continue;
         const at = p.convs.len;
         var good = true;
         const has_object = c.object != none and u.memberOf(f) != null and u.funcOf(f).role != .constructor;
@@ -693,6 +743,7 @@ pub fn choose(p: *Parser, c: Call) Error!Result {
             good = good and one.good();
             _ = try p.convs.add(one);
         }
+        if (good) good = try constant.enabled(p, f, behind);
         if (!good) {
             p.convs.len = at;
             continue;
@@ -734,6 +785,10 @@ fn better(p: *Parser, a: *const Candidate, b: *const Candidate, width: u32) Erro
     if (wins) return true;
     // A program's function is better than a built-in operator, a function than a template's.
     if (a.decl == none or b.decl == none) return b.decl == none and a.decl != none;
+    // The one with more conditions.
+    const own = u.list(u.funcOf(a.decl).conditions).len;
+    const others = u.list(u.funcOf(b.decl).conditions).len;
+    if (own != others) return own > others;
     if ((a.from == none) != (b.from == none)) return a.from == none;
     // A member and another function have different parameters.
     if ((u.memberOf(a.decl) == null) != (u.memberOf(b.decl) == null)) return false;
@@ -783,14 +838,17 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
     const mark = u.stack.len;
     const n = u.types.params_of(ty).len;
     for (args, 0..) |a, i| {
-        const e = if (i < n) try into(p, a, u.types.params_of(ty)[i], .{}) else try variadic(p, a);
+        const e = if (i < n) try into(p, a, u.types.params_of(ty)[i], .{}) else try promotedArgument(p, a);
         _ = try u.stack.add(e);
     }
     if (args.len < n) {
         if (f == none) return p.failAt(where, "this call has too few arguments", none);
         for (args.len..n) |i| {
             const x = u.paramsOf(f)[i];
-            try defaultArgument(p, f, x, where);
+            if (try defaultArgument(p, f, x, where)) |e| {
+                _ = try u.stack.add(e);
+                continue;
+            }
             _ = try u.stack.add(try p.make(.{ .op = .default_arg, .a = x, .ty = u.types.deref(u.decl(x).ty), .category = if (u.types.kind(u.decl(x).ty) == .lref) .lvalue else if (u.types.kind(u.decl(x).ty) == .rref) .xvalue else .prvalue, .loc = where, .flags = .{ .checked = true } }));
         }
     } else if (args.len > n and !u.types.node(ty).flags.variadic) return p.failAt(where, "this call has too many arguments", none);
@@ -798,8 +856,9 @@ pub fn arguments(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32) Er
 }
 
 /// [expr.call]: what passes through `...`.
-fn variadic(p: *Parser, e: u32) Error!u32 {
+pub fn promotedArgument(p: *Parser, given: u32) Error!u32 {
     const t = &p.u.types;
+    const e = if (isOneFunction(p, given)) try check.single(p, given) else given;
     const x = p.u.tree(e);
     if (x.op == .braced or t.kind(x.ty) == .overloaded) return p.failAt(x.loc, "this cannot be passed through '...'", none);
     if (t.kind(x.ty) == .record) {
@@ -811,23 +870,27 @@ fn variadic(p: *Parser, e: u32) Error!u32 {
     }
     const d = t.unatomic(try t.decay(x.ty)).bare();
     const target = switch (t.kind(d)) {
-        .float, .float16 => Type.basic(.double),
+        .float, .fp16, .float16 => Type.basic(.double),
         .nullptr => try t.pointer(.basic(.void)),
         else => if (t.isInteger(d) or (t.kind(d) == .enum_ and !isScoped(p, d))) try check.promoted(p, d) else d,
     };
     return into(p, e, target, .{});
 }
 
-/// Reads the default argument of parameter `x`, once.
-pub fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!void {
+/// Reads the default argument of parameter `x`, once: null. What it is for this call only when it
+/// says where the call is: site.sig.
+fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!?u32 {
     const u = p.u;
     const d = u.decl(x);
-    if (d.init != none) return;
+    if (d.init != none) return null;
     if (d.init_tokens.empty()) return p.failAt(where, "this call has too few arguments", none);
     const range = d.init_tokens;
     const scope = if (d.b != none) d.b else d.scope;
-    const saved = .{ p.class, p.this_type, p.function, p.pack };
+    const saved = .{ p.class, p.this_type, p.function, p.pack, p.site };
+    const uses = u.site_uses;
+    if (p.site.loc == none) p.site = .{ .loc = where, .function = p.function };
     defer {
+        p.site = saved[4];
         p.class = saved[0];
         p.this_type = saved[1];
         p.function = saved[2];
@@ -841,7 +904,10 @@ pub fn defaultArgument(p: *Parser, f: u32, x: u32, where: u32) Error!void {
     u.log.quiet = 0;
     defer u.log.quiet = quiet;
     const e = try decls.elsewhere(p, range, scope, u32, readDefault);
-    u.decl(x).init = try into(p, e, u.decl(x).ty, .{});
+    const made = try into(p, e, u.decl(x).ty, .{});
+    if (u.site_uses != uses) return made;
+    u.decl(x).init = made;
+    return null;
 }
 fn readDefault(p: *Parser) Error!u32 {
     return if (p.at(.l_brace)) exprs.bracedList(p) else exprs.assignment(p);
@@ -901,8 +967,9 @@ fn chooseConstructor(p: *Parser, class: u32, args: []const u32, how: Constructin
 }
 
 /// An object of class type made from arguments: a settled tree `construct`.
-pub fn construct(p: *Parser, ty: Type, args: []const u32, how: Constructing, where: u32) Error!u32 {
+pub fn construct(p: *Parser, ty: Type, written: []const u32, how: Constructing, where: u32) Error!u32 {
     const u = p.u;
+    const args = if (how.braces) try number_table.expanded(p, written) else written;
     const class = u.classType(ty).?;
     const c = u.classOf(class);
     if (!c.complete) try template.complete(p, class, where);
@@ -943,19 +1010,21 @@ fn constructed(p: *Parser, f: u32, ty: Type, args: []const u32, where: u32, how:
         if (!direct) {
             const whole = try p.make(.{ .op = .braced, .b = try u.makeList(args), .loc = where, .ty = .basic(.braced) });
             const l = try arguments(p, f, u.decl(f).ty, &.{whole}, where);
-            return finish(p, f, ty, l, where, false);
+            return finish(p, f, ty, l, where, false, how.base);
         }
     };
     if (braces) for (args, 0..) |a, i| if (i < ps.len) try refuseNarrowing(p, a, u.types.params_of(u.decl(f).ty)[i]);
     if (how.explicit and args.len == 1 and ps.len != 0 and fromOther(p, f, ps[0], args[0])) {
         const other = try into(p, args[0], ps[0], .{ .explicit = true });
-        return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, &.{other}, where), where, false);
+        return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, &.{other}, where), where, false, how.base);
     }
     // [dcl.init.general]: zero first, unless the program wrote the constructor.
     const zeroed = args.len == 0 and (braces or how.value) and u.funcOf(f).synthesized and u.funcOf(f).defaulted;
-    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed);
+    return finish(p, f, ty, try arguments(p, f, u.decl(f).ty, args, where), where, zeroed, how.base);
 }
-fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool) Error!u32 {
+fn finish(p: *Parser, f: u32, ty: Type, args: u32, where: u32, zeroed: bool, is_base: bool) Error!u32 {
+    // Who makes a whole object of another class has to be let in by that class, not only by a base.
+    try access.ask(p, .{ .what = if (is_base) .base_constructor else .constructor, .d = f, .object = if (is_base) none else p.u.memberOf(f) orelse none, .where = where });
     check.want(p, f);
     return p.make(.{ .op = .construct, .a = f, .b = args, .ty = ty.bare(), .loc = where, .flags = .{ .checked = true, .alt = zeroed } });
 }
@@ -966,7 +1035,11 @@ const Cursor = struct { items: []const u32, i: usize = 0 };
 
 /// [dcl.init.aggr]: a tree `construct` with braces: one tree for every base and member, none
 /// where nothing was given (zero, or the member's own initializer).
-pub fn aggregate(p: *Parser, ty: Type, args: []const u32, where: u32) Error!u32 {
+pub fn aggregate(p: *Parser, ty: Type, written: []const u32, where: u32) Error!u32 {
+    if (p.u.types.kind(ty) == .array) if (try number_table.array(p, ty, written, where)) |e| return e;
+    const args = try number_table.expanded(p, written);
+    if (p.u.options.c or (p.u.types.kind(ty) == .array and rules.needsRules(p, args))) return rules.aggregate(p, ty, args, where);
+    if (rules.needsRules(p, args)) return p.failAt(where, "designators inside of designators are not supported in C++", none);
     var c: Cursor = .{ .items = args };
     const e = try fill(p, ty, &c, where);
     if (c.i < args.len and p.u.tree(args[c.i]).op == .designated) return p.failAt(p.u.tree(args[c.i]).loc, "the members must be named in their order", none);
@@ -1036,9 +1109,11 @@ fn fill(p: *Parser, ty: Type, c: *Cursor, where: u32) Error!u32 {
         }
         if (e == none and !skipped and k.key != .@"union" and x.init_tokens.empty() and u.types.isRef(x.ty)) return p.failAt(where, "the reference '{s}' is not initialized", x.name);
         if (e == none and !skipped and k.key != .@"union" and x.init_tokens.empty() and u.classType(x.ty) != null) e = try construct(p, x.ty, &.{}, .{ .braces = true }, where);
+        // In a default argument it says for this call where that is, if the member asks.
+        if (e == none and !skipped and p.site.loc != none and !x.init_tokens.empty()) _ = try check.fieldDefault(p, f, p.site);
         _ = try u.stack.add(e);
     }
-    return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .flags = .{ .braces = true, .checked = true } });
+    return p.make(.{ .op = .construct, .b = try u.popList(mark), .ty = ty.bare(), .loc = where, .value = if (k.has_default_init) site_.written(p, where) else 0, .flags = .{ .braces = true, .checked = true } });
 }
 
 /// The initializer of one member: an item, or as many items as it has members when its braces were left out.
@@ -1067,22 +1142,35 @@ pub fn string(p: *Parser, e: u32, ty: Type, where: u32) Error!u32 {
     const b = t.node(x.ty).a.bare();
     const bytes = t.kind(a) == .schar or t.kind(a) == .uchar or t.kind(a) == .char;
     if (a != b and !(bytes and (t.kind(b) == .char or t.kind(b) == .char8))) return p.failAt(where, "the string has characters of another kind", none);
-    if (!t.node(ty).flags.unknown and t.arrayLen(ty) < x.b / (try layout.sizeOf(u, a, where)).size + 1) return p.failAt(where, "the string does not fit the array", none);
-    return e;
+    // In C the zero at the end may be left out.
+    const nul = @intFromBool(!u.options.c);
+    if (t.node(ty).flags.unknown) return e;
+    const size = (try layout.sizeOf(u, a, where)).size;
+    const len = t.arrayLen(ty);
+    if (len >= x.b / size + nul) return e;
+    if (!u.options.c) return p.failAt(where, "the string does not fit the array", none);
+    u.log.note(.warning, where, "the string does not fit the array: its end is left out", none);
+    var y = x.*;
+    y.b = @intCast(len * size);
+    y.ty = try t.array(t.node(x.ty).a, len);
+    return p.make(y);
 }
 
 pub fn isCharacter(p: *const Parser, t: Type) bool {
     return switch (p.u.types.kind(t)) {
         .char, .schar, .uchar, .char8, .char16, .char32, .wchar => true,
+        // What C calls wchar_t, char16_t and char32_t.
+        .int, .uint, .ushort => p.u.options.c,
         else => false,
     };
 }
 
 /// [dcl.init.list]: in braces no value may be lost.
-fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
+pub fn refuseNarrowing(p: *Parser, e: u32, target: Type) Error!void {
     const u = p.u;
     const t = &u.types;
     const x = u.tree(e);
+    if (u.options.c) return;
     const v = t.unatomic(t.deref(target));
     const from = t.unatomic(x.ty);
     if (x.op == .braced or !t.isArithmetic(v) or !(t.isArithmetic(from) or t.kind(from) == .enum_)) return;
@@ -1119,10 +1207,13 @@ pub fn rvalue(p: *Parser, e: u32) Error!u32 {
     const x = u.tree(e).*;
     if (x.flags.dependent) return e;
     const k = u.types.kind(x.ty);
-    if (k == .overloaded) return p.failAt(x.loc, "it is not clear which function is meant", none);
+    if (k == .overloaded) {
+        if (isOneFunction(p, e)) return rvalue(p, try check.single(p, e));
+        return p.failAt(x.loc, "it is not clear which function is meant", none);
+    }
     if (k == .bound_member) return p.failAt(x.loc, "a member function can only be called", none);
     if (k == .array or k == .func) return implicit(p, e, try u.types.decay(x.ty));
-    if (k == .atomic) return implicit(p, e, u.types.unatomic(x.ty).bare());
+    if (k == .atomic or k == .other_pointer) return implicit(p, e, u.types.valueOf(x.ty).bare());
     if (x.category == .prvalue or k == .record or k == .void) return e;
     return implicit(p, e, x.ty.bare());
 }
@@ -1135,7 +1226,7 @@ pub fn implicit(p: *Parser, e: u32, ty: Type) Error!u32 {
 fn isOneFunction(p: *const Parser, e: u32) bool {
     var x = p.u.tree(e);
     while (x.op == .paren) x = p.u.tree(x.a);
-    if (x.op != .overloads or x.value != 1) return false;
+    if (x.op != .overloads or x.value & 1 == 0) return false;
     const d = p.u.list(x.a)[0];
     return p.u.memberOf(d) == null or p.u.decl(d).flags.static;
 }
@@ -1172,6 +1263,10 @@ pub fn into(p: *Parser, e: u32, target: Type, how: How) Error!u32 {
     const x = u.tree(e).*;
     // A class made from a list or by its constructors says better what is wrong.
     if (x.op == .braced) return listTo(p, e, target);
+    if (u.options.c) {
+        const f = try gnu.memberFor(p, e, target);
+        if (f != none) return gnu.asUnion(p, e, target, f);
+    }
     const c = try sequence(p, e, target, how);
     if (!c.good()) {
         const name = if (u.types.declOf(u.types.deref(target))) |d| u.decl(d).name else none;
@@ -1185,7 +1280,7 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     const t = &u.types;
     const x = u.tree(e).*;
     const r = t.deref(target);
-    const xs = u.list(x.b);
+    const xs = if (t.kind(r) == .array) u.list(x.b) else try number_table.expanded(p, u.list(x.b));
     if (t.isRef(target)) {
         if (t.kind(target) == .lref and !t.cvOf(r).is_const) return p.failAt(x.loc, "a list cannot be bound to this reference", none);
         return temporary(p, try listTo(p, e, r.bare()), target);
@@ -1194,8 +1289,8 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
         if (traits.initializerListOf(p, class)) |item| {
             const mark = u.stack.len;
             for (0..xs.len) |i| {
-                try refuseNarrowing(p, u.list(x.b)[i], item);
-                _ = try u.stack.add(try into(p, u.list(x.b)[i], item, .{}));
+                try refuseNarrowing(p, xs[i], item);
+                _ = try u.stack.add(try into(p, xs[i], item, .{}));
             }
             return p.make(.{ .op = .braced, .b = try u.popList(mark), .ty = r.bare(), .loc = x.loc, .flags = .{ .checked = true } });
         }
@@ -1208,7 +1303,9 @@ fn listTo(p: *Parser, e: u32, target: Type) Error!u32 {
     }
     if (vectors.isWide(t, r)) return vectors.fromList(p, r, xs, x.loc);
     if (xs.len == 0) return zero(p, r, x.loc);
-    if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
+    if (xs.len > 1 and u.options.c) {
+        u.log.note(.warning, x.loc, "there are more initializers than members: the others are left out", none);
+    } else if (xs.len != 1) return p.failAt(x.loc, "one value is expected in these braces", none);
     try refuseNarrowing(p, xs[0], r);
     return into(p, xs[0], r, .{});
 }
@@ -1242,7 +1339,15 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     const x = u.tree(e).*;
     if (t.kind(x.ty) == .overloaded) {
         if (t.kind(target) == .bool and isOneFunction(p, e)) return implicit(p, try rvalue(p, try check.single(p, e)), target.bare());
-        const d = try pickByType(p, e, target) orelse return p.failAt(x.loc, "it is not clear which function is meant", none);
+        const d = try pickByType(p, e, target) orelse {
+            if (u.options.c and isOneFunction(p, e)) return apply(p, try check.single(p, e), c, target);
+            return p.failAt(x.loc, "it is not clear which function is meant", none);
+        };
+        if (u.memberOf(d) != null) {
+            var o = &x;
+            while (o.op == .paren or o.op == .unary) o = u.tree(o.a);
+            try access.member(p, d, o.value, access.kept(o.value), x.loc);
+        }
         check.want(p, d);
         const n = try p.make(.{ .op = .name, .a = d, .ty = u.decl(d).ty, .category = .lvalue, .loc = x.loc, .flags = .{ .checked = true } });
         const k = t.kind(target);
@@ -1252,6 +1357,7 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
     if (readsAtomic(p, &x, target)) return apply(p, try rvalue(p, e), c, target);
     if (isAtomicClass(p, target)) return implicit(p, try into(p, e, t.node(target).a.bare(), .{}), target.bare());
     if (c.rank == .user) return userApply(p, e, c, target);
+    if (c.up != 0 and c.up != 255 and !c.temporary and t.kind(target) != .record) try access.conversion(p, x.ty, target, false, x.loc);
     if (t.isRef(target)) {
         const r = t.node(target).a;
         if (c.temporary) return temporary(p, try into(p, e, r.bare(), .{ .user = false }), target);
@@ -1269,6 +1375,17 @@ pub fn apply(p: *Parser, e: u32, c: *const Conv, target: Type) Error!u32 {
         return construct(p, target, &.{e}, .{ .converting = true }, x.loc);
     }
     const v = try rvalue(p, e);
+    if (c.write_back) {
+        const y = try implicit(p, v, target.bare());
+        u.tree(y).value = objc.Mark.write_back;
+        return y;
+    }
+    if (c.loose) |how| {
+        if (how.warning.len != 0) u.log.note(.warning, x.loc, how.warning, none);
+        const y = try implicit(p, v, target.bare());
+        if (how.same_value) u.tree(y).sub = @backingInt(unit.CastKind.reinterpret);
+        return y;
+    }
     return if (u.tree(v).ty.sameBare(target)) v else implicit(p, v, target.bare());
 }
 

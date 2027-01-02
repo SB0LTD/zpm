@@ -1,6 +1,7 @@
 //! @zpm/cxx: questions about types: the built-in type traits, constraints, concepts and
 //! requires-expressions.
 
+const std = @import("std");
 const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
@@ -16,7 +17,10 @@ const template = @import("template.sig");
 const constant = @import("constant.sig");
 const convert = @import("convert.sig");
 const check = @import("check.sig");
+const access = @import("access.sig");
 const constraints = @import("constraints.sig");
+const written_ = @import("written.sig");
+const more_traits = @import("traits_more.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -52,7 +56,7 @@ pub fn initializerListOf(p: *const Parser, class: u32) ?Type {
 /// Whether std::tuple_size<ty> is a complete class.
 pub fn hasTupleSize(p: *Parser, ty: Type) Error!bool {
     const u = p.u;
-    const f = try lookup.inNamespace(u, u.std_scope, u.known.tuple_size, lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, u.known.tuple_size, lookup.anything, .any);
     const t = f.one(u);
     u.stack.len = f.mark;
     if (t == none or u.decl(t).kind != .template) return false;
@@ -138,7 +142,7 @@ fn elementOf(p: *const Parser, ty: Type) Type {
 }
 
 /// The class of a type, which must be complete for the answer to mean something.
-fn completeClass(p: *Parser, ty: Type, where: u32) Error!?u32 {
+pub fn completeClass(p: *Parser, ty: Type, where: u32) Error!?u32 {
     const c = p.u.classType(elementOf(p, ty)) orelse return null;
     try template.complete(p, c, where);
     return c;
@@ -151,7 +155,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
     const k = t.kind(a);
     const b = if (as.len > 1) as[1].ty else a;
     switch (trait) {
-        .__is_same => return a == b,
+        .__is_same => return t.same(a, b),
         .__is_void => return k == .void,
         .__is_array => return k == .array,
         .__is_bounded_array => return k == .array and !t.node(a).flags.unknown,
@@ -197,7 +201,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
         },
         .__has_unique_object_representations => {
             _ = try completeClass(p, a, where);
-            return try uniqueBits(p, a, where) != null;
+            return try uniqueBits(p, a, where, true) != null;
         },
         .__reference_constructs_from_temporary, .__reference_converts_from_temporary => {
             if (!t.isRef(a) or t.kind(b) == .void) return false;
@@ -218,6 +222,7 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             const c = try completeClass(p, a, where) orelse return true;
             const d = try classes.special(p, c, .destructor);
             if (d == none or u.funcOf(d).deleted) return false;
+            if (trait != .__has_trivial_destructor and u.decl(d).flags.access != .public) return false;
             return switch (trait) {
                 .__is_destructible => true,
                 .__is_nothrow_destructible => noThrow(p, d),
@@ -231,17 +236,19 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             _ = try completeClass(p, b, where);
             return lookup.derives(u, y, x);
         },
-        .__is_convertible, .__is_nothrow_convertible => {
+        .__is_literal_type => return isLiteral(p, a, where),
+        .__is_convertible, .__is_convertible_to, .__is_nothrow_convertible => {
             if (t.kind(b) == .void) return k == .void;
             if (k == .void or t.kind(b) == .func or t.kind(b) == .array) return false;
             const e = try valueOf(p, a, where);
             const made = try quietly(p, e, b, .{}) orelse return false;
-            return trait == .__is_convertible or try noThrowTree(p, made);
+            if (!isOpen(p, made)) return false;
+            return trait != .__is_nothrow_convertible or try noThrowTree(p, made);
         },
         .__is_assignable, .__is_nothrow_assignable, .__is_trivially_assignable => {
             if (k == .void or t.kind(b) == .void) return false;
             const e = try p.make(.{ .op = .assign, .sub = @backingInt(lex.Kind.equal), .a = try valueOf(p, a, where), .b = try valueOf(p, b, where), .loc = where });
-            if (!try settles(p, e)) return false;
+            if (!try settles(p, e) or !isOpen(p, e)) return false;
             return switch (trait) {
                 .__is_assignable => true,
                 .__is_nothrow_assignable => noThrowTree(p, e),
@@ -255,27 +262,57 @@ fn holds(p: *Parser, trait: Trait, as: []const types.Arg, where: u32) Error!bool
             if (trait == .__is_nothrow_constructible) return noThrowTree(p, made);
             return trivialTree(p, made);
         },
-        else => return p.failAt(where, "this trait is not supported yet", none),
+        else => return more_traits.holds(p, trait, as, where),
     }
 }
 
+/// [basic.types.general]/10: constants of it are possible.
+fn isLiteral(p: *Parser, ty: Type, where: u32) Error!bool {
+    const u = p.u;
+    const t = &u.types;
+    if (t.isRef(ty) or t.kind(ty) == .void) return true;
+    const c = try completeClass(p, ty, where) orelse return t.kind(ty) != .func;
+    const k = u.classOf(c).*;
+    const d = try classes.special(p, c, .destructor);
+    if (d == none or !(u.funcOf(d).trivial or u.decl(d).flags.constexpr)) return false;
+    var makes = k.aggregate or k.lambda or k.key == .@"union";
+    var f = u.named(u.decl(c).inner, try decls.constructorName(p));
+    while (f != none and !makes) : (f = u.decl(f).next) {
+        const g = if (u.decl(f).kind == .template) u.templateOf(f).pattern else f;
+        if (g == none or u.decl(g).kind != .function or !u.decl(g).flags.constexpr) continue;
+        const ps = u.types.params_of(u.decl(g).ty);
+        // Not one that copies or moves.
+        makes = ps.len != 1 or u.classType(u.types.deref(ps[0])) != c;
+    }
+    if (!makes) return false;
+    for (0..k.nbases) |i| if (!try isLiteral(p, u.decl(u.basesOf(c)[i].class).ty, where)) return false;
+    var one = k.nfields == 0;
+    for (0..k.nfields) |i| {
+        const fine = try isLiteral(p, u.decl(u.fieldsOf(c)[i]).ty, where);
+        one = one or fine;
+        if (!fine and k.key != .@"union") return false;
+    }
+    return one;
+}
+
 /// How many bits of a `ty` say what its value is, when all its bits do; otherwise null.
-fn uniqueBits(p: *Parser, ty: Type, where: u32) Error!?u64 {
+/// `copied`: only of what can be copied as bytes.
+pub fn uniqueBits(p: *Parser, ty: Type, where: u32, copied: bool) Error!?u64 {
     const u = p.u;
     const t = &u.types;
     const size = 8 * (layout.sizeOf(u, ty, where) catch |e| return if (e == error.NoSpace) e else null).size;
     switch (t.kind(ty)) {
-        .array => return if (try uniqueBits(p, t.node(ty).a, where) == null) null else size,
+        .array => return if (try uniqueBits(p, t.node(ty).a, where, copied) == null) null else size,
         .pointer, .member_ptr => return size,
         .enum_ => return size,
         .record => {
             const c = u.classType(ty).?;
             const x = u.classOf(c).*;
-            if (!x.trivial_copy or x.polymorphic or x.nvbases != 0) return null;
+            if ((copied and !x.trivial_copy) or x.polymorphic or x.nvbases != 0) return null;
             var sum: u64 = 0;
             for (0..x.nbases) |i| {
                 const of = u.basesOf(c)[i].class;
-                if (!u.classOf(of).empty) sum += try uniqueBits(p, u.decl(of).ty, where) orelse return null;
+                if (!u.classOf(of).empty) sum += try uniqueBits(p, u.decl(of).ty, where, copied) orelse return null;
             }
             for (0..x.nfields) |i| {
                 const f = u.fieldsOf(c)[i];
@@ -283,7 +320,7 @@ fn uniqueBits(p: *Parser, ty: Type, where: u32) Error!?u64 {
                 if (t.isRef(fty)) return null;
                 const field = u.fieldOf(f);
                 if (field.is_bits and u.decl(f).name == none) return null;
-                const n: u64 = if (field.is_bits) field.bits else try uniqueBits(p, fty, where) orelse return null;
+                const n: u64 = if (field.is_bits) field.bits else try uniqueBits(p, fty, where, copied) orelse return null;
                 if (x.key == .@"union") {
                     if (n != size) return null;
                 } else sum += n;
@@ -330,13 +367,13 @@ fn trivialTree(p: *Parser, e: u32) bool {
             return f.op == .member and u.decl(f.b).kind == .function and u.funcOf(f.b).trivial;
         },
         .cast, .materialize, .paren => return trivialTree(p, x.a),
-        .assign, .nothing, .int, .real, .null_ptr, .braced => return true,
+        .assign, .nothing, .int, .real, .null_ptr, .braced, .bytes => return true,
         else => return false,
     }
 }
 
 /// An expression with the type and category of `declval<T>()`.
-fn valueOf(p: *Parser, ty: Type, where: u32) Error!u32 {
+pub fn valueOf(p: *Parser, ty: Type, where: u32) Error!u32 {
     const t = &p.u.types;
     return p.make(.{
         .op = .nothing,
@@ -351,6 +388,9 @@ fn quietly(p: *Parser, e: u32, to: Type, how: convert.How) Error!?u32 {
     const u = p.u;
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
+    const before = p.access;
+    p.access = .nobody;
+    defer p.access = before;
     const refused = u.log.refused;
     return convert.into(p, e, to, how) catch |err| {
         if (err == error.NoSpace) return err;
@@ -363,6 +403,9 @@ pub fn settles(p: *Parser, e: u32) Error!bool {
     const u = p.u;
     u.log.quiet += 1;
     defer u.log.quiet -= 1;
+    const before = p.access;
+    p.access = .nobody;
+    defer p.access = before;
     const refused = u.log.refused;
     check.settle(p, e) catch |err| {
         if (err == error.NoSpace) return err;
@@ -384,7 +427,7 @@ fn constructs(p: *Parser, ty: Type, args: []const types.Arg, where: u32) Error!?
     const class = try completeClass(p, of, where);
     if (class) |c| {
         const d = try classes.special(p, c, .destructor);
-        if (d == none or u.funcOf(d).deleted) return null;
+        if (d == none or u.funcOf(d).deleted or u.decl(d).flags.access != .public) return null;
     } else if (args.len == 0 and !t.isRef(ty)) return none;
     const mark = u.stack.len;
     for (args) |a| {
@@ -396,7 +439,35 @@ fn constructs(p: *Parser, ty: Type, args: []const types.Arg, where: u32) Error!?
     }
     const l = try u.popList(mark);
     const e = try p.make(.{ .op = .construct, .b = l, .ty = of, .loc = where });
-    return if (try settles(p, e)) e else null;
+    return if (try settles(p, e) and isOpen(p, e)) e else null;
+}
+
+/// Whether everybody may call what `e` calls to make, convert or assign an object. The traits ask as
+/// somebody who has nothing to do with the classes, [meta.unary.prop]: friends do not matter.
+pub fn isOpen(p: *const Parser, e: u32) bool {
+    const u = p.u;
+    if (e == none) return true;
+    const x = u.tree(e).*;
+    switch (x.op) {
+        .construct => {
+            if (x.a != none and u.decl(x.a).flags.access != .public) return false;
+            for (u.list(x.b)) |a| if (!isOpen(p, a)) return false;
+            return true;
+        },
+        .call => {
+            for (u.list(x.b)) |a| if (!isOpen(p, a)) return false;
+            const f = u.tree(x.a).*;
+            if (f.op != .member or f.flags.set or u.decl(f.b).kind != .function) return true;
+            var o = f.a;
+            while (u.tree(o).op == .cast or u.tree(o).op == .paren or u.tree(o).op == .materialize) o = u.tree(o).a;
+            // One of a base can have been made public by a using-declaration.
+            const own = u.classType(u.tree(o).ty) orelse return true;
+            return isOpen(p, o) and (u.memberOf(f.b) != own or u.decl(f.b).flags.access == .public);
+        },
+        .cast, .materialize, .paren => return isOpen(p, x.a),
+        .assign => return isOpen(p, x.a) and isOpen(p, x.b),
+        else => return true,
+    }
 }
 
 /// A trait that gives a type, at its name.
@@ -576,7 +647,7 @@ fn atom(p: *Parser, end: u32) Error!bool {
     }
     u.log.quiet += 1;
     const refused = u.log.refused;
-    const r = value(p);
+    const r = value(p, end);
     u.log.quiet -= 1;
     const v = r catch |e| {
         if (e == error.NoSpace) return e;
@@ -587,12 +658,37 @@ fn atom(p: *Parser, end: u32) Error!bool {
     return v;
 }
 
-fn value(p: *Parser) Error!bool {
-    const e = try exprs.readBinary(p, exprs.above_and);
+fn value(p: *Parser, end: u32) Error!bool {
+    const e = try nameAlone(p, end) orelse try exprs.readBinary(p, exprs.above_and);
     try check.settle(p, e);
     if (p.isDependentTree(e)) return p.fail("this constraint has no value");
     if (p.u.types.kind(p.u.tree(e).ty) != .bool) return p.fail("a constraint is a bool");
     return constant.truth(p, e);
+}
+
+/// `<class U> requires C<U> (auto x)`: the parentheses behind the constraint belong to the function. The
+/// tree of a name that goes to the end, if parentheses follow; otherwise nothing is read.
+fn nameAlone(p: *Parser, end: u32) Error!?u32 {
+    const u = p.u;
+    if (u.tokens[end].kind != .l_paren or (!p.at(.ident) and !p.at(.colon_colon))) return null;
+    const m = p.mark();
+    const refused = u.log.refused;
+    if (p.name(.{})) |n| {
+        if (p.pos == end) return try exprs.nameTree(p, &n, false);
+    } else |e| {
+        if (e == error.NoSpace) return e;
+        u.log.refused = refused;
+    }
+    p.back(m);
+    return null;
+}
+
+/// Of `C auto N` the concept is about the type.
+fn typeOfConstant(a: types.Arg) types.Arg {
+    return switch (a.kind) {
+        .value, .address => .{ .kind = .type, .ty = a.ty },
+        else => a,
+    };
 }
 
 /// Constraints of a template's header for all its arguments.
@@ -607,16 +703,58 @@ pub fn templateHolds(p: *Parser, t: u32, args: types.Args) Error!bool {
     for (0..x.nparams) |i| {
         const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
         if (q.constraint.empty()) continue;
-        const a = u.types.argsOf(args)[i];
-        if (q.pack) {
-            for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, u.types.argsOf(a.x)[k], scope)) return false;
-        } else if (!try typeConstraint(p, q.constraint, a, scope)) return false;
+        // constraintsHold looks at it, when there is a function.
+        if (namesParameters(u, x.pattern, &q)) continue;
+        if (!try parameterHolds(p, &q, u.types.argsOf(args)[i], scope)) return false;
     }
     return satisfied(p, x.requires, scope);
 }
 
-/// The constraints behind the parameters of a function; those of its template were looked at before.
+/// What is said in front of a template's parameter, for its argument `a`.
+fn parameterHolds(p: *Parser, q: *const unit.TemplateParam, a: types.Arg, scope: u32) Error!bool {
+    const u = p.u;
+    if (!q.pack) return typeConstraint(p, q.constraint, typeOfConstant(a), scope);
+    for (0..u.types.argsOf(a.x).len) |k| if (!try typeConstraint(p, q.constraint, typeOfConstant(u.types.argsOf(a.x)[k]), scope)) return false;
+    return true;
+}
+
+/// Whether the constraint of `q` names parameters of the function `pattern`, as only one in front of `auto`
+/// can: `f(T t, C<decltype(t)> auto x)`.
+fn namesParameters(u: *const unit.Unit, pattern: u32, q: *const unit.TemplateParam) bool {
+    const r = q.constraint;
+    if (r.empty() or pattern == none or u.decl(pattern).kind != .function) return false;
+    if (!std.mem.startsWith(u8, u.text(u.decl(q.decl).name), "auto@")) return false;
+    for (r.start..r.end) |i| {
+        const t = &u.tokens[i];
+        if (t.kind != .ident) continue;
+        if (i > r.start) switch (u.tokens[i - 1].kind) {
+            .dot, .arrow, .colon_colon => continue,
+            else => {},
+        };
+        for (u.paramsOf(pattern)) |d| if (u.decl(d).name == t.sym) return true;
+    }
+    return false;
+}
+
+/// The constraints in front of `auto` parameters that name other parameters of the function `f`, an instance.
+fn autosHold(p: *Parser, f: u32) Error!bool {
+    const u = p.u;
+    const d = u.decl(f).*;
+    if (d.from == none or d.args == none or u.decl(d.from).kind != .template) return true;
+    const x = u.templateOf(d.from).*;
+    if (u.types.argsOf(d.args).len != x.nparams) return true;
+    for (0..x.nparams) |i| {
+        const q = u.template_params.at(x.params + @as(u32, @intCast(i))).*;
+        if (!namesParameters(u, x.pattern, &q)) continue;
+        if (!try parameterHolds(p, &q, u.types.argsOf(d.args)[i], d.inner)) return false;
+    }
+    return true;
+}
+
+/// The constraints behind the parameters of a function, and those that name them; the others of its
+/// template were looked at before.
 pub fn constraintsHold(p: *Parser, f: u32) Error!bool {
+    if (!try autosHold(p, f)) return false;
     const r = p.u.funcOf(f).requires_tokens;
     if (r.empty()) return true;
     const saved = .{ p.class, p.this_type };
@@ -640,8 +778,19 @@ fn typeConstraint(p: *Parser, r: Range, first: types.Arg, scope: u32) Error!bool
     }
     p.enterScope(scope);
     p.unbound = 0;
+    p.lambda = none;
+    p.unevaluated += 1;
     p.pos = r.start;
-    return conceptOn(p, first);
+    // Arguments that cannot be made: it is not satisfied.
+    u.log.quiet += 1;
+    const refused = u.log.refused;
+    const good = conceptOn(p, first);
+    u.log.quiet -= 1;
+    return good catch |e| {
+        if (e == error.NoSpace) return e;
+        u.log.blame(refused);
+        return false;
+    };
 }
 
 /// At a concept's name with or without arguments: whether it holds for `first` and those.
@@ -669,11 +818,11 @@ fn conceptHolds(p: *Parser, c: u32, written: types.Args, where: u32) Error!bool 
     return yes;
 }
 
-/// `Concept<args>` as an expression.
-pub fn conceptValue(p: *Parser, c: u32, args: types.Args, where: u32) Error!u32 {
+/// `Concept<args>` as an expression that begins at token `start`.
+pub fn conceptValue(p: *Parser, c: u32, args: types.Args, start: u32, where: u32) Error!u32 {
     const u = p.u;
-    if (u.types.argsDependent(args)) {
-        const e = try p.make(.{ .op = .name, .a = c, .b = args, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
+    if (p.spelled or u.types.argsDependent(args)) {
+        const e = try p.make(.{ .op = .name, .a = c, .b = args, .value = @as(u64, start) + 1, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
         u.tree(e).flags.open_pack = u.types.argsOpen(args);
         return e;
     }
@@ -702,6 +851,7 @@ fn isConstrained(p: *const Parser, t: u32) bool {
 
 /// `requires (T a) { a + 1; typename T::x; { a } noexcept -> C<int>; requires B<T>; }`
 pub fn requiresExpression(p: *Parser) Error!u32 {
+    if (p.spelled) return written_.requiresTree(p);
     const u = p.u;
     const where = p.loc();
     p.next();
@@ -720,6 +870,8 @@ pub fn requiresExpression(p: *Parser) Error!u32 {
     }
     if (p.unbound != 0 or dependentAround(p)) return p.make(.{ .op = .requires, .ty = .basic(.bool), .flags = .{ .dependent = true }, .loc = where });
     p.unevaluated += 1;
+    // The caller's is back with the rest of the parser.
+    _ = access.atOnce(p);
     var yes = true;
     const refused = u.log.refused;
     u.log.quiet += 1;

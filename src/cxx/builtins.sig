@@ -8,11 +8,13 @@ const base = @import("base.sig");
 const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const layout = @import("layout.sig");
 const lookup = @import("lookup.sig");
 const features = @import("features.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const parser = @import("parser.sig");
+const access = @import("access.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
@@ -21,6 +23,10 @@ const convert_ = @import("convert.sig");
 const checks = @import("check.sig");
 const lower = @import("lower.sig");
 const gen_expr = @import("gen_expr.sig");
+const gnu = @import("gnu.sig");
+const rules = @import("rules.sig");
+const padding = @import("padding.sig");
+const lifetime = @import("lifetime.sig");
 
 const V = opt.ir.V;
 const Ty = opt.ir.Ty;
@@ -40,17 +46,23 @@ pub fn has(b: Builtin) bool {
 
 // ---- offsetof ----
 
-/// `__builtin_offsetof(T, a.b[2])`
-pub fn offsetOf(p: *Parser) base.Error!u32 {
+/// `__builtin_offsetof(T, a.b[2])`. `bits`: `__builtin_bitoffsetof`, which also takes bit-fields.
+pub fn offsetOf(p: *Parser, bits: bool) base.Error!u32 {
     const u = p.u;
     const where = p.loc();
     p.next();
     try p.expect(.l_paren);
     const ty = try decls.typeId(p);
+    const shape = p.written;
+    // For a reader of the source: pairs, 0 and a field or 1 and the number in brackets.
+    const steps = u.stack.len;
+    defer u.stack.len = steps;
     try p.expect(.comma);
     var open = u.types.node(ty).open_pack;
     var dependent = u.types.isDependent(ty);
     var at: u64 = 0;
+    // Of a bit-field, which nothing follows.
+    var bit: u64 = 0;
     var now = ty.bare();
     var first = true;
     while (true) : (first = false) {
@@ -64,6 +76,7 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
             if (dependent) continue;
             if (u.types.kind(now) != .array) return p.failAt(where, "this member is no array", none);
             now = u.types.node(now).a;
+            if (u.options.keep) _ = try u.stack.addAll(&.{ 1, e });
             at +%= try constant.unsigned(p, e) *% (try layout.sizeOf(u, now, where)).size;
             continue;
         }
@@ -78,23 +91,29 @@ pub fn offsetOf(p: *Parser) base.Error!u32 {
         const d = found.one(u);
         u.stack.len = found.mark;
         if (d == none) return p.failAt(loc, "there is no member '{s}'", name);
-        if (u.decl(d).kind != .field or u.fieldOf(d).is_bits or u.types.isRef(u.decl(d).ty)) return p.failAt(loc, "'{s}' has no offset", name);
+        if (u.decl(d).kind != .field or (u.fieldOf(d).is_bits and !bits) or u.types.isRef(u.decl(d).ty)) return p.failAt(loc, "'{s}' has no offset", name);
+        try access.member(p, d, 0, class, loc);
         try layout.layOut(u, class);
         at +%= try offsetIn(p, class, d, loc);
+        if (u.fieldOf(d).is_bits) bit = u.fieldOf(d).bit;
         now = u.decl(d).ty.bare();
+        if (u.options.keep) _ = try u.stack.addAll(&.{ 0, d });
     }
     try p.expect(.r_paren);
     const size = try checks.sizeType(p);
     if (dependent) return p.make(.{ .op = .offset_of, .ty = size, .flags = .{ .dependent = true, .open_pack = open }, .loc = where });
-    return exprs.integer(p, where, at, size);
+    const r = try exprs.integer(p, where, if (bits) at *% 8 +% bit else at, size);
+    if (u.options.keep and !bits) u.kept.originals[r] = kept.said(p, try p.make(.{ .op = .offset_of, .a = ty.raw(), .b = try u.popList(steps), .ty = size, .loc = where, .flags = .{ .checked = true } }), shape);
+    return r;
 }
 
 /// Of field `f` in `class`, also when it is in a base or an unnamed union.
-fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
+pub fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
     const u = p.u;
     const own = u.memberOf(f).?;
     const at = u.fieldOf(f).offset;
     if (own == class) return at;
+    if (u.options.c) if (rules.offsetUnnamed(p, class, own)) |o| return at + o;
     if (u.decl(own).flags.anonymous) {
         var i = own + 1;
         while (i < u.decls.len) : (i += 1) {
@@ -111,12 +130,14 @@ fn offsetIn(p: *Parser, class: u32, f: u32, loc: u32) base.Error!u64 {
 // ---- checks ----
 
 /// The type that a letter of `features.LibraryFunction` stands for.
-fn typeOf(p: *Parser, f: *const features.LibraryFunction, letter: u8) base.Error!Type {
+pub fn typeOf(p: *Parser, f: *const features.LibraryFunction, letter: u8) base.Error!Type {
     const t = &p.u.types;
     const own: Type = .basic(switch (f.real) {
         .double => .double,
         .float => .float,
         .ldouble => .ldouble,
+        .half => .float16,
+        .quad => t.quad(),
     });
     return switch (letter) {
         'R' => own,
@@ -143,13 +164,35 @@ pub fn libraryCall(p: *Parser, x: *const Tree, name: base.Sym, args: []const u32
     if (args.len != f.signature.len - 1) return p.failAt(x.loc, "'{s}' has another number of arguments", name);
     var out: [4]u32 = undefined;
     for (args, f.signature[1..], 0..) |a, c, i| out[i] = try checks.convert(p, a, try typeOf(p, &f, c));
+    if (f.real == .half) {
+        // With the function for float: nothing else is rounded another way.
+        var single = f;
+        single.real = .float;
+        for (out[0..args.len], f.signature[1..]) |*a, c| a.* = try checks.convert(p, a.*, try typeOf(p, &single, c));
+        var room: [40]u8 = undefined;
+        const own = try u.symbols.intern(std.fmt.bufPrint(&room, "__builtin_{s}", .{f.name}) catch return error.NoSpace);
+        const y = (try libraryCall(p, x, own, out[0..args.len])).?;
+        if (f.signature[0] != 'R') return y;
+        return u.tree(try checks.convert(p, try p.make(y), .basic(.float16))).*;
+    }
     const y = try checks.builtinCall(p, x, .library_function, out[0..args.len], try typeOf(p, &f, f.signature[0]));
     u.tree(y.a).b = name;
     return y;
 }
 
+/// `inff128` and the like, without `__builtin_`: what it is, and its type.
+pub fn constantOf(p: *const Parser, word: []const u8) ?struct { Builtin, Type } {
+    const ty: Type, const stem = if (std.mem.cutSuffix(u8, word, "f16")) |w| .{ .basic(.float16), w } else if (std.mem.cutSuffix(u8, word, "f128")) |w| .{ .basic(p.u.types.quad()), w } else return null;
+    const Word = enum { huge_val, inf, nan, nans };
+    return .{ switch (std.meta.stringToEnum(Word, stem) orelse return null) {
+        .huge_val, .inf => .__builtin_huge_val,
+        .nan => .__builtin_nan,
+        .nans => .__builtin_nans,
+    }, ty };
+}
+
 /// A floating point number; integers become double.
-fn number(p: *Parser, e: u32) base.Error!u32 {
+pub fn number(p: *Parser, e: u32) base.Error!u32 {
     const v = try convert_.rvalue(p, e);
     const x = p.u.tree(v).*;
     if (p.u.types.isFloat(x.ty)) return v;
@@ -165,21 +208,23 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
         .__builtin_clzg, .__builtin_ctzg => if (args.len == 2) 2 else 1,
         .__builtin_isgreater, .__builtin_isgreaterequal, .__builtin_isless, .__builtin_islessequal, .__builtin_islessgreater, .__builtin_isunordered, .__builtin_verbose_trap => 2,
         .__builtin_fpclassify => 6,
-        .library_function => return p.failAt(x.loc, "this function is not declared", none),
+        .library_function, .gnu_function => return p.failAt(x.loc, "this function is not declared", none),
         .__builtin_wasm_memory_grow, .__builtin_wasm_throw => 2,
         else => 1,
     };
     if (args.len != n) return p.failAt(x.loc, "this built-in function has another number of arguments", none);
     switch (b) {
+        .__builtin_clear_padding => return padding.check(p, x, args),
+        .__builtin_is_within_lifetime => return lifetime.check(p, x, args),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
-            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (!u.target.arch.isWasm()) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
             if (try constant.unsigned(p, args[0]) != 0) return p.failAt(x.loc, "there is only the memory 0", none);
             const word = try checks.sizeType(p);
             if (b == .__builtin_wasm_memory_size) return checks.builtinCall(p, x, b, &.{args[0]}, word);
             return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], word) }, word);
         },
         .__builtin_wasm_throw => {
-            if (u.target.arch != .wasm32) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
+            if (!u.target.arch.isWasm()) return p.failAt(x.loc, "this built-in function is only for WebAssembly", none);
             if (try constant.unsigned(p, args[0]) > 1) return p.failAt(x.loc, "there are only the exceptions 0, of C++, and 1, of longjmp", none);
             return checks.builtinCall(p, x, b, &.{ args[0], try checks.convert(p, args[1], try t.pointer(.basic(.void))) }, .basic(.void));
         },
@@ -232,12 +277,12 @@ pub fn check(p: *Parser, x: *const Tree, b: Builtin, args: []const u32) base.Err
 // ---- constants ----
 
 /// The smallest number of the type that is kept with all its digits.
-fn smallest(p: *const Parser, ty: Type) f128 {
+pub fn smallest(p: *const Parser, ty: Type) f128 {
     return switch (p.u.types.kind(ty)) {
-        .float16 => std.math.floatMin(f16),
+        .fp16, .float16 => std.math.floatMin(f16),
         .float => std.math.floatMin(f32),
         .double => std.math.floatMin(f64),
-        .ldouble => if (p.u.target.longDoubleBits() == 64) std.math.floatMin(f64) else std.math.floatMin(f128),
+        .ldouble => if (p.u.target.longDoubleBits() == 64) std.math.floatMin(f64) else if (p.u.target.twoDoubles()) 0x1p-969 else std.math.floatMin(f128),
         else => std.math.floatMin(f128),
     };
 }
@@ -256,9 +301,12 @@ fn intOf(r: *Runner, i: u32, e: u32) base.Error!i128 {
 pub fn value(r: *Runner, i: u32, t: *const Tree, b: Builtin) base.Error!constant.Value {
     const u = r.p.u;
     const args = u.list(t.b);
+    if (b == .gnu_function) return gnu.value(r, i, t);
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryValue(r, i, t, args),
+        .__builtin_clear_padding => return padding.value(r, i, args),
+        .__builtin_is_within_lifetime => return lifetime.value(r, i, args),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow, .__builtin_wasm_throw => return r.fail(i, "this built-in function is no constant"),
         .__builtin_nans, .__builtin_nansf, .__builtin_nansl => return r.fail(i, "a signaling NaN is no constant"),
         .__builtin_verbose_trap => return r.fail(i, "the end of what is allowed is reached in this constant"),
@@ -307,7 +355,11 @@ fn libraryValue(r: *Runner, i: u32, t: *const Tree, args: []const u32) base.Erro
     const u = r.p.u;
     const f = features.libraryFunction(u.text(u.tree(t.a).b)).?;
     const Known = enum { abs, labs, llabs, ceil, copysign, fabs, floor, fmax, fmin, round, sqrt, trunc, strchr, strcmp, strncmp, wcslen, wcscmp, wmemcmp, wmemchr, memchr };
-    const plain = if (f.real == .double) f.name else f.name[0 .. f.name.len - 1];
+    const plain = f.name[0 .. f.name.len - @as(usize, switch (f.real) {
+        .double => 0,
+        .quad => 4,
+        else => 1,
+    })];
     const which = std.meta.stringToEnum(Known, plain) orelse return r.fail(i, "this function is no constant");
     switch (which) {
         .abs, .labs, .llabs => {
@@ -371,14 +423,17 @@ fn libraryValue(r: *Runner, i: u32, t: *const Tree, args: []const u32) base.Erro
 pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
     const u = l.u;
     const args = u.list(x.b);
+    if (b == .gnu_function) return gnu.code(l, i, x);
     const ty = u.tree(args[0]).ty;
     switch (b) {
         .library_function => return libraryCode(l, x, args),
+        .__builtin_clear_padding => return padding.code(l, i, args),
+        .__builtin_is_within_lifetime => return l.no(i, "__builtin_is_within_lifetime is only for constants"),
         .__builtin_wasm_memory_size, .__builtin_wasm_memory_grow => {
             const grows = b == .__builtin_wasm_memory_grow;
             var list: [1][2]u32 = undefined;
             if (grows) list[0] = .{ (try l.expr(args[1])).v, opt.ir.Loc.gp(0) };
-            const r = try l.blob(if (grows) "\tmemory.grow 0\n" else "\tmemory.size 0\n", list[0..@intFromBool(grows)], .{ .ret = .{ .{ .ty = .i32, .loc = opt.ir.Loc.gp(0) }, .{} } });
+            const r = try l.blob(if (grows) "\tmemory.grow 0\n" else "\tmemory.size 0\n", list[0..@intFromBool(grows)], .{ .ret = .{ .{ .ty = l.ptr, .loc = opt.ir.Loc.gp(0) }, .{} } });
             return .{ .v = r[0] };
         },
         .__builtin_wasm_throw => {
@@ -416,6 +471,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
                 .flt => |t| if (t == .f32) 3 else 7,
                 .x87 => 9,
                 .quad => 15,
+                .twin => 7,
                 else => return error.Unsupported,
             };
             if (l.isBig()) last = 0;
@@ -432,10 +488,11 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: Builtin) lower.Error!Value {
             const usual = try l.bin(.@"or", .i8, try holds(l, .greater_equal, own, v, least), try holds(l, .less_equal, own, v, -least));
             const infinite = try either(l, own, v, std.math.inf(f128));
             const nan = try l.compare(.bang_equal, l.repOf(own), v, v);
-            var r = try l.sel(.i32, usual, names[2], names[3]);
-            r = try l.sel(.i32, zero, names[4], r);
-            r = try l.sel(.i32, infinite, names[1], r);
-            return .{ .v = try l.sel(.i32, nan, names[0], r) };
+            const int = l.intRep().int.ty;
+            var r = try l.sel(int, usual, names[2], names[3]);
+            r = try l.sel(int, zero, names[4], r);
+            r = try l.sel(int, infinite, names[1], r);
+            return .{ .v = try l.sel(int, nan, names[0], r) };
         },
         else => {},
     }
@@ -504,14 +561,14 @@ fn countCode(l: *Lower, b: Builtin, args: []const u32) lower.Error!Value {
         },
         else => return error.Unsupported,
     }
-    return .{ .v = if (other) |o| try l.sel(.i32, zero, o, n) else n };
+    return .{ .v = if (other) |o| try l.sel(.i32, zero, try l.resize(o, l.intRep().int, .i32), n) else n };
 }
 
-fn asInt(l: *Lower, v: V) lower.Error!Value {
+pub fn asInt(l: *Lower, v: V) lower.Error!Value {
     return .{ .v = try l.conv(.zext, .i32, .i8, v) };
 }
 /// 0 or 1 in 8 bits.
-fn holds(l: *Lower, op: lex.Kind, ty: Type, v: Value, limit: f128) lower.Error!V {
+pub fn holds(l: *Lower, op: lex.Kind, ty: Type, v: Value, limit: f128) lower.Error!V {
     return l.compare(op, l.repOf(ty), v, try gen_expr.real(l, ty, limit));
 }
 /// Whether `v` is `x` or -`x`.
@@ -523,17 +580,23 @@ fn either(l: *Lower, ty: Type, v: Value, x: f128) lower.Error!V {
 fn signaling(l: *Lower, ty: Type) lower.Error!Value {
     var b: [16]u8 = @splat(0);
     l.m.realBytes(&b, ty, std.math.inf(f128));
+    const old = l.m.oldNans();
     switch (l.repOf(ty)) {
         .flt => |t| {
             if (t == .f32) {
-                b[2] |= 0x20;
+                b[2] |= if (old) 0x40 else 0x20;
                 return .{ .v = try l.floatCon(t, std.mem.readInt(u32, b[0..4], .little)) };
             }
-            b[6] |= 0x04;
+            b[6] |= if (old) 0x08 else 0x04;
             return .{ .v = try l.floatCon(t, std.mem.readInt(u64, b[0..8], .little)) };
         },
+        .half => {
+            b[1] |= if (old) 0x02 else 0x01;
+            return .{ .v = try l.con(.i16, std.mem.readInt(i16, b[0..2], .little)) };
+        },
         .x87 => b[7] |= 0x20,
-        .quad => b[13] |= 0x40,
+        .quad => b[13] |= if (old) 0x80 else 0x40,
+        .twin => b[if (l.isBig()) 14 else 6] |= 0x04,
         else => return error.Unsupported,
     }
     const size: usize = if (l.repOf(ty) == .x87 and l.isBig()) 12 else 16;
@@ -544,19 +607,37 @@ fn signaling(l: *Lower, ty: Type) lower.Error!Value {
 fn libraryCode(l: *Lower, x: *const Tree, args: []const u32) lower.Error!Value {
     const u = l.u;
     const f = features.libraryFunction(u.text(u.tree(x.a).b)).?;
-    const Short = enum { fabs, fabsf, fabsl, sqrt, sqrtf, copysign, copysignf, abs, labs, llabs };
-    if (std.meta.stringToEnum(Short, f.name)) |s| switch (l.repOf(u.tree(args[0]).ty)) {
+    const Short = enum { fabs, fabsf, fabsl, fabsf128, sqrt, sqrtf, sqrtl, copysign, copysignf, copysignl, copysignf128, abs, labs, llabs };
+    const rep = l.repOf(if (args.len == 0) x.ty else u.tree(args[0]).ty);
+    if (std.meta.stringToEnum(Short, f.name)) |s| switch (rep) {
         .flt => |t| {
             const v = (try l.expr(args[0])).v;
-            if (s == .sqrt or s == .sqrtf) return .{ .v = try l.un(.fsqrt, t, v) };
+            if (s == .sqrt or s == .sqrtf or s == .sqrtl) {
+                if (!l.m.o.no_fsqrt) return .{ .v = try l.un(.fsqrt, t, v) };
+                if (x.loc != 0) l.loc = x.loc;
+                return l.callNamed(f.name, l.repOf(x.ty), &.{.{ .v = v }}, &.{l.repOf(u.tree(args[0]).ty)});
+            }
             const size = try l.un(.fabs, t, v);
             if (args.len == 1) return .{ .v = size };
-            const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), if (t == .f32) 3 else 7), false);
+            const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), if (l.isBig()) 0 else if (t == .f32) 3 else 7), false);
             return .{ .v = try l.sel(t, try l.cmpc(.slt, .i8, sign, 0), try l.un(.fneg, t, size), size) };
         },
         .int => |n| {
             const v = (try l.expr(args[0])).v;
             return .{ .v = try l.sel(n.ty, try l.cmpc(.slt, n.ty, v, 0), try l.bin(.sub, n.ty, try l.con(n.ty, 0), v), v) };
+        },
+        // Only the byte with the sign changes.
+        .x87, .quad => if (s != .sqrtl) {
+            const r = try l.tempFor(x.ty);
+            try l.write(x.ty.bare(), r, try l.expr(args[0]));
+            const last: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
+            var top = try l.binc(.@"and", .i8, try l.load(.i8, lower.at(r, last), false), 0x7f);
+            if (args.len == 2) {
+                const sign = try l.load(.i8, lower.at(try l.inMemory(x.ty, try l.expr(args[1])), last), false);
+                top = try l.bin(.@"or", .i8, top, try l.binc(.@"and", .i8, sign, -0x80));
+            }
+            try l.store(.i8, lower.at(r, last), top, false);
+            return .{ .at = r };
         },
         else => {},
     };

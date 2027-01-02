@@ -14,6 +14,7 @@ const lex = @import("lex.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const modules = @import("modules.sig");
 const parser = @import("parser.sig");
 const mangle = @import("mangle.sig");
 const decls = @import("decl.sig");
@@ -28,6 +29,10 @@ const deduce = @import("deduce.sig");
 const traits = @import("traits.sig");
 const guides = @import("guides.sig");
 const dealloc = @import("dealloc.sig");
+const trace = @import("trace.sig");
+const access_ = @import("access.sig");
+const written_ = @import("written.sig");
+const site_ = @import("site.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -115,7 +120,7 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
         const n = p.name(.{});
         u.log.quiet -= 1;
         if (n) |y| {
-            if (decls.conceptOf(p, &y) != none and !p.at(.kw_auto)) {
+            if (decls.conceptOf(p, &y) != none and !p.at(.kw_auto) and !p.at(.kw_decltype)) {
                 x.constraint = .{ .start = m.pos, .end = p.pos };
                 return typeParam(p, x, d);
             }
@@ -128,7 +133,10 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
             x.kind = .template;
             const inner = p.scope;
             p.next();
-            _ = try header(p);
+            const h = try header(p);
+            x.inner = h.params;
+            x.ninner = h.count;
+            x.inner_requires = h.requires;
             p.scope = inner;
             p.greater_closes = true;
             if (!p.eat(.kw_class) and !p.eat(.kw_typename)) return p.fail("'class' is expected here");
@@ -158,6 +166,7 @@ fn headerParam(p: *Parser, scope: u32, depth: u32, i: u32) Error!unit.TemplatePa
     const start = p.pos;
     const s = try decls.specifiers(p, false);
     if (s.ty == types.no_type) return p.fail("a template parameter is expected here");
+    x.constraint = s.concept;
     const v = try decls.declarator(p, s.ty, .either);
     x.pack = p.u.tokens[p.pos].kind == .ellipsis;
     if (x.pack) p.next();
@@ -237,20 +246,54 @@ pub fn declaration(p: *Parser, access: unit.Access) Error!void {
         else => {},
     }
     if (p.at(.kw_friend) and (p.peek(1) == .kw_class or p.peek(1) == .kw_struct or p.peek(1) == .kw_union)) {
-        // Access is not checked, so this says nothing; a class first declared here cannot be used before it is declared again.
-        while (!p.at(.semi)) {
-            if (p.at(.eof)) return p.fail("';' is expected here");
-            p.next();
-        }
-        return p.next();
+        return friendClass(p, h, outer);
     }
-    var autos: [max_params]u32 = undefined;
-    if (outsideName(p)) {
-        if (try autosAhead(p, &autos) != 0) return p.unsupported("'auto' parameters of a member defined outside of its class template are not supported yet");
-        return outside(p, h, outer, start);
-    }
+    // `auto` parameters of a member are found when it is read for an instance of the class.
+    if (outsideName(p)) return if (p.at(.kw_friend)) openFriend(p) else outside(p, h, outer, start);
     if (classAhead(p)) |at| return class(p, h, outer, access, at);
     return functionOrVariable(p, (try invent(p, h)).?, outer, access);
+}
+
+/// `template <class T> friend void A<T>::f();`, `template <class T> friend class A<T>::B;`: members of all
+/// instances. Which ones they are is not kept: the class is open to everybody then (access.sig).
+fn openFriend(p: *Parser) Error!void {
+    if (p.class == none) return p.fail("only a class has friends");
+    p.u.classOf(p.class).open_friends = true;
+    while (!p.at(.semi)) switch (p.kind()) {
+        .l_paren, .l_square => try p.skipBalanced(),
+        .eof, .l_brace, .r_brace => return p.fail("';' is expected here"),
+        else => p.next(),
+    };
+    p.next();
+}
+
+/// `template <class T> friend class X;`: every instance of X is a friend. One that is declared here for
+/// the first time belongs to the namespace around, where only a later declaration finds it.
+fn friendClass(p: *Parser, h: Header, outer: u32) Error!void {
+    const u = p.u;
+    if (outsideName(p)) return openFriend(p);
+    if (p.class == none) return p.fail("only a class has friends");
+    p.next();
+    p.next();
+    var a: decls.Attributes = .{};
+    try decls.attributes(p, &a);
+    const n = try p.name(.{ .filter = .types, .declaring = true });
+    if (!p.at(.semi)) return p.fail("';' is expected here");
+    var d = n.decl;
+    // The name of the instance that is being read is that of its template too.
+    if (d != none and u.decl(d).kind == .class and u.decl(d).from != none) d = u.decl(d).from;
+    if (d == none and !n.qualified) {
+        const space = u.namespaceAround(outer);
+        d = existing(p, space, n.sym);
+        if (d == none) {
+            d = try newTemplate(p, h, space, space, n.sym, n.loc, .public, .{ .decl = 0, .kind = .class });
+            u.decl(d).flags.hidden = true;
+        }
+    }
+    if (d == none or u.decl(d).kind != .template or u.templateOf(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class template", n.sym);
+    if (u.templateOf(d).nparams != h.count) return p.failAt(n.loc, "'{s}' was declared with other template parameters", n.sym);
+    try access_.befriend(u, p.class, d);
+    p.next();
 }
 
 // ---- `auto` parameters ----
@@ -288,7 +331,7 @@ fn autosAhead(p: *const Parser, out: *[max_params]u32) Error!usize {
     while (i < ts.len) : (i += 1) switch (ts[i].kind) {
         .l_paren => {
             const word = i > 0 and switch (ts[i - 1].kind) {
-                .kw_decltype, .kw_noexcept, .kw_explicit, .kw_alignas, .kw___attribute__, .kw_requires, .kw___typeof__ => true,
+                .kw_decltype, .kw_noexcept, .kw_explicit, .kw_alignas, .kw___attribute__, .kw___declspec, .kw_requires, .kw___typeof__ => true,
                 else => false,
             };
             if (word and skipped == none) skipped = depth;
@@ -362,7 +405,7 @@ pub fn invent(p: *Parser, old: ?Header) Error!?Header {
             .scope = h.scope,
             .ty = try u.types.param(depth, count, pack),
         });
-        buf[count] = .{ .kind = .type, .depth = depth, .index = count, .pack = pack, .decl = d, .constraint = conceptBefore(p, at) };
+        buf[count] = .{ .kind = .type, .depth = depth, .index = count, .pack = pack, .decl = d, .constraint = conceptBefore(p, p.pos, at) };
         count += 1;
     }
     const first = try u.template_params.addAll(buf[0..count]);
@@ -377,13 +420,14 @@ pub fn invent(p: *Parser, old: ?Header) Error!?Header {
     return h;
 }
 
-/// `C<int>` of `C<int> auto x`: its tokens, or none.
-fn conceptBefore(p: *const Parser, at: u32) Range {
+/// `C<int>` of `C<int> auto x`: its tokens, or none. `least`: where the declaration begins.
+pub fn conceptBefore(p: *const Parser, least: u32, at: u32) Range {
     const ts = p.u.tokens;
     var i = at;
+    if (i <= least) return .{};
     if (ts[i - 1].kind == .greater) {
         var depth: u32 = 0;
-        while (i > p.pos) {
+        while (i > least) {
             i -= 1;
             if (ts[i].kind == .greater) depth += 1;
             if (ts[i].kind == .less) {
@@ -392,11 +436,11 @@ fn conceptBefore(p: *const Parser, at: u32) Range {
             }
         }
     }
-    if (ts[i - 1].kind != .ident) return .{};
+    if (i <= least or ts[i - 1].kind != .ident) return .{};
     i -= 1;
-    while (ts[i - 1].kind == .colon_colon) {
+    while (i > least and ts[i - 1].kind == .colon_colon) {
         i -= 1;
-        if (ts[i - 1].kind == .ident) i -= 1;
+        if (i > least and ts[i - 1].kind == .ident) i -= 1;
     }
     return .{ .start = i, .end = at };
 }
@@ -421,7 +465,7 @@ fn classAhead(p: *Parser) ?u32 {
     defer p.back(m);
     p.next();
     while (true) switch (p.kind()) {
-        .kw___attribute__, .kw_alignas => {
+        .kw___attribute__, .kw___declspec, .kw_alignas => {
             p.next();
             p.skipBalanced() catch return null;
         },
@@ -468,7 +512,7 @@ fn outsideName(p: *Parser) bool {
             }
         },
         .kw_operator => return chain != none and isOutside(p, chain),
-        .kw_decltype, .kw___attribute__, .kw_alignas, .kw_noexcept, .kw___typeof__, .kw_explicit => {
+        .kw_decltype, .kw___attribute__, .kw___declspec, .kw_alignas, .kw_noexcept, .kw___typeof__, .kw_explicit => {
             chain = none;
             p.next();
             if (p.at(.l_paren)) p.skipBalanced() catch return false;
@@ -521,6 +565,7 @@ pub fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, w
     x.decl = u.decls.len;
     x.seen_until = u.decls.len;
     x.packing = p.packing;
+    x.vtordisp = p.vtordisp;
     x.lexical = lexical;
     const i = try u.templates.add(x);
     const d: unit.Decl = .{ .kind = .template, .name = name, .loc = where, .scope = scope, .x = i, .flags = .{ .access = access } };
@@ -530,8 +575,8 @@ pub fn newTemplate(p: *Parser, h: Header, scope: u32, lexical: u32, name: Sym, w
 
 /// The template `name` of this kind that is a member of `scope`, or none.
 fn existing(p: *const Parser, scope: u32, name: Sym) u32 {
-    var d = p.u.named(scope, name);
-    while (d != none) : (d = p.u.decl(d).next) if (p.u.decl(d).kind == .template) return d;
+    var d = p.u.nextSame(p.u.named(scope, name));
+    while (d != none) : (d = p.u.nextSame(p.u.decl(d).next)) if (p.u.decl(d).kind == .template) return d;
     return none;
 }
 
@@ -539,6 +584,7 @@ fn existing(p: *const Parser, scope: u32, name: Sym) u32 {
 /// `outer` is where the declaration stands.
 fn merge(p: *Parser, d: u32, h: Header, outer: u32, lexical: u32, tokens: Range, defined: bool, where: u32) Error!void {
     const u = p.u;
+    try modules.again(u, d);
     const t = u.templateOf(d);
     const instead = isMemberSpecialization(p, outer);
     if (instead) for (u.instances.slice()) |x| {
@@ -616,7 +662,7 @@ fn alias(p: *Parser, h: Header, outer: u32, access: unit.Access) Error!void {
     if (old != none) {
         // The same once more.
         const x = u.templateOf(old).*;
-        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and sameConstraints(p, x.params, h.params, h.count, .{ 0, 0 });
+        const same = x.kind == .alias and sameTokens(p, x.tokens, .{ .start = start, .end = p.pos }) and sameTokens(p, x.attributes, given) and sameTokens(p, x.requires, h.requires) and x.nparams == h.count and try sameConstraints(p, x.params, h.params, h.count, .{ 0, 0 });
         if (!same) return p.failAt(where, "'{s}' is declared twice", name);
         try merge(p, old, h, outer, x.lexical, x.tokens, false, where);
         return p.next();
@@ -678,6 +724,8 @@ fn class(p: *Parser, h: Header, outer: u32, access: unit.Access, name_at: u32) E
         if (u.templateOf(old).kind != .class) return p.failAt(where, "'{s}' was declared as something else", name);
         try merge(p, old, h, outer, lexical, tokens, defined, where);
         d = old;
+        // A friend declaration can have been the first.
+        u.decl(d).flags.hidden = false;
     } else {
         d = try newTemplate(p, h, scope, lexical, name, where, access, .{ .decl = 0, .kind = .class, .defined = defined, .tokens = tokens });
         u.decl(d).abi_tag = a.abi_tag;
@@ -751,15 +799,18 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     const tokens: Range = .{ .start = start, .end = p.pos };
     const name = u.decl(f).name;
     // Declared before with the same signature?
-    var x = u.named(if (d.name.scope != none) u.home(scope, name) else scope, name);
-    while (x != none) : (x = u.decl(x).next) {
+    var x = u.nextSame(u.named(if (d.name.scope != none) u.home(scope, name) else scope, name));
+    while (x != none) : (x = u.nextSame(u.decl(x).next)) {
         if (u.decl(x).kind != .template) continue;
         const o = u.templateOf(x);
         if (o.pattern == none or o.nparams != h.count or u.decl(o.pattern).kind != .function) continue;
         // A friend in an instance of a class template has a header inside of one that is known.
         const depths: [2]u32 = if (h.count != 0 and u.template_params.at(h.params).depth != o.depth) .{ o.depth, u.template_params.at(h.params).depth } else .{ 0, 0 };
-        if (!sameTemplateSignature(p, o.pattern, f, depths) or !sameTokens(p, o.requires, h.requires) or !sameTokens(p, u.funcOf(o.pattern).requires_tokens, own.requires_tokens)) continue;
-        if (!sameConstraints(p, o.params, h.params, h.count, depths)) continue;
+        if (!sameTemplateSignature(p, o.pattern, f, depths) or !try sameConstraints(p, o.params, h.params, h.count, depths)) continue;
+        if (!try sameRequires(p, o.requires, o.params, h.requires, h.params, depths)) continue;
+        if (!try written_.same(p, .{ .range = u.funcOf(o.pattern).requires_tokens, .scope = u.decl(o.pattern).inner, .outer = depths[0] }, .{ .range = own.requires_tokens, .scope = u.decl(f).inner, .outer = depths[1] })) continue;
+        // One that says something about the class around is another function in every instance.
+        if (s.flags.friend and u.decl(x).b != p.class and isAround(p, h, own.requires_tokens)) continue;
         // Default arguments given before.
         const before = o.defined and !isMemberSpecialization(p, outer);
         // The declaration that stays, and the other.
@@ -790,6 +841,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
             u.templateOf(x).pattern = f;
             u.templateOf(x).seen_until = u.decls.len;
         }
+        if (s.flags.friend) try access_.befriend(u, p.class, x);
         return;
     }
     if (d.name.qualified and !d.name.global) return p.failAt(d.loc, "the template '{s}' is not declared there with these parameters", name);
@@ -802,6 +854,7 @@ fn functionOrVariable(p: *Parser, h: Header, outer: u32, access: unit.Access) Er
     if (s.flags.friend) {
         u.decl(t).flags.hidden = true;
         u.decl(t).b = p.class;
+        try access_.befriend(u, p.class, t);
     }
     try u.makeVisible(scope, name, t);
 }
@@ -824,17 +877,33 @@ fn sameTemplateSignature(p: *const Parser, a: u32, b: u32, depths: [2]u32) bool 
 
 /// `integral T` and `class T` are different parameters, and so are constants of different types:
 /// `enable_if<A, int>::type = 0` and `enable_if<!A, int>::type = 0`.
-fn sameConstraints(p: *const Parser, a: u32, b: u32, n: u32, depths: [2]u32) bool {
+fn sameConstraints(p: *Parser, a: u32, b: u32, n: u32, depths: [2]u32) Error!bool {
     const u = p.u;
     for (0..n) |i| {
         const k: u32 = @intCast(i);
         const x = u.template_params.at(a + k);
         const y = u.template_params.at(b + k);
-        if (x.kind != y.kind or x.pack != y.pack or !sameTokens(p, x.constraint, y.constraint)) return false;
+        if (x.kind != y.kind or x.pack != y.pack) return false;
+        if (!try written_.sameConcept(p, .{ .range = x.constraint, .scope = u.decl(x.decl).scope, .outer = depths[0] }, .{ .range = y.constraint, .scope = u.decl(y.decl).scope, .outer = depths[1] })) return false;
         // Types with expressions in them are never equal: then the spelling decides.
         if (x.kind == .value and !mangle.sameSpellingIn(u, u.decl(x.decl).ty, depths[0], u.decl(y.decl).ty, depths[1]) and !sameTokens(p, x.declaration, y.declaration)) return false;
     }
     return true;
+}
+
+/// The same for `requires` behind the headers from `x` and `y` on.
+fn sameRequires(p: *Parser, a: Range, x: u32, b: Range, y: u32, depths: [2]u32) Error!bool {
+    if (a.empty() or b.empty()) return a.empty() and b.empty();
+    const u = p.u;
+    return written_.same(p, .{ .range = a, .scope = u.decl(u.template_params.at(x).decl).scope, .outer = depths[0] }, .{ .range = b, .scope = u.decl(u.template_params.at(y).decl).scope, .outer = depths[1] });
+}
+
+/// Whether a constraint of a template declared here names parameters of a class template around it.
+fn isAround(p: *const Parser, h: Header, requires: Range) bool {
+    const u = p.u;
+    if (written_.isAround(u, h.requires, p.scope) or written_.isAround(u, requires, p.scope)) return true;
+    for (0..h.count) |i| if (written_.isAround(u, u.template_params.at(h.params + @as(u32, @intCast(i))).constraint, p.scope)) return true;
+    return false;
 }
 
 /// Constraints are the same when they are spelled the same.
@@ -915,7 +984,7 @@ fn outside(p: *Parser, h: Header, outer: u32, start: u32) Error!void {
             name_at = candidate;
             break;
         },
-        .kw_decltype, .kw___attribute__, .kw_alignas, .kw___typeof__ => {
+        .kw_decltype, .kw___attribute__, .kw___declspec, .kw_alignas, .kw___typeof__ => {
             candidate = none;
             p.next();
             if (p.at(.l_paren)) try p.skipBalanced();
@@ -948,6 +1017,21 @@ fn outside(p: *Parser, h: Header, outer: u32, start: u32) Error!void {
     // To the end of the definition.
     p.pos = m;
     while (true) switch (p.kind()) {
+        // It can have braces of its own: `requires requires { ... } && C<T> { body }`.
+        .kw_requires => {
+            p.next();
+            try decls.skipConstraint(p);
+        },
+        // The value of a variable can be such an expression: that has no body behind it.
+        .equal => {
+            p.next();
+            if (u.tokens[p.pos - 2].kind == .kw_operator) continue;
+            while (!p.at(.semi)) switch (p.kind()) {
+                .l_paren, .l_square, .l_brace => try p.skipBalanced(),
+                .eof => return p.fail("';' is expected here"),
+                else => p.next(),
+            };
+        },
         .l_paren, .l_square => try p.skipBalanced(),
         .semi => {
             p.next();
@@ -1054,10 +1138,26 @@ pub fn argFromExpr(p: *Parser, e: u32) Error!Arg {
             // Said aloud below.
             return aloud(p, e);
         };
-        return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        var a = try argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+        // For a parameter that is a reference it is the variable that counts: `fit` decides.
+        if (a.kind == .value) a.x = staticVariable(u, e);
+        return a;
     }
     const v = try constant.value(p, try convert.rvalue(p, e));
     return argFromValue(p, v, try u.types.decay(x.ty), x.loc);
+}
+
+/// The variable that `e` names if it is there as long as the program, or none.
+fn staticVariable(u: *const Unit, e: u32) u32 {
+    var i = e;
+    while (u.tree(i).op == .paren) i = u.tree(i).a;
+    const x = u.tree(i);
+    if (x.op != .name or u.decl(x.a).kind != .variable or u.decl(x.a).scope == none or !u.types.isArithmetic(u.decl(x.a).ty)) return none;
+    if (u.decl(x.a).flags.static or u.scope(u.decl(x.a).scope).kind == .class) return x.a;
+    return switch (u.scope(u.decl(x.a).scope).kind) {
+        .global, .namespace => x.a,
+        else => none,
+    };
 }
 
 fn readable(p: *Parser, e: u32) Error!constant.Value {
@@ -1109,7 +1209,7 @@ fn convertedArg(p: *Parser, e: u32, to: Type, where: u32) Error!?Arg {
     if (t.kind(ty) == .record) return try argFromObject(p, c, ty, where);
     const v = try constant.value(p, c);
     if (t.isRef(ty)) {
-        if (v != .address or v.address.base != .decl or v.address.offset != 0) return null;
+        if (v != .address or v.address.base != .decl or v.address.offset != 0 or site_.isNameless(u, v.address.x)) return null;
         return .{ .kind = .address, .ty = ty, .x = v.address.x };
     }
     return try argFromValue(p, v, ty, where);
@@ -1134,6 +1234,8 @@ fn argFromObject(p: *Parser, e: u32, ty: Type, where: u32) Error!Arg {
     const old = u.named(Unit.global, name);
     if (old != none) return .{ .kind = .address, .ty = ty, .x = old };
     u.decl(d).name = name;
+    // The names of Visual C++ would have more around it.
+    if (u.target.msvc()) u.decl(d).asm_name = name;
     try u.makeVisible(Unit.global, name, d);
     return .{ .kind = .address, .ty = ty, .x = d };
 }
@@ -1146,7 +1248,7 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
         },
         .real => |r| {
             const bits: u128 = switch (p.u.types.kind(ty)) {
-                .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
+                .fp16, .float16 => @as(u16, @bitCast(@as(f16, @floatCast(r)))),
                 .float => @as(u32, @bitCast(@as(f32, @floatCast(r)))),
                 .double => @as(u64, @bitCast(@as(f64, @floatCast(r)))),
                 else => return p.failAt(where, "a long double as a template argument is not supported", none),
@@ -1154,8 +1256,8 @@ fn argFromValue(p: *Parser, v: constant.Value, ty: Type, where: u32) Error!Arg {
             return .{ .kind = .value, .ty = ty.bare(), .lo = @truncate(bits), .hi = 0 };
         },
         .address => |a| {
-            if (a.isNull()) return .{ .kind = .value, .ty = ty.bare() };
-            if (a.base != .decl) return p.failAt(where, "this address cannot be a template argument", none);
+            if (a.isNull() and a.offset == 0) return .{ .kind = .value, .ty = ty.bare() };
+            if (a.base != .decl or site_.isNameless(p.u, a.x)) return p.failAt(where, "this address cannot be a template argument", none);
             if (a.offset != 0) return p.failAt(where, "a template argument that points into an object is not supported", none);
             return .{ .kind = .address, .ty = ty.bare(), .x = a.x };
         },
@@ -1204,7 +1306,7 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
         .value => {
             if (u.types.isFloat(a.ty)) {
                 const r: f128 = switch (u.types.kind(a.ty)) {
-                    .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
+                    .fp16, .float16 => @as(f16, @bitCast(@as(u16, @truncate(a.lo)))),
                     .float => @as(f32, @bitCast(@as(u32, @truncate(a.lo)))),
                     else => @as(f64, @bitCast(a.lo)),
                 };
@@ -1229,8 +1331,11 @@ pub fn valueOfArg(p: *Parser, a: Arg, where: u32) Error!u32 {
 
 /// Argument `a` for parameter `q` of a template whose earlier arguments are bound in `scope`.
 /// Null when it does not fit.
-fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
+fn fit(p: *Parser, q: unit.TemplateParam, given: Arg, scope: u32) Error!?Arg {
     const u = p.u;
+    var a = given;
+    const named = if (a.kind == .value) a.x else none;
+    if (a.kind == .value) a.x = none;
     switch (q.kind) {
         .type => return if (a.kind == .type) a else null,
         .template => {
@@ -1243,6 +1348,7 @@ fn fit(p: *Parser, q: unit.TemplateParam, a: Arg, scope: u32) Error!?Arg {
     if (a.kind == .expr and a.lo & Arg.pending == 0) return a;
     var ty = try decls.elsewhere(p, q.declaration, scope, Type, valueType);
     if (a.kind == .expr) return argForType(p, a.x, ty);
+    if (named != none and u.types.isRef(ty) and !u.types.isDependent(ty)) return argForType(p, try check.nameOf(p, named, u.tokens[q.declaration.start].loc), ty);
     if (u.types.classToFind(ty) != null and u.types.kind(a.ty) != .record) return argForType(p, try valueOfArg(p, a, u.tokens[q.declaration.start].loc), ty);
     if (check.hasAuto(p, ty)) ty = a.ty;
     if (u.types.isDependent(ty)) return a;
@@ -1272,6 +1378,21 @@ fn valueType(p: *Parser) Error!Type {
     return p.u.types.decay(d.ty);
 }
 
+/// Equal constants are equal arguments, whatever they were called.
+fn withoutNames(p: *Parser, written: types.Args) Error!types.Args {
+    const u = p.u;
+    const given = u.types.argsOf(written);
+    var any = false;
+    for (given) |a| any = any or (a.kind == .value and a.x != none);
+    var list: [256]Arg = undefined;
+    if (!any or given.len > list.len) return written;
+    for (given, list[0..given.len]) |a, *o| {
+        o.* = a;
+        if (a.kind == .value) o.x = none;
+    }
+    return u.types.list(list[0..given.len]);
+}
+
 /// The arguments in the form of the parameters: defaults added, packs gathered, constants of the
 /// right type. Null when they do not fit. `written` may be shorter for functions: see deduce.sig.
 pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?types.Args {
@@ -1283,7 +1404,7 @@ pub fn normalize(p: *Parser, t: u32, written: types.Args, where: u32) Error!?typ
         if (!parser.isExpansion(u, a)) continue;
         const to_pack = i < x.nparams and u.template_params.at(x.params + @as(u32, @intCast(i))).pack;
         const beyond = x.nparams > 0 and i >= x.nparams and u.template_params.at(x.params + x.nparams - 1).pack;
-        if (!to_pack and !beyond) return written;
+        if (!to_pack and !beyond) return try withoutNames(p, written);
     }
     const scope = try u.newScope(.template, u.templateOf(t).lexical, t);
     var list: [max_params]Arg = undefined;
@@ -1345,7 +1466,7 @@ pub fn defaultArg(p: *Parser, t: u32, params: u32, i: u32, before: []const Arg, 
     p.depth += 1;
     defer p.depth -= 1;
     return switch (q.kind) {
-        .type => .{ .kind = .type, .ty = try decls.elsewhere(p, q.default, scope, Type, decls.typeId) },
+        .type => .{ .kind = .type, .ty = try decls.elsewhere(p, q.default, scope, Type, decls.typeAlone) },
         .value => try argFromExpr(p, try decls.elsewhere(p, q.default, scope, u32, defaultValue)),
         .template => .{ .kind = .template, .x = try decls.elsewhere(p, q.default, scope, u32, templateName) },
     };
@@ -1435,7 +1556,7 @@ pub fn aliasFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!Type {
     const scope = try bind(p, t, x.params, args);
     p.depth += 1;
     defer p.depth -= 1;
-    const ty = try decls.elsewhere(p, x.tokens, scope, Type, decls.typeId);
+    const ty = try decls.elsewhere(p, x.tokens, scope, Type, decls.typeAlone);
     if (x.attributes.empty()) return ty;
     var a = try decls.elsewhere(p, x.attributes, scope, decls.Attributes, decls.aliasAttributes);
     return decls.vectorType(p, &a, ty, where);
@@ -1447,12 +1568,13 @@ pub fn classFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     if (u.instance(t, args)) |i| return u.instances.at(i).decl;
     if (!try traits.templateHolds(p, t, args)) return p.failAt(where, "the constraints of '{s}' are not satisfied", u.decl(t).name);
     const o = u.decl(t).*;
-    const x = try u.classes.add(.{ .decl = u.decls.len, .key = .class });
+    const x = try u.classes.add(.{ .decl = u.decls.len, .key = u.templateKey(t) });
     const d = try u.declareUnnamed(.{ .kind = .class, .name = o.name, .loc = o.loc, .scope = o.scope, .x = x, .from = t, .args = args, .abi_tag = o.abi_tag });
     u.decl(d).ty = try u.types.record(d);
     u.decl(d).inner = try u.newScope(.class, o.scope, d);
     u.decl(d).flags.internal = u.decl(u.scope(u.namespaceAround(o.scope)).decl).flags.internal;
-    _ = try u.addInstance(t, args, d, where, .wanted);
+    const i = try u.addInstance(t, args, d, where, .wanted);
+    u.instances.at(i).by = trace.reader(p);
     return d;
 }
 
@@ -1483,6 +1605,8 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
     const quiet = u.log.quiet;
     u.log.quiet = 0;
     defer u.log.quiet = quiet;
+    const errors = u.log.errors;
+    defer trace.note(p, c, errors);
     p.depth += 1;
     var args = x.args;
     // Its definition may stand outside of the class template it is a member of.
@@ -1505,6 +1629,7 @@ pub fn tryComplete(p: *Parser, c: u32, where: u32) Error!void {
         else => .class,
     };
     p.packing = y.packing;
+    p.vtordisp = y.vtordisp;
     var s: decls.Spec = .{};
     _ = try classes.classSpecifier(p, &s);
     u.instances.at(i).state = .made;
@@ -1528,6 +1653,7 @@ fn defineLater(p: *Parser, c: u32, where: u32) Error!void {
     const waits = saved.open_classes != 0 and u.classOf(u.memberOf(c).?).being_defined;
     p.open_classes = @intFromBool(waits);
     p.packing = k.pack;
+    p.vtordisp = k.vtordisp;
     p.pos = start;
     p.making = c;
     var s: decls.Spec = .{};
@@ -1588,7 +1714,7 @@ fn membersOutside(p: *Parser, c: u32) Error!void {
         if (p.at(.kw_template)) try declaration(p, .public) else if ((p.at(.kw_class) or p.at(.kw_struct) or p.at(.kw_union) or p.at(.kw_enum)) and classAhead(p) != null) {
             var s: decls.Spec = .{};
             _ = try classes.classSpecifier(p, &s);
-        } else try decls.simpleDeclaration(p, false);
+        } else if (!try abbreviated(p, .public)) try decls.simpleDeclaration(p, false);
         p.depth = saved.depth;
     }
 }
@@ -1635,6 +1761,7 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
         d = try decls.declarator(p, if (spec.ty == types.no_type) .basic(.void) else spec.ty, .named);
     }
     try decls.attributes(p, &spec.attributes);
+    try decls.conventions(p, &spec.attributes, &d, false);
     d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
     while (p.at(.ident)) p.next();
     if (u.types.kind(d.ty) != .func) return p.failAt(where, "with these arguments '{s}' is no function", u.decl(t).name);
@@ -1650,7 +1777,8 @@ pub fn functionFor(p: *Parser, t: u32, args: types.Args, where: u32) Error!u32 {
     u.decl(f).args = args;
     try takeDefaults(p, t, f, args);
     _ = try decls.functionEnd(p, f);
-    _ = try u.addInstance(t, args, f, where, .made);
+    const i = try u.addInstance(t, args, f, where, .made);
+    u.instances.at(i).by = trace.reader(&saved);
     return f;
 }
 
@@ -1725,8 +1853,11 @@ pub fn variableFor(p: *Parser, t: u32, written: types.Args, where: u32) Error!u3
     defer u.log.quiet = quiet;
     // Its own scope, for what the initializer names.
     const i = try u.addInstance(t, args, v, where, .being_made);
+    u.instances.at(i).by = trace.reader(&saved);
+    const errors = u.log.errors;
     // Whoever needs it next is told as well.
     errdefer u.instances.at(i).args = none;
+    errdefer trace.note(p, v, errors);
     try decls.initializer(p, v);
     u.instances.at(i).state = .made;
     return v;
@@ -1794,6 +1925,7 @@ pub fn finish(p: *Parser) Error!void {
             };
         }
     }
+    try written_.prepare(p);
 }
 
 // ---- explicit ones ----
@@ -1801,6 +1933,10 @@ pub fn finish(p: *Parser) Error!void {
 /// `template class A<int>;`, `template void f(int);`, with `extern` in front: made elsewhere.
 pub fn explicitInstantiation(p: *Parser, is_extern: bool) Error!void {
     const u = p.u;
+    // It may name what is private, and so may an explicit specialization, [temp.spec].
+    const access = p.access;
+    p.access = .off;
+    defer p.access = access;
     p.next();
     if (p.at(.kw_class) or p.at(.kw_struct) or p.at(.kw_union)) {
         p.next();
@@ -1858,7 +1994,7 @@ fn wantMembers(p: *Parser, c: u32) Error!void {
 }
 
 /// The function that one of the templates (or ordinary members) named by a declarator makes with type `ty`.
-fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u32 {
+pub fn functionOfTemplate(p: *Parser, d: *const decls.Declarator, ty: Type) Error!?u32 {
     const u = p.u;
     const mark = u.stack.len;
     defer u.stack.len = mark;
@@ -1889,6 +2025,9 @@ fn explicitSpecialization(p: *Parser) Error!void {
     // `template <> template <class U> void A<int>::f(U)`: every header counts for one class around.
     const outer = p.scope;
     defer p.scope = outer;
+    const access = p.access;
+    p.access = .off;
+    defer p.access = access;
     while (p.at(.kw_template)) {
         if (p.peek(1) != .less) return p.fail("'<' is expected here");
         p.scope = try u.newScope(.template, p.scope, none);
@@ -1962,6 +2101,7 @@ fn explicitSpecialization(p: *Parser) Error!void {
         const v = try decls.declareVariable(p, &s, d);
         u.decl(v).args = args;
         _ = try u.addInstance(t, args, v, d.loc, .explicit);
+        p.access = .now;
         try decls.initializer(p, v);
         return p.expect(.semi);
     }

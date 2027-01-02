@@ -3,6 +3,10 @@
 //! the libraries take another way when the answer is no.
 
 const std = @import("std");
+const diagnostic = @import("diagnostic.sig");
+const x86 = @import("opt").x86_lower;
+const language = @import("language.sig");
+const gnu_names = @import("gnu_names.sig");
 
 pub const Options = struct {
     /// 17, 20, 23 or 26 (libc++ itself is built as 26).
@@ -10,9 +14,51 @@ pub const Options = struct {
     exceptions: bool = true,
     rtti: bool = true,
     char_unsigned: bool = false,
+    /// Every access has to be aligned (`module.Options.strict_align`), on a processor that does not
+    /// want that by itself.
+    strict_align: bool = false,
     thread_sanitizer: bool = false,
+    /// -fno-access-control takes it away: `private` and `protected` mean nothing then.
+    access_control: bool = true,
+    /// Somebody asks which parameters are said not to be null: they are remembered.
+    nonnull: bool = false,
     /// -fwasm-exceptions: the engine passes them on.
     wasm_exceptions: bool = false,
+    /// The -W flags.
+    warnings: diagnostic.Set = .{},
+    /// The target is Microsoft's (`Target.msvc`): what the preprocessor has to know.
+    msvc: bool = false,
+    /// -fms-extensions, which Microsoft's targets have anyway: `##` can make the beginning of a comment.
+    ms_extensions: bool = false,
+    /// Of Microsoft's ABI: the compiler's version the headers ask for (`_MSC_VER`), and whether the
+    /// C library is a DLL.
+    msc_version: u32 = 1944,
+    msvc_dll: bool = false,
+    /// The processor is an x86: `__has_builtin` knows its functions.
+    x86: bool = false,
+    /// -msve-vector-bits: how large the vectors of SVE are; 0: the machine says it.
+    sve_bits: u16 = 0,
+    /// C instead of C++; `standard` is then 11, 17 or 23.
+    c: bool = false,
+    /// With `standard` 11: `__STDC_VERSION__` is that of C99, or there is none, and functions that
+    /// nobody declared and names without a type are int, as before C99.
+    old: enum { no, c99, c90 } = .no,
+    /// `inline` as GNU C had it before C99 (-fgnu89-inline, and with C90).
+    gnu_inline: bool = false,
+    /// -fdollars-in-identifiers
+    dollars: bool = true,
+    /// -fshort-enums: an enumeration is as small as its values allow.
+    short_enums: bool = false,
+    /// Objective-C, alone or with C++.
+    objc: bool = false,
+    /// `^{ }`
+    blocks: bool = false,
+    /// Objects are counted by the compiler (-fobjc-arc); `weak`: `__weak` without that.
+    arc: bool = false,
+    weak: bool = false,
+    /// What was written is kept beside what it means, for a reader that translates the source:
+    /// see kept.sig. Only for C, and nothing is made of its functions.
+    keep: bool = false,
 };
 
 /// Type traits: written like calls whose arguments are types. The field's name is the spelling.
@@ -55,19 +101,27 @@ pub const Trait = enum(u8) {
     __is_unsigned,
     __is_void,
     __is_volatile,
+    __is_literal_type,
     __has_trivial_destructor,
     __has_unique_object_representations,
     __has_virtual_destructor,
+    // traits_more.sig
+    __is_trivially_equality_comparable,
+    __builtin_is_implicit_lifetime,
     // Of two types, to bool.
     __is_assignable,
     __is_base_of,
     __is_convertible,
+    __is_convertible_to,
     __is_nothrow_assignable,
     __is_nothrow_convertible,
     __is_same,
     __is_trivially_assignable,
     __reference_constructs_from_temporary,
     __reference_converts_from_temporary,
+    // traits_more.sig
+    __builtin_is_virtual_base_of,
+    __builtin_lt_synthesizes_from_spaceship,
     // Of a type and the arguments of its constructor, to bool.
     __is_constructible,
     __is_nothrow_constructible,
@@ -108,12 +162,15 @@ pub const Trait = enum(u8) {
             .__is_assignable,
             .__is_base_of,
             .__is_convertible,
+            .__is_convertible_to,
             .__is_nothrow_assignable,
             .__is_nothrow_convertible,
             .__is_same,
             .__is_trivially_assignable,
             .__reference_constructs_from_temporary,
             .__reference_converts_from_temporary,
+            .__builtin_is_virtual_base_of,
+            .__builtin_lt_synthesizes_from_spaceship,
             .__array_extent,
             => 2,
             .__is_constructible, .__is_nothrow_constructible, .__is_trivially_constructible => null,
@@ -143,6 +200,9 @@ pub const Builtin = enum(u8) {
     __builtin_ctzll,
     __builtin_expect,
     __builtin_extract_return_addr,
+    __builtin_ffs,
+    __builtin_ffsl,
+    __builtin_ffsll,
     __builtin_frame_address,
     __builtin_huge_val,
     __builtin_huge_valf,
@@ -160,6 +220,9 @@ pub const Builtin = enum(u8) {
     __builtin_nanl,
     __builtin_operator_delete,
     __builtin_operator_new,
+    __builtin_parity,
+    __builtin_parityl,
+    __builtin_parityll,
     __builtin_popcount,
     __builtin_popcountl,
     __builtin_popcountll,
@@ -167,6 +230,7 @@ pub const Builtin = enum(u8) {
     __builtin_return_address,
     __builtin_strlen,
     __builtin_sub_overflow,
+    __builtin_thread_pointer,
     __builtin_trap,
     __builtin_unreachable,
     __builtin_va_copy,
@@ -204,12 +268,16 @@ pub const Builtin = enum(u8) {
     __atomic_fetch_or,
     __atomic_fetch_xor,
     __atomic_fetch_nand,
+    __atomic_fetch_max,
+    __atomic_fetch_min,
     __atomic_add_fetch,
     __atomic_sub_fetch,
     __atomic_and_fetch,
     __atomic_or_fetch,
     __atomic_xor_fetch,
     __atomic_nand_fetch,
+    __atomic_max_fetch,
+    __atomic_min_fetch,
     __atomic_test_and_set,
     __atomic_clear,
     __atomic_thread_fence,
@@ -252,9 +320,15 @@ pub const Builtin = enum(u8) {
     __builtin_coro_noop,
     __builtin_coro_frame,
     __builtin_coro_size,
+    // x86_vectors.sig; the name stands in the tree of the callee.
+    /// One of `__builtin_ia32_`.
+    ia32_function,
+    general_function,
     // builtins.sig
     /// One of `libraryFunction`.
     library_function,
+    /// One of gnu_names.sig with code of its own; the name stands in the tree of the callee.
+    gnu_function,
     __builtin_bswap128,
     __builtin_bswapg,
     __builtin_clzg,
@@ -277,6 +351,9 @@ pub const Builtin = enum(u8) {
     __builtin_nansl,
     __builtin_signbit,
     __builtin_verbose_trap,
+    /// padding.sig, lifetime.sig
+    __builtin_clear_padding,
+    __builtin_is_within_lifetime,
     // WebAssembly
     __builtin_wasm_memory_size,
     __builtin_wasm_memory_grow,
@@ -290,7 +367,16 @@ pub const Builtin = enum(u8) {
 pub const LibraryFunction = struct {
     name: []const u8,
     signature: []const u8,
-    real: enum { double, float, ldouble } = .double,
+    real: Real = .double,
+
+    pub const Real = enum {
+        double,
+        float,
+        ldouble,
+        /// `_Float16`, done with the function for float, and `__float128`.
+        half,
+        quad,
+    };
 };
 
 /// Those with a variant for each floating point type.
@@ -336,7 +422,7 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
     for (0..2) |short| {
         const stem = name[0 .. name.len - short];
         const last = name[name.len - 1];
-        if (short == 1 and last != 'f' and last != 'l') return null;
+        if (short == 1 and last != 'f' and last != 'l') break;
         for (real_functions) |f| {
             var words = std.mem.tokenizeScalar(u8, f[1], ' ');
             while (words.next()) |w| if (std.mem.eql(u8, w, stem)) {
@@ -344,7 +430,65 @@ pub fn libraryFunction(full: []const u8) ?LibraryFunction {
             };
         }
     }
+    const ends: struct { []const u8, LibraryFunction.Real, usize } = if (std.mem.endsWith(u8, name, "f16")) .{ "f16", .half, 1 } else if (std.mem.endsWith(u8, name, "f128")) .{ "f128", .quad, 4 } else return null;
+    const stem = name[0 .. name.len - ends[0].len];
+    for (real_functions) |f| {
+        if (ends[1] == .half and std.mem.indexOfAny(u8, f[0], "PD") != null) continue;
+        var words = std.mem.tokenizeScalar(u8, f[1], ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, stem)) return .{ .name = name[0 .. stem.len + ends[2]], .signature = f[0], .real = ends[1] };
+    }
     return null;
+}
+
+/// A function that elements.sig knows: for numbers, or for vectors element by element.
+pub const Elementwise = struct {
+    /// Behind `__builtin_elementwise_`.
+    name: []const u8,
+    args: usize,
+    /// It adds the elements of its first argument to the second.
+    sums: bool = false,
+};
+const elementwise_names = [_][]const u8{
+    "abs popcount ceil floor trunc round roundeven rint nearbyint sqrt sin cos tan asin acos atan sinh cosh tanh exp exp2 log log2 log10",
+    "max min pow atan2 fmod copysign maxnum minnum add_sat sub_sat clzg ctzg",
+    "fma fshl fshr",
+};
+
+/// Where `name` stands in the lists: how many arguments it has.
+fn argumentsIn(lists: []const []const u8, name: []const u8) ?usize {
+    for (lists, 1..) |list, n| {
+        var words = std.mem.tokenizeScalar(u8, list, ' ');
+        while (words.next()) |w| if (std.mem.eql(u8, w, name)) return n;
+    }
+    return null;
+}
+
+pub fn elementwise(full: []const u8) ?Elementwise {
+    if (std.mem.eql(u8, full, "__builtin_ordered_reduce_fadd") or std.mem.eql(u8, full, "__builtin_reduce_assoc_fadd")) return .{ .name = full, .args = 2, .sums = true };
+    const name = std.mem.cutPrefix(u8, full, "__builtin_elementwise_") orelse return null;
+    return .{ .name = name, .args = argumentsIn(&elementwise_names, name) orelse return null };
+}
+
+/// How many arguments the function `text`, `elementwise_` and what it does, has: x86_vectors.sig does
+/// it with whole vectors.
+pub fn elementwiseArguments(text: []const u8) ?usize {
+    const name = std.mem.cutPrefix(u8, text, "elementwise_") orelse return null;
+    return argumentsIn(&elementwise_names, name);
+}
+
+/// `target("...")` is carried out on an x86 only.
+pub fn hasTarget(o: *const Options, name: []const u8) bool {
+    return o.x86 and std.mem.eql(u8, plain(name), "target");
+}
+
+/// Functions of x86_vectors.sig, for `__has_builtin`.
+pub fn hasVectorBuiltin(o: *const Options, full: []const u8) bool {
+    const name = std.mem.cutPrefix(u8, full, "__builtin_") orelse return false;
+    if (isIn(name, &.{ "nondeterministic_value", "nontemporal_load", "nontemporal_store" })) return true;
+    if (!o.x86) return false;
+    if (isIn(name, &.{ "readcyclecounter", "cpu_init", "cpu_supports", "cpu_is" }) or elementwiseArguments(name) != null) return true;
+    const b = x86.find(std.mem.cutPrefix(u8, name, "ia32_") orelse return false) orelse return false;
+    return b.how.len != 0;
 }
 
 /// Keywords that `__has_builtin` knows as well.
@@ -354,8 +498,7 @@ pub fn hasBuiltin(name: []const u8) bool {
     for (std.enums.values(Trait)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (std.enums.values(Builtin)) |t| if (std.mem.eql(u8, @tagName(t), name)) return true;
     for (keyword_builtins) |k| if (std.mem.eql(u8, k, name)) return true;
-    if (libraryFunction(name) != null) return true;
-    return false;
+    return libraryFunction(name) != null or elementwise(name) != null or gnu_names.has(name) or @import("site.sig").isKnown(name);
 }
 
 fn isIn(name: []const u8, list: []const []const u8) bool {
@@ -371,6 +514,7 @@ fn plain(name: []const u8) []const u8 {
 
 pub fn hasFeature(o: *const Options, name: []const u8) bool {
     const f = plain(name);
+    if (language.hasFeature(o, f)) |yes| return yes;
     if (isIn(f, &.{ "cxx_exceptions", "cxx_attributes" })) return o.exceptions or f[4] == 'a';
     if (std.mem.eql(u8, f, "cxx_rtti")) return o.rtti;
     if (std.mem.eql(u8, f, "thread_sanitizer")) return o.thread_sanitizer;
@@ -410,7 +554,24 @@ pub fn hasExtension(o: *const Options, name: []const u8) bool {
 }
 
 /// Attributes whose meaning is carried out, or which may be ignored without changing the program.
-/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`).
+/// The value is what `__has_cpp_attribute` gives. `scope` is "", "gnu" or "clang" (also `_Clang`),
+/// or with Microsoft's ABI "msvc", where the standard's `no_unique_address` is not carried out.
+pub fn hasAttributeFor(o: *const Options, scope: []const u8, name: []const u8) u32 {
+    if (o.msvc) {
+        if (isIn(scope, &.{"msvc"})) return @intFromBool(isIn(name, &.{ "no_unique_address", "forceinline", "noinline", "intrinsic", "constexpr" }));
+        if (plain(scope).len == 0 and isIn(name, &.{"no_unique_address"})) return 0;
+    }
+    return hasAttribute(scope, name);
+}
+/// `__has_c_attribute`: the standard's have the numbers of C23.
+pub fn hasCAttribute(o: *const Options, scope: []const u8, name: []const u8) u32 {
+    if (plain(scope).len != 0) return hasAttributeFor(o, scope, name);
+    return if (isIn(plain(name), &.{ "deprecated", "fallthrough", "maybe_unused", "nodiscard", "noreturn", "_Noreturn" })) 202311 else 0;
+}
+/// `__has_declspec_attribute`.
+pub fn hasDeclspec(name: []const u8) bool {
+    return isIn(name, &.{ "align", "allocate", "allocator", "code_seg", "deprecated", "dllexport", "dllimport", "empty_bases", "noalias", "noinline", "noreturn", "nothrow", "novtable", "restrict", "safebuffers", "selectany", "thread", "uuid" });
+}
 pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
     const n = plain(name);
     const s = plain(scope);
@@ -435,7 +596,19 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "abi_tag",
         "alias",
         "aligned",
+        "alloc_size",
         "always_inline",
+        "artificial",
+        "assume_aligned",
+        "cleanup",
+        "flatten",
+        "gnu_inline",
+        "leaf",
+        "mode",
+        "naked",
+        "no_stack_protector",
+        "sentinel",
+        "transparent_union",
         "cold",
         "const",
         "constructor",
@@ -452,7 +625,11 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "import_name",
         "malloc",
         "may_alias",
+        "min_vector_width",
         "no_sanitize",
+        "no_sanitize_coverage",
+        "no_sanitize_thread",
+        "no_sanitize_undefined",
         "noinline",
         "nonnull",
         "noreturn",
@@ -462,6 +639,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "returns_nonnull",
         "returns_twice",
         "section",
+        "tls_model",
         "unused",
         "used",
         "vector_size",
@@ -472,9 +650,12 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
     const clang = isIn(n, &.{
         "acquire_capability",
         "acquire_shared_capability",
+        "arm_sve_vector_bits",
         "capability",
         "exclude_from_explicit_instantiation",
         "ext_vector_type",
+        "neon_polyvector_type",
+        "neon_vector_type",
         "internal_linkage",
         "lifetimebound",
         "no_specializations",
@@ -491,6 +672,7 @@ pub fn hasAttribute(scope: []const u8, name: []const u8) u32 {
         "try_acquire_shared_capability",
         "type_visibility",
         "uninitialized",
+        "using_if_exists",
     });
     return @intFromBool(both or clang);
 }
@@ -502,7 +684,8 @@ test "answers" {
     try std.testing.expectEqualStrings("modff", libraryFunction("__builtin_modff").?.name);
     try std.testing.expectEqualStrings("RRP", libraryFunction("__builtin_modff").?.signature);
     try std.testing.expect(libraryFunction("__builtin_modf").?.real == .double and libraryFunction("__builtin_erff").?.real == .float);
-    try std.testing.expect(libraryFunction("__builtin_f") == null and libraryFunction("sqrt") == null);
+    try std.testing.expect(std.mem.eql(u8, libraryFunction("__builtin_sqrtf16").?.name, "sqrtf") and std.mem.eql(u8, libraryFunction("__builtin_fabsf128").?.name, "fabsf128"));
+    try std.testing.expect(libraryFunction("__builtin_modff16") == null and libraryFunction("__builtin_f16") == null and libraryFunction("__builtin_f") == null and libraryFunction("sqrt") == null);
     try std.testing.expect(!hasFeature(&o, "cxx_exceptions") and hasFeature(&o, "__cxx_attributes__") and hasFeature(&o, "cxx_lambdas"));
     try std.testing.expectEqual(@as(u32, 201907), hasAttribute("", "nodiscard"));
     try std.testing.expectEqual(@as(u32, 1), hasAttribute("_Clang", "__lifetimebound__"));

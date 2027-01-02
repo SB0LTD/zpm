@@ -44,8 +44,13 @@ fn nameOf(m: *Module, link: []const u8) Error![]const u8 {
     return m.syms.at(try m.symNamed(link, false)).text;
 }
 
+/// An address.
+pub fn addressVal(m: *const Module) Val {
+    return if (m.wordSize() == 8) .i64 else .i32;
+}
 fn partVal(part: cabi.Part) Val {
     const float = @as(Loc, @bitCast(part.loc)).kind == .sse;
+    if (float and part.size == 16) return .v128;
     return if (part.size <= 4) (if (float) .f32 else .i32) else if (float) .f64 else .i64;
 }
 
@@ -68,6 +73,7 @@ pub fn define(l: *Lower) Error!void {
             .i64 => .i64,
             .f32 => .f32,
             .f64 => .f64,
+            .v2i64 => .v128,
             else => .i32,
         };
     };
@@ -90,12 +96,18 @@ pub fn declare(m: *Module, g: *const Global, here: bool) Error!void {
     _ = try w.sign(m.cpu.?.ctx, try nameOf(m, g.link), try declared(m, g), here);
 }
 
+/// A function of registers.sig, which has no instructions to look at: its type.
+pub fn defineNaked(m: *Module, g: *const Global) Error!Signature {
+    const w = facts(m) orelse return error.Unsupported;
+    return w.sign(m.cpu.?.ctx, try nameOf(m, g.link), try declared(m, g), true);
+}
+
 /// From the declaration alone, in the order of `Lower.parametersOf`.
 fn declared(m: *Module, g: *const Global) Error!Signature {
     const u = m.u;
     switch (g.what) {
         .function, .thunk => {},
-        .thread_wrapper => return .{ .params = &.{}, .ret = .i32 },
+        .thread_wrapper => return .{ .params = &.{}, .ret = addressVal(m) },
         .thread_init => return .{ .params = &.{} },
         else => return error.Unsupported,
     }
@@ -107,7 +119,7 @@ fn declared(m: *Module, g: *const Global) Error!Signature {
         .u = u,
         // Nothing here makes code.
         .f = undefined,
-        .ptr = .i32,
+        .ptr = .int(m.wordSize()),
         .g = g,
         .abi = m.abi,
         .loc = u.decl(d).loc,
@@ -119,14 +131,15 @@ fn declared(m: *Module, g: *const Global) Error!Signature {
     const r = s.ret(result);
     const params = u.types.params_of(ty);
     var vals: base.List(Val) = try .init(&m.work, 2 * params.len + 4);
-    if (r.kind == .pointer) _ = try vals.add(.i32);
-    if (lower.hasThis(u, d)) _ = try vals.add(.i32);
-    if (try gen_virtual.takesVtt(&l, d, g.variant)) _ = try vals.add(.i32);
+    const address = addressVal(m);
+    if (r.kind == .pointer) _ = try vals.add(address);
+    if (lower.hasThis(u, d)) _ = try vals.add(address);
+    if (try gen_virtual.takesVtt(&l, d, g.variant)) _ = try vals.add(address);
     for (params) |q| {
         const p = s.arg(try l.paramType(q), true);
         for (p.slice()) |part| _ = try vals.add(partVal(part));
     }
-    if (u.types.node(ty).flags.variadic) _ = try vals.add(.i32);
+    if (u.types.node(ty).flags.variadic) _ = try vals.add(address);
     return .{ .params = vals.slice(), .ret = if (r.kind == .parts) partVal(r.parts[0]) else null };
 }
 
@@ -161,7 +174,7 @@ pub fn call(l: *Lower, target: lower.Target, vararg: bool, rep: Rep, rt: cabi.Ty
     if (r.kind == .pointer or (r.kind == .parts and !number)) dst = into orelse try l.temp(@max(16, rt.size), @min(16, rt.alignment));
     if (r.kind == .pointer) {
         _ = try list.add(.{ try l.addr(dst), Loc.gp(0) });
-        _ = try vals.add(.i32);
+        _ = try vals.add(addressVal(m));
     }
     // Of the arguments behind `...`: where they are in the memory for them.
     const Behind = struct { off: u32, v: V };
@@ -193,7 +206,7 @@ pub fn call(l: *Lower, target: lower.Target, vararg: bool, rep: Rep, rt: cabi.Ty
             break :blk try l.addr(t);
         };
         _ = try list.add(.{ area, Loc.gp(list.len) });
-        _ = try vals.add(.i32);
+        _ = try vals.add(addressVal(m));
     }
     var own: Signature = .{ .params = vals.slice(), .ret = if (r.kind == .parts) partVal(r.parts[0]) else null };
     var o: lower.Blob = .{ .noreturn_ = noreturn_, .throws = throws };
@@ -218,7 +231,7 @@ pub fn call(l: *Lower, target: lower.Target, vararg: bool, rep: Rep, rt: cabi.Ty
             .i64 => .i64,
             .f32 => .f32,
             .f64 => .f64,
-            .v128 => return error.Unsupported,
+            .v128 => .v2i64,
         };
         o.ret[0] = .{ .loc = Loc.gp(0), .ty = if (r.kind != .parts) plain else switch (rep) {
             .int => |x| x.ty,

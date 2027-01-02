@@ -18,6 +18,8 @@ const pp = @import("pp.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
+const access = @import("access.sig");
+const site_ = @import("site.sig");
 const decls = @import("decl.sig");
 const exprs = @import("expr.sig");
 const template = @import("template.sig");
@@ -54,6 +56,10 @@ pub const Name = struct {
     decl: u32 = none,
     set: u32 = none,
     ambiguous: bool = false,
+    /// The class it was looked up in, or none (access.sig).
+    naming: u32 = none,
+    /// Its first token.
+    start: u32 = 0,
     /// Written template arguments.
     args: types.Args = none,
     /// The type it names with its arguments, for class and alias templates and for dependent names after `typename`.
@@ -70,7 +76,21 @@ pub const Name = struct {
 pub const no_limit = lookup.no_limit;
 
 /// Where to come back to.
-pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool };
+pub const Mark = struct { pos: u32, stack: u32, scope: u32, half: bool, pending: u32, written: u32 };
+
+/// The tokens between `#pragma clang attribute push` and `pop`, and the text of `target("...")` for
+/// the functions declared there. Templates are read again at the same place.
+pub const Region = struct {
+    start: u32,
+    end: u32 = none,
+    target: Sym,
+    /// `NAME` of `#pragma clang attribute NAME.push`.
+    name: Sym = none,
+    kind: Kind_ = .attribute,
+
+    /// `push`, `option`: of `#pragma GCC push_options` and `target`.
+    pub const Kind_ = enum { attribute, push, option };
+};
 
 /// Whether an argument stands for any number of them: `T...` of a pack that is not known.
 pub fn isExpansion(u: *const Unit, a: types.Arg) bool {
@@ -88,8 +108,22 @@ pub const Parser = struct {
     /// Where declarations go and names are looked up from.
     scope: u32 = Unit.global,
     limit: u32 = lookup.no_limit,
+    /// What the declarator being read says about its variable behind a `*` or `^`.
+    marks: decls.Marks = .{},
+    /// kept.sig: the shape of the type that was read last, or none.
+    written: u32 = none,
+    /// `__strong` stands in the type that is being read.
+    strong_said: bool = false,
+    /// Bodies of functions are put aside in `late`: in an @implementation.
+    aside: bool = false,
+    /// In the block of a `@finally`, which cannot be left in the middle.
+    finally: bool = false,
+    /// What the list in braces that is read next makes, when that is known: number_table.sig.
+    list_type: Type = types.no_type,
     /// `>` ends what is being read: directly inside template arguments.
     greater_closes: bool = false,
+    /// What `decl.specifiers` reads next can only be a type: a dependent name needs no `typename` (C++20).
+    only_type: bool = false,
     /// Reading a template's parameters, signature or argument pattern with nothing bound; how deep.
     unbound: u32 = 0,
     c_linkage: bool = false,
@@ -103,10 +137,24 @@ pub const Parser = struct {
     unevaluated: u32 = 0,
     /// The lambda whose body is being read, or none.
     lambda: u32 = none,
+    /// Default arguments are being read for this call: site.sig.
+    site: site_.Site = .{},
+    /// #pragma vtordisp: ms_layout.sig.
+    vtordisp: unit.Vtordisp = .{},
     /// #pragma pack: the alignment now, and those pushed.
     packing: u32 = 0,
     packing_stack: [32]u32 = undefined,
+    packing_names: [32]Sym = undefined,
     packing_depth: u32 = 0,
+    /// Lengths of arrays that are not constant: vla.sig. The variables that wait for `finish` there.
+    lengths: @import("vla.sig").Mode = .refuse,
+    length_list: [16]u32 = undefined,
+    nlengths: u32 = 0,
+    /// #pragma STDC FENV_ACCESS: pragmas.sig.
+    exact_math: bool = false,
+    /// #pragma clang attribute, on an x86: x86_vectors.sig.
+    regions: [1000]Region = undefined,
+    nregions: u32 = 0,
     /// Inside a template instantiation inside a template instantiation ...
     depth: u32 = 0,
     /// Classes being read whose members' bodies wait until the outermost is complete.
@@ -116,6 +164,8 @@ pub const Parser = struct {
     /// Loops and switches around the statement being read; what the innermost switch compares.
     loops: u32 = 0,
     switches: u32 = 0,
+    /// Expressions with statements around the one being read.
+    inside: u32 = 0,
     switch_type: Type = types.no_type,
     /// In the block of a handler; the first `return` of the function; a word of coroutines in what
     /// `if constexpr` leaves out.
@@ -137,12 +187,27 @@ pub const Parser = struct {
     /// What `new` gave them.
     heap: base.List(memory.Memory),
     serial: u32 = 0,
+    /// Static data gets what can be known now: numbers become pointers and back, which a constant
+    /// expression does not allow.
+    folding: bool = false,
+    /// rules.sig: whether the object that is initialized may have values for the array without a length at
+    /// its end, and the variable with those and the class of the object.
+    tail: struct { wanted: bool = false, class: u32 = none, decl: u32 = none } = .{},
     /// convert.sig: the conversions of the candidates of the calls being resolved.
     convs: base.List(convert.Conv),
     /// The names read last, each at the place its first token says: what could be a type or an
     /// expression is read more than once, and what stands in its `<...>` would be read again for each.
     /// All of them are there from the beginning.
     names: base.List(Read),
+    /// Trees are only written into names: concepts and requirements are not answered (written.sig).
+    spelled: bool = false,
+    /// access.sig: how `private` and `protected` are judged now; the declaration that asks besides those
+    /// around `scope`; questions that wait for the declarator behind them; whether a conversion to a
+    /// base that nobody may name is no error here.
+    access: access.Mode = .now,
+    who: u32 = none,
+    pending: base.List(access.Question),
+    open_bases: bool = false,
 
     const Read = struct {
         start: u32 = none,
@@ -188,7 +253,9 @@ pub const Parser = struct {
     pub const max_depth = 400;
 
     pub fn init(a: *base.Arena, u: *Unit) Error!Parser {
-        const p: Parser = .{ .u = u, .late = try .init(a, 50_000), .locals = try .init(a, 100_000), .cells = try .init(a, 300_000), .heap = try .init(a, 20_000), .convs = try .init(a, 100_000), .names = try .init(a, 64) };
+        // More with a larger unit.
+        const n: usize = @max(1_000_000, u.decls.items.len);
+        const p: Parser = .{ .u = u, .late = try .init(a, n / 20), .locals = try .init(a, n / 10), .cells = try .full(a, n / 10 * 3), .heap = try .init(a, n / 50), .convs = try .init(a, n / 10), .pending = try .init(a, n / 500), .names = try .init(a, 64) };
         for (p.names.items) |*x| x.* = .{};
         return p;
     }
@@ -254,13 +321,15 @@ pub const Parser = struct {
     }
 
     pub fn mark(p: *const Parser) Mark {
-        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes };
+        return .{ .pos = p.pos, .stack = p.u.stack.len, .scope = p.scope, .half = p.greater_closes, .pending = p.pending.len, .written = p.written };
     }
     pub fn back(p: *Parser, m: Mark) void {
         p.pos = m.pos;
         p.u.stack.len = m.stack;
         p.scope = m.scope;
         p.greater_closes = m.half;
+        p.written = m.written;
+        p.pending.len = @min(p.pending.len, m.pending);
     }
 
     /// Steps over a bracket and everything up to the one that closes it.
@@ -392,6 +461,10 @@ pub const Parser = struct {
         p.limit = lookup.no_limit;
         p.pack = .{};
         p.greater_closes = false;
+        p.access = .now;
+        p.who = none;
+        p.open_bases = false;
+        p.spelled = false;
         var s = scope;
         while (s != none) : (s = p.u.scope(s).parent) {
             const x = p.u.scope(s);
@@ -571,9 +644,11 @@ pub const Parser = struct {
         const unasked = u.unasked;
         const unsure = u.unsure;
         const refused = u.log.refused;
-        const n = try p.readName(how);
+        const waiting = p.pending.len;
+        var n = try p.readName(how);
+        n.start = start;
         // One token is read faster than it is found here.
-        if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused) return n;
+        if (p.pos - start < 3 or u.unsure != unsure or u.log.refused != refused or p.pending.len != waiting) return n;
         p.names.items[i] = .{
             .start = start,
             .end = p.pos,
@@ -594,6 +669,10 @@ pub const Parser = struct {
 
     fn readName(p: *Parser, how: How) Error!Name {
         var n: Name = .{ .loc = p.loc() };
+        // Arguments mean what they mean everywhere.
+        const spelled = p.spelled;
+        p.spelled = false;
+        defer p.spelled = spelled;
         if (p.at(.colon_colon)) {
             p.next();
             n.qualified = true;
@@ -613,11 +692,14 @@ pub const Parser = struct {
                     const after = p.peek(1);
                     if (after == .colon_colon and p.pos + 1 != how.stop) {
                         try p.find(&n, how, .before_colons);
+                        try access.named(p, &n);
                         p.next();
                         try p.enter(&n);
                         continue;
                     }
                     try p.find(&n, how, how.filter);
+                    // A class declared here names nobody's member yet.
+                    if (!how.declaring) try access.named(p, &n);
                     p.next();
                     if (after == .less and (is_template or p.namesTemplate(&n))) {
                         try p.templateArguments(&n, how);
@@ -719,6 +801,7 @@ pub const Parser = struct {
         n.decl = none;
         n.set = none;
         n.ambiguous = false;
+        n.naming = none;
         n.args = none;
         n.as_type = types.no_type;
         if (n.dependent(u)) return;
@@ -745,6 +828,7 @@ pub const Parser = struct {
     fn take(p: *Parser, n: *Name, f: lookup.Found) Error!void {
         const xs = f.items(p.u);
         n.ambiguous = f.ambiguous;
+        n.naming = f.naming;
         if (xs.len == 1) n.decl = xs[0] else if (xs.len > 1) n.set = try p.u.makeList(xs);
         p.u.stack.len = f.mark;
     }

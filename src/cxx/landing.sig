@@ -15,15 +15,30 @@
 
 const std = @import("std");
 const lower = @import("lower.sig");
+const ms_eh = @import("ms_eh.sig");
 
 const Error = lower.Error;
 const Lower = lower.Lower;
 
+/// 32-bit Windows: what it has for exceptions is no table, so the tables are those of Linux.
+fn isPlainCoff(l: *const Lower) bool {
+    return l.m.format == .coff and l.m.arch == .x86;
+}
+/// 32-bit Visual C++: the function is in the list of Windows while it runs.
+pub fn inList(l: *const Lower) bool {
+    return l.m.arch == .x86 and byFrame(l);
+}
+
 /// Whether the function in `l` needs any of this.
 pub fn isNeeded(l: *const Lower) bool {
     // Nobody but the code itself asks: `writeActions`.
-    if (l.m.arch == .wasm32) return false;
+    if (l.m.arch.isWasm()) return false;
     return l.guards != 0 or l.strict;
+}
+
+/// Whether the slots of the function must be found from the frame pointer: ms_eh.sig.
+pub fn byFrame(l: *const Lower) bool {
+    return l.u.target.msvc() and isNeeded(l);
 }
 
 /// A name for the table of one function; it lives as long as the function.
@@ -37,8 +52,9 @@ pub fn head(l: *Lower, label: []const u8) Error![]const u8 {
     return switch (l.m.format) {
         // ARM's own tables: the backend says so where the function ends.
         .elf => if (l.m.arch.isArm()) "" else l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 27, {s}\n", .{ try l.m.wordFor("__gxx_personality_v0"), label }),
-        .macho => l.format("\t.cfi_personality 155, ___gxx_personality_v0\n\t.cfi_lsda 16, {s}\n", .{label}),
-        .coff => "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
+        // That of Objective-C leaves the handlers of C++ to the other.
+        .macho => l.format("\t.cfi_personality 155, {s}\n\t.cfi_lsda 16, {s}\n", .{ if (l.u.options.objc) "___objc_personality_v0" else "___gxx_personality_v0", label }),
+        .coff => if (inList(l)) "" else if (isPlainCoff(l)) l.format("\t.cfi_personality 0, ___gxx_personality_v0\n\t.cfi_lsda 0, {s}\n", .{label}) else if (l.u.target.msvc()) "\t.seh_handler " ++ ms_eh.personality ++ ", @unwind, @except\n" else "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n",
     };
 }
 
@@ -95,7 +111,7 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
     try writeRecords(l);
 
     if (filters.len == 0) return;
-    try m.alignTo(if (m.format == .coff) 8 else 4);
+    try m.alignTo(if (m.format == .coff and !isPlainCoff(l)) 8 else 4);
     var k = filters.len;
     while (k > 0) {
         k -= 1;
@@ -112,7 +128,10 @@ pub fn write(l: *Lower, label: []const u8, calls: []const [2]u32, number: u32, f
             } else if (m.arch == .x86_64) {
                 try m.print("\t.long {s}@GOTPCREL+4\n", .{try m.quoted(link)});
             } else try m.print("{s}_{d}y:\n\t.long {s}@GOT-{s}_{d}y\n", .{ label, k, try m.quoted(link), label, k }),
-            .coff => if (all) try m.print("\t.quad 0\n", .{}) else try m.print("\t.quad {s}\n", .{try m.quoted(link)}),
+            .coff => {
+                const word: []const u8 = if (isPlainCoff(l)) "long" else "quad";
+                if (all) try m.print("\t.{s} 0\n", .{word}) else try m.print("\t.{s} {s}\n", .{ word, try m.quoted(link) });
+            },
         }
     }
     try m.print("{s}t:\n", .{label});
@@ -181,7 +200,7 @@ fn enterSection(l: *Lower) Error!void {
             if (m.arch.isArm()) return m.alignTo(4);
             const g = m.now orelse return error.Unsupported;
             // All data is in one memory there, and so is this.
-            const of: []const u8 = if (m.arch == .wasm32) ".rodata.gcc_except_table" else ".gcc_except_table";
+            const of: []const u8 = if (m.arch.isWasm()) ".rodata.gcc_except_table" else ".gcc_except_table";
             const name = if (g.selectany or m.o.function_sections) try m.quoted(try l.format("{s}.{s}", .{ of, g.link })) else of;
             if (g.selectany) {
                 // It goes when the function goes.
@@ -194,7 +213,14 @@ fn enterSection(l: *Lower) Error!void {
             try m.alignTo(4);
         },
         // The assembler is in .xdata.
-        .coff => {},
+        .coff => if (isPlainCoff(l)) {
+            const g = m.now orelse return error.Unsupported;
+            if (g.selectany or (m.o.function_sections and g.section == null)) {
+                // It goes when the function goes.
+                try m.print("\t.section {s},\"dr\",associative,{s}\n", .{ try m.quoted(try l.format(".gcc_except_table${s}", .{g.link})), try m.quoted(g.link) });
+            } else try m.print("\t.section .gcc_except_table,\"dr\"\n", .{});
+            try m.alignTo(4);
+        },
     }
 }
 

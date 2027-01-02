@@ -30,6 +30,11 @@ pub const small: pp.Caps = .{
     .files = 200,
     .conditionals = 64,
     .out = 20_000,
+    .diagnostics = 100,
+    .param_names = 1000,
+    .places = 2000,
+    .lines = 2000,
+    .tables = 100,
 };
 
 /// A preprocessor over files in memory; `main.cc` is the first.

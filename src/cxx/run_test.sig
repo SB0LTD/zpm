@@ -19,6 +19,7 @@ const lower = @import("lower.sig");
 const gen_unwind = @import("gen_unwind.sig");
 const testkit = @import("testkit.sig");
 const cpu = @import("cpu.sig");
+const features = @import("features.sig");
 
 const ir = opt.ir;
 const kit = opt.testing;
@@ -84,6 +85,17 @@ const Library = enum(u8) {
     __divsc3,
     __muldc3,
     __divdc3,
+    objc_msgSend,
+    objc_msgSend_stret,
+    objc_msgSend_fpret,
+    objc_msgSend_fp2ret,
+    objc_msgSendSuper2,
+    objc_msgSendSuper2_stret,
+    objc_exception_throw,
+    objc_exception_rethrow,
+    objc_begin_catch,
+    objc_end_catch,
+    objc_terminate,
 };
 
 const Function = struct {
@@ -128,6 +140,10 @@ const Machine = struct {
     selector: u32 = 0,
     /// Those that handlers have now.
     caught: base.List(u64),
+    /// Every access must be aligned.
+    strict: bool = false,
+    /// Other names of functions and variables, and what they name.
+    names: base.List([2][]const u8),
 
     fn init(a: *base.Arena, t: target.Target) !Machine {
         const mem = try a.take(u8, 4 << 20);
@@ -139,13 +155,14 @@ const Machine = struct {
             .arm = t.arch == .aarch64,
             .apple = t.os == .macos,
             .functions = try .init(a, 1000),
-            .data = try .init(a, 1000),
-            .fixes = try .init(a, 1000),
+            .data = try .init(a, 4000),
+            .fixes = try .init(a, 8000),
             .starts = try .init(a, 8),
             .ends = try .init(a, 100),
             .thread_ends = try .init(a, 100),
             .notes = try .init(a, 1000),
             .caught = try .init(a, 20),
+            .names = try .init(a, 20),
         };
     }
 
@@ -175,7 +192,8 @@ const Machine = struct {
     pub fn object(m: *Machine, _: *module.Module, x: *const module.Object) module.Error!void {
         const at = try m.room(@max(1, x.size), x.alignment);
         const to = m.mem[@intCast(at - mem_base)..][0..@intCast(x.size)];
-        if (x.bytes.len == 0) @memset(to, 0) else @memcpy(to, x.bytes);
+        @memcpy(to[0..x.bytes.len], x.bytes);
+        for (to[x.bytes.len..], 0..) |*b, k| b.* = if (x.width == 0) 0 else @truncate(x.fill >> @intCast(8 * (k % x.width)));
         for (x.relocs) |r| _ = try m.fixes.add(.{ .at = at + r.at, .link = r.link, .add = r.add });
         if (x.kind == .init) {
             _ = try m.starts.add(at);
@@ -210,14 +228,25 @@ const Machine = struct {
         @memcpy(try m.bytes(at, ty.size()), std.mem.asBytes(&v)[0..ty.size()]);
     }
 
+    /// What the program does itself, not the machine for it.
+    fn aligned(m: *const Machine, at: u64, ty: ir.Ty) Failure!void {
+        if (!m.strict or at % @min(8, ty.size()) == 0) return;
+        std.debug.print("an access of {d} bytes at 0x{x}\n", .{ ty.size(), at });
+        return error.BadAddress;
+    }
+
     fn address(m: *Machine, link: []const u8) Failure!u64 {
+        for (m.names.slice()) |x| if (std.mem.eql(u8, x[0], link)) return m.address(x[1]);
         for (m.functions.slice(), 0..) |x, i| if (std.mem.eql(u8, x.link, link)) return code_base + 16 * i;
         for (m.data.slice()) |x| if (std.mem.eql(u8, x.link, link)) return x.at;
         const name = if (m.apple and link.len != 0) link[1..] else link;
         if (std.mem.eql(u8, name, "__dso_handle")) return mem_base;
         if (std.meta.stringToEnum(Library, name)) |x| return library_base + 16 * @as(u64, @backingInt(x));
         // Of these only the address matters.
-        if (std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {
+        const objects = for ([_][]const u8{ "OBJC_EHTYPE_id", "objc_ehtype_vtable", "_objc_empty_cache", "_NSConcreteStackBlock", "_NSConcreteGlobalBlock" }) |x| {
+            if (std.mem.eql(u8, name, x)) break true;
+        } else false;
+        if (objects or std.mem.startsWith(u8, name, "_ZTVN10__cxxabiv1") or std.mem.startsWith(u8, name, "_ZTI")) {
             const at = try m.room(64, 16);
             _ = try m.data.add(.{ .link = link, .at = at });
             return at;
@@ -251,7 +280,13 @@ const Machine = struct {
 
     fn call(m: *Machine, to: u64, args: []const Held) Failure![4]Held {
         if (to >= library_base and to < library_base + 16 * std.enums.values(Library).len) return m.library(@fromBackingInt(@as(u8, @intCast((to - library_base) / 16))), args);
-        if (to < code_base or ((to - code_base) / 16) >= m.functions.len or ((to - code_base) % 16) != 0) return error.NoFunction;
+        if (to < code_base or ((to - code_base) / 16) >= m.functions.len or ((to - code_base) % 16) != 0) {
+            const name = for (m.data.slice()) |x| {
+                if (x.at == to) break x.link;
+            } else "nothing";
+            std.debug.print("a call of 0x{x}, where {s} is and no function\n", .{ to, name });
+            return error.NoFunction;
+        }
         if (m.depth == 400) return error.TooLong;
         m.depth += 1;
         defer m.depth -= 1;
@@ -309,19 +344,19 @@ const Machine = struct {
                 try m.store(m.flying + 8, .i64, .{ a[2], 0, 0, 0 });
                 return error.Thrown;
             },
-            .__cxa_rethrow => {
+            .__cxa_rethrow, .objc_exception_rethrow => {
                 if (m.caught.len == 0) return error.Terminated;
                 m.flying = m.caught.items[m.caught.len - 1];
                 try m.count(m.flying, -try m.handlers(m.flying));
                 return error.Thrown;
             },
-            .__cxa_begin_catch => {
+            .__cxa_begin_catch, .objc_begin_catch => {
                 const n = try m.handlers(a[0]);
                 try m.count(a[0], if (n < 0) 1 - n else n + 1);
                 if (m.caught.len == 0 or m.caught.items[m.caught.len - 1] != a[0]) _ = try m.caught.add(a[0]);
                 r = try m.word(a[0] + 24);
             },
-            .__cxa_end_catch => {
+            .__cxa_end_catch, .objc_end_catch => {
                 if (m.caught.len == 0) return error.BadReturn;
                 const e = m.caught.items[m.caught.len - 1];
                 const n = try m.handlers(e);
@@ -342,7 +377,7 @@ const Machine = struct {
                 m.flying = a[0];
                 return error.Thrown;
             },
-            ._ZSt9terminatev => return error.Terminated,
+            ._ZSt9terminatev, .objc_terminate => return error.Terminated,
             .__cxa_atexit => {
                 _ = try m.ends.add(.{ a[0], a[1] });
                 r = 0;
@@ -371,9 +406,73 @@ const Machine = struct {
                 if (r != 0) @memmove(there, try m.bytes(a[3], a[0])) else @memmove(want, there);
             },
             .__mulsc3, .__divsc3, .__muldc3, .__divdc3 => return m.complex(x, args),
+            .objc_exception_throw => {
+                m.blocks += 1;
+                m.flying = try m.room(48, 16);
+                @memset(try m.bytes(m.flying, 48), 0);
+                try m.store(m.flying, .i64, .{ of_objc, 0, 0, 0 });
+                try m.store(m.flying + 32, .i64, .{ a[0], 0, 0, 0 });
+                return error.Thrown;
+            },
+            .objc_msgSend, .objc_msgSend_fpret, .objc_msgSend_fp2ret => return m.send(0, false, args),
+            .objc_msgSend_stret => return m.send(1, false, args),
+            .objc_msgSendSuper2 => return m.send(0, true, args),
+            .objc_msgSendSuper2_stret => return m.send(1, true, args),
         }
         return .{ .{ .loc = Loc.gp(0), .v = .{ r, 0, 0, 0 } }, empty, empty, empty };
     }
+    /// In the place of the type of an exception: an object of Objective-C.
+    const of_objc = 1;
+
+    /// A message, as the runtime of Objective-C does it, from the data that objc_data.sig made.
+    /// `first`: the argument with the object.
+    fn send(m: *Machine, first: u32, super: bool, args: []const Held) Failure![4]Held {
+        var xs: [64]Held = undefined;
+        if (args.len > xs.len) return error.NoSpace;
+        @memcpy(xs[0..args.len], args);
+        var self: u64 = 0;
+        var selector: u64 = 0;
+        var class: u64 = 0;
+        for (xs[0..args.len]) |*h| {
+            if (h.loc == m.place(first + 1)) selector = h.v[0];
+            if (h.loc != m.place(first)) continue;
+            if (super) {
+                class = try m.word(try m.word(h.v[0] + 8) + 8);
+                h.v[0] = try m.word(h.v[0]);
+            }
+            self = h.v[0];
+        }
+        if (self == 0) return .{ .{ .loc = Loc.gp(0), .v = kit.zero }, .{ .loc = Loc.gp(if (m.arm) 1 else 2), .v = kit.zero }, .{ .loc = Loc.sse(0), .v = kit.zero }, .{ .loc = Loc.sse(1), .v = kit.zero } };
+        if (!super) class = try m.word(self);
+        while (class != 0) : (class = try m.word(class + 8)) {
+            // Those of categories win.
+            for (m.data.slice()) |x| {
+                if (std.mem.indexOf(u8, x.link, "objc_category") == null) continue;
+                const of = try m.word(x.at + 8);
+                const list = if (of == class) try m.word(x.at + 16) else if (try m.word(of) == class) try m.word(x.at + 24) else 0;
+                if (try m.methodIn(list, selector)) |f| return m.call(f, xs[0..args.len]);
+            }
+            if (try m.methodIn(try m.word(try m.word(class + 32) + 32), selector)) |f| return m.call(f, xs[0..args.len]);
+        }
+        std.debug.print("no class has the method '{s}'\n", .{try m.string(selector)});
+        return error.NoFunction;
+    }
+    fn methodIn(m: *Machine, list: u64, selector: u64) Failure!?u64 {
+        if (list == 0) return null;
+        const head = try m.word(list);
+        if (head & 0xffff_ffff != 24) return error.BadAddress;
+        for (0..@intCast(head >> 32)) |k| {
+            const at = list + 8 + 24 * k;
+            if (std.mem.eql(u8, try m.string(try m.word(at)), try m.string(selector))) return try m.word(at + 16);
+        }
+        return null;
+    }
+    fn string(m: *Machine, at: u64) Failure![]const u8 {
+        var n: u64 = 0;
+        while ((try m.bytes(at + n, 1))[0] != 0) n += 1;
+        return m.bytes(at, n);
+    }
+
     /// Division as in school. A product is only asked for when it is no number: then it is 42 + 43i.
     fn complex(m: *Machine, x: Library, args: []const Held) [4]Held {
         const ty: ir.Ty = if (x == .__mulsc3 or x == .__divsc3) .f32 else .f64;
@@ -430,6 +529,18 @@ const Machine = struct {
     fn matches(m: *Machine, want: u64) Failure!bool {
         const have = try m.word(m.flying);
         const h = m.linkAt(want);
+        if (have == of_objc or std.mem.startsWith(u8, h, "OBJC_EHTYPE_")) {
+            if (have != of_objc or !std.mem.startsWith(u8, h, "OBJC_EHTYPE_")) return false;
+            const object_ = try m.word(m.flying + 32);
+            if (!std.mem.eql(u8, h, "OBJC_EHTYPE_id")) {
+                const class = try m.word(want + 16);
+                var c = try m.word(object_);
+                while (c != 0 and c != class) c = try m.word(c + 8);
+                if (c == 0) return false;
+            }
+            try m.store(m.flying + 24, .i64, .{ object_, 0, 0, 0 });
+            return true;
+        }
         const t = m.linkAt(have);
         var p = m.flying + 32;
         const pointers = std.mem.startsWith(u8, h, "_ZTIP") and std.mem.startsWith(u8, t, "_ZTIP");
@@ -524,6 +635,20 @@ const Machine = struct {
             const to = std.mem.indexOfPos(u8, text, from, x[1]) orelse continue;
             const where = try m.address(std.mem.trim(u8, text[from..to], "\""));
             return .{ .{ .loc = Loc.gp(0), .v = .{ where, 0, 0, 0 } }, empty, empty, empty };
+        }
+        const has = std.mem.startsWith;
+        if (has(u8, text, "\tmovq %rsp, %rax") or has(u8, text, "\tmov x0, sp")) return .{ .{ .loc = Loc.gp(0), .v = .{ mem_base + m.high, 0, 0, 0 } }, empty, empty, empty };
+        if (has(u8, text, "\tmovq %rax, %rsp") or has(u8, text, "\tmov sp, x0")) {
+            m.high = args[0].v[0] - mem_base;
+            return .{ empty, empty, empty, empty };
+        }
+        if (std.mem.indexOf(u8, text, "@OUT@") != null) {
+            // Memory of the stack.
+            const n = args[0].v[0];
+            if (n > m.high - m.low or m.high - n < m.low + (1 << 16)) return error.NoSpace;
+            m.high -= n;
+            @memset(m.mem[@intCast(m.high)..][0..@intCast(n)], 0xaa);
+            return .{ .{ .loc = Loc.gp(0), .v = .{ mem_base + m.high, 0, 0, 0 } }, empty, empty, empty };
         }
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.next().?;
@@ -645,6 +770,7 @@ const Machine = struct {
                     .select => r = if (@as(u8, @truncate(a[0])) != 0) y else c,
                     .mask => r = kit.maskOf(i.cc, i.ty, a, y),
                     .blend => r = kit.blend(a, y, c),
+                    .machine => r[0..2].* = try kit.vector_sim.run(i.imm, i.scale, .{ a[0..2].*, if (i.b != none) y[0..2].* else .{ 0, 0 }, c[0..2].* }),
                     // mem2reg.sig reads an element of a vector like this.
                     .extract => r[0] = kit.lane(a, i.from.elem(), @intCast(i.imm)),
                     .splat => for (0..i.ty.lanes()) |k| kit.put(&r, i.ty.elem(), @intCast(k), a[0]),
@@ -657,7 +783,10 @@ const Machine = struct {
                     },
                     .fptosi => r[0] = kit.toInt(i.ty, kit.toF(i.from, a[0]), m.arm),
                     .fpext, .fptrunc => r[0] = kit.fromF(i.ty, kit.toF(i.from, a[0])),
-                    .load => r = try m.load(where, i.ty),
+                    .load => {
+                        try m.aligned(where, i.ty);
+                        r = try m.load(where, i.ty);
+                    },
                     .lea => r[0] = where,
                     .swap, .fetchadd, .cas => {
                         r = try m.load(a[0], i.ty);
@@ -668,6 +797,7 @@ const Machine = struct {
                         }
                     },
                     .store => {
+                        try m.aligned(where, i.ty);
                         try m.store(where, i.ty, c);
                         continue;
                     },
@@ -690,18 +820,32 @@ const Machine = struct {
                             b = f.blocks[b].succ[1];
                             break :next;
                         };
-                        for (f.call(v).ret, [_]*Val{ &r, &tmp[v] }) |loc, p| if (loc != none) for (x) |h| {
-                            if (h.loc == loc) p.* = h.v;
-                        };
+                        for (x) |h| {
+                            if (f.call(v).ret[0] != none and h.loc == f.call(v).ret[0]) r = h.v;
+                        }
+                        // The other results stand right behind the call.
+                        var other = i.next;
+                        while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                            const loc = f.call(v).place(1 + @as(usize, @intCast(f.insts[other].imm)));
+                            for (x) |h| {
+                                if (h.loc == loc) tmp[other] = h.v;
+                            }
+                        }
                         if (i.ty == .void) continue;
                     },
-                    .callres => r = tmp[i.a],
+                    .callres => r = tmp[v],
                     .br, .invoke => {
                         b = f.blocks[b].succ[0];
                         break :next;
                     },
                     .cbr => {
                         b = f.blocks[b].succ[if (@as(u8, @truncate(a[0])) != 0) 0 else 1];
+                        break :next;
+                    },
+                    .table => {
+                        const list = f.entries(v);
+                        const at_ = kit.mask(a, i.ty)[0];
+                        b = f.succs(b)[if (at_ < list.len) list[@intCast(at_)] else 0];
                         break :next;
                     },
                     .ret => {
@@ -736,25 +880,56 @@ const Asm = struct {
     v: [32]Val = @splat(@splat(0xdead_beef_dead_beef)),
     wrote_gp: u32 = 0,
     wrote_v: u32 = 0,
+    /// The x87 stack: numbers of 64 bits are enough here.
+    st: [8]f64 = undefined,
+    depth: u32 = 0,
 
     const Reg = struct { n: u8, size: u8, vector: bool = false };
     const Operand = union(enum) { imm: u64, reg: Reg, mem: u64 };
 
     fn run(m: *Machine, text: []const u8, args: []const Held, info: *align(4) const ir.Call) Failure![4]Held {
         var x: Asm = .{ .m = m };
+        // What has no register is at the stack pointer.
+        const high = m.high;
+        defer m.high = high;
+        m.high = std.mem.alignBackward(u64, m.high - info.stack_size, 16);
+        if (!m.arm) x.gp[4] = mem_base + m.high;
         for (args) |h| {
             const loc: Loc = @bitCast(h.loc);
-            if (loc.kind == .gp) x.gp[loc.n] = h.v[0] else x.v[loc.n] = h.v;
+            switch (loc.kind) {
+                .gp => x.gp[loc.n] = h.v[0],
+                .stack => try m.store(mem_base + m.high + loc.n, .i64, h.v),
+                else => x.v[loc.n] = h.v,
+            }
         }
         var lines = std.mem.tokenizeAny(u8, text, "\n;");
+        // The label that is jumped to: forwards.
+        var target_label: ?[]const u8 = null;
         while (lines.next()) |line| {
-            const s = std.mem.trim(u8, line, " \t");
+            var s = std.mem.trim(u8, line, " \t");
+            if (std.mem.indexOfScalar(u8, s, ':')) |k| if (std.fmt.parseInt(u32, s[0..k], 10)) |_| {
+                if (target_label) |t| if (std.mem.eql(u8, t, s[0..k])) {
+                    target_label = null;
+                };
+                s = std.mem.trim(u8, s[k + 1 ..], " \t");
+            } else |_| {};
+            if (target_label != null) continue;
+            if (std.mem.cutPrefix(u8, s, if (m.arm) "b " else "jmp ")) |to| {
+                target_label = to[0 .. to.len - 1];
+                continue;
+            }
             if (s.len == 0 or s[0] == '#' or std.mem.startsWith(u8, s, "//")) continue;
             x.step(s) catch |e| {
                 std.debug.print("the machine does not know '{s}' of: {s}\n", .{ s, text });
                 return e;
             };
         }
+        if (target_label != null or x.depth != 0) {
+            std.debug.print("a jump to nowhere, or something is left on the x87 stack: {s}\n", .{text});
+            return error.Unsupported;
+        }
+        // The text may use the frame pointer if it gives that its value back.
+        if (!m.arm and x.gp[5] == 0xdead_beef_dead_beef) x.wrote_gp &= ~@as(u32, 1 << 5);
         if (x.wrote_gp & ~info.gp_clobber != 0 or x.wrote_v & ~info.sse_clobber != 0) {
             std.debug.print("a register is written that the code does not name: {s}\n", .{text});
             return error.BadRegister;
@@ -770,6 +945,7 @@ const Asm = struct {
     fn step(x: *Asm, s: []const u8) Failure!void {
         const end = std.mem.indexOfAny(u8, s, " \t") orelse s.len;
         const word = s[0..end];
+        if (!x.m.arm and word[0] == 'f') return x.float(word, std.mem.trim(u8, s[end..], " \t"));
         var ops: [3]Operand = undefined;
         var n: usize = 0;
         // Commas inside of brackets do not count.
@@ -790,7 +966,7 @@ const Asm = struct {
             ops[n] = try x.operand(s[from..]);
             n += 1;
         }
-        if (std.mem.eql(u8, word, "nop")) return;
+        if (std.mem.eql(u8, word, "nop") or std.mem.startsWith(u8, word, "prefetch") or std.mem.eql(u8, word, "prfm")) return;
         if (n < 2) return error.Unsupported;
         if (x.m.arm) {
             if (ops[0] != .reg) return error.Unsupported;
@@ -832,6 +1008,38 @@ const Asm = struct {
         }
         return error.Unsupported;
     }
+    fn float(x: *Asm, word: []const u8, rest: []const u8) Failure!void {
+        if (std.mem.eql(u8, word, "fldl") or std.mem.eql(u8, word, "flds") or std.mem.eql(u8, word, "fld")) {
+            if (x.depth == x.st.len) return error.Unsupported;
+            x.st[x.depth] = if (word.len == 3) try x.place(rest) else if (word[3] == 'l') @bitCast((try x.read(try x.operand(rest), 8))[0]) else @as(f32, @bitCast(@as(u32, @truncate((try x.read(try x.operand(rest), 4))[0]))));
+            x.depth += 1;
+            return;
+        }
+        if (x.depth == 0) return error.Unsupported;
+        const top = &x.st[x.depth - 1];
+        if (std.mem.eql(u8, word, "fchs")) {
+            top.* = -top.*;
+            return;
+        }
+        if (std.mem.eql(u8, word, "fadd") or std.mem.eql(u8, word, "fsub")) {
+            const from = std.mem.cutSuffix(u8, rest, ", %st") orelse return error.Unsupported;
+            const b = try x.place(from);
+            top.* = if (word[1] == 'a') top.* + b else top.* - b;
+            return;
+        }
+        if (std.mem.eql(u8, word, "fstpl")) {
+            try x.write(try x.operand(rest), 8, .{ @bitCast(top.*), 0, 0, 0 });
+        } else if (std.mem.eql(u8, word, "fsubp")) {
+            if (x.depth < 2) return error.Unsupported;
+            x.st[x.depth - 2] = top.* - x.st[x.depth - 2];
+        } else if (!std.mem.eql(u8, word, "fstp") or !std.mem.eql(u8, rest, "%st(0)")) return error.Unsupported;
+        x.depth -= 1;
+    }
+    /// The number at `%st(n)`.
+    fn place(x: *const Asm, name: []const u8) Failure!f64 {
+        const n: u32 = if (std.mem.eql(u8, name, "%st")) 0 else if (name.len == 6 and std.mem.startsWith(u8, name, "%st(")) name[4] -% '0' else return error.Unsupported;
+        return if (n < x.depth) x.st[x.depth - 1 - n] else error.Unsupported;
+    }
     fn calc(word: []const u8, a: u64, b: u64) Failure!u64 {
         if (std.mem.eql(u8, word, "add")) return a +% b;
         if (std.mem.eql(u8, word, "sub")) return a -% b;
@@ -848,8 +1056,12 @@ const Asm = struct {
         if (s[0] == '$' or s[0] == '#') return .{ .imm = @bitCast(std.fmt.parseInt(i64, s[1..], 0) catch return error.Unsupported) };
         if (x.m.arm) {
             if (s[0] != '[') return .{ .reg = reg(true, s) orelse return error.Unsupported };
-            const r = reg(true, s[1 .. s.len - 1]) orelse return error.Unsupported;
-            return .{ .mem = x.gp[r.n] };
+            // `[x3]` or `[x3, #32]`
+            const inside = s[1 .. s.len - 1];
+            const comma = std.mem.indexOf(u8, inside, ", #") orelse inside.len;
+            const r = reg(true, inside[0..comma]) orelse return error.Unsupported;
+            const off: i64 = if (comma == inside.len) 0 else std.fmt.parseInt(i64, inside[comma + 3 ..], 0) catch return error.Unsupported;
+            return .{ .mem = x.gp[r.n] +% @as(u64, @bitCast(off)) };
         }
         if (s[0] == '%') return .{ .reg = reg(false, s[1..]) orelse return error.Unsupported };
         const open = std.mem.indexOf(u8, s, "(%") orelse return error.Unsupported;
@@ -919,7 +1131,7 @@ const Asm = struct {
     }
 };
 
-const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null };
+const Setting = struct { t: target.Target, optimize: bool, cpu: ?*const cpu.Cpu = null, x86: opt.x86_lower.Set = .{} };
 const settings = [_]Setting{
     .{ .t = .{}, .optimize = false },
     .{ .t = .{}, .optimize = true },
@@ -938,24 +1150,38 @@ const Outcome = struct {
     /// Reads the program and makes its code. False: it has errors.
     fn compile(x: *Outcome, src: []const u8, s: Setting) !bool {
         x.arena = .{ .mem = &testkit.memory };
-        var options: pp.Options = .{};
-        options.features.standard = standard;
+        var options: pp.Options = .{ .tables = true };
+        options.features = language;
+        options.features.x86 = s.t.arch == .x86_64;
+        const o = &options.features;
+        // Their programs need the macros of the language and the target: `__block`, `__APPLE__`.
+        if (o.c or o.objc or o.blocks) {
+            var w: std.Io.Writer = .fixed(try x.arena.take(u8, 1 << 15));
+            try target.predefined(s.t, o.*, &w);
+            options.predefined = w.buffered();
+        }
         try x.bench.setup(&x.arena, &.{.{ "main.cc", src }}, options);
         try x.bench.p.run("main.cc");
         x.u = try .init(&x.arena, &x.bench.symbols, &x.bench.log, s.t, options.features, x.bench.p.out.slice(), .small);
+        x.u.lines = &x.bench.p;
         x.p = try .init(&x.arena, &x.u);
         try decls.translationUnit(&x.p);
         if (x.bench.log.errors != 0) return false;
         x.machine = try .init(&x.arena, s.t);
+        x.machine.strict = o.strict_align;
         // `small`: no vectors, which the machine does not have.
         const mem = try x.arena.take(u128, (12 << 20) / 16);
-        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu });
+        const inlining = try x.arena.take(u128, (2 << 20) / 16);
+        x.m = try .init(&x.arena, &x.p, .{ .o = .{ .optimize = s.optimize, .small = true, .strict_align = o.strict_align }, .mem = std.mem.sliceAsBytes(mem), .path = "main.cc", .caps = .small, .cpu = s.cpu, .x86 = s.x86, .features = if (s.x86.bits != 0) s.x86.generator() else .{}, .inlining = std.mem.sliceAsBytes(inlining) });
         x.m.out = outcome_text;
         x.m.run(&x.machine) catch |e| {
             if (e != error.Invalid) return e;
             return false;
         };
         x.machine.syms = x.m.syms.slice();
+        for (x.m.globals.slice()) |*g| if (g.needed) if (g.alias) |to| {
+            _ = try x.machine.names.add(.{ g.link, try x.m.kept(to) });
+        };
         return true;
     }
     fn print(x: *Outcome) void {
@@ -975,23 +1201,102 @@ var outcome: Outcome = undefined;
 /// Where text goes that only an assembler reads.
 var outcome_text: ?*std.Io.Writer = null;
 
-/// Of C++, for the programs that are compiled next.
-var standard: u8 = 20;
+/// Of the programs that are compiled next.
+var language: features.Options = .{};
 
 /// The same as `runs` with another standard.
 pub fn runsAs(version: u8, src: []const u8, notes: []const i32) !void {
-    standard = version;
-    defer standard = 20;
+    return runsIn(.{ .standard = version }, src, notes);
+}
+/// In another language: C, Objective-C.
+pub fn runsIn(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    defer language = .{};
     return runs(src, notes);
+}
+/// On a processor where every access has to be aligned.
+pub fn runsStrict(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    language.strict_align = true;
+    defer language = .{};
+    return runs(src, notes);
+}
+/// How many warnings there were about the program that was compiled last.
+pub fn warned() usize {
+    return outcome.bench.log.list.len;
+}
+/// It is compiled, without and with the optimizer, and `part` is in the text for the assembler.
+pub fn writes(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    var buf: [1 << 14]u8 = undefined;
+    for (settings[0..2]) |s| {
+        var w: std.Io.Writer = .fixed(&buf);
+        outcome_text = &w;
+        defer outcome_text = null;
+        if (!try outcome.compile(src, s)) {
+            outcome.print();
+            return error.TestUnexpectedResult;
+        }
+        try outcome.m.finishText();
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) continue;
+        // The code of functions goes to the machine; only what is text in it can be looked at.
+        const found = for (outcome.machine.syms) |y| {
+            if (y.kind == .blob and std.mem.indexOf(u8, y.text, part) != null) break true;
+        } else false;
+        if (found) continue;
+        std.debug.print("not found: {s}\nin: {s}\n", .{ part, w.buffered() });
+        return error.TestUnexpectedResult;
+    }
+}
+/// No function of its own is made of `link`, without and with the optimizer.
+pub fn copiedAway(o: features.Options, src: []const u8, link: []const u8) !void {
+    language = o;
+    defer language = .{};
+    for (settings[0..2]) |s| {
+        if (!try outcome.compile(src, s)) {
+            outcome.print();
+            return error.TestUnexpectedResult;
+        }
+        for (outcome.machine.functions.slice()) |*y| if (std.mem.eql(u8, y.link, link)) {
+            std.debug.print("'{s}' was made{s}\n", .{ link, if (s.optimize) ", optimized" else "" });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqual(0, try outcome.machine.main());
+    }
+}
+pub fn refusedIn(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    return refused(src, part);
 }
 
 /// `main` returns 0, all memory was given back, and these are the notes.
 pub fn runs(src: []const u8, notes: []const i32) !void {
     return runsOn(src, notes, null);
 }
+/// Only for macOS, on both processors.
+pub fn runsOnApple(o: features.Options, src: []const u8, notes: []const i32) !void {
+    language = o;
+    defer language = .{};
+    return runsWith(src, notes, null, &.{
+        .{ .t = .{ .os = .macos }, .optimize = false },
+        .{ .t = .{ .os = .macos }, .optimize = true },
+        .{ .t = .{ .arch = .aarch64, .os = .macos }, .optimize = false },
+    });
+}
+/// It is refused there with this in the message.
+pub fn refusedOnApple(o: features.Options, src: []const u8, part: []const u8) !void {
+    language = o;
+    defer language = .{};
+    return refusedAt(src, part, .{ .t = .{ .os = .macos }, .optimize = false });
+}
 /// `arch`: only there.
-fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
-    for (settings) |s| {
+pub fn runsOn(src: []const u8, notes: []const i32, arch: ?target.Target.Arch) !void {
+    return runsWith(src, notes, arch, &settings);
+}
+fn runsWith(src: []const u8, notes: []const i32, arch: ?target.Target.Arch, list: []const Setting) !void {
+    for (list) |s| {
         if (arch != null and s.t.arch != arch.?) continue;
         errdefer std.debug.print("for {s} {s}{s}, the source:\n{s}\n", .{ @tagName(s.t.arch), @tagName(s.t.os), if (s.optimize) ", optimized" else "", src });
         const x = &outcome;
@@ -1023,6 +1328,8 @@ fn terminates(src: []const u8, notes: []const i32) !void {
     }
 }
 
+/// PowerPC: what `compiles` has as `long double`.
+pub var long_doubles: enum { short, twin, ieee } = .short;
 /// The code is made for another processor, with the calls of `abi`; nobody runs it.
 pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, first: u8) !void {
     errdefer std.debug.print("for {s}, the source:\n{s}\n", .{ @tagName(arch), src });
@@ -1040,8 +1347,10 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .first = first,
         .clobbers = .{ .gp = 0xffff, .sse = 0xffff },
         .stack_align = 16,
+        .vectors = abi == .elfv2 or abi == .elfv1 or abi == .s390x,
         .has_base = false,
         .get_stack = "",
+        .set_stack = "",
         .end_stack = "",
         .allocate = "",
         .ctx = &nothing,
@@ -1049,17 +1358,73 @@ pub fn compiles(src: []const u8, arch: target.Target.Arch, abi: opt.cabi.Abi, fi
         .threadLocal = S.threadLocal,
     };
     const x = &outcome;
-    if (!try x.compile(src, .{ .t = .{ .arch = arch }, .optimize = false, .cpu = &facts })) {
+    // As the GNU library has it: two of `double`, or the one of IEEE.
+    if (!try x.compile(src, .{ .t = .{ .arch = arch, .long_double = if (arch.isPpc() and long_doubles != .short) 128 else 0, .ieee_long_double = long_doubles == .ieee, .elfv1 = abi == .elfv1 }, .optimize = false, .cpu = &facts })) {
         x.print();
         return error.TestUnexpectedResult;
     }
 }
 
+/// The features `names`, as in `target("...")`, over those that every x86-64 has.
+fn setOf(names: []const u8) !opt.x86_lower.Set {
+    var s: opt.x86_lower.Set = .{};
+    s.add(.sse2);
+    var wrong: []const u8 = "";
+    return s.target(names, &wrong) orelse error.TestUnexpectedResult;
+}
+/// The code is made for an x86-64 with these features, and nobody runs it: the machine has no
+/// vectors. `whole`: a function that keeps its vectors in registers.
+pub fn compilesWith(names: []const u8, src: []const u8, whole: []const u8) !void {
+    for ([_]bool{ false, true }) |optimize| {
+        errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+        const x = &outcome;
+        if (!try x.compile(src, .{ .t = .{}, .optimize = optimize, .x86 = try setOf(names) })) {
+            x.print();
+            return error.TestUnexpectedResult;
+        }
+        if (whole.len == 0 or !optimize) continue;
+        const f = for (x.machine.functions.slice()) |*y| {
+            if (std.mem.eql(u8, y.link, whole)) break &y.f;
+        } else {
+            std.debug.print("no function '{s}' was made\n", .{whole});
+            return error.NoFunction;
+        };
+        var found = false;
+        for (0..f.nb) |b| {
+            var v = f.blocks[b].first;
+            while (v != ir.none) : (v = f.insts[v].next) {
+                if (f.insts[v].op == .x86) found = true;
+                try std.testing.expect(f.insts[v].op != .slot);
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+/// The program has this error with these features.
+pub fn refusedWith(names: []const u8, src: []const u8, part: []const u8) !void {
+    errdefer std.debug.print("with {s}, the source:\n{s}\n", .{ names, src });
+    const x = &outcome;
+    if (!try x.compile(src, .{ .t = .{}, .optimize = false, .x86 = try setOf(names) })) for (x.bench.log.list.slice()) |e| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try base.Log.write(e, &x.bench.symbols, &w);
+        if (std.mem.indexOf(u8, w.buffered(), part) != null) return;
+    };
+    x.print();
+    return error.TestUnexpectedResult;
+}
+
 /// The program is right, but this part of it has no code yet.
 pub fn refused(src: []const u8, part: []const u8) !void {
+    return refusedAt(src, part, settings[0]);
+}
+pub fn refusedOn(arch: target.Target.Arch, src: []const u8, part: []const u8) !void {
+    return refusedAt(src, part, .{ .t = .{ .arch = arch }, .optimize = false });
+}
+fn refusedAt(src: []const u8, part: []const u8, s: Setting) !void {
     errdefer std.debug.print("the source:\n{s}\n", .{src});
     const x = &outcome;
-    if (!try x.compile(src, settings[0])) for (x.bench.log.list.slice()) |e| {
+    if (!try x.compile(src, s)) for (x.bench.log.list.slice()) |e| {
         var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try base.Log.write(e, &x.bench.symbols, &w);
@@ -1071,6 +1436,21 @@ pub fn refused(src: []const u8, part: []const u8) !void {
 
 test "numbers, loops and calls" {
     try runs("int main() { return 0; }", &.{});
+    // A declaration without braces lives as long as its branch or round.
+    try runs(
+        \\extern "C" void note(int);
+        \\struct L { int n; explicit L(int k) : n(k) { note(k); } ~L() { note(-n); } };
+        \\int main(int c, char **) {
+        \\  if (0) L a(1);
+        \\  if (c < 0) L b(2); else L d(3);
+        \\  for (int i = 4; i < 6; i++) L e(i);
+        \\  while (c < 0) L f(6);
+        \\  do L g(7); while (0);
+        \\  switch (c) default: L h(8);
+        \\  note(9);
+        \\  return 0;
+        \\}
+    , &.{ 3, -3, 4, -4, 5, -5, 7, -7, 8, -8, 9 });
     try runs(
         \\int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
         \\long sum(int n) { long s = 0; for (int i = 0; i < n; i++) s += i; return s; }
@@ -1692,6 +2072,18 @@ test "_Atomic objects" {
         \\  return __c11_atomic_exchange(&b, x, 5).v[1] == 5 && __c11_atomic_load(&b, 0).v[2] == 3 ? 0 : 4;
         \\}
     , &.{});
+    // In constants they are their values.
+    try runs(
+        \\struct R { char c[3]; constexpr int sum() const { return c[0] + c[1] + c[2]; } }; struct P { int x; long *p; }; long v;
+        \\template <class T> struct atom { mutable _Atomic(T) a; constexpr atom() noexcept(__is_nothrow_constructible(T)) : a(T()) {} constexpr atom(T t) noexcept : a(t) {} };
+        \\constinit _Atomic(R) r = R{{1, 2, 3}}; constinit atom<P> p{P{7, &v}}; constinit atom<R> z; constinit _Atomic(R) rs[2] = {R{{4, 5, 6}}, R{{7, 8, 9}}};
+        \\constexpr int get() { _Atomic(R) x = R{{1, 2, 3}}; R y = x; return y.sum(); } static_assert(get() == 6);
+        \\int main() {
+        \\  if (__c11_atomic_load(&r, 5).sum() != 6 || __c11_atomic_load(&p.a, 5).p != &v || __c11_atomic_load(&p.a, 5).x != 7) return 1;
+        \\  R e = {{4, 5, 6}}; if (!__c11_atomic_compare_exchange_strong(&rs[0], &e, R{{1, 1, 1}}, 5, 5)) return 2;
+        \\  return __c11_atomic_load(&z.a, 0).sum() == 0 && __c11_atomic_load(&rs[1], 0).sum() == 24 && __c11_atomic_load(&rs[0], 0).sum() == 3 ? 0 : 3;
+        \\}
+    , &.{});
     try refused("int main() { int a = 0; return __c11_atomic_load(&a, 5); }", "_Atomic");
 }
 
@@ -1931,15 +2323,123 @@ test "inline assembly for ARM64" {
     , &.{}, .aarch64);
 }
 
+test "asm goto" {
+    // The way out of a block destroys what is in it, and what the text writes is there on every way.
+    try runsOn(talking ++
+        \\struct G { int n; G(int n) : n(n) {} ~G() { note(n); } };
+        \\int main() {
+        \\  int r = 0;
+        \\  { G g(1); asm goto("jmp %l[b]" : : : : a, b); return 1; }
+        \\a: return 2;
+        \\b:
+        \\  { G g(2); asm goto volatile("nop" : : : "memory" : a); note(3); }
+        \\  asm goto("movl %1, %0; jmp %l3" : "+r"(r) : "r"(7) : : c);
+        \\  return 3;
+        \\c: return r - 7;
+        \\}
+    , &.{ 1, 3, 2 }, .x86_64);
+    try runsOn(talking ++
+        \\struct G { int n; G(int n) : n(n) {} ~G() { note(n); } };
+        \\int main() {
+        \\  int r = 0;
+        \\  { G g(1); asm goto("b %l[b]" : : : : a, b); return 1; }
+        \\a: return 2;
+        \\b:
+        \\  asm goto("mov %w0, %w1; b %l2" : "=r"(r) : "r"(7) : : c);
+        \\  return 3;
+        \\c: return r - 7;
+        \\}
+    , &.{1}, .aarch64);
+    try refused("int main() { asm goto(\"nop\" : : : : ); return 0; }", "needs labels");
+}
+
+test "asm with the x87 stack and with two registers for a value" {
+    try runsOn(
+        \\int main() {
+        \\  double a = 3, b = 5, r;
+        \\  asm("fchs" : "=t"(r) : "0"(a));
+        \\  if (r != -3) return 1;
+        \\  asm("fchs" : "=t"(r) : "0"(a), "u"(b));
+        \\  if (r != -3) return 2;
+        \\  asm("fsubp" : "=t"(r) : "0"(a), "u"(b) : "st(1)");
+        \\  if (r != -2) return 3;
+        \\  asm("fchs" : "+t"(a));
+        \\  if (a != -3) return 4;
+        \\  a = 3; asm("fadd %1, %0" : "+t"(a) : "f"(b));
+        \\  if (a != 8) return 6;
+        \\  asm("fld %1\n\tfadd %2, %0" : "=&t"(r) : "f"(a), "f"(b));
+        \\  if (r != 16) return 7;
+        \\  asm("fsub %3, %0" : "=t"(r) : "0"(a), "u"(1.0), "fm"(2.5f));
+        \\  if (r != 5.5) return 8;
+        \\  unsigned __int128 w = ((unsigned __int128)7 << 64) | 9;
+        \\  asm("xchgq %%rax, %%rdx" : "+A"(w));
+        \\  if ((unsigned long)w != 7 || (unsigned long)(w >> 64) != 9) return 5;
+        \\  asm("addq $1, %%rax" : "=A"(w) : "0"(w));
+        \\  return (unsigned long)w != 8;
+        \\}
+    , &.{}, .x86_64);
+    try refused("int main() { double r; asm(\"\" : \"=u\"(r)); return 0; }", "but not the first");
+    try refused("int main() { double r; asm(\"\" : \"=f\"(r)); return 0; }", "needs the constraint 't' or 'u'");
+    try refused("int main() { int r; asm(\"\" : \"=t\"(r)); return 0; }", "floating point number");
+}
+
+test "asm that chooses, and registers with a meaning of their own" {
+    try runsOn(
+        \\int main() {
+        \\  int a = 5, r;
+        \\  // Of `i,r` the first one is only for constants.
+        \\  asm("movl %1, %0" : "=r,r"(r) : "i,r"(a));
+        \\  if (r != 5) return 1;
+        \\  asm("movl %1, %0" : "=r,r"(r) : "i,r"(7));
+        \\  if (r != 7) return 2;
+        \\  register unsigned long long sp asm("rsp"); unsigned long long now;
+        \\  asm("" : "=r"(sp));
+        \\  asm("movq %%rsp, %0" : "=r"(now));
+        \\  if (!sp || sp - now + 4096 > 8192) return 3;
+        \\  asm("movq %1, %0" : "=r"(now) : "r"(sp) : "k1");
+        \\  if (sp - now + 4096 > 8192) return 4;
+        \\  double d = 2, e; asm("movaps %1, %0" : "=Yz"(e) : "x"(d));
+        \\  if (e != 2) return 5;
+        \\  long long x, y, z, w;
+        \\  asm("movq $1, %0; movq $2, %1; movq $3, %2; movq $4, %3" : "=a"(x), "=r"(y), "=r"(z), "=c"(w));
+        \\  return x + 10 * y + 100 * z + 1000 * w != 4321;
+        \\}
+    , &.{}, .x86_64);
+    // Not one register is left for the address of the last one.
+    try runsOn(
+        \\int main() {
+        \\  long long r, m = 9;
+        \\  asm("movq %1, %0" : "=a"(r) : "m"(*&m) : "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  asm("addq %2, %0" : "=a"(r) : "0"(r), "g"(m) : "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  return r != 18;
+        \\}
+    , &.{}, .x86_64);
+    // The frame pointer for something else: it gets its value back, on whatever way the text ends.
+    try runsOn(
+        \\long long all(long long a) {
+        \\  register long long p asm("rbp") = a; long long r, q;
+        \\  asm("movq %%rdi, %%rax; addq %%rsi, %%rax; addq %%rdx, %%rax; addq %%rcx, %%rax; addq %%rbx, %%rax; addq %%rbp, %%rax; movq $0, %%rbp"
+        \\    : "=a"(r) : "D"(1ll), "S"(2ll), "d"(3ll), "c"(4ll), "b"(5ll), "r"(p) : "r8", "r9", "r11", "r12", "r13", "r14", "r15");
+        \\  asm("addq $7, %0" : "+r"(p));
+        \\  asm("movq $3, %%rbp; movq %%rbp, %0" : "=r"(q) : : "rbp");
+        \\  return 100 * r + 10 * q + p; }
+        \\int main() { long long k = 6; k = all(k); return k != 2100 + 30 + 13; }
+    , &.{}, .x86_64);
+    try refused("int main() { register long long s asm(\"rsp\") = 1; asm(\"\" : : \"r\"(s)); return 0; }", "nothing can be put there");
+}
+
 test "inline assembly that is wrong or not supported" {
-    try refused("int main() { int x; __asm__(\"\" : \"=A\"(x)); return x; }", "constraint");
-    try refused("int main() { __asm__(\"nop\" : : : \"rbp\"); return 0; }", "frame pointer");
+    try refused("int main() { int x; __asm__(\"\" : \"=f\"(x)); return x; }", "constraint");
     try refused("int main() { __asm__(\"nop\" : : : \"r77\"); return 0; }", "not known");
     try refused("int n; int main() { __asm__(\"nop\" : : \"i\"(n)); return 0; }", "must be a constant");
     try refused("int main() { int x; __asm__(\"movl %7, %0\" : \"=r\"(x)); return x; }", "asm: ");
     try refused("int main() { const int x = 1; __asm__(\"nop\" : \"=r\"(x)); return x; }", "const");
     try refused("int main() { int x = 1; __asm__(\"nop\" : \"r\"(x)); return x; }", "begins with");
     try refused("int main() { long v[3] = {}; __asm__(\"nop\" : : \"a\"(1), \"a\"(2)); return 0; }", "one register");
+    try refused("int main() { __int128 x = 0; __asm__(\"\" : : \"k\"(x)); return 0; }", "values of 1, 2, 4 or 8 bytes");
+    try refused("int main() { register int x asm(\"k1\") = 1; __asm__(\"\" : : \"r\"(x)); return 0; }", "a variable in this register");
+    try refused("int main() { register int x asm(\"k0\") = 1; __asm__(\"\" : : \"Yk\"(x)); return 0; }", "a variable in this register");
+    try refused("typedef int v __attribute__((vector_size(32))); int main() { register v x asm(\"ymm3\") = {}; __asm__(\"\" : : \"x\"(x) : \"xmm3\"); return 0; }", "more operands than registers");
     try refused("register long x asm(\"r12\"); int main() { return x; }", "outside of functions");
 }
 
@@ -1984,6 +2484,10 @@ test "built-in functions" {
         \\  if (__builtin_memcmp(a, b, 4) || __builtin_strlen(b) != 3) return 1;
         \\  if (__builtin_ctz(40) != 3 || __builtin_popcountll(0xff00ff) != 16) return 2;
         \\  if (__builtin_bswap32(0x01020304) != 0x04030201) return 3;
+        \\  static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(-2) == 2 && __builtin_ffsll(1LL << 40) == 41 && __builtin_parity(7) == 1);
+        \\  int bits = 40, none = 0;
+        \\  if (__builtin_ffs(bits) != 4 || __builtin_ffs(none) != 0 || __builtin_ffsll((long long)bits << 32) != 36 || __builtin_ffsl(none) != 0) return 6;
+        \\  if (__builtin_parity(bits) != 0 || __builtin_parityll(bits + 1) != 1) return 7;
         \\  if (__builtin_is_constant_evaluated()) return 4;
         \\  int n = 3;
         \\  return __builtin_expect(n == 3, 1) ? 0 : 5;
@@ -2492,6 +2996,52 @@ test "attributes for the linker" {
     try std.testing.expectEqual(1, x.bench.log.errors);
 }
 
+test "weak names: attributes and #pragma weak" {
+    var buf: [1 << 16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    outcome_text = &w;
+    defer outcome_text = null;
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\extern "C" int before(int);
+        \\#pragma weak before
+        \\#pragma weak behind
+        \\extern "C" { int behind(int); int strong(int); extern int data __attribute__((weak)); }
+        \\bool is_there = behind != nullptr;
+        \\bool other_there = &data;
+        \\int main() { return (before != nullptr ? before(1) : 2) + (behind ? behind(1) : 3) + strong(1); }
+    , settings[0]));
+    try x.m.finishText();
+    const text = w.buffered();
+    for ([_][]const u8{ "\t.weak before\n", "\t.weak behind\n", "\t.weak data\n" }) |s| try std.testing.expect(std.mem.indexOf(u8, text, s) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\t.weak strong\n") == null);
+    // Both variables get their values when the program runs.
+    try std.testing.expect(x.m.starts != 0);
+    try std.testing.expect(!try x.compile("extern \"C\" int f(); extern \"C\" int g();\n#pragma weak f = g\nint main() { return f(); }", settings[0]));
+}
+
+test "static data with numbers as pointers needs no code" {
+    const x = &outcome;
+    try std.testing.expect(try x.compile(
+        \\typedef void (*handler)(int);
+        \\void *const failed = (void *)-1;
+        \\extern const unsigned long ignore, error;
+        \\const unsigned long ignore = (unsigned long)(handler)1, error = (unsigned long)(handler)-1;
+        \\int number;
+        \\char *bytes = reinterpret_cast<char *>(&number);
+        \\struct S { handler h; void *p; } s = { (handler)1, reinterpret_cast<void *>(16) };
+        \\int main() {
+        \\  if (failed != (void *)-1 || ignore != 1 || error != -1UL) return 1;
+        \\  if (s.h != (handler)1 || (unsigned long)s.p != 16) return 2;
+        \\  *bytes = 1;
+        \\  return number == 0 ? 3 : 0;
+        \\}
+    , settings[0]));
+    try std.testing.expectEqual(@as(u32, 0), x.m.starts);
+    // In a constant expression they are not allowed.
+    try std.testing.expect(!try x.compile("constexpr void *p = (void *)1; int main() { return p != nullptr; }", settings[0]));
+}
+
 test "templates of the compiler" {
     try runs(
         \\template <class T, T... I> struct Seq { static constexpr int n = sizeof...(I); static constexpr int sum = (0 + ... + (int)I); };
@@ -2744,6 +3294,17 @@ test "initializers for members of unnamed unions" {
         \\int main() { int one = 1; A a(one + 1), b(one + 0.5), c((short)one, (short)(one + 6)); return a.n == 2 && b.d == 1.5 && c.a == 1 && c.b == 7 && c.k == 3 ? 0 : 1; }
     , &.{});
     try refused("struct A { union { int a, b; }; A() : a(1), b(2) {} }; int main() { A a; return 0; }", "another member");
+    try refused("struct A { struct { int a, b; }; A() : a(1), b(2), a(3) {} }; int main() { A a; return 0; }", "initialized twice");
+    // A "..." somewhere behind the list: the last of it is read more than once.
+    try runs(
+        \\template <class T> struct A {
+        \\  int k; struct { int a; T b; }; struct { int c; T d; };
+        \\  A(int n); A(int n, int m) : k(n), a(m), b(n + m), c(7), d(8) {}
+        \\};
+        \\template <class T> A<T>::A(int n) : k(n), b(n + 1), c(n + 2), d(n + 3) { a = 4; }
+        \\template <class... Ts> int sum(Ts... x) { return (0 + ... + x); }
+        \\int main() { A<long> a(1), b(2, 3); return a.k + a.a + a.b + a.c + a.d == 14 && b.a == 3 && b.b == 5 && b.c == 7 && b.d == 8 && sum(1, 2) == 3 ? 0 : 1; }
+    , &.{});
 }
 
 test "constraints that say more" {

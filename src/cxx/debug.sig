@@ -1,4 +1,4 @@
-//! @zpm/cxx: what a debugger wants to know, as DWARF 4 in assembly text: the functions of the file
+//! @zpm/cxx: what a debugger wants to know, as DWARF 4 or 5 in assembly text: the functions of the file
 //! with their code, their parameters and variables with the places those have in the frame, the
 //! variables of the program, and every type they lead to. The lines come from the backend, which
 //! writes `.loc` for each instruction (`ir.Inst.loc`); the assembler makes their table.
@@ -10,39 +10,66 @@
 //! What stands in a namespace gets that namespace around it, each time anew: debuggers put those of
 //! the same name together. A class inside of another is written next to it, as `Outer::Inner`. Only
 //! members whose code is in this file are listed in a class, besides its bases and fields. The
-//! variables of all blocks of a function stand in one list. In optimized code only those have a
-//! place that still live in memory.
+//! blocks of a function that have variables stand in it, with the ranges of their code. In optimized
+//! code for x86-64 and ARM64 the optimizer says where a variable is, now here and now there; for the
+//! other processors only those have a place there that still live in memory.
+//!
+//! For Windows the same becomes CodeView: debug_codeview.sig.
 
 const std = @import("std");
 const ir = @import("opt").ir;
+const pdb = @import("pdb");
 const base = @import("base.sig");
 const types = @import("types.sig");
+const blocks_ = @import("blocks.sig");
 const unit = @import("unit.sig");
+const Special = @import("special.sig").Special;
 const lambda = @import("lambda.sig");
 const layout = @import("layout.sig");
 const vtable = @import("vtable.sig");
 const module = @import("module.sig");
 const lower = @import("lower.sig");
 const wasm_calls = @import("wasm_calls.sig");
+const debug_codeview = @import("debug_codeview.sig");
 
 const none = base.none;
 const Error = lower.Error;
 const Type = types.Type;
 const Module = module.Module;
+const dwarf = pdb.dwarf;
+const At = dwarf.At;
+const Entry = dwarf.Entry;
+const Expression = dwarf.Expression;
+/// The code from a label on, and the block it belongs to.
+pub const Mark = pdb.model.Mark;
 
 pub const Place = struct { file: u32, line: u32 };
 
 pub const Config = struct {
     /// Types and variables too, not only functions.
     types: bool = true,
+    /// CodeView, for this kind of processor; null: DWARF.
+    codeview: ?pdb.cv.Cpu = null,
+    /// Of CodeView: who made this, and what `.cv_file` called the files, from number 1 on.
+    producer: []const u8 = "Sig",
+    producer_version: [4]u16 = @splat(0),
+    files: ?*const fn (ctx: *anyopaque) []const []const u8 = null,
+    /// Of DWARF: 4 or 5.
+    version: u16 = 4,
+    /// Where the compiler was started.
+    directory: []const u8 = "",
+    /// The entries go to sections for a file of their own.
+    split: ?dwarf.Split = null,
     ctx: *anyopaque,
     /// The number `.file` gave the file a position is in, and the line; null: it is in none.
     place: *const fn (ctx: *anyopaque, loc: u32) Error!?Place,
 };
 
-const Item = struct {
+pub const Item = struct {
     kind: enum { function, variable },
     decl: u32,
+    /// Of the code of a coroutine: the function that the program has. `decl` is none.
+    body_of: u32 = none,
     link: []const u8,
     external: bool,
     /// Of a function: labels, and its variables in `locals`.
@@ -55,167 +82,34 @@ const Item = struct {
     /// Next one that is a member of the same class.
     next: u32 = none,
     thread_local: bool = false,
+    /// Its blocks in `blocks`, and the symbol of the section others may have too.
+    first_block: u32 = 0,
+    blocks: u32 = 0,
+    group: []const u8 = "",
+    frame_size: ?Frame = null,
 };
+/// What the prologue of a function makes, in bytes.
+pub const Frame = struct { size: u32, saved: u32, reg: u32 };
 
 const Local = struct {
     /// none: `this`.
     decl: u32,
     how: How,
+    block: u32 = 0,
     from: ir.Anchor = .{},
+    /// It is, or is for `behind` its address, so many bytes after the address that is at `from`:
+    /// variables of coroutines.
+    after: u32 = none,
+    /// Of `moving`.
+    pieces: pdb.model.Pieces = .{ .first = 0, .n = 0, .size = 0 },
 
     const How = enum {
         gone,
+        moving,
         there,
         /// There is its address.
         behind,
     };
-};
-
-// Numbers of DWARF.
-const Tag = enum(u8) {
-    array = 0x01,
-    enumeration = 0x04,
-    parameter = 0x05,
-    member = 0x0d,
-    pointer = 0x0f,
-    reference = 0x10,
-    compile_unit = 0x11,
-    structure = 0x13,
-    subroutine = 0x15,
-    @"union" = 0x17,
-    unspecified_parameters = 0x18,
-    inheritance = 0x1c,
-    member_pointer = 0x1f,
-    subrange = 0x21,
-    base = 0x24,
-    constant = 0x26,
-    enumerator = 0x28,
-    subprogram = 0x2e,
-    variable = 0x34,
-    @"volatile" = 0x35,
-    namespace = 0x39,
-    unspecified = 0x3b,
-    rvalue_reference = 0x42,
-    atomic = 0x47,
-};
-const At = enum(u16) {
-    location = 0x02,
-    name = 0x03,
-    byte_size = 0x0b,
-    bit_size = 0x0d,
-    stmt_list = 0x10,
-    low_pc = 0x11,
-    high_pc = 0x12,
-    language = 0x13,
-    const_value = 0x1c,
-    containing_type = 0x1d,
-    accessibility = 0x32,
-    artificial = 0x34,
-    count = 0x37,
-    data_member_location = 0x38,
-    decl_file = 0x3a,
-    decl_line = 0x3b,
-    declaration = 0x3c,
-    encoding = 0x3e,
-    external = 0x3f,
-    frame_base = 0x40,
-    specification = 0x47,
-    type = 0x49,
-    virtuality = 0x4c,
-    ranges = 0x55,
-    data_bit_offset = 0x6b,
-    enum_class = 0x6d,
-    linkage_name = 0x6e,
-    export_symbols = 0x89,
-    vector = 0x2107,
-};
-const op_addr = 0x03;
-const op_deref = 0x06;
-const op_consts = 0x11;
-const op_dup = 0x12;
-const op_fbreg = 0x91;
-const op_stack_value = 0x9f;
-/// Followed by 0 and the number of a local.
-const op_wasm_location = 0xed;
-const op_plus = 0x22;
-const op_breg = 0x70;
-const op_call_frame_cfa = 0x9c;
-
-const Expression = struct {
-    bytes: [32]u8 = undefined,
-    len: u8 = 0,
-    /// The address of this follows.
-    link: ?[]const u8 = null,
-
-    fn byte(x: *Expression, b: u8) void {
-        x.bytes[x.len] = b;
-        x.len += 1;
-    }
-    fn signed(x: *Expression, value: i64) void {
-        var v = value;
-        while (true) {
-            const low: u8 = @intCast(v & 0x7f);
-            v >>= 7;
-            const last = (v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0);
-            x.byte(if (last) low else low | 0x80);
-            if (last) return;
-        }
-    }
-    /// No register that anything counts from has a number above 31.
-    fn at(from: ir.Anchor) Expression {
-        var x: Expression = .{};
-        x.byte(op_breg + @as(u8, @intCast(from.reg)));
-        x.signed(from.off);
-        return x;
-    }
-};
-
-const Value = union(enum) {
-    flag,
-    byte: u8,
-    half: u16,
-    number: u64,
-    signed: i64,
-    text: []const u8,
-    /// Number of a type; declaration of a member.
-    type: u32,
-    member: u32,
-    address: []const u8,
-    /// Bytes between two labels.
-    length: [2][]const u8,
-    offset: []const u8,
-    expression: Expression,
-
-    fn form(v: Value) u32 {
-        return switch (v) {
-            .flag => 0x19,
-            .byte => 0x0b,
-            .half => 0x05,
-            .number => 0x0f,
-            .signed => 0x0d,
-            .text => 0x08,
-            .type, .member => 0x13,
-            .address => 0x01,
-            .length => 0x06,
-            .offset => 0x17,
-            .expression => 0x18,
-        };
-    }
-};
-
-/// One entry before it is written.
-const Entry = struct {
-    tag: Tag,
-    children: bool = false,
-    n: u32 = 0,
-    at: [14]At = undefined,
-    values: [14]Value = undefined,
-
-    fn add(e: *Entry, a: At, v: Value) void {
-        e.at[e.n] = a;
-        e.values[e.n] = v;
-        e.n += 1;
-    }
 };
 
 pub const Debug = struct {
@@ -229,65 +123,187 @@ pub const Debug = struct {
     members: module.Table,
     /// Members whose declaration is written.
     declared: module.Table,
-    /// Shapes of entries: how many words follow, tag * 2 + children, pairs (attribute, form).
-    shapes: base.List(u32),
+    shapes: dwarf.Shapes,
+    /// Of all functions; a function's own number 0 is itself.
+    blocks: base.List(pdb.model.Scope),
+    ranges: base.List(pdb.model.Range),
+    /// Of variables that move.
+    pieces: base.List(pdb.model.Piece),
+    points: base.List(pdb.model.Point),
+    /// What is left of it serves CodeView at the end.
+    arena: *base.Arena,
+    /// Lists of ranges that are written.
+    lists: u32 = 0,
 
     pub fn init(a: *base.Arena, c: Config, k: module.Caps) base.Error!Debug {
         return .{
             .c = c,
+            .arena = a,
             .items = try .init(a, k.globals),
             .locals = try .init(a, k.syms),
             .wanted = try .init(a, k.globals),
             .numbers = try .init(a, k.globals),
             .members = try .init(a, k.globals),
             .declared = try .init(a, k.globals),
-            .shapes = try .init(a, 20_000),
+            .shapes = .{ .words = try a.take(u32, 20_000) },
+            .blocks = try .init(a, k.syms / 2),
+            .ranges = try .init(a, k.syms),
+            .pieces = try .init(a, 2 * @as(usize, k.syms)),
+            .points = try .init(a, 2 * @as(usize, k.syms)),
         };
     }
 
-    /// The code of the function in `l` is written and stands between two labels, which stay.
-    /// `keeps`: the register that has the value of the stack pointer in a function that moves
-    /// that one, for backends that need one.
-    pub fn function(d: *Debug, l: *lower.Lower, start: []const u8, end: []const u8, keeps: ?u32) Error!void {
+    /// Before the optimizer: the variables whose places it shall note.
+    pub fn follow(d: *const Debug, l: *lower.Lower) void {
+        if (!d.c.types) return;
+        // The others print nothing between instructions.
+        l.f.vars.wanted = l.m.arch == .x86_64 or l.m.arch == .aarch64;
+        const slots = l.f.slots[0..l.f.ns];
+        // It has the address of the frame, where most of the others are.
+        if (l.g.what == .coroutine) slots[l.co.frame].name = 1;
+        if (l.this_slot != none) slots[l.this_slot].name = 1;
+        for (l.m.local_list.slice()) |x| switch (x.where) {
+            .slot, .pointer => |s| slots[s].name = 1,
+            .caller => {},
+        };
+    }
+
+    /// What a backend knows about the code of a function. Labels stay.
+    pub const Code = struct {
+        start: []const u8,
+        end: []const u8,
+        /// The register that has the value of the stack pointer in a function that moves that one,
+        /// for backends that need one.
+        keeps: ?u32 = null,
+        /// Where the block changes, in the order of the code.
+        marks: []const Mark = &.{},
+        /// The points of `ir.Func.vars`.
+        points: []const pdb.model.Point = &.{},
+    };
+    /// The code of the function in `l` is written.
+    pub fn function(d: *Debug, l: *lower.Lower, code: Code) Error!void {
         const m = l.m;
         const first = d.locals.len;
         var slots = l.f.slots_at;
         var frame = l.f.frame_at;
-        if (keeps) |g| {
+        if (code.keeps) |g| {
             // Both may be found from the stack pointer.
             if (frame.reg == slots.reg) frame.reg = g;
             slots.reg = g;
         }
-        // The variables of a coroutine are in its frame, which nobody describes yet.
-        const shown = d.c.types and l.g.what != .coroutine;
+        const shown = d.c.types;
+        const framed = l.g.what == .coroutine;
+        const first_block = d.blocks.len;
+        const all = m.blocks.slice();
+        if (shown) for (all) |b| {
+            _ = try d.blocks.add(.{ .parent = b.parent });
+        };
+        if (shown) for (d.blocks.from(first_block), 0..) |*b, i| {
+            b.first = d.ranges.len;
+            // The first is the function.
+            if (i != 0) try pdb.model.rangesOf(d.blocks.from(first_block), @intCast(i), code.marks, code.end, Ranges{ .to = &d.ranges });
+            b.n = d.ranges.len - b.first;
+        };
+        const first_point = d.points.len;
+        if (shown) _ = try d.points.addAll(code.points);
         if (shown and l.this_slot != none) {
-            _ = try d.locals.add(slot(l, none, .there, l.this_slot, slots));
+            _ = try d.locals.add(if (framed) try d.inFrame(l, none, .there, l.this_slot, l.co.this, slots, first_point) else try d.slot(l, none, .there, l.this_slot, slots, first_point));
         }
         if (shown) for (m.local_list.slice()) |x| {
             const y = m.u.decl(x.decl);
-            if (y.name == none or (y.kind != .variable and y.kind != .parameter)) continue;
-            _ = try d.locals.add(switch (x.where) {
-                .slot => |s| slot(l, x.decl, .there, s, slots),
-                .pointer => |s| slot(l, x.decl, if (m.u.types.isRef(y.ty)) .there else .behind, s, slots),
+            // A __block variable moves: nobody describes yet where it is.
+            if (y.name == none or (y.kind != .variable and y.kind != .parameter) or blocks_.isByref(m.u, x.decl)) continue;
+            var place: Local = switch (x.where) {
+                .slot, .pointer => |s| blk: {
+                    const how: Local.How = if (x.where == .pointer and !m.u.types.isRef(y.ty)) .behind else .there;
+                    break :blk if (framed) try d.inFrame(l, x.decl, how, s, x.framed, slots, first_point) else try d.slot(l, x.decl, how, s, slots, first_point);
+                },
                 .caller => |off| .{ .decl = x.decl, .how = if (frame.reg != none) .there else .gone, .from = .{ .reg = frame.reg, .off = frame.off + off } },
-            });
+            };
+            place.block = x.block;
+            _ = try d.locals.add(place);
         };
         _ = try d.items.add(.{
             .kind = .function,
             .decl = if (l.g.what == .function) l.g.decl else none,
+            .body_of = if (framed) l.g.decl else none,
             .link = l.g.link,
             .external = !l.g.isLocal(),
-            .start = start,
-            .end = end,
+            .start = code.start,
+            .end = code.end,
             .first = first,
             .count = d.locals.len - first,
             .frame = if (isWasm(m)) slots.reg else none,
+            .first_block = first_block,
+            .blocks = d.blocks.len - first_block,
+            .group = if (l.g.selectany) l.g.link else "",
+            .frame_size = if (l.f.built) |x| .{ .size = x.size, .saved = x.saved, .reg = slots.reg } else null,
         });
     }
-    fn slot(l: *const lower.Lower, decl: u32, how: Local.How, s: u32, from: ir.Anchor) Local {
+    const Ranges = struct {
+        to: *base.List(pdb.model.Range),
+
+        pub fn add(x: Ranges, r: pdb.model.Range) Error!void {
+            _ = try x.to.add(r);
+        }
+    };
+    const Pieces = struct {
+        d: *Debug,
+        m: *const Module,
+
+        pub fn add(x: Pieces, y: pdb.model.Piece) Error!void {
+            _ = try x.d.pieces.add(y);
+        }
+        pub fn symbol(x: Pieces, s: u32) ?[]const u8 {
+            const y = x.m.syms.at(s);
+            return if (y.kind == .direct and y.link.len != 0) y.link else null;
+        }
+    };
+    fn slot(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, s: u32, from: ir.Anchor, point: u32) Error!Local {
         const x = &l.f.slots[s];
+        if (x.apart) {
+            const first = d.pieces.len;
+            const n = try pdb.model.piecesOf(l.f, s, .{ .reg = from.reg, .off = from.off }, point, Pieces{ .d = d, .m = l.m });
+            if (n == 0) return .{ .decl = decl, .how = .gone };
+            return .{ .decl = decl, .how = .moving, .pieces = .{ .first = first, .n = n, .size = x.size, .behind = how == .behind } };
+        }
+        if (x.at != none) {
+            // Another slot has its address.
+            const y = &l.f.slots[x.at];
+            if (from.reg == none or !y.used or how == .behind) return .{ .decl = decl, .how = .gone };
+            return .{ .decl = decl, .how = .behind, .from = .{ .reg = from.reg, .off = from.off + y.off } };
+        }
         if (from.reg == none or !x.used) return .{ .decl = decl, .how = .gone };
         return .{ .decl = decl, .how = how, .from = .{ .reg = from.reg, .off = from.off + x.off } };
+    }
+    /// The same for a coroutine: `off` bytes into its frame, or none if `s` stays where it is.
+    fn inFrame(d: *Debug, l: *const lower.Lower, decl: u32, how: Local.How, s: u32, off: u32, from: ir.Anchor, point: u32) Error!Local {
+        if (off == none) {
+            // On the stack it is lost when the coroutine stops, and nothing says where that is.
+            if (!l.f.slots[s].apart) return .{ .decl = decl, .how = .gone };
+            return d.slot(l, decl, how, s, from, point);
+        }
+        const x = &l.f.slots[l.co.frame];
+        var y = try d.slot(l, decl, how, l.co.frame, from, point);
+        if (y.how == .moving) {
+            // The pieces are those of the address, and are to be of what is there.
+            for (d.pieces.from(y.pieces.first)) |*p| {
+                const whole = p.off == 0 and p.size >= x.size;
+                const old = p.at;
+                p.at = switch (old) {
+                    .register => |r| .{ .memory = .{ .reg = r, .off = off } },
+                    .memory => |at| .{ .through = .{ .at = at, .off = off } },
+                    .address => |at| .{ .memory = .{ .reg = at.reg, .off = at.off + off } },
+                    // Nobody finds it there.
+                    .value, .symbol, .through => {
+                        p.end = p.start;
+                        continue;
+                    },
+                };
+                if (!whole) p.end = p.start;
+            }
+        } else if (y.how != .gone) y.after = off;
+        return y;
     }
     fn isWasm(m: *const Module) bool {
         return wasm_calls.facts(m) != null;
@@ -295,13 +311,12 @@ pub const Debug = struct {
 
     pub fn variable(d: *Debug, g: *const module.Global) Error!void {
         if (!d.c.types or g.decl == none) return;
-        _ = try d.items.add(.{ .kind = .variable, .decl = g.decl, .link = g.link, .external = !g.isLocal(), .thread_local = g.thread_local });
+        _ = try d.items.add(.{ .kind = .variable, .decl = g.decl, .link = g.link, .external = !g.isLocal(), .thread_local = g.thread_local, .group = if (g.selectany) g.link else "" });
     }
 
     // ---- the sections ----
 
     pub fn write(d: *Debug, m: *Module) Error!void {
-        const l = local(m);
         const u = m.u;
         for (d.items.slice(), 0..) |*x, i| {
             if (x.decl == none) continue;
@@ -309,27 +324,17 @@ pub const Debug = struct {
             if (d.members.get(c)) |old| x.next = old;
             try d.members.put(c, @intCast(i));
         }
-        try section(m, "debug_line");
-        try m.print("{s}debug_line0:\n", .{l});
-        try section(m, "debug_abbrev");
-        try m.print("{s}debug_abbrev0:\n", .{l});
-        try section(m, "debug_ranges");
-        try m.print("{s}debug_ranges0:\n", .{l});
-        for (d.items.slice()) |x| if (x.kind == .function) try m.print("\t{s} {s}, {s}\n", .{ m.wordName(), x.start, x.end });
-        try m.print("\t{s} 0, 0\n", .{m.wordName()});
-
-        try section(m, "debug_info");
-        try m.print("{s}debug_info0:\n\t.long {s}debug_info2-{s}debug_info1\n{s}debug_info1:\n\t.short 4\n", .{ l, l, l, l });
-        try offset(m, "debug_abbrev0");
-        try m.print("\t.byte {d}\n", .{m.wordSize()});
-        var e: Entry = .{ .tag = .compile_unit, .children = true };
-        // C++14; the later ones have no number in this version.
-        e.add(.language, .{ .half = 0x21 });
-        e.add(.name, .{ .text = m.path });
-        e.add(.stmt_list, .{ .offset = "debug_line0" });
-        e.add(.low_pc, .{ .address = "0" });
-        e.add(.ranges, .{ .offset = "debug_ranges0" });
-        try d.put(m, &e);
+        if (d.c.codeview != null) {
+            // The memory for one function is free too.
+            const left = d.arena.left();
+            return debug_codeview.write(d, m, if (left.len > m.mem.len) .{ .mem = left, .commit = d.arena.commit } else .{ .mem = m.mem });
+        }
+        var top: Entry = .{ .tag = .compile_unit, .children = true };
+        top.add(.language, .{ .half = languageOf(&m.u.options, d.c.version) });
+        top.add(.name, .{ .text = m.path });
+        if (d.c.directory.len != 0) top.add(.comp_dir, .{ .text = d.c.directory });
+        const out = try d.sink(m);
+        try out.begin(&top, d.items.slice());
         for (d.items.slice()) |*x| {
             m.work.pos = 0;
             switch (x.kind) {
@@ -343,99 +348,39 @@ pub const Debug = struct {
             m.work.pos = 0;
             try d.typeEntry(m, i);
         }
-        try d.close(m);
-        try m.print("{s}debug_info2:\n", .{l});
-
-        try section(m, "debug_abbrev");
-        var at: u32 = 0;
-        var code: u32 = 1;
-        while (at < d.shapes.len) : (code += 1) {
-            const words = d.shapes.items[at + 1 ..][0..d.shapes.items[at]];
-            at += 1 + @as(u32, @intCast(words.len));
-            try m.print("\t.uleb128 {d}, {d}\n\t.byte {d}\n", .{ code, words[0] >> 1, words[0] & 1 });
-            var k: usize = 1;
-            while (k < words.len) : (k += 2) try m.print("\t.uleb128 {d}, {d}\n", .{ words[k], words[k + 1] });
-            try m.print("\t.byte 0, 0\n", .{});
-        }
-        try m.print("\t.byte 0\n", .{});
+        try out.end();
     }
 
     fn local(m: *const Module) []const u8 {
         return if (m.format == .macho) "L" else ".L";
     }
-    fn section(m: *Module, name: []const u8) Error!void {
-        switch (m.format) {
-            .elf => try m.print("\t.section .{s},\"\",{c}progbits\n", .{ name, m.sigil() }),
-            .coff => try m.print("\t.section .{s},\"dr\"\n", .{name}),
-            .macho => try m.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
-        }
-    }
-    /// The place of `label`, which begins what this file has in its section.
-    fn offset(m: *Module, label: []const u8) Error!void {
-        const l = local(m);
-        switch (m.format) {
-            .elf => try m.print("\t.long {s}{s}\n", .{ l, label }),
-            .coff => try m.print("\t.secrel32 {s}{s}\n", .{ l, label }),
-            .macho => try m.print("\t.long {s}{s}-{s}{s}\n", .{ l, label, l, label }),
-        }
-    }
-    fn string(m: *Module, text: []const u8) Error!void {
-        try m.print("\t.asciz \"", .{});
-        for (text) |c| switch (c) {
-            '"', '\\' => try m.print("\\{c}", .{c}),
-            ' '...'!', '#'...'[', ']'...'~' => try m.print("{c}", .{c}),
-            else => try m.print("\\{o:0>3}", .{c}),
+    fn sink(d: *Debug, m: *Module) Error!dwarf.Sink {
+        return .{
+            .w = m.out orelse return error.Unsupported,
+            .format = switch (m.format) {
+                .elf => .elf,
+                .coff => .coff,
+                .macho => .macho,
+            },
+            .word = @intCast(m.wordSize()),
+            .sigil = m.sigil(),
+            .version = d.c.version,
+            .shapes = &d.shapes,
+            .split = d.c.split,
+            .big = m.u.target.isBig(),
         };
-        try m.print("\"\n", .{});
     }
 
     // ---- entries ----
 
-    /// The number of the shape of `e`.
-    fn shape(d: *Debug, e: *const Entry) Error!u32 {
-        var words: [1 + 2 * 14]u32 = undefined;
-        words[0] = (@as(u32, @backingInt(e.tag)) << 1) | @intFromBool(e.children);
-        for (0..e.n) |k| {
-            words[1 + 2 * k] = @backingInt(e.at[k]);
-            words[2 + 2 * k] = e.values[k].form();
-        }
-        const want = words[0 .. 1 + 2 * e.n];
-        var at: u32 = 0;
-        var code: u32 = 1;
-        while (at < d.shapes.len) : (code += 1) {
-            const n = d.shapes.items[at];
-            if (std.mem.eql(u32, d.shapes.items[at + 1 ..][0..n], want)) return code;
-            at += 1 + n;
-        }
-        _ = try d.shapes.add(@intCast(want.len));
-        _ = try d.shapes.addAll(want);
-        return code;
-    }
     fn put(d: *Debug, m: *Module, e: *const Entry) Error!void {
-        const l = local(m);
-        try m.print("\t.uleb128 {d}\n", .{try d.shape(e)});
-        for (e.values[0..e.n]) |v| switch (v) {
-            .flag => {},
-            .byte => |x| try m.print("\t.byte {d}\n", .{x}),
-            .half => |x| try m.print("\t.short {d}\n", .{x}),
-            .number => |x| try m.print("\t.uleb128 {d}\n", .{x}),
-            .signed => |x| try m.print("\t.sleb128 {d}\n", .{x}),
-            .text => |x| try string(m, x),
-            .type => |x| try m.print("\t.long {s}debug_type{d}-{s}debug_info0\n", .{ l, x, l }),
-            .member => |x| try m.print("\t.long {s}debug_member{d}-{s}debug_info0\n", .{ l, x, l }),
-            .address => |x| try m.print("\t{s} {s}\n", .{ m.wordName(), x }),
-            .length => |x| try m.print("\t.long {s}-{s}\n", .{ x[1], x[0] }),
-            .offset => |x| try offset(m, x),
-            .expression => |*x| {
-                try m.print("\t.uleb128 {d}\n", .{@as(u32, x.len) + if (x.link != null) m.wordSize() else 0});
-                for (x.bytes[0..x.len]) |b| try m.print("\t.byte {d}\n", .{b});
-                if (x.link) |link| try m.print("\t{s} {s}\n", .{ m.wordName(), try m.quoted(link) });
-            },
-        };
+        const out = try d.sink(m);
+        return out.put(e);
     }
     /// The end of what is inside of an entry.
-    fn close(_: *Debug, m: *Module) Error!void {
-        try m.print("\t.byte 0\n", .{});
+    fn close(d: *Debug, m: *Module) Error!void {
+        const out = try d.sink(m);
+        return out.close();
     }
 
     /// Adds the type; `void` has no entry.
@@ -443,7 +388,7 @@ pub const Debug = struct {
         if (m.u.types.kind(ty) == .void and !ty.hasCv()) return;
         e.add(a, .{ .type = try d.numberOf(ty) });
     }
-    fn numberOf(d: *Debug, ty: Type) Error!u32 {
+    pub fn numberOf(d: *Debug, ty: Type) Error!u32 {
         // `restrict` is left out.
         const t: Type = .{ .id = ty.id, .is_const = ty.is_const, .is_volatile = ty.is_volatile };
         if (d.numbers.get(t.raw())) |n| return n;
@@ -502,55 +447,84 @@ pub const Debug = struct {
             try d.placed(&e, u.decl(x.decl).loc);
             if (d.c.types) try d.typed(m, &e, .type, u.types.node(u.decl(x.decl).ty).a);
             if (x.external) e.add(.external, .flag);
+        } else if (x.body_of != none) {
+            depth = try d.enter(m, u.decl(x.body_of).scope);
+            e.add(.name, .{ .text = try functionName(m, x.body_of) });
+            try d.placed(&e, u.decl(x.body_of).loc);
         } else {
             e.add(.name, .{ .text = x.link });
             e.add(.artificial, .flag);
         }
-        // On Mach-O without the underline in front, as debuggers know it.
-        const link = if (m.format == .macho and std.mem.startsWith(u8, x.link, "_")) x.link[1..] else x.link;
+        // Without the underline in front, as debuggers know it.
+        const link = if (m.isPrefixed() and std.mem.startsWith(u8, x.link, "_")) x.link[1..] else x.link;
         e.add(.linkage_name, .{ .text = link });
         e.add(.low_pc, .{ .address = x.start });
         e.add(.high_pc, .{ .length = .{ x.start, x.end } });
-        var frame: Expression = .{};
-        if (!isWasm(m)) frame.byte(op_call_frame_cfa) else if (x.frame != none) {
-            // Five groups of seven bits: the length does not depend on the number.
-            frame.byte(op_wasm_location);
-            frame.byte(0);
-            var n = x.frame;
-            for (0..4) |_| {
-                frame.byte(@as(u8, @intCast(n & 0x7f)) | 0x80);
-                n >>= 7;
-            }
-            frame.byte(@intCast(n));
-            frame.byte(op_stack_value);
-        }
-        if (frame.len != 0) e.add(.frame_base, .{ .expression = frame });
+        if (!isWasm(m)) e.add(.frame_base, .{ .expression = .frameBase() }) else if (x.frame != none) e.add(.frame_base, .{ .expression = .wasmFrameBase(x.frame) });
         try d.put(m, &e);
-        for (d.locals.items[x.first..][0..x.count]) |*y| {
+        try d.block(m, x, 0, 0);
+        try d.close(m);
+        try d.leave(m, depth);
+    }
+    /// The variables of a block and the blocks inside of it.
+    fn block(d: *Debug, m: *Module, x: *const Item, number: u32, depth: u32) Error!void {
+        const u = m.u;
+        const mine = d.locals.items[x.first..][0..x.count];
+        for (mine) |*y| {
+            if (y.block != number) continue;
             const is_param = y.decl == none or u.decl(y.decl).kind == .parameter;
             var z: Entry = .{ .tag = if (is_param) .parameter else .variable };
             if (y.decl == none) {
                 z.add(.name, .{ .text = "this" });
                 z.add(.artificial, .flag);
-                try d.typed(m, &z, .type, try thisType(m, x.decl));
+                try d.typed(m, &z, .type, try thisType(m, if (x.body_of != none) x.body_of else x.decl));
             } else {
                 z.add(.name, .{ .text = u.text(u.decl(y.decl).name) });
                 try d.placed(&z, u.decl(y.decl).loc);
                 try d.typed(m, &z, .type, u.decl(y.decl).ty);
             }
-            if (y.how != .gone) {
-                var p: Expression = .{};
-                if (isWasm(m)) {
-                    p.byte(op_fbreg);
-                    p.signed(y.from.off);
-                } else p = .at(y.from);
-                if (y.how == .behind) p.byte(op_deref);
+            if (y.how == .moving) {
+                const out = try d.sink(m);
+                if (try out.moreLocations(&.{ .path = "", .pieces = d.pieces.slice(), .points = d.points.slice() }, y.pieces)) |n| z.add(.location, .{ .locations = n });
+            } else if (y.how != .gone) {
+                var p: Expression = if (isWasm(m)) .fromFrame(y.from.off) else .at(y.from);
+                if (y.after != none) p.further(y.after);
+                if (y.how == .behind) p.byte(dwarf.op_deref);
                 z.add(.location, .{ .expression = p });
             }
             try d.put(m, &z);
         }
-        try d.close(m);
-        try d.leave(m, depth);
+        // Deeper than anybody looks.
+        if (depth == 200) return;
+        const blocks = d.blocks.items[x.first_block..][0..x.blocks];
+        for (blocks, 0..) |*b, i| {
+            if (i == number or b.parent != number) continue;
+            const inner: u32 = @intCast(i);
+            const shown = for (mine) |*y| {
+                if (y.block == inner) break true;
+            } else false;
+            // One without variables is not shown: what is in it stands in the one around.
+            if (!shown) {
+                try d.block(m, x, inner, depth + 1);
+                continue;
+            }
+            // Nothing is left of its code.
+            if (b.n == 0) continue;
+            const ranges = d.ranges.items[b.first..][0..b.n];
+            var e: Entry = .{ .tag = .lexical_block, .children = true };
+            if (ranges.len == 1) {
+                e.add(.low_pc, .{ .address = ranges[0].start });
+                e.add(.high_pc, .{ .length = .{ ranges[0].start, ranges[0].end } });
+            } else {
+                d.lists += 1;
+                const out = try d.sink(m);
+                try out.moreRanges(d.lists, ranges);
+                e.add(.ranges, .{ .ranges = d.lists });
+            }
+            try d.put(m, &e);
+            try d.block(m, x, inner, depth + 1);
+            try d.close(m);
+        }
     }
 
     fn variableEntry(d: *Debug, m: *Module, x: *const Item) Error!void {
@@ -572,7 +546,7 @@ pub const Debug = struct {
         // Where the variables of a thread are the assembler cannot say.
         if (!x.thread_local or !m.hasThreads()) {
             var p: Expression = .{ .link = x.link };
-            p.byte(op_addr);
+            p.byte(dwarf.op_addr);
             e.add(.location, .{ .expression = p });
         }
         try d.put(m, &e);
@@ -580,7 +554,7 @@ pub const Debug = struct {
     }
 
     /// What `this` is in member function `f`.
-    fn thisType(m: *Module, f: u32) Error!Type {
+    pub fn thisType(m: *Module, f: u32) Error!Type {
         const u = m.u;
         if (f == none) return u.types.pointer(.basic(.void));
         var t = u.decl(u.memberOf(f).?).ty;
@@ -650,7 +624,7 @@ pub const Debug = struct {
 
     // ---- types ----
 
-    fn sizeOf(m: *Module, ty: Type) Error!?u64 {
+    pub fn sizeOf(m: *Module, ty: Type) Error!?u64 {
         m.u.log.quiet += 1;
         defer m.u.log.quiet -= 1;
         const z = layout.sizeOf(m.u, ty, 0) catch |e| return if (e == error.NoSpace) e else null;
@@ -687,6 +661,11 @@ pub const Debug = struct {
                 };
                 e.add(.byte_size, .{ .byte = @intCast(m.wordSize()) });
                 try d.typed(m, &e, .type, n.a);
+            },
+            .other_pointer => {
+                e.tag = .pointer;
+                e.add(.byte_size, .{ .byte = @intCast(12 - m.wordSize()) });
+                try d.typed(m, &e, .type, t.pointee(n.a));
             },
             .atomic => {
                 e.tag = .atomic;
@@ -785,16 +764,19 @@ pub const Debug = struct {
                 const b = u.basesOf(decl)[k];
                 var z: Entry = .{ .tag = .inheritance };
                 try d.typed(m, &z, .type, b.ty.bare());
-                if (b.virtual) {
+                if (b.virtual and u.target.msvc()) {
+                    // A table says where it is, whose numbers have a sign: the debugger is not told.
+                    z.add(.virtuality, .{ .byte = 1 });
+                } else if (b.virtual) {
                     // The vtable says where it is.
                     var p: Expression = .{};
-                    p.byte(op_dup);
-                    p.byte(op_deref);
-                    p.byte(op_consts);
+                    p.byte(dwarf.op_dup);
+                    p.byte(dwarf.op_deref);
+                    p.byte(dwarf.op_consts);
                     p.signed(try vtable.basePlace(m.p, decl, b.class));
-                    p.byte(op_plus);
-                    p.byte(op_deref);
-                    p.byte(op_plus);
+                    p.byte(dwarf.op_plus);
+                    p.byte(dwarf.op_deref);
+                    p.byte(dwarf.op_plus);
                     z.add(.data_member_location, .{ .expression = p });
                     z.add(.virtuality, .{ .byte = 1 });
                 } else z.add(.data_member_location, .{ .number = b.offset });
@@ -839,6 +821,23 @@ pub const Debug = struct {
     }
 };
 
+/// The number of the language. DWARF 4 has none for the later versions of C and C++, and DWARF 5
+/// none for those behind C17 and C++20.
+fn languageOf(o: *const @import("features.sig").Options, version: u32) u16 {
+    if (o.objc) return if (o.c) 0x10 else 0x11;
+    if (!o.c) return if (version < 5) 0x21 else 0x2b;
+    if (o.old == .c90) return 0x01;
+    if (o.old == .c99 or version < 5) return 0x0c;
+    return if (o.standard < 17) 0x1d else 0x2c;
+}
+
+test "the number of the language" {
+    try std.testing.expectEqual(@as(u16, 0x21), languageOf(&.{}, 4));
+    try std.testing.expectEqual(@as(u16, 0x0c), languageOf(&.{ .c = true, .standard = 17 }, 4));
+    try std.testing.expectEqual(@as(u16, 0x2c), languageOf(&.{ .c = true, .standard = 17 }, 5));
+    try std.testing.expectEqual(@as(u16, 0x01), languageOf(&.{ .c = true, .standard = 11, .old = .c90 }, 5));
+}
+
 // ---- names ----
 
 const Writer = std.Io.Writer;
@@ -850,7 +849,7 @@ fn finished(m: *Module, w: *const Writer) []const u8 {
 fn room(m: *Module) Writer {
     return .fixed(m.work.mem[m.work.pos..]);
 }
-fn typeName(m: *Module, ty: Type) Error![]const u8 {
+pub fn typeName(m: *Module, ty: Type) Error![]const u8 {
     var w = room(m);
     writeType(m.u, &w, ty, 0) catch return error.NoSpace;
     return finished(m, &w);
@@ -868,7 +867,7 @@ fn functionName(m: *Module, f: u32) Error![]const u8 {
     return finished(m, &w);
 }
 
-fn writeFunction(u: *const unit.Unit, w: *Writer, f: u32) Writer.Error!void {
+pub fn writeFunction(u: *const unit.Unit, w: *Writer, f: u32) Writer.Error!void {
     switch (u.funcOf(f).role) {
         .constructor => return writeName(u, w, u.memberOf(f).?, 0),
         .destructor => {
@@ -883,7 +882,7 @@ fn writeFunction(u: *const unit.Unit, w: *Writer, f: u32) Writer.Error!void {
     }
 }
 /// Without what it is in; an instance of a template with the arguments.
-fn writeName(u: *const unit.Unit, w: *Writer, d: u32, depth: u32) Writer.Error!void {
+pub fn writeName(u: *const unit.Unit, w: *Writer, d: u32, depth: u32) Writer.Error!void {
     const x = u.decl(d);
     if (x.kind == .class and u.classOf(d).lambda) return w.writeAll("(lambda)");
     try w.writeAll(if (x.name == none) "(unnamed)" else u.text(x.name));
@@ -896,7 +895,7 @@ fn writeName(u: *const unit.Unit, w: *Writer, d: u32, depth: u32) Writer.Error!v
     try w.writeByte('>');
 }
 /// `ns::Class::`; without `spaces` only the classes.
-fn writeOwner(u: *const unit.Unit, w: *Writer, s: u32, spaces: bool, depth: u32) Writer.Error!void {
+pub fn writeOwner(u: *const unit.Unit, w: *Writer, s: u32, spaces: bool, depth: u32) Writer.Error!void {
     if (s == none or depth > 40) return;
     const x = u.scope(s);
     try writeOwner(u, w, x.parent, spaces, depth + 1);
@@ -942,7 +941,7 @@ fn writeArgs(u: *const unit.Unit, w: *Writer, list: types.Args, first: *bool, de
         }
     }
 }
-fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.Error!void {
+pub fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.Error!void {
     if (depth > 40) return w.writeAll("...");
     const t = &u.types;
     const n = t.node(ty);
@@ -999,6 +998,10 @@ fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.Error
             try writeType(u, w, n.a, depth + 1);
             try w.writeByte(')');
         },
+        .special => {
+            var buf: [40]u8 = undefined;
+            try w.writeAll(Special.of(n.b).name(&buf));
+        },
         .bitint => try w.print("{s}_BitInt({d})", .{ if (n.flags.unsigned) "unsigned " else "", n.b }),
         else => try w.writeAll(switch (n.kind) {
             .void => "void",
@@ -1021,6 +1024,8 @@ fn writeType(u: *const unit.Unit, w: *Writer, ty: Type, depth: u32) Writer.Error
             .int128 => "__int128",
             .uint128 => "unsigned __int128",
             .float16 => "_Float16",
+            .fp16 => "__fp16",
+            .bf16 => "__bf16",
             .float => "float",
             .double => "double",
             .ldouble => "long double",

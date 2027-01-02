@@ -11,6 +11,7 @@ const types = @import("types.sig");
 const unit = @import("unit.sig");
 const lookup = @import("lookup.sig");
 const parser = @import("parser.sig");
+const access = @import("access.sig");
 const constant = @import("constant.sig");
 const traits = @import("traits.sig");
 const template = @import("template.sig");
@@ -69,6 +70,7 @@ fn typeOf(p: *Parser, hidden: u32, i: u32, n: u32) Error!Type {
         count += 1;
     }
     if (count != n) return p.failAt(where, "the class has another number of members", none);
+    if (memberOf(u, c, i)) |f| try access.ask(p, .{ .d = f, .naming = u.classType(ty).?, .object = u.classType(ty).?, .where = where });
     if (t.isRef(found)) return found;
     return t.withCv(found, ty.is_const and !u.decl(memberOf(u, c, i).?).flags.mutable, ty.is_volatile);
 }
@@ -131,7 +133,7 @@ fn ofTuple(p: *Parser, hidden: u32, mark: u32, n: u32) Error!void {
 /// Member `name` of `std::outer<args>`.
 fn insideOf(p: *Parser, outer: []const u8, args: []const types.Arg, name: []const u8, where: u32) Error!u32 {
     const u = p.u;
-    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(outer), lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(outer), lookup.anything, .any);
     const d = f.one(u);
     u.stack.len = f.mark;
     if (d == none or u.decl(d).kind != .template) return p.failAt(where, "taking a tuple apart needs <tuple>", none);

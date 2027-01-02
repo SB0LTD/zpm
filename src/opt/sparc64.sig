@@ -87,6 +87,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     pub fn small(c: Config) bool {
         return c.model != .v9;
@@ -1126,6 +1128,18 @@ fn E(comptime Sink: type) type {
                 try e.three(.save, sp, sp, t0);
             }
             try e.frame(.window);
+            const pages = e.size & ~@as(i64, 4095);
+            if (e.conf.probe and pages != 0) {
+                try e.addImm(t0, sp, e.conf.bias() + pages);
+                try e.addImm(t1, sp, e.conf.bias());
+                if (pages != e.size) try e.imm(.lduw, g0, t0, 0);
+                try e.imm(.add, t0, t0, -4096);
+                try e.imm(.lduw, g0, t0, 0);
+                try e.three(.subcc, g0, t0, t1);
+                var m: M = .{ .op = if (e.conf.model == .v8) .bicc else .bpcc, .c = condOf(.ne, false), .to = -3 };
+                if (m.op == .bpcc) m.cc = codes(e.f.ptr);
+                try e.jump(m);
+            }
             if (e.realign != 0) {
                 // The stack pointer is always one that a window can be stored at.
                 try e.imm(.add, t0, sp, e.conf.bias());
@@ -1611,8 +1625,9 @@ fn E(comptime Sink: type) type {
                         try e.held(.{ .op = .unimp, .imm = c.pop });
                     }
                     if (e.place(v)) |p| try e.push(p, .{ .reg = try e.arrives(c.ret[0]) }, register(f, ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = try e.arrives(c.ret[1]) }, register(f, f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = try e.arrives(c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, register(f, f.insts[other].ty));
                     }
                     try e.flush();
                 },

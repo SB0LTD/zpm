@@ -69,6 +69,8 @@ pub const Config = struct {
     /// Nothing but the body: no frame, no return, every register as it comes. A body that needs
     /// more is `error.Unsupported`.
     naked: bool = false,
+    /// A large frame touches every page of the stack in turn, so that a full one is noticed.
+    probe: bool = false,
 
     fn has(c: Config, x: as.Ext) bool {
         return switch (x) {
@@ -866,6 +868,15 @@ fn E(comptime Sink: type) type {
                 try e.frame(.{ .cfa = .{ .reg = sp, .off = area + e.size } });
                 if (e.first == 16) try e.frame(.sp);
             }
+            const whole = e.size & ~@as(i64, 4095);
+            if (e.conf.probe and whole != 0) {
+                try e.addImm(t1, sp, whole);
+                if (whole != e.size) try e.access(.lg, t0, t1, 0, 0);
+                try e.addImm(t1, t1, -4096);
+                try e.access(.lg, t0, t1, 0, 0);
+                // Not equal.
+                try e.out(.{ .op = .cgrj, .a = t1, .b = sp, .c = 6, .to = -2 });
+            }
             // Zeros into its lowest bits.
             if (e.realign != 0) try e.imm(.nill, sp, 0x1_0000 - @as(i64, e.realign));
             if (e.conf.frame and e.record and e.slots >= area) try e.access(.stg, fp, sp, 0, 0);
@@ -1370,8 +1381,9 @@ fn E(comptime Sink: type) type {
                     if (late) try e.two(.lgr, t1, lr);
                     if (i.a != none) try e.two(.basr, lr, lr) else try e.out(.{ .op = .call, .aux = i.aux });
                     if (e.place(v)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, whole64(ty));
-                    if (i.next != none and f.insts[i.next].op == .callres) {
-                        if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, whole64(f.insts[i.next].ty));
+                    var other = i.next;
+                    while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                        if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, whole64(f.insts[other].ty));
                     }
                     try e.flush();
                 },

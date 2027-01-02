@@ -14,9 +14,11 @@ const sel = @import("select.sig");
 const ra = @import("regalloc.sig");
 const emit = @import("emit.sig");
 const split64 = @import("split64.sig");
+const softfloat = @import("softfloat.sig");
 pub const as = @import("x86_32_asm.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
+const x86_vector = @import("x86_vector.sig");
 const Error = ir.Error;
 const Ty = ir.Ty;
 const V = ir.V;
@@ -46,6 +48,8 @@ pub const Config = struct {
     saved_gp: u32 = (1 << as.ebx) | (1 << as.esi) | (1 << as.edi),
     saved_sse: u32 = 0,
     sse41: bool = false,
+    /// `.x86` is written with VEX, and vectors may have 32 bytes.
+    avx: bool = false,
     popcnt: bool = false,
     lzcnt: bool = false,
     bmi: bool = false,
@@ -56,6 +60,12 @@ pub const Config = struct {
     pop: u32 = 0,
     /// Nothing is put around the body, which then may not need a frame.
     naked: bool = false,
+    /// The function, its landing pads, and what follows its calls if they may return again
+    /// (`twice`) begin with `endbr`.
+    landing: bool = false,
+    twice: bool = false,
+    /// Only general registers may be used.
+    general: bool = false,
     /// How each symbol is reached; those past the end are absolute.
     how: []const as.How = &.{},
     /// Receives the operation there is no code for when the function is refused because of one.
@@ -81,6 +91,7 @@ pub const Frame = struct {
 
 /// Everything after the machine-independent passes. `sink` has label(block) and inst(as.M).
 pub fn generate(f: *Func, s: *Scratch, conf: Config, sink: anytype) !Frame {
+    if (conf.general and softfloat.hasFloats(f)) return error.Unsupported;
     try select(f, s, &conf);
     const r = try ra.For(Target).run(f, s, conf);
     return run(f, s, conf, &r, sink);
@@ -129,9 +140,10 @@ pub const Target = struct {
         return false;
     }
     /// Operands read after the result's register, or one of the fixed ones, has been written.
-    pub fn isLate(f: *const Func, v: V, k: u32, _: Conf) bool {
+    pub fn isLate(f: *const Func, v: V, k: u32, conf: Conf) bool {
         const i = &f.insts[v];
         return switch (i.op) {
+            .x86 => x86_vector.isLate(i.aux, k, conf.avx),
             .sub, .sbb, .fsub, .fdiv, .fmin, .fmax => k >= 1,
             .add, .adc, .mul, .@"and", .@"or", .xor, .fadd, .fmul => i.flags.mem and k >= 1,
             .udiv, .sdiv, .urem, .srem, .mulhu, .mulhs => k == 1,
@@ -157,7 +169,7 @@ pub const Target = struct {
     }
 
     /// Registers that instructions insist on, and copies worth saving.
-    pub fn constraints(r: *ra.Ra, _: Conf) Error!void {
+    pub fn constraints(r: *ra.Ra, conf: Conf) Error!void {
         const f = r.f;
         for (f.rpo[0..f.nr]) |b| {
             const w = ra.freq(f, b);
@@ -194,6 +206,7 @@ pub const Target = struct {
                         both(r, v, i.a, w);
                         if ((i.op.commutes() or i.op == .adc) and i.b != none and !i.flags.mem) both(r, v, i.b, w * 0.9);
                     },
+                    .x86 => if (x86_vector.isTied(i.aux, conf.avx)) both(r, v, i.a, w),
                     else => {},
                 }
             }
@@ -213,7 +226,7 @@ fn isBoth(i: *const ir.Inst) bool {
 
 pub fn select(f: *Func, s: *Scratch, conf: *const Config) Error!void {
     if (f.ptr != .i32) return error.Unsupported;
-    try atomics(f);
+    try atomics(f, conf.general);
     try split64.run(f, s);
     const mark = s.pos;
     defer s.pos = mark;
@@ -309,13 +322,23 @@ fn readsFlags(f: *const Func, v0: V) bool {
 
 /// 8-byte atomics, before 64-bit integers are split. A vector register reads or writes 8 bytes
 /// at once; the others are cmpxchg8b, whose operands wait in slots: b holds what is expected
-/// and receives what was there, c the operand.
-fn atomics(f: *Func) Error!void {
+/// and receives what was there, c the operand. If only general registers may be used, that reads
+/// and writes too: a comparison with 0 that would write 0, and an exchange.
+fn atomics(f: *Func, general: bool) Error!void {
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) {
-            const i = f.insts[v];
+            var i = f.insts[v];
             if (i.ty != .i64) continue;
+            if (general and i.flags.ordered and (i.op == .load or i.op == .store)) {
+                if (i.b != none or i.imm != 0) i.a = try f.before(v, .{ .op = .lea, .ty = .i32, .a = i.a, .b = i.b, .scale = i.scale, .imm = i.imm });
+                i.b = none;
+                if (i.op == .load) {
+                    i.op = .cas;
+                    i.b = try f.iconst(v, .i64, 0);
+                    i.c = i.b;
+                } else i.op = .swap;
+            }
             switch (i.op) {
                 // Where the second half comes back; the front end may name only the first.
                 .call => {
@@ -836,6 +859,11 @@ fn E(comptime Sink: type) type {
                         try e.out(.{ .op = .store, .ty = m.ty, .a = s, .b = mem(d) }),
                     .imm => |x| try e.out(.{ .op = .store, .ty = m.ty, .b = mem(d), .imm = x }),
                     .mem => |x| {
+                        if (m.ty.size() == 4 and e.conf.general) {
+                            // The first counts from the stack pointer as it was, the second as it is again.
+                            try e.out(.{ .op = .push, .b = mem(x) });
+                            return e.out(.{ .op = .pop, .b = mem(d) });
+                        }
                         if (m.ty.size() >= 4) {
                             const ty = shape(m.ty);
                             try e.out(.{ .op = .fload, .ty = ty, .d = x7, .b = mem(x) });
@@ -871,6 +899,30 @@ fn E(comptime Sink: type) type {
             try e.out(.{ .op = .xchg, .d = x, .a = y });
             return true;
         }
+        /// Exchanges two places of which one or both are in memory, where no vector register may help.
+        pub fn swap(e: *Self, x: Place, y: Place, ty: Ty) !bool {
+            if (!e.conf.general or ty.size() != 4) return false;
+            if (x == .mem and y == .mem) {
+                try e.out(.{ .op = .push, .b = mem(x.mem) });
+                try e.out(.{ .op = .push, .b = mem(deeper(y.mem)) });
+                try e.out(.{ .op = .pop, .b = mem(deeper(x.mem)) });
+                try e.out(.{ .op = .pop, .b = mem(y.mem) });
+                return true;
+            }
+            const g = if (x == .reg) x.reg else if (y == .reg) y.reg else return false;
+            const m = if (x == .mem) x.mem else if (y == .mem) y.mem else return false;
+            if (g >= vec) return false;
+            try e.out(.{ .op = .push, .b = .{ .reg = g } });
+            try e.out(.{ .op = .mov, .d = g, .b = mem(deeper(m)) });
+            try e.out(.{ .op = .pop, .b = mem(m) });
+            return true;
+        }
+        /// `m` while there are 4 more bytes on the stack.
+        fn deeper(m0: emit.Mem) emit.Mem {
+            var m = m0;
+            if (m.base == as.esp) m.disp += 4;
+            return m;
+        }
         fn place(e: *Self, v: V) ?Place {
             if (e.r.reg[v] != ra.no_reg) return .{ .reg = e.r.reg[v] };
             if (e.r.slot[v] != none) return .{ .mem = e.slotMem(e.r.slot[v], 0) };
@@ -891,6 +943,7 @@ fn E(comptime Sink: type) type {
         }
 
         fn enter(e: *Self) !void {
+            if (e.conf.landing) try e.out(.{ .op = .endbr });
             try e.out(.{ .op = .push, .b = .{ .reg = as.ebp } });
             try e.out(.{ .op = .mov, .d = as.ebp, .b = .{ .reg = as.esp } });
             for (0..8) |g| if ((e.frame.saved_gp >> @intCast(g)) & 1 != 0) try e.out(.{ .op = .push, .b = .{ .reg = @intCast(g) } });
@@ -1275,8 +1328,20 @@ fn E(comptime Sink: type) type {
                     try e.out(.{ .op = .ret, .imm = e.conf.pop });
                 },
                 .trap => try e.out(.{ .op = .ud2 }),
+                .x86 => {
+                    var o: x86_vector.Bytes = .{};
+                    var r: x86_vector.Regs = .{ .d = numbered(d), .a = numbered(try e.reg(i.a)) };
+                    if (i.b != none) r.b = numbered(try e.reg(i.b));
+                    if (i.c != none) r.c = numbered(try e.reg(i.c));
+                    try x86_vector.write(&o, .of(i.aux), i.imm, r, .{ .vex = e.conf.avx, .long = false, .s1 = numbered(x6), .s2 = numbered(x7) });
+                    if (o.n != 0) try e.out(.{ .op = .bytes, .ty = i.ty, .d = d, .aux = i.aux, .bytes = &o });
+                },
                 else => return error.Unsupported,
             }
+        }
+        /// A register as x86_vector.sig numbers it.
+        fn numbered(g: u8) u8 {
+            return if (g >= vec) g - vec + 16 else g;
         }
         /// Atomics on 8 bytes; the slots b (what was there) and c (the operand).
         fn eight(e: *Self, i: *const ir.Inst) !void {
@@ -1349,6 +1414,7 @@ fn E(comptime Sink: type) type {
                 try e.flush();
                 try e.out(.{ .op = .call, .b = if (fast) mem(wait) else .{ .reg = t } });
             }
+            if (e.conf.landing and e.conf.twice) try e.out(.{ .op = .endbr });
             // The callee took its arguments off; this frame keeps the room.
             if (c.pop != 0) try e.grow(-@as(i32, @intCast(c.pop)));
             k = 0;
@@ -1358,8 +1424,9 @@ fn E(comptime Sink: type) type {
             if (to) |p| {
                 try e.push(p, .{ .reg = ra.regOf(Target, c.ret[0]) }, emit.spillTy(i.ty));
             } else if (c.ret[0] == top) try e.out(.{ .op = .fstp });
-            if (i.next != none and f.insts[i.next].op == .callres) {
-                if (e.place(i.next)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.ret[1]) }, emit.spillTy(f.insts[i.next].ty));
+            var other = i.next;
+            while (other != none and f.insts[other].op == .callres) : (other = f.insts[other].next) {
+                if (e.place(other)) |p| try e.push(p, .{ .reg = ra.regOf(Target, c.place(1 + @as(usize, @intCast(f.insts[other].imm)))) }, emit.spillTy(f.insts[other].ty));
             }
             try e.flush();
         }
@@ -1407,6 +1474,16 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (lay.has_call) need = @max(need, conf.call_align);
     var frame: Frame = .{ .size = size, .realign = 0, .saved_gp = if (conf.naked) 0 else r.used_gp & conf.saved_gp };
     if (size != lay.size) frame.saved_gp |= 1 << as.ebx;
+    // cmpxchg8b wants a half in ebx, where no value may ever have been.
+    if (!conf.naked) for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+            .cas, .swap, .fetchadd => if (isEight(&f.insts[v])) {
+                frame.saved_gp |= conf.saved_gp & (1 << as.ebx);
+            },
+            else => {},
+        };
+    };
     if (size + 256 >= far) {
         // The loop counts in edi, which has to be this function's own.
         if ((conf.saved_gp >> as.edi) & 1 == 0) return error.Unsupported;
@@ -1427,10 +1504,14 @@ pub fn run(f: *Func, s: *Scratch, conf: Config, r: *const ra.Result, sink: anyty
     if (conf.naked and (frame.size != 0 or frame.realign != 0 or frame.saved_gp != 0)) return error.Unsupported;
     f.slots_at = .{ .reg = as.esp };
     f.frame_at = if (conf.naked) .{} else .{ .reg = as.ebp };
+    const pushed = 4 * @as(u32, @popCount(frame.saved_gp));
+    f.built = if (conf.naked) null else .{ .size = 4 + pushed + frame.size, .saved = pushed };
+    const pads: []const bool = if (conf.landing) try emit.landingPads(f, s) else &.{};
     if (!conf.naked) try e.enter();
     for (f.rpo[0..f.nr], 0..) |b, n| {
         if (fwd[b] != b) continue;
         try sink.label(b);
+        if (conf.landing and pads[b]) try e.out(.{ .op = .endbr });
         if (b == 0) {
             var v = f.blocks[0].first;
             while (v != none and f.insts[v].op == .param) : (v = f.insts[v].next) {

@@ -152,7 +152,7 @@ fn moving(p: *Parser, e: u32) Error!u32 {
 /// The class `std::name<args>`.
 fn inStd(p: *Parser, name: []const u8, args: []const types.Arg, where: u32) Error!u32 {
     const u = p.u;
-    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(name), lookup.no_limit, .any);
+    const f = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern(name), lookup.anything, .any);
     const d = f.one(u);
     u.stack.len = f.mark;
     if (d == none or u.decl(d).kind != .template) return p.failAt(where, "a coroutine needs <coroutine>", none);
@@ -209,7 +209,7 @@ fn allocation(p: *Parser, y: *unit.Coroutine, class: u32, names: []const u32, ca
         const f = try convert.resolve(p, .{ .candidates = u.stack.from(mark), .args = args[0..n], .where = where }, new);
         u.tree(made).* = try check.callFunction(p, f, args[0..n], where);
     } else if (can_fail) {
-        const nothrow = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern("nothrow"), lookup.no_limit, .any);
+        const nothrow = try lookup.inNamespace(u, u.std_scope, try u.symbols.intern("nothrow"), lookup.anything, .any);
         const v = nothrow.one(u);
         u.stack.len = nothrow.mark;
         if (v == none) return p.failAt(where, "this coroutine needs <new>", none);

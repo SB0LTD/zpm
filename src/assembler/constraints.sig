@@ -86,6 +86,10 @@ pub const Alternative = struct {
     immediate: ?Immediate = null,
     /// A constant address.
     symbol: bool = false,
+    /// PowerPC: one of the 32 registers for vectors of 16 bytes.
+    wide: bool = false,
+    /// Registers for vectors that have no bit in `registers`: all of RISC-V's, v16 to v31 of z/Architecture.
+    beside: u32 = 0,
     /// `?` and `!`: better not.
     cost: u8 = 0,
 };
@@ -167,18 +171,23 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
         'r' => merge(&a.registers, .{ .general = allGeneral(arch) }),
         'p' => merge(&a.registers, .{ .general = allGeneral(arch) }),
         else => {
-            const used = switch (arch) {
+            const used: usize = switch (arch) {
                 .x86_64, .x86 => x86(a, text[i..], arch == .x86_64),
                 .aarch64 => armLetter(a, text[i..]),
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
                 .s390x => zLetter(a, text[i..]),
                 .mips, .mipsel, .mips64, .mips64el => mipsLetter(a, text[i..]),
-                .loongarch64 => loongarchLetter(a, text[i..]),
+                .loongarch64, .loongarch32 => loongarchLetter(a, text[i..]),
                 .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
                 .sparc64, .sparc => sparcLetter(a, text[i..]),
                 .avr => avrLetter(a, text[i..]),
                 .m68k => m68kLetter(a, text[i..]),
+                // The lower half of a register: `w1`.
+                .bpfel, .bpfeb => if (text[i] == 'w') blk: {
+                    a.registers.general |= allGeneral(arch);
+                    break :blk 1;
+                } else 0,
                 .wasm32, .wasm64 => 0,
             };
             if (used == 0) return fail(diag, "unknown constraint '{s}'", .{text});
@@ -215,7 +224,7 @@ fn allGeneral(arch: Arch) u32 {
         // $0, $at, $26 to $29 have their uses.
         .mips, .mipsel, .mips64, .mips64el => 0xc3ff_fffc,
         // zero, tp, sp and r21
-        .loongarch64 => 0xffdf_fff2,
+        .loongarch64, .loongarch32 => 0xffdf_fff2,
         // Without sp and pc.
         .arm, .thumb => 0x5fff,
         // r1, r2 and r13 have a purpose of their own.
@@ -227,6 +236,8 @@ fn allGeneral(arch: Arch) u32 {
         .avr => 0xcfff_fffc,
         // Not d1 and a1, which the compiler needs on the way, the frame and the stack.
         .m68k => m68k_general,
+        // r0 is where the compiler works, r10 the frame.
+        .bpfel, .bpfeb => 0x3fe,
         // Locals: as many as there are operands.
         .wasm32, .wasm64 => 0xffff_ffff,
     };
@@ -358,6 +369,29 @@ fn riscvLetter(a: *Alternative, t: []const u8) usize {
     switch (t[0]) {
         'f' => a.registers.vector |= 0xffff_ffff,
         'A' => a.memory = true,
+        'v' => {
+            // A register for vectors: any one, not v0, or v0 as the mask.
+            if (t.len < 2) return 0;
+            a.beside |= switch (t[1]) {
+                'r' => 0xffff_ffff,
+                'd' => 0xffff_fffe,
+                'm' => 1,
+                else => return 0,
+            };
+            return 2;
+        },
+        // An even register and the next one.
+        'R' => a.registers.general |= 0xffff_ffe2,
+        'c' => {
+            // Those that the short instructions know.
+            if (t.len < 2) return 0;
+            switch (t[1]) {
+                'r', 'R' => a.registers.general |= 0xff00,
+                'f' => a.registers.vector |= 0xff00,
+                else => return 0,
+            }
+            return 2;
+        },
         'S' => a.symbol = true,
         'I' => a.immediate = range(-2048, 2047),
         'J' => a.immediate = range(0, 0),
@@ -476,6 +510,11 @@ fn zLetter(a: *Alternative, t: []const u8) usize {
         'a' => a.registers.general |= 0x7ffe,
         'd' => a.registers.general |= 0x7fff,
         'f' => a.registers.vector |= 0xffff,
+        // The first half of them has the registers for floats in it.
+        'v' => {
+            a.registers.vector |= 0xffff;
+            a.beside |= 0xffff_0000;
+        },
         'Q', 'R', 'S', 'T' => a.memory = true,
         'I' => a.immediate = range(0, 255),
         'J' => a.immediate = range(0, 4095),
@@ -492,8 +531,17 @@ fn ppcLetter(a: *Alternative, t: []const u8) usize {
         // As a base register 0 means nothing.
         'b' => a.registers.general |= 0xffff_dff8,
         'f', 'd' => a.registers.vector |= 0xffff_ffff,
-        'Q' => a.memory = true,
+        'v' => a.wide = true,
+        'w' => {
+            // Any register of VSX: those for floats are the first half of them.
+            if (t.len < 2 or std.mem.indexOfScalar(u8, "adfsw", t[1]) == null) return 0;
+            a.wide = true;
+            a.registers.vector |= 0xffff_ffff;
+            return 2;
+        },
+        'Q', 'Y' => a.memory = true,
         'Z' => a.memory = true,
+        'L' => a.immediate = null,
         'I' => a.immediate = range(-0x8000, 0x7fff),
         'K' => a.immediate = range(0, 0xffff),
         'M' => a.immediate = range(32, 63),
@@ -536,6 +584,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         },
         .riscv64, .riscv32 => {
             const n = @import("riscv.sig").dwarf(name) orelse return null;
+            if (n > 63) return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
         },
@@ -558,7 +607,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
                 else => null,
             };
         },
-        .loongarch64 => {
+        .loongarch64, .loongarch32 => {
             const n = @import("loongarch.sig").dwarf(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };
@@ -571,6 +620,10 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
         .avr => {
             const s = @import("avr.sig");
             const n = s.register(name) orelse s.pointer(name) orelse return null;
+            return .{ .general = @as(u32, 1) << @intCast(n) };
+        },
+        .bpfel, .bpfeb => {
+            const n = @import("bpf.sig").register(name) orelse return null;
             return .{ .general = @as(u32, 1) << @intCast(n) };
         },
         .m68k => {
@@ -731,6 +784,9 @@ test "letters" {
     try testing.expect((try parse("I", .thumb, &diag)).buffer[0].immediate.?.fits(0xff00ff));
     try testing.expectEqual(@as(u32, 1 << 7), (try parse("{r7}", .thumb, &diag)).buffer[0].registers.general);
     try testing.expectEqual(@as(u32, 1 << 9), (try parse("{d9}", .arm, &diag)).buffer[0].registers.vector);
+    try testing.expectEqual(@as(u32, 1), (try parse("vm", .riscv64, &diag)).buffer[0].beside);
+    try testing.expectEqual(@as(u32, 0xffff_0000), (try parse("=v", .s390x, &diag)).buffer[0].beside);
+    try testing.expectError(error.Invalid, parse("v", .riscv64, &diag));
     try testing.expectError(error.Invalid, parse("h", .x86_64, &diag));
     try testing.expectError(error.Invalid, parse("{rax", .x86_64, &diag));
 }

@@ -2,12 +2,13 @@
 //!
 //! `data_size` is where a derived class or a [[no_unique_address]] member may put its own data:
 //! the padding at the end of a class that is no POD is used again. Bit-fields for Windows follow
-//! Microsoft's rules, as GCC does there.
+//! Microsoft's rules, as GCC does there. Classes for Visual C++ are laid out by ms_layout.sig.
 
 const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const ms_layout = @import("ms_layout.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -17,8 +18,14 @@ const Size = types.Types.Size;
 
 /// Of a complete type; an error at `loc` for the others.
 pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
+    var z = try ownSize(u, t, loc);
+    if (t.loose != .none) z.alignment = @min(z.alignment, t.loose.bytes());
+    return z;
+}
+fn ownSize(u: *Unit, t: Type, loc: u32) Error!Size {
     if (u.types.scalarSize(t)) |z| return z;
     switch (u.types.kind(t)) {
+        .member_ptr => return ms_layout.memberPointer(u, t),
         .array => {
             const n = u.types.node(t).*;
             if (n.flags.unknown) return u.fail(loc, "an array of unknown length has no size", none);
@@ -40,8 +47,8 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             try layOut(u, d);
             return .{ .size = c.size, .alignment = c.full_align };
         },
-        .func => return u.fail(loc, "a function has no size", none),
-        .void => return u.fail(loc, "void has no size", none),
+        // GNU C steps over them as over bytes.
+        .func, .void => if (u.options.c) return .{ .size = 1, .alignment = 1 } else return u.fail(loc, if (u.types.kind(t) == .func) "a function has no size" else "void has no size", none),
         .atomic => {
             // Of a class: as large and aligned as an integer that holds it.
             const e = try sizeOf(u, u.types.node(t).a, loc);
@@ -49,6 +56,7 @@ pub fn sizeOf(u: *Unit, t: Type, loc: u32) Error!Size {
             const n = std.math.ceilPowerOfTwoAssert(u32, @intCast(e.size));
             return .{ .size = n, .alignment = if (n <= u.target.atomicAlign()) @max(e.alignment, n) else e.alignment };
         },
+        .special => return u.fail(loc, "this type has no size that is known before the program runs: that is not possible here, or not supported yet", none),
         .vector, .complex => return u.fail(loc, "a vector or complex number of this type is not supported", none),
         else => return u.fail(loc, "the size of this type is not known", none),
     }
@@ -178,6 +186,8 @@ fn placeField(s: *State, f: u32) Error!void {
         z = try sizeOf(u, u.types.node(d.ty).a, d.loc);
         z.size = 0;
     } else z = try sizeOf(u, d.ty, d.loc);
+    if (x.type_align != 0) z.alignment = x.type_align;
+    // It takes that of the type away, not one that the member itself has.
     if (s.c.is_packed) z.alignment = 1;
     z.alignment = @max(z.alignment, d.alignment);
     if (s.c.pack != 0) z.alignment = @min(z.alignment, s.c.pack);
@@ -216,7 +226,7 @@ fn placeBits(s: *State, d: *unit.Decl, x: *unit.Field, is_union: bool) Error!voi
     const z = try sizeOf(u, d.ty, d.loc);
     const tbits: u32 = @intCast(z.size * 8);
     if (x.bits > tbits) return u.fail(d.loc, "a bit-field wider than its type is not supported", none);
-    var a = z.alignment;
+    var a = if (x.type_align != 0) x.type_align else z.alignment;
     if (s.c.is_packed) a = 1;
     a = @max(a, d.alignment);
     if (s.c.pack != 0) a = @min(a, s.c.pack);
@@ -265,7 +275,7 @@ fn placeBits(s: *State, d: *unit.Decl, x: *unit.Field, is_union: bool) Error!voi
     }
     if (is_union) s.bits = 0;
     // It may not cross a border of its type.
-    if (s.bits % (@as(u64, a) * 8) + x.bits > tbits) s.bits = alignUp(s.bits, a * 8);
+    if (u.target.arch != .avr and s.bits % (@as(u64, a) * 8) + x.bits > tbits) s.bits = alignUp(s.bits, a * 8);
     const first = s.bits;
     // The unit it is read with: of its type's size and alignment, when that holds it.
     const u_at = (first / 8) / z.alignment * z.alignment;
@@ -373,6 +383,11 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
         empty = empty and holds_nothing;
     }
     c.empty = empty;
+    if (u.target.msvc()) {
+        try ms_layout.place(u, class);
+        c.laid_out = true;
+        return;
+    }
 
     var s: State = .{ .u = u, .class = class, .c = c, .empties = .{ .mark = mark, .limit = limit } };
 
@@ -435,7 +450,8 @@ pub fn layOut(u: *Unit, class: u32) Error!void {
 
     // A POD keeps the padding at its end for itself. Apple's ARM64 asks for a POD of C++11.
     const pod11 = c.trivial_copy and c.trivial_destructor and c.standard_layout and !c.has_default_init and !c.has_user_constructor;
-    const keeps = if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
+    // The instance variables of a class below begin behind the last one of this.
+    const keeps = if (c.objc != none) false else if (u.target.os == .macos and u.target.arch == .aarch64) pod11 else c.pod;
     c.nv_align = s.alignment;
     c.nv_size = if (keeps) alignUp(@max(s.size, 1), s.alignment) else s.size;
     if (keeps) s.setData(c.nv_size);
@@ -498,36 +514,66 @@ fn claimAll(u: *Unit, s: *State, class: u32) Error!void {
     u.stack.len = vs + @as(u32, @intCast(places.len));
 }
 
-/// `meets` against the bases and members placed before the stack had `end` entries, and against
-/// the virtual bases already placed.
+/// `meets` for a virtual base `d` against the bases and members placed before the stack had `end`
+/// entries, and against the virtual bases already placed.
 fn meetsBelow(s: *State, d: u32, at: u64, end: u32, places: u32) Error!bool {
+    if (s.empties.limit == 0) return false;
+    return eachEmpty(s, d, at, Taken{ .s = s, .end = end, .places = places });
+}
+
+/// Asks `x.at` about every empty subobject of a base of class `d` at `at`, up to the first yes.
+fn eachEmpty(s: *const State, d: u32, at: u64, x: anytype) bool {
     const u = s.u;
     const c = u.classOf(d);
-    if (s.empties.limit == 0) return false;
-    if (c.empty) {
-        const all = u.stack.items[s.empties.mark..end];
-        var i: usize = 0;
-        while (i + 2 < all.len) : (i += 3) {
-            if (all[i] == d and all[i + 1] == @as(u32, @truncate(at)) and all[i + 2] == @as(u32, @truncate(at >> 32))) return true;
-        }
-        const others = u.stack.from(places);
-        i = 0;
-        while (i + 2 < others.len) : (i += 3) {
-            if (holds(u, others[i], others[i + 1] | (@as(u64, others[i + 2]) << 32), d, at)) return true;
+    if (!c.empty and (c.empty_limit == 0 or at >= s.empties.limit)) return false;
+    if (c.empty and x.at(d, at)) return true;
+    for (u.basesOf(d)) |b| if (!b.virtual and eachEmpty(s, b.class, at + b.offset, x)) return true;
+    for (u.fieldsOf(d)) |f| {
+        var t = u.decl(f).ty;
+        var n: u64 = 1;
+        while (u.types.kind(t) == .array and !u.types.node(t).flags.unknown) : (t = u.types.node(t).a) n *|= u.types.arrayLen(t);
+        const e = u.classType(t) orelse continue;
+        const k = u.classOf(e);
+        const from = at + u.fieldOf(f).offset;
+        var i: u64 = 0;
+        while (i < n and from + i * k.size < s.empties.limit) : (i += 1) {
+            if (eachEmpty(s, e, from + i * k.size, x)) return true;
+            for (0..k.nvbases) |v| {
+                const w = u.extra.items[k.vbases + 3 * v ..][0..3];
+                if (eachEmpty(s, w[0], from + i * k.size + (w[1] | (@as(u64, w[2]) << 32)), x)) return true;
+            }
         }
     }
-    for (u.basesOf(d)) |b| if (!b.virtual) {
-        if (try meetsBelow(s, b.class, at + b.offset, end, places)) return true;
-    };
     return false;
 }
 
-/// Whether an object of class `w` at `w_at` has a base of class `d` at `at`, or is one.
-fn holds(u: *const Unit, w: u32, w_at: u64, d: u32, at: u64) bool {
-    if (w == d and w_at == at) return true;
-    for (u.basesOf(w)) |b| if (!b.virtual and holds(u, b.class, w_at + b.offset, d, at)) return true;
-    return false;
-}
+/// Whether an empty class has its place already.
+const Taken = struct {
+    s: *const State,
+    end: u32,
+    places: u32,
+
+    fn at(x: Taken, d: u32, off: u64) bool {
+        const u = x.s.u;
+        const all = u.stack.items[x.s.empties.mark..x.end];
+        var i: usize = 0;
+        while (i + 2 < all.len) : (i += 3) if (all[i] == d and (all[i + 1] | (@as(u64, all[i + 2]) << 32)) == off) return true;
+        const others = u.stack.from(x.places);
+        i = 0;
+        while (i + 2 < others.len) : (i += 3) {
+            if (eachEmpty(x.s, others[i], others[i + 1] | (@as(u64, others[i + 2]) << 32), Same{ .d = d, .off = off })) return true;
+        }
+        return false;
+    }
+};
+const Same = struct {
+    d: u32,
+    off: u64,
+
+    fn at(x: Same, d: u32, off: u64) bool {
+        return x.d == d and x.off == off;
+    }
+};
 
 /// Where a base is in an object. `through`: the last virtual base on the way: its place is known
 /// only at run time when the object may be a part of a larger one.
@@ -697,6 +743,12 @@ test "virtual bases" {
     const both = try m.class(&.{ e1, e2 }, &.{}, .{});
     try m.expect(both, 2, 1, 2);
     try std.testing.expect((try findBase(&u, both, e)).?.ambiguous);
+    // An empty virtual base goes behind the member of another that has its type.
+    const em = try m.class(&.{}, &.{u.decl(e).ty}, .{});
+    u.fieldOf(u.fieldsOf(em)[0]).no_unique_address = true;
+    const v1 = try m.class(&.{ em, e }, &.{}, .{ .virt = true });
+    try std.testing.expectEqual(@as(u64, 0), (try findBase(&u, v1, em)).?.offset);
+    try std.testing.expect((try findBase(&u, v1, e)).?.offset != 0);
 }
 
 test "bit-fields" {

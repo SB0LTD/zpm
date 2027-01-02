@@ -9,6 +9,7 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const floatImm64 = @import("arm64_asm.sig").floatImm;
+const vectors = @import("arm32_vector.sig");
 const Error = ir.Error;
 const Ty = ir.Ty;
 const none = ir.none;
@@ -138,6 +139,8 @@ pub const Op = enum(u8) {
     /// 8 bytes of a register to 8 bytes of another, of either file: imm bit 0 the upper ones of d,
     /// bit 1 of a.
     vword,
+    /// imm: an index of arm32_vector.sig, shift: its number, a, b, c: its operands
+    machine,
 };
 
 pub const Cond = enum(u4) { eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al };
@@ -332,6 +335,7 @@ fn neon(m: M) Error!?u32 {
         .vadd, .vsub, .vmul, .vfma, .vneg, .vabs, .ldr, .str => if (m.ty.isVec()) try vector(m) else return null,
         .vand, .vorr, .veor, .vbsl, .vshl, .vshr, .vsar, .vsmin, .vsmax, .vumin, .vumax, .vceq, .vcgt, .vcge => try vector(m),
         .vzero => 0xf2800010 | all | atD(try quadOf(m.d)),
+        .machine => try vectors.encode(m.imm, m.d, m.a, m.b, m.c, m.shift),
         .vdup_lane => blk: {
             const q: u32 = if (m.d >= quad) all else 0;
             const lane: u32 = @intCast(m.imm & 3);
@@ -414,6 +418,8 @@ fn vector(m: M) Error!u32 {
 /// The same instruction in Thumb.
 fn neonThumb(x: u32) u32 {
     if (x >> 24 == 0xf4) return 0xf9000000 | (x & 0xffffff);
+    // Moves from and to general registers, and what came later, are the same in both.
+    if (x >> 25 != 0xf2 >> 1) return x;
     return 0xef000000 | (((x >> 24) & 1) << 28) | (x & 0xffffff);
 }
 

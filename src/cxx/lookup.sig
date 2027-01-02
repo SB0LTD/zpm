@@ -12,6 +12,7 @@ const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
 const unit = @import("unit.sig");
+const modules = @import("modules.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -33,6 +34,8 @@ pub const Found = struct {
     ambiguous: bool = false,
     /// The class or namespace scope they are from.
     scope: u32 = none,
+    /// The class they were looked for in, bases included: access is judged from there (access.sig).
+    naming: u32 = none,
 
     pub fn items(f: Found, u: *const Unit) []u32 {
         return u.stack.from(f.mark);
@@ -48,9 +51,13 @@ pub const Found = struct {
 };
 
 pub const no_limit: u32 = none;
+/// Without one either, and whatever module is being read: for what the compiler itself needs of std.
+pub const anything: u32 = none - 1;
 
 fn passes(u: *const Unit, d: u32, filter: Filter) bool {
     const k = u.decl(d).kind;
+    // In C the names behind `struct` and `enum` are apart from all others.
+    if (u.options.c and filter == .types) return k == .class or k == .enumeration;
     return switch (filter) {
         .any => true,
         .types => u.isType(d) or k == .template,
@@ -63,6 +70,11 @@ fn push(u: *Unit, mark: u32, d: u32) Error!void {
     if (std.mem.indexOfScalar(u32, u.stack.from(mark), d) == null) _ = try u.stack.add(d);
 }
 
+/// Whether the class or enumeration with the same name as `d` cannot be seen beside it.
+fn hides(u: *const Unit, d: u32) bool {
+    return !u.isType(d) or (u.options.c and u.decl(d).kind == .alias);
+}
+
 /// The members of one scope named `name`, without bases and other namespaces. Says whether there are any.
 pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32) Error!bool {
     const before = u.stack.len;
@@ -70,15 +82,17 @@ pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32
     // its arguments, are made anew by every instantiation.
     const k = u.scope(s).kind;
     const late = limit != no_limit and (k == .global or k == .namespace);
+    const some = u.mods != null and limit != anything and (k == .global or k == .namespace);
     var d = u.named(s, name);
     while (d != none) : (d = u.decl(d).next) {
         const x = u.decl(d);
         if (x.flags.hidden or (late and d > limit)) continue;
+        if (some and !modules.visible(u, d)) continue;
         const t = u.target_of(d);
         if (passes(u, t, filter)) try push(u, mark, t);
     }
-    // The name of a class is a member of it.
-    if (u.scope(s).kind == .class) {
+    // The name of a class is a member of it, but not in C.
+    if (u.scope(s).kind == .class and !u.options.c) {
         const c = u.scope(s).decl;
         if (u.decl(c).name == name and filter != .namespaces and before == u.stack.len) try push(u, mark, c);
     }
@@ -87,12 +101,12 @@ pub fn direct(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32
     if (filter == .any) {
         const xs = u.stack.from(before);
         var others = false;
-        for (xs) |x| if (!u.isType(x)) {
+        for (xs) |x| if (hides(u, x)) {
             others = true;
         };
         if (others) {
             var n: u32 = before;
-            for (xs) |x| if (!u.isType(x)) {
+            for (xs) |x| if (hides(u, x)) {
                 u.stack.items[n] = x;
                 n += 1;
             };
@@ -135,6 +149,7 @@ fn inSpace(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter, mark: u32, s
     var l = u.scope(s).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         if (try inSpace(u, k.scope, name, limit, filter, mark, seen)) found = true;
     }
     return found;
@@ -152,12 +167,22 @@ fn isMixed(u: *const Unit, xs: []const u32) bool {
     return false;
 }
 
+/// Declarations of one type in several namespaces are one entity ([namespace.udir]): one of them stays.
+fn sameType(u: *Unit, mark: u32) bool {
+    const xs = u.stack.from(mark);
+    const ty = u.decl(u.target_of(xs[0])).ty;
+    if (ty == types.no_type) return false;
+    for (xs) |x| if (!u.isType(x) or u.decl(u.target_of(x)).ty != ty) return false;
+    u.stack.len = mark + 1;
+    return true;
+}
+
 /// `space::name`
 pub fn inNamespace(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter) Error!Found {
     var f: Found = .{ .mark = u.stack.len, .scope = s };
     var seen: Visited = .{};
     _ = try inSpace(u, s, name, limit, filter, f.mark, &seen);
-    f.ambiguous = isMixed(u, f.items(u));
+    f.ambiguous = isMixed(u, f.items(u)) and !sameType(u, f.mark);
     return f;
 }
 
@@ -177,7 +202,7 @@ fn declaring(u: *Unit, class: u32, name: Sym, filter: Filter, mark: u32, depth: 
 
 /// `object.name`, `Class::name`
 pub fn inClass(u: *Unit, class: u32, name: Sym, filter: Filter) Error!Found {
-    var f: Found = .{ .mark = u.stack.len };
+    var f: Found = .{ .mark = u.stack.len, .naming = class };
     // The common case first.
     if (try direct(u, u.decl(class).inner, name, no_limit, filter, f.mark)) {
         f.scope = u.decl(class).inner;
@@ -250,6 +275,8 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
         const x = u.scope(s).*;
         f.scope = s;
         if (x.kind == .class) {
+            // The members of a struct of C are only seen behind `.` and `->`: `struct { T T; T b; }`.
+            if (u.options.c and u.classOf(x.decl).objc == none) continue;
             const c = try inClass(u, x.decl, name, filter);
             if (c.any(u)) return c;
             continue;
@@ -259,6 +286,7 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
         var l = x.links;
         while (l != none) : (l = u.links.at(l).next) {
             const k = u.links.at(l).*;
+            if (!modules.follows(u, k.by)) continue;
             if (k.inline_child) try addInner(u, &directives, &nd, k.scope) else try addDirective(u, &directives, &nd, k.scope, s);
         }
         var found = if (is_space) try withInline(u, s, name, limit, filter, f.mark) else try direct(u, s, name, limit, filter, f.mark);
@@ -266,7 +294,7 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
             if ((d.at == s or isInlineIn(u, d.at, s)) and try withInline(u, d.space, name, limit, filter, f.mark)) found = true;
         };
         if (found) {
-            f.ambiguous = isMixed(u, f.items(u));
+            f.ambiguous = isMixed(u, f.items(u)) and !sameType(u, f.mark);
             return f;
         }
     }
@@ -279,6 +307,7 @@ fn addInner(u: *const Unit, list: *[64]Directive, n: *u32, space: u32) Error!voi
     var l = u.scope(space).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         if (k.inline_child) try addInner(u, list, n, k.scope) else try addDirective(u, list, n, k.scope, space);
     }
 }
@@ -302,6 +331,7 @@ fn addDirective(u: *const Unit, list: *[64]Directive, n: *u32, space: u32, from:
     var l = u.scope(space).links;
     while (l != none) : (l = u.links.at(l).next) {
         const k = u.links.at(l).*;
+        if (!modules.follows(u, k.by)) continue;
         try addDirective(u, list, n, k.scope, if (k.inline_child) space else from);
     }
 }
@@ -311,7 +341,16 @@ fn addDirective(u: *const Unit, list: *[64]Directive, n: *u32, space: u32, from:
 const Associated = struct {
     spaces: Visited = .{},
     classes: Visited = .{},
+    /// The modules that classes and enumerations among them are attached to.
+    modules: [16]Sym = undefined,
+    nmodules: u32 = 0,
 
+    fn module(a: *Associated, u: *const Unit, d: u32) void {
+        const y = modules.attachedTo(u, d);
+        if (y == none or a.nmodules == a.modules.len or std.mem.indexOfScalar(Sym, a.modules[0..a.nmodules], y) != null) return;
+        a.modules[a.nmodules] = y;
+        a.nmodules += 1;
+    }
     fn space(a: *Associated, u: *const Unit, from: u32) Error!void {
         var s = u.namespaceAround(from);
         // The whole set of inline namespaces belongs together.
@@ -326,6 +365,7 @@ const Associated = struct {
 
     fn class(a: *Associated, u: *const Unit, d: u32) Error!void {
         if (!try a.classes.enter(d)) return;
+        a.module(u, d);
         try a.space(u, u.decl(d).scope);
         if (u.memberOf(d)) |outer| {
             _ = try a.classes.enter(outer);
@@ -336,6 +376,7 @@ const Associated = struct {
     /// Of a base its namespace counts, but not its template arguments.
     fn baseClass(a: *Associated, u: *const Unit, d: u32) Error!void {
         if (!try a.classes.enter(d)) return;
+        a.module(u, d);
         try a.space(u, u.decl(d).scope);
         for (u.basesOf(d)) |b| if (b.class != none) try a.baseClass(u, b.class);
     }
@@ -350,7 +391,7 @@ const Associated = struct {
     fn ofType(a: *Associated, u: *const Unit, t: types.Type) Error!void {
         const n = u.types.node(t);
         switch (n.kind) {
-            .pointer, .lref, .rref, .array, .atomic, .complex, .vector => try a.ofType(u, n.a),
+            .pointer, .lref, .rref, .array, .atomic, .other_pointer, .complex, .vector => try a.ofType(u, n.a),
             .member_ptr => {
                 try a.ofType(u, u.types.memberClass(t));
                 try a.ofType(u, n.a);
@@ -361,6 +402,7 @@ const Associated = struct {
             },
             .record => try a.class(u, n.b),
             .enum_ => {
+                a.module(u, n.b);
                 try a.space(u, u.decl(n.b).scope);
                 if (u.memberOf(n.b)) |outer| {
                     _ = try a.classes.enter(outer);
@@ -386,6 +428,7 @@ pub fn byArguments(u: *Unit, name: Sym, args: []const types.Type, mark: u32) Err
             if (!is_function) continue;
             // A friend that is declared nowhere else belongs to its class; `b` is the class.
             if (x.flags.hidden and std.mem.indexOfScalar(u32, a.classes.list[0..a.classes.n], x.b) == null) continue;
+            if (!x.flags.hidden and !modules.visibleToCall(u, d, a.modules[0..a.nmodules])) continue;
             try push(u, mark, t);
         }
     }

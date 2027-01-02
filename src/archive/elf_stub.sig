@@ -41,10 +41,15 @@ pub const Symbol = struct {
     /// `name@@version` rather than `name@version`.
     default: bool = true,
     size: u32 = 0,
-    /// Bytes it takes in its section, at least `size`.
-    space: u32 = 0,
+    /// Bytes it takes in its section; null: its size. With none the next symbol is at the same
+    /// place, as another name of the same thing.
+    space: ?u32 = null,
     /// A power of two.
     alignment: u32 = 1,
+
+    fn taken(s: *const Symbol) u32 {
+        return s.space orelse @max(s.size, 1);
+    }
 };
 
 pub const Options = struct {
@@ -134,7 +139,7 @@ fn layout(o: Options) Error!Layout {
             .undefined => continue,
         };
         aligns[slot] = @max(aligns[slot], s.alignment);
-        sizes[slot] = alignUp(sizes[slot], s.alignment) + @max(s.space, s.size, 1);
+        sizes[slot] = alignUp(sizes[slot], s.alignment) + s.taken();
     }
 
     var l: Layout = undefined;
@@ -313,7 +318,7 @@ pub fn write(o: Options, buf: []u8) Error![]u8 {
         };
         if (slot) |k| {
             value = alignUp(next[k], s.alignment);
-            next[k] = value + @max(s.space, s.size, 1);
+            next[k] = value + s.taken();
         }
         const bind: u8 = if (s.weak) 2 else 1;
         w.pos = @intCast(l.get(.dynsym).off + index * symsize);
@@ -487,7 +492,10 @@ pub fn parse(text: []const u8, versions: []const []const u8, symbols: []Symbol) 
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        if (line[0] != '.') {
+        // A name may start with a dot as well: FreeBSD has `.mcount`.
+        const labels = !defined and line.len > label.len and line[label.len] == ':' and
+            std.mem.startsWith(u8, line, label);
+        if (labels or line[0] != '.') {
             const colon = std.mem.indexOf(u8, line, ": ") orelse return error.InvalidStub;
             if (defined or !std.mem.eql(u8, line[0..colon], label)) return error.InvalidStub;
             defined = true;
@@ -626,6 +634,8 @@ test "parse stub directives" {
 
     try std.testing.expectError(error.NoSpaceLeft, parse(test_text, &test_versions, storage[0..3]));
     try std.testing.expectError(error.UnknownVersion, parse(test_text, test_versions[0..1], &storage));
+    const dotted = try parse(".globl .mcount\n.type .mcount, %function\n.mcount: .quad 0\n", &.{}, &storage);
+    try std.testing.expect(std.mem.eql(u8, dotted[0].name, ".mcount") and dotted[0].kind == .function);
     try std.testing.expectError(error.InvalidStub, parse("foo: .quad 0\n", &.{}, &storage));
     try std.testing.expectError(error.InvalidStub, parse(".globl foo\nfoo: nop\n", &.{}, &storage));
 }
@@ -681,4 +691,43 @@ test "a stub reads back" {
             try std.testing.expect(value % s.alignment == 0);
         }
     };
+}
+
+test "two names of one variable" {
+    const text =
+        \\.data
+        \\.balign 8
+        \\.globl a
+        \\.type a, %object
+        \\.size a, 8
+        \\a: .fill 8, 1, 0
+        \\.globl __environ
+        \\.type __environ, %object
+        \\.size __environ, 8
+        \\__environ: .fill 0, 1, 0
+        \\.globl environ
+        \\.type environ, %object
+        \\.size environ, 8
+        \\environ: .fill 8, 1, 0
+        \\
+    ;
+    var storage: [3]Symbol = undefined;
+    const symbols = try parse(text, &.{}, &storage);
+    try std.testing.expectEqual(@as(u32, 8), symbols[0].taken());
+    try std.testing.expectEqual(@as(u32, 0), symbols[1].taken());
+    var buf: [4096]u8 align(8) = undefined;
+    const file = try write(.{
+        .class = .elf64,
+        .endian = .little,
+        .machine = 62,
+        .soname = "libc.so.6",
+        .versions = &.{},
+        .symbols = symbols,
+    }, &buf);
+    const headers: usize = @intCast(std.mem.readInt(u64, file[40..48], .little));
+    const dynsym: usize = @intCast(std.mem.readInt(u64, file[headers + 64 * @as(usize, @backingInt(Section.dynsym)) + 24 ..][0..8], .little));
+    var values: [3]u64 = undefined;
+    for (&values, 1..) |*value, i| value.* = std.mem.readInt(u64, file[dynsym + 24 * i + 8 ..][0..8], .little);
+    try std.testing.expectEqual(values[1], values[2]);
+    try std.testing.expectEqual(values[0] + 8, values[1]);
 }

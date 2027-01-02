@@ -9,12 +9,15 @@
 const std = @import("std");
 const ir = @import("ir.sig");
 const cfg = @import("cfg.sig");
+const variables = @import("variables.sig");
+const x86_vector = @import("x86_vector.sig");
 const Func = ir.Func;
 const Scratch = ir.Scratch;
 const Error = ir.Error;
 const V = ir.V;
 const B = ir.B;
 const none = ir.none;
+const placement = @import("placement.sig");
 
 pub const rax = 0;
 pub const rcx = 1;
@@ -33,8 +36,10 @@ const use_at = 0;
 pub const late = 1;
 pub const def_at = 2;
 const step = 4;
+/// The second such register, where no vector register may be used.
+pub const scratch_two = 11;
 
-const Seg = struct { start: u32, end: u32, next: u32 };
+pub const Seg = struct { start: u32, end: u32, next: u32 };
 const Tie = struct { with: V, reg: u8, weight: f32, next: u32 };
 
 pub const Result = struct {
@@ -44,6 +49,8 @@ pub const Result = struct {
     slot: []u32,
     used_gp: u32,
     used_sse: u32,
+    /// When which value was where.
+    live: variables.Live = .{},
 };
 
 pub const Config = Conf;
@@ -53,6 +60,8 @@ const Conf = struct {
     saved_sse: u32 = 0,
     bmi2: bool = false,
     avx: bool = false,
+    /// Only general registers may be used: `scratch_two` holds what is copied from memory to memory.
+    general: bool = false,
 };
 
 pub const Ra = struct {
@@ -84,7 +93,10 @@ pub const Ra = struct {
         r.nties += 1;
     }
     fn free(r: *const Ra, reg: u32, v: V) bool {
-        const map = r.busy[reg];
+        return r.apartFrom(r.busy[reg], v);
+    }
+    /// Whether nothing of `v` is in `map`.
+    fn apartFrom(r: *const Ra, map: []const u64, v: V) bool {
         var k = r.seg[v];
         while (k != none) : (k = r.segs[k].next) {
             const g = r.segs[k];
@@ -104,7 +116,17 @@ pub const Ra = struct {
             var t = r.tie[m];
             while (t != none) : (t = r.ties[t].next) {
                 const g = if (r.ties[t].with == none) r.ties[t].reg else reg[r.ties[t].with];
-                if (g != no_reg) score[g] += r.ties[t].weight;
+                if (g != no_reg) {
+                    score[g] += r.ties[t].weight;
+                    continue;
+                }
+                // None yet: where that one wants to go.
+                var u = r.tie[r.ties[t].with];
+                for (0..8) |_| {
+                    if (u == none) break;
+                    if (r.ties[u].with == none) score[r.ties[u].reg] += 0.5 * @min(r.ties[t].weight, r.ties[u].weight);
+                    u = r.ties[u].next;
+                }
             }
             // Where one kind of general register suits the value better than another.
             if (comptime @hasDecl(T, "bias")) for (score[0..T.vec], 0..) |*x, g| {
@@ -120,6 +142,8 @@ pub const Ra = struct {
             // A register the caller wants back costs a push and a pop.
             const saved = if (sse) (conf.saved_sse >> @intCast(g - T.vec)) & 1 else (conf.saved_gp >> @intCast(g)) & 1;
             if (saved != 0 and (used >> @intCast(g)) & 1 == 0) sc -= 1.5;
+            // What lives across calls needs these; others leave them alone if they can.
+            if (saved != 0) sc -= 0.002;
             if (T.costly(g)) sc -= 0.001;
             if (asked[g]) sc -= 0.0005;
             if (sc <= best_score) continue;
@@ -180,6 +204,14 @@ pub const Ra = struct {
         var k = r.seg[v];
         while (k != none) : (k = r.segs[k].next) r.hold(reg, r.segs[k]);
     }
+    fn giveBack(r: *Ra, reg: u32, v: V) void {
+        var k = r.seg[v];
+        while (k != none) : (k = r.segs[k].next) {
+            const g = r.segs[k];
+            var w = g.start >> 6;
+            while (w <= g.end >> 6) : (w += 1) r.busy[reg][w] &= ~mask(g, w);
+        }
+    }
     pub fn hold(r: *Ra, reg: u32, g: Seg) void {
         var w = g.start >> 6;
         while (w <= g.end >> 6) : (w += 1) r.busy[reg][w] |= mask(g, w);
@@ -211,6 +243,11 @@ pub const X86 = struct {
     pub fn allowed(_: u32, _: ir.Ty) bool {
         return true;
     }
+    /// DWARF's number of a register.
+    pub fn dwarf(g: u8) u16 {
+        const first = [8]u8{ 0, 2, 1, 3, 7, 6, 4, 5 };
+        return if (g < 8) first[g] else if (g < 16) g else @as(u16, g) - 16 + 17;
+    }
     /// Without the longer encodings where nothing else decides.
     pub fn costly(g: usize) bool {
         return g & 8 != 0;
@@ -232,6 +269,7 @@ pub const X86 = struct {
             .cas => k <= 1,
             .hadd => true,
             .fneg, .fabs => true,
+            .x86 => x86_vector.isLate(i.aux, k, cfg_.avx),
             else => false,
         };
     }
@@ -282,7 +320,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .shl, .shr, .sar => if (i.b != none and !conf.bmi2) {
+                    .shl, .shr, .sar, .extr => if (i.b != none and (!conf.bmi2 or i.op == .extr)) {
                         r.hold(rcx, .{ .start = p + late, .end = p + def_at, .next = 0 });
                         r.addTie(i.b, none, rcx, w);
                         r.addTie(v, i.a, 0, w);
@@ -295,7 +333,7 @@ pub const X86 = struct {
                         r.addTie(v, i.c, 0, w);
                         r.addTie(i.c, v, 0, w);
                     },
-                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
+                    .add, .sub, .mul, .@"and", .@"or", .xor, .neg, .not, .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .smin, .smax, .umin, .umax, .pairs, .mask, .copy, .trunc, .zext, .sext, .bswap, .bitcast, .fma => {
                         if (i.ty.isSse() and conf.avx and i.op != .copy and i.op != .fma) continue;
                         if (i.a != none) {
                             r.addTie(v, i.a, 0, w);
@@ -305,6 +343,10 @@ pub const X86 = struct {
                             r.addTie(v, i.b, 0, w * 0.9);
                             r.addTie(i.b, v, 0, w * 0.9);
                         }
+                    },
+                    .x86 => if (x86_vector.isTied(i.aux, conf.avx)) {
+                        r.addTie(v, i.a, 0, w);
+                        r.addTie(i.a, v, 0, w);
                     },
                     else => {},
                 }
@@ -319,7 +361,7 @@ pub const run = For(X86).run;
 pub fn freq(f: *const Func, b: B) f32 {
     var x: f32 = 1;
     for (0..@min(f.blocks[b].depth, 6)) |_| x *= 10;
-    return x;
+    return x * placement.weight(f, b);
 }
 
 /// Where the conventions want values, and copies worth saving, on every processor.
@@ -368,7 +410,7 @@ fn conventions(comptime T: type, r: *Ra) void {
                 },
                 .callres => {
                     const c = f.call(i.a);
-                    r.addTie(v, none, regOf(T, c.ret[1]), w);
+                    r.addTie(v, none, regOf(T, c.place(1 + @as(usize, @intCast(i.imm)))), w);
                 },
                 .ret => {
                     const ar = f.rets(v);
@@ -404,6 +446,8 @@ pub fn For(comptime T: type) type {
             for (0..f.nr) |ri| {
                 const b = f.rpo[ri];
                 const n = f.nsucc(b);
+                // All its entries lead to one place.
+                if (n == 1 and f.insts[f.term(b)].op == .table) cfg.choose(f, b, 0);
                 if (n < 2) continue;
                 for (0..n) |k| {
                     const t = f.succs(b)[k];
@@ -416,13 +460,19 @@ pub fn For(comptime T: type) type {
             const slot = try s.fill(u32, f.insts.len, none);
             const short = try s.fill(bool, f.insts.len, false);
             const mark = s.pos;
+            var live: variables.Live = .{};
             var round: u32 = 0;
             while (true) : (round += 1) {
-                if (round == 12) return error.Unsupported;
+                // Every round puts at least one more value into memory, so it ends. Few functions need
+                // more than three; one full of vectors in 32-bit registers needs over twelve.
+                if (round == 200) return error.Unsupported;
                 s.pos = mark;
                 @memset(reg, no_reg);
                 var used: u64 = 0;
-                if (try assign(f, s, conf, reg, slot, short, &used)) {
+                if (try assign(f, s, conf, reg, slot, short, &used, &live)) {
+                    if (comptime T == X86) if (conf.general) {
+                        used |= (1 << scratch_gp) | (1 << scratch_two);
+                    };
                     // What a callee of another convention destroys, this function has destroyed too.
                     for (f.rpo[0..f.nr]) |b| {
                         var v = f.blocks[b].first;
@@ -430,12 +480,12 @@ pub fn For(comptime T: type) type {
                             used |= f.call(v).gp_clobber | (@as(u64, f.call(v).sse_clobber) << T.vec);
                         };
                     }
-                    return .{ .reg = reg, .slot = slot, .used_gp = @intCast(used & ((1 << T.vec) - 1)), .used_sse = @intCast(used >> T.vec) };
+                    return .{ .reg = reg, .slot = slot, .used_gp = @intCast(used & ((1 << T.vec) - 1)), .used_sse = @intCast(used >> T.vec), .live = live };
                 }
             }
         }
 
-        fn assign(f: *Func, s: *Scratch, conf: T.Config, reg: []u8, slot: []u32, short: []bool, used: *u64) Error!bool {
+        fn assign(f: *Func, s: *Scratch, conf: T.Config, reg: []u8, slot: []u32, short: []bool, used: *u64, live: *variables.Live) Error!bool {
             const pos = try s.fill(u32, f.insts.len, none);
             const start = try s.take(u32, f.nb);
             const end = try s.take(u32, f.nb);
@@ -473,6 +523,7 @@ pub fn For(comptime T: type) type {
             };
             for (r.busy[0..T.regs]) |*m| m.* = try s.fill(u64, n / 64 + 1, 0);
             for (T.fixed) |g| @memset(r.busy[g], ~@as(u64, 0));
+            if (comptime T == X86) if (conf.general) @memset(r.busy[scratch_two], ~@as(u64, 0));
 
             // Uses of each value.
             const Use = struct { v: V, k: u32 };
@@ -500,6 +551,9 @@ pub fn For(comptime T: type) type {
                     };
                 }
             }
+
+            // What a register for the value saves.
+            const gain = try s.fill(f32, f.n, 0);
 
             // Live ranges.
             const last = try s.fill(u32, f.nb, 0);
@@ -573,6 +627,7 @@ pub fn For(comptime T: type) type {
                     // Cheap to make again: spill it sooner.
                     if (f.insts[v].op == .iconst or f.insts[v].op == .sym) w *= 0.5;
                     r.weight[v] = w / @as(f32, @floatFromInt(r.len[v] + 8));
+                    gain[v] = w;
                     if (short[v]) r.weight[v] = std.math.floatMax(f32) / @as(f32, @floatFromInt(r.len[v]));
                 }
             }
@@ -580,6 +635,13 @@ pub fn For(comptime T: type) type {
             s.pos = from + r.segs.len * @sizeOf(Seg);
             conventions(T, &r);
             try T.constraints(&r, conf);
+            // Where the registers are not for values.
+            var kept: [T.regs][]const u64 = undefined;
+            for (&kept, r.busy[0..T.regs]) |*to, x| {
+                const copy = try s.take(u64, x.len);
+                @memcpy(copy, x);
+                to.* = copy;
+            }
 
             // A value of a loop and its next value share a register where they never live together.
             const web = try s.take(V, f.n); // the first of those that share
@@ -628,15 +690,18 @@ pub fn For(comptime T: type) type {
             }.less);
             var failed = false;
             const renamed = try s.fill(V, f.n, none);
+            var x: Exchange = .{ .r = &r, .conf = conf, .kept = &kept, .reg = reg, .short = short, .gain = gain, .room = room, .had = try s.take(V, f.n), .out = try s.take(V, f.n) };
+            const lost = try s.take(V, f.n);
+            var nl: usize = 0;
             for (order[0..nv]) |v| {
                 if (next[v] != none) {
-                    const best = r.pick(T, conf, reg, used.*, &asked, v, next);
+                    var best = r.pick(T, conf, reg, used.*, &asked, v, next);
+                    if (best == no_reg) best = x.make(used.*, v, next);
                     if (best != no_reg) {
                         used.* |= @as(u64, 1) << @intCast(best);
                         var m = v;
                         while (m != none) : (m = next[m]) {
-                            reg[m] = best;
-                            r.take(best, m);
+                            x.give(best, m);
                         }
                         continue;
                     }
@@ -647,22 +712,176 @@ pub fn For(comptime T: type) type {
                     const best = r.pick(T, conf, reg, used.*, &asked, m, null);
                     if (best == no_reg) {
                         if (short[m]) return error.Unsupported;
-                        failed = true;
-                        try spill(f, slot, short, renamed, m, uses[first[m]..first[m + 1]]);
+                        lost[nl] = m;
+                        nl += 1;
                         continue;
                     }
-                    reg[m] = best;
                     used.* |= @as(u64, 1) << @intCast(best);
-                    r.take(best, m);
+                    x.give(best, m);
                 }
             }
+            // First those that save the most: others may leave for them.
+            std.mem.sortUnstable(V, lost[0..nl], gain, struct {
+                fn more(w: []f32, a: V, b: V) bool {
+                    return if (w[a] != w[b]) w[a] > w[b] else a < b;
+                }
+            }.more);
+            for (lost[0..nl]) |m| {
+                const best = x.make(used.*, m, null);
+                if (best != no_reg) {
+                    used.* |= @as(u64, 1) << @intCast(best);
+                    x.give(best, m);
+                    continue;
+                }
+                failed = true;
+                try spill(f, slot, short, renamed, m, uses[first[m]..first[m + 1]]);
+            }
+            for (x.out[0..x.nout]) |m| {
+                const best = r.pick(T, conf, reg, used.*, &asked, m, null);
+                if (best == no_reg) {
+                    failed = true;
+                    try spill(f, slot, short, renamed, m, uses[first[m]..first[m + 1]]);
+                    continue;
+                }
+                used.* |= @as(u64, 1) << @intCast(best);
+                x.give(best, m);
+            }
+            // It stays in `s` as long as the registers.
+            live.* = .{ .pos = pos, .start = start, .end = end, .seg = r.seg, .segs = r.segs };
+            for (r.busy[0..T.regs], live.busy[0..T.regs]) |from_, *to| to.* = from_;
             return !failed;
+        }
+
+        /// A value that is used in many places finds no register when something small is in the way in
+        /// each: those leave one register if they save less together.
+        const Exchange = struct {
+            r: *Ra,
+            conf: T.Config,
+            kept: *const [T.regs][]const u64,
+            reg: []u8,
+            short: []const bool,
+            gain: []const f32,
+            /// All zero between calls.
+            room: []u64,
+            /// All that got a register so far.
+            had: []V,
+            nhad: usize = 0,
+            /// Those that had to leave.
+            out: []V,
+            nout: usize = 0,
+            tries: u32 = 0,
+
+            /// Each costs a look at all values.
+            const max_tries = 48;
+            /// What is not worth a look.
+            const least = 6;
+
+            fn give(x: *Exchange, g: u8, v: V) void {
+                x.reg[v] = g;
+                x.r.take(g, v);
+                x.had[x.nhad] = v;
+                x.nhad += 1;
+            }
+            fn overlaps(x: *const Exchange, v: V) bool {
+                return !x.r.apartFrom(x.room, v);
+            }
+            /// A register for `v0`, or for all that share with it.
+            fn make(x: *Exchange, used: u64, v0: V, next: ?[]const V) u8 {
+                const r = x.r;
+                const ty = r.f.insts[v0].ty;
+                var all: f32 = 0;
+                var m = v0;
+                while (m != none) : (m = if (next) |n| n[m] else none) all += x.gain[m];
+                if (all < least or x.tries == max_tries) return no_reg;
+                x.tries += 1;
+                m = v0;
+                while (m != none) : (m = if (next) |n| n[m] else none) {
+                    var k = r.seg[m];
+                    while (k != none) : (k = r.segs[k].next) {
+                        var w = r.segs[k].start >> 6;
+                        while (w <= r.segs[k].end >> 6) : (w += 1) x.room[w] |= Ra.mask(r.segs[k], w);
+                    }
+                }
+                const from: u8 = if (ty.isSse()) T.vec else 0;
+                var cost: [T.regs]f32 = @splat(std.math.floatMax(f32));
+                for (from..from + T.vec) |g| {
+                    if (!T.allowed(@intCast(g), ty)) continue;
+                    const saved = if (from != 0) (x.conf.saved_sse >> @intCast(g - T.vec)) & 1 else (x.conf.saved_gp >> @intCast(g)) & 1;
+                    m = v0;
+                    while (m != none and r.apartFrom(x.kept[g], m)) m = if (next) |n| n[m] else none;
+                    if (m == none) cost[g] = if (saved != 0 and (used >> @intCast(g)) & 1 == 0) 1.5 else 0;
+                }
+                for (x.had[0..x.nhad]) |v| {
+                    const g = x.reg[v];
+                    if (g == no_reg or cost[g] >= all or !x.overlaps(v)) continue;
+                    cost[g] += if (x.short[v]) all else x.gain[v];
+                }
+                var best: u8 = no_reg;
+                for (cost, 0..) |c, g| if (c < all and (best == no_reg or c < cost[best])) {
+                    best = @intCast(g);
+                };
+                if (best != no_reg) {
+                    // Each of them stands in the list once.
+                    var n: usize = 0;
+                    for (x.had[0..x.nhad]) |v| {
+                        if (x.reg[v] == best and x.overlaps(v)) {
+                            r.giveBack(best, v);
+                            x.reg[v] = no_reg;
+                            x.out[x.nout] = v;
+                            x.nout += 1;
+                            continue;
+                        }
+                        x.had[n] = v;
+                        n += 1;
+                    }
+                    x.nhad = n;
+                }
+                m = v0;
+                while (m != none) : (m = if (next) |n| n[m] else none) {
+                    var k = r.seg[m];
+                    while (k != none) : (k = r.segs[k].next) @memset(x.room[r.segs[k].start >> 6 .. (r.segs[k].end >> 6) + 1], 0);
+                }
+                return best;
+            }
+        };
+
+        /// The constant `v`, where it was already made right before the end of a block.
+        fn ready(f: *const Func, short: []const bool, end: V, v: V) ?V {
+            const d = &f.insts[v];
+            var c = f.insts[end].prev;
+            while (c != none and short[c]) : (c = f.insts[c].prev) {
+                const i = &f.insts[c];
+                if (i.op != .iconst and i.op != .sym) break;
+                if (i.op == d.op and i.ty == d.ty and i.imm == d.imm and i.aux == d.aux and i.a == d.a) return c;
+            }
+            return null;
+        }
+
+        /// Whether a block that hands `v` on makes so many constants at its end that one more could
+        /// find no register: this one waits in memory then, where the copies read it. A call that has
+        /// it on the stack is the same.
+        fn crowded(f: *const Func, short: []const bool, renamed: []const V, v: V, uses: anytype) bool {
+            var many = false;
+            for (uses) |use| {
+                const u: @TypeOf(use) = .{ .v = if (renamed[use.v] != none) renamed[use.v] else use.v, .k = use.k };
+                if (T.isDirect(f, u.v, u.k)) return false;
+                const end = switch (f.insts[u.v].op) {
+                    .phi => f.term(f.preds(f.insts[u.v].block)[u.k]),
+                    .call => if (u.k > 0 and @as(ir.Loc, @bitCast(f.args(u.v)[2 * (u.k - 1) + 1])).kind == .stack) u.v else continue,
+                    else => continue,
+                };
+                var n: u32 = 0;
+                var c = f.insts[end].prev;
+                while (c != none and short[c] and (f.insts[c].op == .iconst or f.insts[c].op == .sym)) : (c = f.insts[c].prev) n += 1;
+                if (n >= 3 and ready(f, short, end, v) == null) many = true;
+            }
+            return many;
         }
 
         /// `v` moves to the stack: written once where it is made, read into a short range at each use.
         fn spill(f: *Func, slot: []u32, short: []bool, renamed: []V, v: V, uses: anytype) Error!void {
             const ty = f.insts[v].ty;
-            const again = f.insts[v].op == .iconst or f.insts[v].op == .sym;
+            const again = (f.insts[v].op == .iconst or f.insts[v].op == .sym) and !crowded(f, short, renamed, v, uses);
             if (!again) {
                 const size = @max(ty.size(), f.ptr.size());
                 slot[v] = try f.newSlot(size, @intCast(@ctz(size)));
@@ -686,7 +905,14 @@ pub fn For(comptime T: type) type {
                     continue;
                 }
                 var at = u.v;
-                if (op == .phi) at = f.term(f.preds(f.insts[u.v].block)[u.k]);
+                if (op == .phi) {
+                    at = f.term(f.preds(f.insts[u.v].block)[u.k]);
+                    // One for all the places that get this constant on the way out of the block.
+                    if (again) if (ready(f, short, at, v)) |c| {
+                        f.operand(u.v, u.k).?.* = c;
+                        continue;
+                    };
+                }
                 var i: ir.Inst = if (again) f.insts[v] else .{ .op = .reload, .ty = ty, .aux = v };
                 i.prev = none;
                 i.next = none;
@@ -716,11 +942,12 @@ pub fn For(comptime T: type) type {
             f.insts[v] = .{ .op = .nop, .ty = ty };
             short[d] = true;
             var after = d;
-            if (f.insts[d].op == .call) {
-                // The second result stays right behind its call.
-                if (nx != none and f.insts[nx].op == .callres) {
-                    f.insts[nx].a = d;
-                    after = nx;
+            if (f.insts[d].op == .call or f.insts[d].op == .callres) {
+                // The other results stay right behind their call.
+                var q = nx;
+                while (q != none and f.insts[q].op == .callres) : (q = f.insts[q].next) {
+                    if (f.insts[d].op == .call) f.insts[q].a = d;
+                    after = q;
                 }
             }
             const st = try f.make(.{ .op = .spill, .ty = ty, .a = d, .aux = v, .loc = f.insts[d].loc });

@@ -148,6 +148,10 @@ pub const Values = struct {
 
     /// The contents of the section.
     pub fn write(v: *const Values, buf: []u8) error{NoSpace}![]const u8 {
+        return v.writeIn(buf, .little);
+    }
+    /// The lengths have the order of the file.
+    pub fn writeIn(v: *const Values, buf: []u8, order: std.lang.Endian) error{NoSpace}![]const u8 {
         var w: Writer = .{ .buf = buf };
         try w.byte('A');
         try w.word(0);
@@ -173,8 +177,8 @@ pub const Values = struct {
             try w.leb(@intCast(k));
             try w.leb(x);
         };
-        std.mem.writeInt(u32, buf[1..5], @intCast(w.n - 1), .little);
-        std.mem.writeInt(u32, buf[file + 1 ..][0..4], @intCast(w.n - file), .little);
+        std.mem.writeInt(u32, buf[1..5], @intCast(w.n - 1), order);
+        std.mem.writeInt(u32, buf[file + 1 ..][0..4], @intCast(w.n - file), order);
         return buf[0..w.n];
     }
 };

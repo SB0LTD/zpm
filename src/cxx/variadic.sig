@@ -59,8 +59,16 @@ fn pointee(t: Target) Type {
 /// Declares `__builtin_va_list` where the program names it.
 pub fn declare(p: *Parser) base.Error!void {
     const u = p.u;
-    const name = u.symbols.find("__builtin_va_list") orelse return;
+    // Of functions with `ms_abi`.
+    if (u.target.arch == .x86_64) if (u.symbols.find("__builtin_ms_va_list")) |ms| {
+        _ = try u.declare(.{ .kind = .alias, .name = ms, .loc = 0, .scope = unit.Unit.global, .ty = try u.types.pointer(.basic(.char)) });
+    };
     const t = &u.types;
+    const name = u.symbols.find("__builtin_va_list") orelse {
+        // The headers of Visual C++ write the type themselves.
+        if (u.target.msvc() and kindOf(u.target) == .pointer) u.va_list = try t.pointer(pointee(u.target));
+        return;
+    };
     const global = unit.Unit.global;
     const any = try t.pointer(.basic(.void));
     const int = Type.basic(.int);
@@ -104,12 +112,19 @@ fn record(p: *Parser, scope: u32, name: []const u8, names: []const []const u8, t
 
 // ---- checks ----
 
+/// A `__builtin_ms_va_list`, by its type.
+pub fn isMs(u: *const unit.Unit, e: u32) bool {
+    const x = u.tree(e);
+    return u.target.arch == .x86_64 and x.category != .prvalue and u.types.kind(x.ty) == .pointer and u.types.kind(u.types.pointee(x.ty)) == .char;
+}
+
 /// The tree that names a list, as the code wants it: the address of the structure where the type is
 /// an array, and a parameter of that type a pointer already; elsewhere the variable.
 pub fn list(p: *Parser, e: u32, where: u32) base.Error!u32 {
     const u = p.u;
     const t = &u.types;
     const wrong = "a va_list is expected here";
+    if (isMs(u, e)) return e;
     if (u.va_list == types.no_type) return p.failAt(where, wrong, none);
     if (isArray(kindOf(u.target))) {
         const v = try convert_.rvalue(p, e);
@@ -128,7 +143,10 @@ pub fn check(p: *Parser, x: *const Tree, b: features.Builtin, args: []const u32)
     const n: usize = if (b == .__builtin_va_copy) 2 else 1;
     // The parameter before `...` says nothing; since C++26 it may be left out.
     if (args.len != n and !(b == .__builtin_va_start and args.len == 2)) return p.failAt(x.loc, few, none);
-    for (args[0..n], out[0..n]) |a, *o| o.* = try list(p, a, x.loc);
+    for (args[0..n], out[0..n]) |a, *o| {
+        if (isArray(kindOf(p.u.target)) and isMs(p.u, a)) return p.failAt(x.loc, "a __builtin_ms_va_list has functions of its own: __builtin_ms_va_start", none);
+        o.* = try list(p, a, x.loc);
+    }
     return checks.builtinCall(p, x, b, out[0..n], .basic(.void));
 }
 
@@ -142,11 +160,12 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .x86, .m68k => 8,
         .arm, .thumb => if (variadic) 8 + 16 else 8,
         .riscv64, .loongarch64, .mips64, .mips64el => if (variadic) 64 else 0,
-        .riscv32 => if (variadic) 32 else 0,
-        .mips, .mipsel, .wasm32 => 0,
+        .riscv32, .loongarch32 => if (variadic) 32 else 0,
+        // AVR: `Lower.incoming` is right there. BPF: every one of them is a parameter.
+        .mips, .mipsel, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => 0,
         // Behind the caller's own words.
         .powerpc => 8,
-        .powerpc64, .powerpc64le => 32,
+        .powerpc64, .powerpc64le => if (l.abi == .elfv1) 48 else 32,
         .s390x => 160,
         // Without the 2047 bytes that its stack pointer is away.
         .sparc64 => 176,
@@ -161,7 +180,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
     switch (l.m.arch) {
         .x86_64, .aarch64 => {},
         // The prologue stores all of them.
-        .riscv64, .riscv32, .loongarch64 => {
+        .riscv64, .riscv32, .loongarch64, .loongarch32 => {
             if (s.gp < 8) l.va.stack = -@as(i64, (8 - s.gp) * l.word());
             return;
         },
@@ -170,7 +189,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         // The caller has all of them in memory, and the last parameter says where.
-        .wasm32 => {
+        .wasm32, .wasm64 => {
             l.va.area = try l.newSlot(8, 8);
             const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = Loc.gp(s.gp) });
             try l.store(l.ptr, try l.slotRef(l.va.area), v, false);
@@ -186,7 +205,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         .powerpc64, .powerpc64le => {
-            const home: Ref = .{ .p = try l.incoming(), .off = 32 };
+            const home: Ref = .{ .p = try l.incoming(), .off = stackArguments(l, true) };
             for (@min(8, s.gp)..8) |k| {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(@intCast(3 + k)) });
                 try l.store(.i64, at(home, @intCast(8 * k)), v, true);
@@ -200,10 +219,10 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
                 const v = try l.add(.{ .op = .param, .ty = .i32, .aux = Loc.gp(@intCast(3 + k)) });
                 try l.store(.i32, at(try l.slotRef(l.va.area), @intCast(4 * k)), v, true);
             }
-            for (@min(8, s.sse)..8) |k| {
+            if (!l.m.o.general_only) for (@min(8, s.sse)..8) |k| {
                 const v = try l.add(.{ .op = .param, .ty = .f64, .aux = Loc.sse(@intCast(1 + k)) });
                 try l.store(.f64, at(try l.slotRef(l.va.area), @intCast(32 + 8 * k)), v, true);
-            }
+            };
             return;
         },
         // The prologue stores all of them: r2 to r6 and the floats 16 and 128 bytes above `frame`.
@@ -218,22 +237,24 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
             return;
         },
         // No argument is in a register.
-        .x86, .m68k => return,
+        .x86, .m68k, .avr => return,
+        .bpfel, .bpfeb => return l.fail("a function with variable arguments ('...') is not supported on this processor"),
     }
-    switch (l.abi) {
+    const abi = l.foreign orelse l.abi;
+    switch (abi) {
         .win64, .win_arm64 => {
-            const regs: []const u8 = if (l.abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const regs: []const u8 = if (abi == .win64) &.{ 1, 2, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
             const home: Ref = .{ .p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), .off = 16 };
             for (regs, 0..) |r, i| if (i >= s.gp) {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
                 try l.store(.i64, at(home, @intCast(8 * i)), v, true);
             };
             // On x86-64 their places are the first 32 bytes of the arguments.
-            if (s.gp < regs.len) l.va.stack = 8 * @as(i64, s.gp) - @as(i64, if (l.abi == .win64) 0 else 64);
+            if (s.gp < regs.len) l.va.stack = 8 * @as(i64, s.gp) - @as(i64, if (abi == .win64) 0 else 64);
         },
         .apple_arm64 => l.va.stack = std.mem.alignForward(u32, s.stack, 8),
         else => {
-            const x86 = l.abi == .sysv;
+            const x86 = abi == .sysv;
             const regs: []const u8 = if (x86) &.{ 7, 6, 2, 1, 8, 9 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
             const floats: u32 = @intCast(8 * regs.len);
             l.va.area = try l.newSlot(floats + 128, 16);
@@ -241,7 +262,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
                 const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(r) });
                 try l.store(.i64, at(try l.slotRef(l.va.area), @intCast(8 * i)), v, true);
             };
-            for (0..8) |i| if (i >= s.sse) {
+            if (!l.m.o.general_only) for (0..8) |i| if (i >= s.sse) {
                 const v = try l.add(.{ .op = .param, .ty = .v2i64, .aux = Loc.sse(@intCast(i)) });
                 try l.store(.v2i64, at(try l.slotRef(l.va.area), floats + @as(i64, @intCast(16 * i))), v, true);
             };
@@ -273,11 +294,19 @@ pub fn code(l: *Lower, i: u32, x: *const Tree, b: features.Builtin) lower.Error!
     return .none;
 }
 
+/// `__builtin_ms_va_start`
+pub fn startMs(l: *Lower, i: u32, e: u32) lower.Error!void {
+    if (!l.va.on or (l.foreign orelse l.abi) != .win64) return l.no(i, "__builtin_ms_va_start stands only in a function with 'ms_abi' and variable arguments");
+    const p = (try l.place(e)).ref;
+    return l.store(l.ptr, p, try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + l.va.stack), false);
+}
+
 fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
     const va = l.va;
     if (!va.on) return l.no(i, "va_start in a function without variable arguments");
+    if (l.foreign) |f| if (f == .win64 or f == .sysv) return l.no(i, "va_start in a function that is called as on another system: __builtin_ms_va_start is for 'ms_abi'");
     const p = try listOf(l, e);
-    if (l.abi == .wasm32) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
+    if (l.m.arch.isWasm()) return l.store(l.ptr, p, try l.load(l.ptr, try l.slotRef(va.area), false), false);
     const stack = try l.binc(.add, l.ptr, try l.incoming(), stackArguments(l, true) + va.stack);
     switch (l.abi) {
         .sysv => {
@@ -293,7 +322,8 @@ fn start(l: *Lower, i: u32, e: u32) lower.Error!void {
             try l.store(.i64, at(p, 8), try l.binc(.add, .i64, area, 64), false);
             try l.store(.i64, at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
             try l.store(.i32, at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
-            try l.store(.i32, at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+            // None of the others was stored where they may not be used.
+            try l.store(.i32, at(p, 28), try l.con(.i32, if (l.m.o.general_only) 0 else -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
         .ppc32 => {
             // How many registers are used up.
@@ -319,29 +349,59 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     const mark = l.m.work.pos;
     defer l.m.work.pos = mark;
     const t = try l.abiType(ty, false);
+    if (kindOf(l.u.target) == .sysv and isMs(l.u, x.a)) {
+        const from = (try l.place(x.a)).ref;
+        if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
+        var w: cabi.State = .init(.win64, true);
+        w.soft = l.m.o.soft;
+        const by_ref = w.arg(t, true).kind == .pointer;
+        const here = try l.load(.i64, from, false);
+        try l.store(.i64, from, try l.binc(.add, .i64, here, 8), false);
+        return own(l, ty, .{ .p = if (by_ref) try l.load(.i64, .{ .p = here }, false) else here });
+    }
     const p = try listOf(l, x.a);
+    // Two arguments, each in words of its own.
+    if (l.abi == .elfv1 and t.complex and t.size < 16) {
+        const of = l.u.types.node(ty).a;
+        const n: u32 = t.size / 2;
+        const cur = try l.load(l.ptr, p, false);
+        try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, 16), false);
+        const both = try l.tempFor(ty);
+        for (0..2) |k| try l.write(of, at(both, @intCast(k * n)), try l.read(of, .{ .p = cur, .off = @intCast(8 * k + 8 - n) }));
+        return .{ .at = both };
+    }
+    if (kindOf(l.u.target) == .s390x and t.vector == .simd and t.element == t.lane) {
+        // Those behind `...` are on the stack, whatever registers there are.
+        const stack = try l.load(.i64, at(p, 16), false);
+        try l.store(.i64, at(p, 16), try l.binc(.add, .i64, stack, if (t.lane != 0) 8 else 16), false);
+        return own(l, ty, .{ .p = stack });
+    }
     if (!cabi.vectorInRow(l.m.abi, t)) return l.no(i, "va_arg for this vector is not supported on this processor");
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
     var s = l.newState(kind != .sysv and kind != .aapcs);
-    const pass = s.arg(t, l.m.abi != .apple_arm64);
+    // RISC-V and LoongArch of 32 bits: two doubles are in memory of their own here.
+    const pass = s.arg(t, l.m.abi != .apple_arm64 and !l.m.abi.isRisc());
     if (kind == .s390x) return ofZ(l, ty, p, &pass, t);
     if (kind == .ppc32) return ofPpc(l, i, ty, p, &pass, t);
     if (l.m.cpu != null) {
         // One pointer over words, the first of which came in registers.
-        const w = l.word();
         const by_ref = pass.kind == .pointer;
+        // Nothing is rounded up on AVR, and WebAssembly counts in fours whatever an address has.
+        const w: u32 = if (l.m.arch == .avr) 1 else if (l.m.arch.isWasm()) 4 else l.word();
         var alignment = w;
         if (l.m.arch == .x86) {
             for (t.leaves) |y| if (y.size == 16 and y.kind != .int) {
                 alignment = 16;
             };
-        } else if (l.m.arch == .wasm32) {
-            if (!by_ref) alignment = @max(w, t.alignment);
-        } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w and (l.abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+        } else if (l.m.arch.isWasm()) {
+            alignment = @max(w, if (by_ref) l.word() else t.alignment);
+        } else if (l.abi == .elfv2 or l.abi == .elfv1) {
+            if (!by_ref and cabi.evenPpc(l.abi, t)) alignment = 2 * w;
+        } else if (l.m.arch != .avr and !by_ref and l.m.arch != .m68k and l.m.arch != .sparc and t.alignment >= 2 * w) alignment = 2 * w;
         var cur = try l.load(l.ptr, p, false);
         if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
-        const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
+        const size = if (by_ref) l.word() else std.mem.alignForward(u32, t.size, w);
         try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
         if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
         const inset: i64 = if (l.isBig() and !by_ref) cabi.State.inset(l.abi, t) else 0;
@@ -386,18 +446,21 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     l.cur = regs;
     const top = try l.load(.i64, at(p, if (sse) 16 else 8), false);
     const here = try l.bin(.add, .i64, top, try l.conv(.sext, .i64, .i32, off));
+    // Highest byte first, what is smaller is at the end of its register, and of its word on the stack.
+    const inset: i64 = if (l.isBig() and !by_ref) cabi.State.inset(l.abi, t) else 0;
+    const back: i64 = if (l.isBig() and sse) 16 - @as(i64, pass.parts[0].size) else 0;
     if (sse and pass.n > 1) {
         // Each in a register of its own.
         for (pass.slice(), 0..) |part, k| {
             const w: Ty = if (part.size == 16) .v2i64 else .int(part.size);
-            try l.store(w, at(try l.slotRef(joined), part.off), try l.load(w, .{ .p = here, .off = 16 * @as(i64, @intCast(k)) }, false), false);
+            try l.store(w, at(try l.slotRef(joined), part.off), try l.load(w, .{ .p = here, .off = 16 * @as(i64, @intCast(k)) + back }, false), false);
         }
         try l.store(.i64, try l.slotRef(found), (try l.slotRef(joined)).p, false);
-    } else try l.store(.i64, try l.slotRef(found), here, false);
+    } else try l.store(.i64, try l.slotRef(found), try l.binc(.add, .i64, here, if (sse) back else inset), false);
     try l.enter(end);
     l.cur = mem;
     const stack = try onStack(l, p, if (by_ref) 8 else t.size, if (by_ref) 8 else t.alignment);
-    try l.store(.i64, try l.slotRef(found), stack, false);
+    try l.store(.i64, try l.slotRef(found), try l.binc(.add, .i64, stack, inset), false);
     try l.enter(end);
     var from = try l.load(.i64, try l.slotRef(found), false);
     if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
@@ -436,16 +499,17 @@ fn ofZ(l: *Lower, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.
 fn ofPpc(l: *Lower, i: u32, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Type) lower.Error!Value {
     const by_ref = pass.kind == .pointer;
     const float = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
-    if (float and t.size != 8) return l.no(i, "va_arg for this type is not supported yet");
-    const n: u32 = if (!float and !by_ref and t.size == 8) 2 else 1;
-    const size: u32 = if (!by_ref and t.size == 8) 8 else 4;
+    if (float and t.size != 8 and t.size != 16) return l.no(i, "va_arg for this type is not supported yet");
+    // A long double is two of `double`.
+    const n: u32 = if (float) t.size / 8 else if (!by_ref and t.size == 8) 2 else 1;
+    const size: u32 = if (float) t.size else if (!by_ref and t.size == 8) 8 else 4;
     const used = at(p, if (float) 1 else 0);
     const place = try l.newSlot(4, 4);
     const regs = try l.newBlock();
     const mem = try l.newBlock();
     const end = try l.newBlock();
     var k = try l.conv(.zext, .i32, .i8, try l.load(.i8, used, false));
-    if (n == 2) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
+    if (n == 2 and !float) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
     try l.branch(try l.cmpc(.ule, .i32, k, 8 - n), regs, mem, 0);
     l.cur = regs;
     const area = try l.load(.i32, at(p, 8), false);
@@ -457,7 +521,7 @@ fn ofPpc(l: *Lower, i: u32, ty: Type, p: Ref, pass: *const cabi.Pass, t: cabi.Ty
     // A pair that did not fit leaves nothing for those behind it.
     try l.store(.i8, used, try l.con(.i8, 8), false);
     var stack = try l.load(.i32, at(p, 4), false);
-    if (size == 8) stack = try l.binc(.@"and", .i32, try l.binc(.add, .i32, stack, 7), -8);
+    if (size >= 8) stack = try l.binc(.@"and", .i32, try l.binc(.add, .i32, stack, 7), -8);
     try l.store(.i32, try l.slotRef(place), stack, false);
     try l.store(.i32, at(p, 4), try l.binc(.add, .i32, stack, size), false);
     try l.enter(end);

@@ -25,6 +25,7 @@ pub const Arch = enum {
     mips64,
     mips64el,
     loongarch64,
+    loongarch32,
     powerpc64,
     powerpc64le,
     powerpc,
@@ -34,19 +35,25 @@ pub const Arch = enum {
     sparc,
     avr,
     m68k,
+    /// eBPF and Solana's sBPF: `Target.bpf`.
+    bpfel,
+    bpfeb,
     /// Their format is called `elf` here; object.sig writes an object of WebAssembly.
     wasm32,
     wasm64,
 
     pub fn is64(a: Arch) bool {
         return switch (a) {
-            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .wasm64 => true,
+            .x86_64, .aarch64, .riscv64, .loongarch64, .s390x, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .wasm64, .bpfel, .bpfeb => true,
             else => false,
         };
     }
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
-        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k;
+        return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k or a == .bpfeb;
+    }
+    pub fn isLoong(a: Arch) bool {
+        return a == .loongarch64 or a == .loongarch32;
     }
     pub fn isSparc(a: Arch) bool {
         return a == .sparc64 or a == .sparc;
@@ -56,6 +63,9 @@ pub const Arch = enum {
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => true,
             else => false,
         };
+    }
+    pub fn isBpf(a: Arch) bool {
+        return a == .bpfel or a == .bpfeb;
     }
     pub fn isWasm(a: Arch) bool {
         return a == .wasm32 or a == .wasm64;
@@ -82,11 +92,22 @@ pub const Target = struct {
     format: Format,
     /// MIPS: release 6, whose words are other ones.
     release6: bool = false,
+    /// LoongArch of 32 bits: without the feature 32s (LA32R).
+    la32r: bool = false,
     /// 32-bit ARM: Thumb has only its short instructions (ARMv6 and ARMv6-M), or those and the
     /// few long ones of ARMv8-M baseline. `.cpu` and `.arch` in the source decide anew.
     thumb: enum { all, v6, v8m_base } = .all,
     /// SPARC of 32 bits: the object needs a V9 processor.
     v8plus: bool = false,
+    /// BPF: the kernel's processor, or a version of Solana's, which is the number in the header.
+    bpf: enum { kernel, sbpf0, sbpf1, sbpf2, sbpf3 } = .kernel,
+    /// ARM, ARM64 and RISC-V whose data has the most significant byte first. Instructions of ARM64 and
+    /// RISC-V stay as they are; those of ARM turn too, until a linker makes a program of them (BE8).
+    big: bool = false,
+
+    pub fn isBig(t: Target) bool {
+        return t.big or t.arch.isBig();
+    }
 };
 
 pub const Diag = struct {
@@ -119,6 +140,9 @@ pub const Options = struct {
     target: Target,
     /// x86: start as after `.intel_syntax noprefix`.
     intel: bool = false,
+    /// MIPS: start as after `.abicalls`. SPARC: `%hi(x)` and `%lo(x)` are those of its entry in the
+    /// GOT, as GNU as reads them after -KPIC.
+    pic: bool = false,
     include: ?Include = null,
 };
 

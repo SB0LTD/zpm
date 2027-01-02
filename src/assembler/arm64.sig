@@ -1,12 +1,13 @@
 //! Instructions of ARM64: Armv8.0 to 8.6 with floating point, vectors, atomics, cryptography,
 //! pointer authentication, memory tagging, and the guarded control stack. Both ways to write
-//! vectors are read: `add v0.4s, v1.4s, v2.4s` and `add.4s v0, v1, v2`. SVE and SME are refused.
-//! The vector instructions are in arm64_simd.sig.
+//! vectors are read: `add v0.4s, v1.4s, v2.4s` and `add.4s v0, v1, v2`. The vector
+//! instructions are in arm64_simd.sig, and SVE, SME and what came with them in arm64_sve.sig.
 
 const std = @import("std");
 const types = @import("types.sig");
 const core = @import("core.sig");
 const simd = @import("arm64_simd.sig");
+const sve = @import("arm64_sve.sig");
 const sysregs = @import("arm64_sysregs.sig");
 
 const Asm = core.Asm;
@@ -130,7 +131,7 @@ fn byName(w: []const u8) ?Operand {
 }
 
 /// The register of a `.req`, or the one of this name.
-fn register(a: *Asm, word: []const u8) ?Operand {
+pub fn register(a: *Asm, word: []const u8) ?Operand {
     var buf: [32]u8 = undefined;
     if (word.len > buf.len) return null;
     if (byName(lower(word, &buf))) |r| return r;
@@ -240,7 +241,7 @@ fn immediate(a: *Asm, e: u32) Error!Operand {
 }
 
 /// The text of a number with a point or an exponent, and how long it is.
-fn floatText(l: *Lex) ?[]const u8 {
+pub fn floatText(l: *Lex) ?[]const u8 {
     l.skip();
     var i = l.i;
     if (i < l.s.len and (l.s[i] == '-' or l.s[i] == '+')) i += 1;
@@ -303,7 +304,7 @@ fn operand(a: *Asm, l: *Lex) Error!Operand {
     }
     var buf: [32]u8 = undefined;
     if (try modifier(a, lower(w, &buf), l)) |o| return o;
-    if (sve(w)) return a.unsupported("SVE and SME are not supported: '{s}'", .{w});
+    if (scalable(w)) return a.unsupported("no known instruction of SVE or SME has this form ('{s}')", .{w});
     switch (l.peek()) {
         '@', '+', '-', '*', '/' => {
             l.i = save;
@@ -312,7 +313,7 @@ fn operand(a: *Asm, l: *Lex) Error!Operand {
         else => return .{ .kind = .word, .word = w },
     }
 }
-fn sve(w: []const u8) bool {
+fn scalable(w: []const u8) bool {
     if (w[0] != 'z' and w[0] != 'p' and w[0] != 'Z' and w[0] != 'P') return false;
     const dot = std.mem.indexOfScalar(u8, w, '.') orelse w.len;
     return small(w[1..dot]) != null;
@@ -387,7 +388,7 @@ fn list(a: *Asm, l: *Lex) Error!Operand {
     var o: Operand = .{ .kind = .list };
     while (true) {
         const w = l.word();
-        if (sve(if (w.len == 0) " " else w)) return a.unsupported("SVE and SME are not supported: '{s}'", .{w});
+        if (scalable(if (w.len == 0) " " else w)) return a.unsupported("no known instruction of SVE or SME has this form ('{s}')", .{w});
         const r = register(a, w) orelse return a.fail("not a register: '{s}'", .{w});
         if (r.kind != .vec) return a.fail("a list has only vector registers", .{});
         if (o.count == 0) {
@@ -990,6 +991,7 @@ pub fn instruction(a: *Asm, word: []const u8, l: *Lex) Error!void {
     var buf: [32]u8 = undefined;
     if (word.len > buf.len) return a.unsupported("unknown instruction '{s}'", .{word});
     const full = lower(word, &buf);
+    if (try sve.instruction(a, full, l)) return;
     var i: Inst = .{ .a = a, .name = full };
     const label = labelAt(full);
     while (!l.done()) {
@@ -1717,6 +1719,7 @@ fn distance(a: *Asm, kind: Fix, v: i64) Error!u32 {
     const bits: u6 = switch (kind) {
         .a_b26, .a_bl26 => 26,
         .a_b14 => 14,
+        .a_b9 => 9,
         else => 19,
     };
     const at: u5 = if (bits == 26) 0 else 5;
@@ -2312,7 +2315,7 @@ pub fn patch(a: *Asm, f: *const Fixup, b: []u8, x: i64, mod: Mod) Error!void {
     var w = std.mem.readInt(u32, p, .little);
     const u: u64 = @bitCast(x);
     switch (f.kind) {
-        .a_b26, .a_bl26, .a_b19, .a_b14, .a_ldr19 => w |= try distance(a, f.kind, x),
+        .a_b26, .a_bl26, .a_b19, .a_b14, .a_b9, .a_ldr19 => w |= try distance(a, f.kind, x),
         .a_adr => {
             if (x < -(1 << 20) or x >= (1 << 20)) return a.fail("the target is too far away", .{});
             w |= split21(x);

@@ -269,7 +269,7 @@ fn resultClass(p: *Parser, f: u32) Error!?u32 {
 fn resultAdjust(p: *Parser, f: u32, g: u32) Error!?Adjust {
     const u = p.u;
     if (f == g or u.funcOf(f).role == .destructor) return null;
-    if (u.types.node(u.decl(f).ty).a == u.types.node(u.decl(g).ty).a) return null;
+    if (u.types.same(u.types.node(u.decl(f).ty).a, u.types.node(u.decl(g).ty).a)) return null;
     const other = "'{s}' returns something else than the function it overrides";
     const from = try resultClass(p, f) orelse return u.fail(u.decl(f).loc, other, u.decl(f).name);
     const to = try resultClass(p, g) orelse return u.fail(u.decl(f).loc, other, u.decl(f).name);
@@ -282,13 +282,15 @@ fn resultAdjust(p: *Parser, f: u32, g: u32) Error!?Adjust {
 }
 
 /// The first virtual function that is neither pure nor written in the class: the file that has it has
-/// the vtable too. None: every file that needs the vtable makes it.
+/// the vtable too. None: every file that needs the vtable makes it. One that becomes inline outside of
+/// the class still counts, but not where the rules of ARM hold.
 pub fn keyFunction(u: *const Unit, d: u32) u32 {
+    const late = u.target.eabi() or u.target.arch.isWasm() or (u.target.arch == .aarch64 and u.target.os == .macos);
     var f = u.scope(u.decl(d).inner).first;
     while (f != none) : (f = u.decl(f).sibling) {
         if (u.decl(f).kind != .function) continue;
         const x = u.funcOf(f);
-        if (x.virtual and !x.pure and !x.implicit and !u.decl(f).flags.@"inline" and !x.deleted) return f;
+        if (x.virtual and !x.pure and !x.implicit and !x.deleted and (!u.decl(f).flags.@"inline" or (x.inline_later and !late))) return f;
     }
     return none;
 }

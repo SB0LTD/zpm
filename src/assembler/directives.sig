@@ -6,6 +6,7 @@ const types = @import("types.sig");
 const core = @import("core.sig");
 const cfi = @import("cfi.sig");
 const lines = @import("lines.sig");
+const codeview = @import("codeview.sig");
 const x86 = @import("x86.sig");
 const powerpc = @import("powerpc.sig");
 
@@ -338,6 +339,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
         try cfi.sehDirective(a, w, l);
         return true;
     }
+    if (startsWith(u8, w, ".cv_")) return codeview.directive(a, w, l);
     const d = table.get(w) orelse return false;
     switch (d) {
         .section => try section(a, l),
@@ -600,7 +602,7 @@ pub fn run(a: *Asm, s: *Source, w: []const u8, l: *Lex) Error!bool {
                     b = b[0..@intCast(n)];
                 }
             }
-            try a.bytes(b);
+            try a.kept(b);
         },
 
         .@"align" => try alignment_(a, l, a.macho() or !(a.arch().isX86() or a.arch() == .s390x or a.arch().isSparc() or a.arch() == .m68k), 1),
@@ -988,7 +990,7 @@ fn elfSection(a: *Asm, l: *Lex) Error!void {
 }
 fn wasmFlags(s: *const types.Section) u64 {
     if (s.flags != 0) return s.flags;
-    for ([_][]const u8{ ".custom_section.", ".debug_", ".comment", ".note" }) |x| if (startsWith(u8, s.name, x)) return 0;
+    for ([_][]const u8{ ".custom_section.", ".debug_", ".comment", ".note", ".sig_lto" }) |x| if (startsWith(u8, s.name, x)) return 0;
     return 3;
 }
 fn elfType(t: []const u8) ?u32 {
@@ -1073,6 +1075,8 @@ fn coffSection(a: *Asm, l: *Lex) Error!void {
         if (remove) more |= 0x800;
         if (read) more |= 0x4000_0000;
         if (write) more |= 0x8000_0000;
+        // What only debuggers read is never loaded.
+        if (startsWith(u8, base, ".debug_")) more |= 0x0200_0000;
         s.flags = more;
         if (l.eat(',')) {
             const w = l.word();
@@ -1398,15 +1402,19 @@ fn reloc(a: *Asm, l: *Lex) Error!void {
     const at = try a.expr(l);
     if (!l.eat(',')) return a.fail(".reloc needs a kind", .{});
     const w = l.word();
-    const kind: u32 = if (std.mem.endsWith(u8, w, "_NONE")) 0 else blk: {
-        const v = core.Asm.parseNumber(w) orelse return a.unsupported(".reloc with '{s}' is not supported: use its number", .{w});
+    const kind: u32 = @import("reloc_names.sig").number(a.target, w) orelse blk: {
+        const v = core.Asm.parseNumber(w) orelse return a.unsupported(".reloc does not know the name '{s}': use its number", .{w});
         break :blk @intCast(@min(v, 0xffff_ffff));
     };
     const e = if (l.eat(',')) try a.expr(l) else try a.constant(0);
     const v = try a.eval(at);
     var where: core.Loc = undefined;
     if (v.plus != none and v.minus == none and v.mod == .none) {
-        where = a.locate(v.plus) orelse return a.unsupported(".reloc at a place that comes later is not supported", .{});
+        where = a.locate(v.plus) orelse {
+            // It comes later: `settlePlaces` looks for it.
+            _ = try a.fixups.add(&a.arena, .{ .frag = a.section().chain, .at = 0, .kind = .raw, .aux32 = kind, .expr = e, .line = a.line, .place = at });
+            return;
+        };
         where.off +%= v.off;
     } else if (v.isConst()) {
         const c = a.section().chain;

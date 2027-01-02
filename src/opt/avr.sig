@@ -952,7 +952,7 @@ const L = struct {
                 const most = if (cc.isSigned()) full(n) >> 1 else full(n);
                 // Nothing is greater.
                 if (x == most) return l.always(cc == .sle or cc == .ule);
-                b = .constant(x + 1, n);
+                b = .constant(x +% 1, n);
                 cc = switch (cc) {
                     .sgt => .sge,
                     .ugt => .uge,
@@ -2042,7 +2042,7 @@ fn E(comptime Sink: type) type {
                 .naked => 0,
             };
             var size = l.out_size + l.spill_size;
-            for (f.slots[0..f.ns]) |*x| if (x.used) {
+            for (0..ir.Slot.ranks) |rank| for (f.slots[0..f.ns]) |*x| if (x.used and x.rank() == rank) {
                 // Nothing here has to stand at a multiple of anything; more than C can ask for is meant.
                 if (x.log2_align > 3) return error.Unsupported;
                 x.off = 1 + size;

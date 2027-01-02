@@ -4,10 +4,14 @@
 const std = @import("std");
 const base = @import("base.sig");
 const types = @import("types.sig");
+const objc = @import("objc.sig");
 const unit = @import("unit.sig");
+const kept = @import("kept.sig");
 const lookup = @import("lookup.sig");
+const modules = @import("modules.sig");
 const parser = @import("parser.sig");
 const decls = @import("decl.sig");
+const old_c = @import("old_c.sig");
 const exprs = @import("expr.sig");
 const stmts = @import("stmt.sig");
 const template = @import("template.sig");
@@ -17,6 +21,9 @@ const traits = @import("traits.sig");
 const constraints = @import("constraints.sig");
 const deduce = @import("deduce.sig");
 const comparisons = @import("compare.sig");
+const access_ = @import("access.sig");
+const ms_syntax = @import("ms_syntax.sig");
+const gnu = @import("gnu.sig");
 
 const none = base.none;
 const Error = base.Error;
@@ -31,6 +38,10 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     const u = p.u;
     const where = p.loc();
     const start = p.pos;
+    // Its members have sizes that are known.
+    const lengths = p.lengths;
+    p.lengths = .refuse;
+    defer p.lengths = lengths;
     const key: unit.ClassKey = switch (p.kind()) {
         .kw_class => .class,
         .kw_struct => .@"struct",
@@ -44,9 +55,12 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     try decls.attributes(p, &a);
     var n: parser.Name = .{ .loc = where };
     if (p.at(.ident) or p.at(.colon_colon)) n = try p.name(.{ .filter = .types, .declaring = true });
-    try decls.attributes(p, &a);
+    var late: decls.Attributes = .{};
+    try decls.attributes(p, &late);
     const is_final = p.at(.ident) and p.token().sym == u.known.final and (p.peek(1) == .l_brace or p.peek(1) == .colon);
     const defines = p.at(.l_brace) or p.at(.colon) or is_final;
+    // `struct S __attribute__((ms_abi)) f(void);` says it of `f`.
+    if (defines or p.at(.semi)) a.join(&late) else s.attributes.join(&late);
     if (making != none) {
         if (!defines) return making;
         try define(p, making, a);
@@ -65,7 +79,10 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         else => false,
     };
     const declares = defines or (p.at(.semi) and !n.qualified and !s.flags.friend and !named);
-    if (d != none and declares and !n.qualified and u.decl(d).scope != p.scope) d = none;
+    if (!declares) try access_.named(p, &n);
+    // A struct of C belongs to no other one: it is seen outside too.
+    const own = if (u.options.c and n.sym != none) placeFor(p) else p.scope;
+    if (d != none and declares and !n.qualified and u.decl(d).scope != own) d = none;
     if (d != none and u.decl(d).kind == .alias) {
         // The name of an unnamed class made by typedef.
         d = u.types.declOf(u.decl(d).ty) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
@@ -76,7 +93,16 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         return none;
     }
     if (d != none and u.decl(d).kind != .class) return p.failAt(n.loc, "'{s}' is no class", n.sym);
-    const here = if (n.scope != none) u.home(n.scope, n.sym) else p.scope;
+    if (s.flags.friend and d != none and !n.qualified) {
+        // [namespace.memdef]: a friend is not looked for behind the innermost namespace.
+        const place = placeFor(p);
+        if (isSpace(u, place) and isSpace(u, u.decl(d).scope) and u.decl(d).scope != place) {
+            var x = u.nextSame(u.named(u.home(place, n.sym), n.sym));
+            while (x != none and u.decl(x).flags.hidden) x = u.nextSame(u.decl(x).next);
+            if (x == none) d = none;
+        }
+    }
+    const here = if (n.scope != none) u.home(n.scope, n.sym) else own;
     if (d != none and declares and u.decl(d).scope != here) {
         // A new class with the name of an outer one.
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
@@ -87,19 +113,38 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
     if (d == none) {
         if (n.qualified) return p.failAt(n.loc, "'{s}' is not declared there", n.sym);
         // `struct X* p;` declares X in the nearest namespace or block.
-        const scope = if (declares or n.sym == none) p.scope else placeFor(p);
-        d = try newClass(p, scope, n.sym, key, n.loc);
-        if (s.flags.friend) u.decl(d).flags.hidden = true;
-        u.decl(d).abi_tag = a.abi_tag;
+        const scope = if (declares or n.sym == none) own else placeFor(p);
+        // A friend declaration can have been the first, or one of a module that is not seen here.
+        d = if (n.sym == none) none else u.nextSame(u.named(scope, n.sym));
+        while (d != none and !(u.decl(d).kind == .class and (u.decl(d).flags.hidden or !modules.visible(u, d)))) d = u.nextSame(u.decl(d).next);
+        if (d == none) {
+            d = try newClass(p, scope, n.sym, key, n.loc);
+            if (s.flags.friend) u.decl(d).flags.hidden = true;
+            u.decl(d).abi_tag = a.abi_tag;
+            if (!defines) try kept.item(p, .{ .kind = .class, .a = d, .loc = n.loc, .scope = scope });
+        } else if (!s.flags.friend) {
+            u.decl(d).flags.hidden = false;
+            u.decl(d).loc = n.loc;
+            if (a.abi_tag != none) u.decl(d).abi_tag = a.abi_tag;
+        }
         try decls.setLinkage(p, d, &a);
     } else if (!s.flags.friend) u.decl(d).flags.hidden = false;
+    if (declares) try modules.again(u, d);
     if (defines) {
         const c = u.classOf(d);
+        if (u.options.c and u.options.standard >= 23 and c.complete and n.sym != none) {
+            // C23: the same once more is nothing new.
+            const again = try newClass(p, u.decl(d).scope, none, key, n.loc);
+            try define(p, again, a);
+            if (!try old_c.sameMembers(p, d, again, 0)) return p.failAt(n.loc, "the class '{s}' is defined twice, with other members", n.sym);
+            return d;
+        }
         if (c.complete or !c.later.empty()) return p.failAt(n.loc, "the class '{s}' is defined twice", n.sym);
         c.key = key;
         if (!n.qualified and n.sym != none and ofInstance(p) and try overBody(p)) {
             c.later = .{ .start = start, .end = p.pos };
             c.pack = p.packing;
+            c.vtordisp = p.vtordisp;
             return d;
         }
         // Defined outside of the class template it is in: its header's names count inside.
@@ -109,6 +154,7 @@ pub fn classSpecifier(p: *Parser, s: *decls.Spec) Error!u32 {
         defer p.scope = around;
         if (n.qualified) p.scope = u.scope(u.decl(d).inner).parent;
         try define(p, d, a);
+        try kept.item(p, .{ .kind = .class, .a = d, .loc = n.loc, .scope = u.decl(d).scope, .defines = true });
     }
     return d;
 }
@@ -121,6 +167,10 @@ fn ofInstance(p: *const Parser) bool {
     var c: ?u32 = p.class;
     while (c) |x| : (c = p.u.memberOf(x)) if (p.u.classOf(x).pattern != none) return true;
     return false;
+}
+
+fn isSpace(u: *const Unit, s: u32) bool {
+    return s != none and (u.scope(s).kind == .global or u.scope(s).kind == .namespace);
 }
 
 /// Steps over bases and body if `;` follows; otherwise nothing is read.
@@ -147,7 +197,7 @@ fn overBody(p: *Parser) Error!bool {
     return false;
 }
 
-fn placeFor(p: *Parser) u32 {
+pub fn placeFor(p: *Parser) u32 {
     var s = p.scope;
     while (true) switch (p.u.scope(s).kind) {
         .class, .params, .template, .enumeration => s = p.u.scope(s).parent,
@@ -179,11 +229,17 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     }
     c.being_defined = true;
     c.is_packed = a.is_packed;
+    c.transparent = a.transparent;
     c.alignment = a.alignment;
+    c.novtable = a.novtable;
+    c.empty_bases = a.empty_bases;
     c.pack = p.packing;
+    c.vtordisp = p.vtordisp;
     try decls.setLinkage(p, d, &a);
-    const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda };
+    const saved = .{ p.scope, p.class, p.this_type, p.greater_closes, p.function, p.lambda, p.access, p.who };
     defer {
+        p.access = saved[6];
+        p.who = saved[7];
         p.scope = saved[0];
         p.class = saved[1];
         p.this_type = saved[2];
@@ -193,8 +249,13 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     }
     p.greater_closes = false;
     errdefer c.being_defined = false;
+    p.access = .now;
+    p.who = none;
 
     if (p.eat(.colon)) {
+        // They are named as by a member of the class, that has these bases.
+        const held = access_.hold(p, true);
+        defer access_.release(p, &held);
         var x: BaseContext = .{ .class = d, .key = c.key };
         const mark = u.stack.len;
         while (true) {
@@ -204,13 +265,14 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
         c.bases = u.bases.len;
         const xs = u.stack.from(mark);
         var i: usize = 0;
-        while (i + 1 < xs.len) : (i += 2) {
+        while (i + 2 < xs.len) : (i += 3) {
             const flags = xs[i + 1];
-            _ = try u.bases.add(.{ .class = xs[i], .ty = u.decl(xs[i]).ty, .access = @fromBackingInt(@as(u2, @intCast(flags & 3))), .virtual = flags & 4 != 0 });
+            _ = try u.bases.add(.{ .class = xs[i], .ty = u.decl(xs[i]).ty, .access = @fromBackingInt(@as(u2, @intCast(flags & 3))), .virtual = flags & 4 != 0, .implicit = flags & 8 != 0, .loc = xs[i + 2] });
             for (u.bases.items[c.bases .. u.bases.len - 1]) |b| if (b.class == xs[i]) return p.failAt(where, "'{s}' is twice a base of one class", u.decl(xs[i]).name);
         }
         c.nbases = u.bases.len - c.bases;
         u.stack.len = mark;
+        try access_.settle(p, &held, d);
     }
     try p.expect(.l_brace);
     p.scope = u.decl(d).inner;
@@ -231,6 +293,8 @@ pub fn define(p: *Parser, d: u32, a: decls.Attributes) Error!void {
     var after: decls.Attributes = .{};
     try decls.attributes(p, &after);
     c.is_packed = c.is_packed or after.is_packed;
+    c.transparent = c.transparent or after.transparent;
+    if (c.transparent) try gnu.checkTransparent(p, d, where);
     c.alignment = @max(c.alignment, after.alignment);
 
     const fields = u.stack.from(m.fields);
@@ -276,22 +340,48 @@ pub fn finishKnown(p: *Parser, d: u32, mark: u32, aggregate: bool) Error!void {
     try implicitMembers(p, d);
 }
 
+/// At the `{` with the instance variables of class `d`: they are pushed on the stack.
+pub fn instanceVariables(p: *Parser, d: u32) Error!void {
+    const u = p.u;
+    const where = p.loc();
+    const saved = .{ p.scope, p.class };
+    defer {
+        p.scope = saved[0];
+        p.class = saved[1];
+    }
+    p.next();
+    p.scope = u.decl(d).inner;
+    p.class = d;
+    var m: Members = .{ .access = .public, .fields = u.stack.len };
+    while (!p.eat(.r_brace)) {
+        if (p.at(.eof)) return p.failAt(where, "the class has no '}'", none);
+        if (p.eat(.at)) {
+            // `@private` and so on only advise.
+            p.next();
+            continue;
+        }
+        try member(p, &m);
+    }
+}
+
 const BaseContext = struct { class: u32, key: unit.ClassKey };
 
 /// Pushes the class and its flags: access, and 4 for virtual.
 fn baseItem(x: *BaseContext, p: *Parser) Error!void {
     const u = p.u;
     var a: decls.Attributes = .{};
+    const where = p.loc();
     try decls.attributes(p, &a);
-    var access: unit.Access = if (x.key == .class) .private else .public;
+    var given: ?unit.Access = null;
     var virtual = false;
     while (true) : (p.next()) switch (p.kind()) {
         .kw_virtual => virtual = true,
-        .kw_public => access = .public,
-        .kw_protected => access = .protected,
-        .kw_private => access = .private,
+        .kw_public => given = .public,
+        .kw_protected => given = .protected,
+        .kw_private => given = .private,
         else => break,
     };
+    const says = given orelse if (x.key == .class) unit.Access.private else .public;
     const n = try p.name(.{ .want_type = true, .filter = .types });
     const t = try decls.typeOfName(p, &n) orelse return p.failAt(n.loc, "'{s}' is no class", n.sym);
     if (u.types.kind(t) == .dependent) return;
@@ -300,7 +390,8 @@ fn baseItem(x: *BaseContext, p: *Parser) Error!void {
     if (u.classOf(c).final) return p.failAt(n.loc, "the class '{s}' is final", u.decl(c).name);
     if (u.classOf(c).key == .@"union") return p.failAt(n.loc, "a union cannot be a base", none);
     _ = try u.stack.add(c);
-    _ = try u.stack.add(@as(u32, @backingInt(access)) | (if (virtual) @as(u32, 4) else 0));
+    _ = try u.stack.add(@as(u32, @backingInt(says)) | (if (virtual) @as(u32, 4) else 0) | (if (given == null) @as(u32, 8) else 0));
+    _ = try u.stack.add(where);
 }
 fn baseOpen(_: *BaseContext, p: *Parser, _: u32) Error!void {
     return p.fail("'...' has no parameter pack before it");
@@ -324,6 +415,7 @@ fn member(p: *Parser, m: *Members) Error!void {
                 .kw_protected => .protected,
                 else => .private,
             };
+            if (u.classOf(p.class).says == none) u.classOf(p.class).says = u.decls.len;
             p.next();
             return p.expect(.colon);
         },
@@ -334,26 +426,50 @@ fn member(p: *Parser, m: *Members) Error!void {
         .kw___extension__ => p.next(),
         else => {},
     }
+    if (try ms_syntax.condition(p)) |reads| {
+        if (!reads) return;
+        while (!p.at(.r_brace)) {
+            if (p.at(.eof)) return p.fail("'}' is missing");
+            try member(p, m);
+        }
+        return p.next();
+    }
     if (try template.abbreviated(p, m.access)) return;
+    const before = u.decls.len;
     var s = try decls.specifiers(p, true);
     if (p.at(.semi)) {
         p.next();
-        // `friend X;`
-        if (s.flags.friend) return;
+        // `friend X;`, `friend class X;`, `friend A<T>;`: a type that is no class has no functions.
+        if (s.flags.friend) return access_.befriend(u, p.class, u.classType(s.ty) orelse if (s.tag != none and u.decl(s.tag).kind == .class) s.tag else none);
+        if (u.options.c and s.ty != types.no_type and (s.tag == none or u.decl(s.tag).name != none)) {
+            const inner = u.classType(s.ty) orelse none;
+            // `struct { T; }`: with -fms-extensions the members of T are found here too.
+            if (u.options.ms_extensions and inner != none and inner != p.class and u.classOf(inner).complete) {
+                const at = u.stack.len - m.fields;
+                const f = try namedMember(p, inner, s.ty, s.loc);
+                u.fieldOf(f).index = at;
+                _ = try u.stack.add(f);
+            } else if (s.tag == none or u.decl(s.tag).kind != .enumeration) u.log.note(.warning, s.loc, "this declares nothing", none);
+            return;
+        }
         if (s.tag == none) return p.failAt(s.loc, "this declares nothing", none);
         const t = u.decl(s.tag);
+        if (s.tag >= before) t.flags.access = m.access;
         if (t.kind == .class) {
-            t.flags.access = m.access;
             // The members of an unnamed struct or union are found in the class around it.
             if (t.name == none and u.classOf(s.tag).complete) {
                 var flags = decls.flagsOf(p, &s);
                 flags.access = m.access;
-                _ = try u.stack.add(try anonymousUnion(p, s.tag, flags, s.loc));
+                const at = u.stack.len - m.fields;
+                const f = try anonymousUnion(p, s.tag, flags, s.loc);
+                u.fieldOf(f).index = at;
+                _ = try u.stack.add(f);
             }
         }
         return;
     }
-    if (s.tag != none) u.decl(s.tag).flags.access = m.access;
+    // Not that of a class that was there: `struct X *next;`
+    if (s.tag != none and s.tag >= before) u.decl(s.tag).flags.access = m.access;
     if (s.ty == types.no_type and !s.no_type and !p.at(.tilde) and !p.at(.kw_operator)) {
         // `friend A::A();`, `~A()` have a name first.
         if (!p.at(.ident) and !p.at(.colon_colon)) return p.fail("a member is expected here");
@@ -362,11 +478,13 @@ fn member(p: *Parser, m: *Members) Error!void {
     while (true) {
         // A bit-field may have no name.
         if (p.at(.colon)) {
-            try field(p, m, &s, .{ .ty = ty, .loc = p.loc() });
+            try field(p, m, &s, .{ .ty = ty, .loc = p.loc(), .written = s.written });
         } else {
+            p.written = s.written;
             var d = try decls.declarator(p, ty, .named);
             var spec = s;
             try decls.attributes(p, &spec.attributes);
+            try decls.conventions(p, &spec.attributes, &d, s.typedef);
             d.ty = try decls.vectorType(p, &spec.attributes, d.ty, d.loc);
             if (s.typedef) {
                 _ = try u.declare(.{ .kind = .alias, .name = d.name.sym, .loc = d.loc, .scope = p.scope, .ty = d.ty, .flags = .{ .access = m.access } });
@@ -379,8 +497,10 @@ fn member(p: *Parser, m: *Members) Error!void {
                 }
                 const f = try decls.declareFunction(p, &spec, d, m.access);
                 const x = u.funcOf(f);
-                x.override = override;
-                x.final = final;
+                if (s.flags.friend) try access_.befriend(u, p.class, f) else {
+                    x.override = override;
+                    x.final = final;
+                }
                 if (!s.flags.friend and u.memberOf(f) == p.class) try overriding(p, f);
                 if (try decls.functionEnd(p, f)) {
                     _ = p.eat(.semi);
@@ -423,7 +543,7 @@ fn field(p: *Parser, m: *Members, s: *const decls.Spec, d: decls.Declarator) Err
     const c = u.classOf(p.class);
     if (s.flags.@"extern" or s.flags.thread_local or s.flags.constexpr) return p.failAt(d.loc, "a data member cannot be declared like this", none);
     if (d.name.sym != none and (d.name.special != .plain or d.name.qualified)) return p.failAt(d.loc, "the name of a data member is expected here", none);
-    var x: unit.Field = .{ .index = u.stack.len - m.fields, .no_unique_address = s.attributes.no_unique_address };
+    var x: unit.Field = .{ .index = u.stack.len - m.fields, .no_unique_address = s.attributes.no_unique_address, .type_align = s.alignmentOf(p, d.ty) };
     if (p.eat(.colon)) {
         const e = try exprs.constantBeforeInitializer(p);
         x.is_bits = true;
@@ -450,7 +570,9 @@ fn field(p: *Parser, m: *Members, s: *const decls.Spec, d: decls.Declarator) Err
         c.has_default_init = true;
     }
     f.x = try u.fields.add(x);
-    _ = try u.stack.add(try u.declare(f));
+    const i = try u.declare(f);
+    kept.declared(p, i, d.written);
+    _ = try u.stack.add(i);
 }
 
 /// An unnamed union (or struct) member or variable: its members are made visible around it.
@@ -473,6 +595,18 @@ pub fn anonymousUnion(p: *Parser, tag: u32, flags: unit.DeclFlags, where: u32) E
     }
     try expose(p, tag, p.scope, where);
     return v;
+}
+
+/// The same for a class that has a name of its own, and can be used elsewhere: only the field says that
+/// it has none (rules.throughUnnamed).
+fn namedMember(p: *Parser, class: u32, ty: Type, where: u32) Error!u32 {
+    const u = p.u;
+    var d: unit.Decl = .{ .kind = .field, .loc = where, .scope = p.scope, .ty = ty };
+    d.flags.anonymous = true;
+    d.x = try u.fields.add(.{});
+    const f = try u.declare(d);
+    try expose(p, class, p.scope, where);
+    return f;
 }
 
 /// The fields keep their own declarations; expr.sig finds the way through the unnamed ones.
@@ -662,6 +796,10 @@ fn complete(p: *Parser, d: u32) Error!void {
             standard = false;
             plain = false;
         }
+        if (objc.isManaged(u, x.ty)) {
+            plain = false;
+            if (u.options.c and c.objc == none and !c.block and !u.tokens[p.pos].flags.system) return p.failAt(x.loc, "structures with objects that ARC counts are not supported yet in C: __unsafe_unretained", none);
+        }
         if (classOfField(u, i)) |k| {
             plain = plain and u.classOf(k).pod;
             standard = standard and u.classOf(k).standard_layout;
@@ -679,8 +817,14 @@ fn complete(p: *Parser, d: u32) Error!void {
     }
     c.standard_layout = standard and one_access and with_data <= 1;
     const younger = u.options.standard >= 20;
-    c.aggregate = !(c.has_user_constructor and (younger or hasProvided(u, d))) and all_public and !c.polymorphic and !has_virtual_base and all_public_bases;
+    // A base of a base that is virtual has nobody in a list who makes it: as with GCC, such a class has none.
+    c.aggregate = !(c.has_user_constructor and (younger or hasProvided(u, d))) and all_public and !c.polymorphic and !hasVirtualBase(u, d) and all_public_bases;
     c.pod = plain and all_public and c.nbases == 0 and !c.polymorphic and !c.has_user_constructor and !has_own_copy and !has_destructor and !c.has_default_init;
+}
+
+fn hasVirtualBase(u: *const Unit, d: u32) bool {
+    for (u.basesOf(d)) |b| if (b.virtual or hasVirtualBase(u, b.class)) return true;
+    return false;
 }
 
 fn hasData(u: *const Unit, d: u32) bool {
@@ -698,12 +842,18 @@ fn hasProvided(u: *const Unit, d: u32) bool {
     return false;
 }
 
+/// The type of what `f`, which is copy-like, copies or moves.
+fn source(u: *const Unit, f: u32) types.Type {
+    return u.types.params_of(u.decl(f).ty)[@intFromBool(u.funcOf(f).explicit_this)];
+}
+
 /// Takes one object of the class itself: `X const&`, `X&&` ...
 pub fn isCopyLike(u: *const Unit, f: u32) bool {
     const c = u.memberOf(f) orelse return false;
     const ps = u.types.params_of(u.decl(f).ty);
-    if (ps.len == 0 or !u.types.deref(ps[0]).sameBare(u.decl(c).ty)) return false;
-    for (u.paramsOf(f)[1..]) |x| if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
+    const first: usize = @intFromBool(u.funcOf(f).explicit_this);
+    if (ps.len <= first or !u.types.deref(ps[first]).sameBare(u.decl(c).ty)) return false;
+    for (u.paramsOf(f)[first + 1 ..]) |x| if (u.decl(x).init_tokens.empty() and u.decl(x).init == none) return false;
     return true;
 }
 
@@ -745,7 +895,7 @@ pub fn special(p: *Parser, d: u32, which: Which) Error!u32 {
                 if (!needs) return f;
             },
             else => if (isCopyLike(u, f)) {
-                const moves = u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+                const moves = u.types.kind(source(u, f)) == .rref;
                 const wants = which == .move_constructor or which == .move_assignment;
                 if (moves == wants) return f;
                 if (!moves) copy = f;
@@ -769,7 +919,7 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
             q.trivial = q.trivial and which == .destructor;
             q.constexpr = q.constexpr and u.options.standard >= 26;
         }
-        try join(p, &q, b.class, which);
+        try join(p, &q, d, b.class, which, true);
     }
     const assigns = which == .copy_assignment or which == .move_assignment;
     for (0..c.nfields) |i| {
@@ -786,9 +936,15 @@ fn quality(p: *Parser, d: u32, which: Which) Error!Quality {
         }
         if (assigns and (u.types.isRef(x.ty) or (u.types.cvOf(x.ty).is_const and classOfField(u, f) == null))) q.deleted = true;
         if (which == .copy_constructor and u.types.kind(x.ty) == .rref) q.deleted = true;
+        if (objc.isManaged(u, x.ty)) {
+            // ARC counts the object.
+            q.trivial = false;
+            q.constexpr = false;
+            if (c.key == .@"union") q.deleted = true;
+        }
         if (classOfField(u, f)) |k| {
             const before = q;
-            try join(p, &q, k, which);
+            try join(p, &q, d, k, which, false);
             // A union does nothing for its members: what is not trivial is deleted.
             if (c.key == .@"union" and before.trivial and !q.trivial) q.deleted = true;
         }
@@ -802,12 +958,13 @@ fn fromTemplate(p: *Parser, d: u32) Error!u32 {
     var f = u.named(u.decl(d).inner, try decls.constructorName(p));
     while (f != none) : (f = u.decl(f).next) {
         if (u.decl(f).kind != .template) continue;
-        if (try deduce.deduceCall(p, f, none, &.{}, u.decl(d).loc)) |made| return made;
+        if (try deduce.deduceCall(p, f, none, &.{}, u.decl(d).loc, null)) |made| return made;
     }
     return none;
 }
 
-fn join(p: *Parser, q: *Quality, k: u32, which: Which) Error!void {
+/// `k`: the class of a base (`is_base`) or a member of class `d`.
+fn join(p: *Parser, q: *Quality, d: u32, k: u32, which: Which, is_base: bool) Error!void {
     const u = p.u;
     var f = try special(p, k, which);
     // `template <bool B = true, class = enable_if_t<B>> C();`
@@ -821,13 +978,13 @@ fn join(p: *Parser, q: *Quality, k: u32, which: Which) Error!void {
     const x = u.funcOf(f);
     if (!x.noexcept_tokens.empty() and p.open_classes == 0) try decls.readNoexcept(p, f);
     q.trivial = q.trivial and x.trivial;
-    q.deleted = q.deleted or x.deleted;
+    q.deleted = q.deleted or x.deleted or !access_.canUse(u, d, k, f, is_base);
     q.noexcept = q.noexcept and u.types.node(u.decl(f).ty).flags.noexcept;
     q.constexpr = q.constexpr and u.decl(f).flags.constexpr;
     // What is made is destroyed again when a later part throws.
     if (which == .default_constructor or which == .copy_constructor or which == .move_constructor) {
         const t = try special(p, k, .destructor);
-        if (t != none and u.funcOf(t).deleted) q.deleted = true;
+        if (t != none and (u.funcOf(t).deleted or !access_.canUse(u, d, k, t, is_base))) q.deleted = true;
     }
 }
 
@@ -848,7 +1005,7 @@ fn implicitMembers(p: *Parser, d: u32) Error!void {
         if (x.role == .constructor and u.decl(f).a != none) continue;
         if (!try isEligible(p, f)) continue;
         const copies = isCopyLike(u, f);
-        const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+        const moves = copies and u.types.kind(source(u, f)) == .rref;
         switch (x.role) {
             .constructor => {
                 any_constructor = true;
@@ -961,7 +1118,7 @@ pub fn defaultedOutside(p: *Parser, f: u32, where: u32) Error!void {
     const d = u.memberOf(f) orelse return;
     if (!u.classOf(d).complete or u.types.isDependent(u.decl(d).ty)) return;
     const copies = isCopyLike(u, f);
-    const moves = copies and u.types.kind(u.types.params_of(u.decl(f).ty)[0]) == .rref;
+    const moves = copies and u.types.kind(source(u, f)) == .rref;
     const w: Which = switch (x.role) {
         .destructor => .destructor,
         .constructor => if (moves) .move_constructor else if (copies) .copy_constructor else if (x.nparams == 0) .default_constructor else return p.failAt(where, "this constructor cannot be defaulted", none),
@@ -982,6 +1139,17 @@ pub fn isInstance(u: *const Unit, d: u32) bool {
     }
 }
 
+/// The body of `f` is read when somebody needs it, but means what is declared now. Those of
+/// templates know that from their template.
+pub fn keepView(p: *const Parser, f: u32) void {
+    const u = p.u;
+    const x = u.funcOf(f);
+    // In C a name of a file is one thing only.
+    if (u.options.c or x.sees != none or u.decl(f).from != none) return;
+    if (u.memberOf(f)) |c| if (isInstance(u, c)) return;
+    x.sees = @min(p.limit, u.decls.len - 1);
+}
+
 /// What waited for the end of the outermost class.
 fn readLate(p: *Parser, from: u32) Error!void {
     const u = p.u;
@@ -997,6 +1165,7 @@ fn readLate(p: *Parser, from: u32) Error!void {
         const f = u.funcOf(l.decl);
         const c = u.memberOf(l.decl);
         const system = u.tokens[f.body_tokens.start].flags.system;
+        if (system) keepView(p, l.decl);
         if (system or p.depth != 0 or (c != null and isInstance(u, c.?)) or p.u.log.quiet != 0) continue;
         try stmts.functionBody(p, l.decl);
     }

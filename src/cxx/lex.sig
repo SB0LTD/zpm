@@ -13,12 +13,16 @@ pub const Kind = enum(u8) {
     string_lit,
     /// A character that begins no token.
     other,
+    /// A word that says nothing to the parser: language.sig. The preprocessor leaves it out.
+    dropped,
     // Only inside the preprocessor.
     placemarker,
     arg_end,
     macro_param,
     // From pragmas to the parser; `sym` is the pragma's text.
     pragma,
+    /// Many numbers with commas between them, in a list in braces: pp_tables.sig.
+    table,
 
     l_paren,
     r_paren,
@@ -72,6 +76,8 @@ pub const Kind = enum(u8) {
     minus_minus,
     hash,
     hash_hash,
+    /// In front of the words of Objective-C.
+    at,
 
     kw_alignas,
     kw_alignof,
@@ -178,6 +184,10 @@ pub const Kind = enum(u8) {
     kw__Atomic,
     kw__BitInt,
     kw__Float16,
+    kw___fp16,
+    kw___bf16,
+    kw__Generic,
+    kw__Noreturn,
 
     pub fn isKeyword(k: Kind) bool {
         return @backingInt(k) >= @backingInt(Kind.kw_alignas);
@@ -241,6 +251,7 @@ pub const Kind = enum(u8) {
             .minus_minus => "--",
             .hash => "#",
             .hash_hash => "##",
+            .at => "@",
             else => "",
         };
     }
@@ -296,6 +307,26 @@ pub const Raw = struct {
     end: u32,
 };
 
+/// Writes `src` to `dst`, which has as much room, with `??=` as `#` and so on. How much that is.
+pub fn replaceTrigraphs(dst: []u8, src: []const u8) usize {
+    const from = "=/'()!<>-";
+    const to = "#\\^[]|{}~";
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) : (n += 1) {
+        const which = if (i + 2 < src.len and src[i] == '?' and src[i + 1] == '?') std.mem.indexOfScalar(u8, from, src[i + 2]) else null;
+        dst[n] = if (which) |k| to[k] else src[i];
+        i += if (which != null) 3 else 1;
+    }
+    return n;
+}
+
+test "trigraphs" {
+    var buf: [64]u8 = undefined;
+    const src = "??=a ??(0??) ???/ ??' ?? ??";
+    try std.testing.expectEqualStrings("#a [0] ?\\ ^ ?? ??", buf[0..replaceTrigraphs(&buf, src)]);
+}
+
 pub const Problem = enum { none, comment, string, char, raw_string };
 
 fn isDigit(c: u8) bool {
@@ -312,7 +343,7 @@ pub fn isIdentPart(c: u8) bool {
 }
 
 /// Length of a line splice at `i`, 0 when there is none. Blanks before the newline are accepted.
-fn spliceLen(src: []const u8, i: u32) u32 {
+pub fn spliceLen(src: []const u8, i: u32) u32 {
     if (i >= src.len or src[i] != '\\') return 0;
     var j = i + 1;
     while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\r')) j += 1;
@@ -326,12 +357,28 @@ pub const Lexer = struct {
     spliced: bool = false,
     /// Inside a directive: a newline is a token, and stays until `endLine`.
     directive: bool = false,
+    /// The text is assembly: a quote that nothing closes is a character like others, and there are no
+    /// raw strings, no other spellings of brackets and no `$` in names.
+    assembly: bool = false,
+    /// The text is no C, but has its directives and comments: a quote that nothing closes goes on to the
+    /// end of the line, and there is none of the other things that `assembly` does without either.
+    loose: bool = false,
+    /// `$` may stand in names.
+    dollars: bool = true,
+    /// The text is C: a name right behind a literal is a token of its own.
+    c: bool = false,
+    /// Where the comments in front of the last token begin and end; the same place: there were none.
+    comment: [2]u32 = .{ 0, 0 },
     /// What was not closed in the last token.
     problem: Problem = .none,
 
     pub fn init(src: []const u8) Lexer {
         // The byte order mark.
         return .{ .src = src, .i = if (std.mem.startsWith(u8, src, "\xef\xbb\xbf")) 3 else 0 };
+    }
+
+    fn simple(l: *const Lexer) bool {
+        return l.assembly or l.loose;
     }
 
     /// The character here, 0 at the end; steps over splices.
@@ -389,8 +436,10 @@ pub const Lexer = struct {
     pub fn next(l: *Lexer) Raw {
         var space = false;
         l.problem = .none;
+        l.comment = .{ 0, 0 };
         while (true) {
             const c = l.cur();
+            const before = l.i;
             if (l.i >= l.src.len) return .{ .kind = .eof, .bol = l.bol, .space = space, .start = l.i, .end = l.i };
             switch (c) {
                 ' ', '\t', '\r', 0x0b, 0x0c => l.i += 1,
@@ -417,6 +466,7 @@ pub const Lexer = struct {
                 },
                 else => break,
             }
+            if (c == '/') l.comment = .{ if (l.comment[1] == 0) before else l.comment[0], l.i };
             space = true;
         }
         var t: Raw = .{ .kind = .other, .bol = l.bol, .space = space, .start = l.i, .end = 0 };
@@ -430,18 +480,18 @@ pub const Lexer = struct {
 
     fn token(l: *Lexer) Kind {
         const c = l.cur();
-        if (isIdentStart(c)) {
+        if (isIdentStart(c) and !((l.assembly or !l.dollars) and c == '$')) {
             const start = l.i;
             var n: u32 = 0;
             var word: [3]u8 = undefined;
-            while (isIdentPart(l.cur()) and l.i < l.src.len) {
+            while (isIdentPart(l.cur()) and l.i < l.src.len and !((l.assembly or !l.dollars) and l.cur() == '$')) {
                 if (n < 3) word[n] = l.cur();
                 n += 1;
                 l.bump();
             }
             if (n <= 3 and l.i - start <= 3 and (l.cur() == '"' or l.cur() == '\'')) {
                 const w = word[0..n];
-                const is_raw = w[n - 1] == 'R';
+                const is_raw = w[n - 1] == 'R' and !l.simple();
                 const p = if (is_raw) w[0 .. n - 1] else w;
                 const prefix = p.len == 0 or (p.len == 1 and (p[0] == 'L' or p[0] == 'u' or p[0] == 'U')) or std.mem.eql(u8, p, "u8");
                 if (prefix and l.cur() == '"') return if (is_raw) l.rawString() else l.quoted('"');
@@ -467,7 +517,7 @@ pub const Lexer = struct {
                 if (s == '+' or s == '-') l.bump();
             } else if (isIdentPart(c) or c == '.') {
                 l.bump();
-            } else if (c == '\'' and isIdentPart(l.peek()) and l.peek() < 0x80) {
+            } else if (c == '\'' and !l.loose and isIdentPart(l.peek()) and l.peek() < 0x80) {
                 l.bump();
             } else break;
         }
@@ -475,9 +525,15 @@ pub const Lexer = struct {
 
     fn quoted(l: *Lexer, quote: u8) Kind {
         l.bump();
+        const behind = l.i;
         while (true) {
             const c = l.cur();
             if (l.i >= l.src.len or c == '\n') {
+                if (l.assembly) {
+                    l.i = behind;
+                    return .other;
+                }
+                if (l.loose) return .other;
                 l.problem = if (quote == '"') .string else .char;
                 return .other;
             }
@@ -485,7 +541,7 @@ pub const Lexer = struct {
             if (c == quote) break;
             if (c == '\\') l.bump();
         }
-        l.suffix();
+        if (!l.loose) l.suffix();
         return if (quote == '"') .string_lit else .char_lit;
     }
 
@@ -516,7 +572,7 @@ pub const Lexer = struct {
     /// The suffix of a user-defined literal. `"%"PRId64` is not one: only names with an underscore
     /// and those of the standard library count.
     fn suffix(l: *Lexer) void {
-        if (!isIdentStart(l.cur())) return;
+        if (l.c or !isIdentStart(l.cur())) return;
         const save = l.i;
         var buf: [4]u8 = undefined;
         var n: u32 = 0;
@@ -544,10 +600,11 @@ pub const Lexer = struct {
             ';' => return .semi,
             ',' => return .comma,
             '?' => return .question,
+            '@' => return .at,
             '~' => return .tilde,
             ':' => {
                 if (l.eat(':')) return .colon_colon;
-                return if (l.eat('>')) .r_square else .colon;
+                return if (!l.simple() and l.eat('>')) .r_square else .colon;
             },
             '.' => {
                 if (l.eat('*')) return .dot_star;
@@ -583,6 +640,7 @@ pub const Lexer = struct {
             },
             '#' => return if (l.eat('#')) .hash_hash else .hash,
             '%' => {
+                if (l.simple()) return .percent;
                 if (l.eat('=')) return .percent_equal;
                 if (l.eat('>')) return .r_brace;
                 if (!l.eat(':')) return .percent;
@@ -596,6 +654,7 @@ pub const Lexer = struct {
             '<' => {
                 if (l.eat('<')) return if (l.eat('=')) .less_less_equal else .less_less;
                 if (l.eat('=')) return if (l.eat('>')) .spaceship else .less_equal;
+                if (l.simple()) return .less;
                 if (l.eat('%')) return .l_brace;
                 if (l.cur() != ':') return .less;
                 // `<::` is `<` `::` unless `:` or `>` follows.
@@ -645,9 +704,44 @@ fn expectKinds(src: []const u8, kinds: []const Kind) !void {
     try std.testing.expectEqual(Kind.eof, l.next().kind);
 }
 
+test "assembly" {
+    var l: Lexer = .init("mov 'a, %>$x // its\n@ don't\n'b' R\"c\"");
+    l.assembly = true;
+    for ([_]Kind{ .ident, .other, .ident, .comma, .percent, .greater, .other, .ident, .at, .ident, .other, .ident, .char_lit, .ident, .string_lit, .eof }) |k| {
+        try std.testing.expectEqual(k, l.next().kind);
+        try std.testing.expectEqual(Problem.none, l.problem);
+    }
+}
+test "text that is no C" {
+    var l: Lexer = .init("\"a\"\"b\" <: 1'2\n\"open  text\nend\"_x");
+    l.loose = true;
+    for ([_]Kind{ .string_lit, .string_lit, .less, .colon, .number, .other, .other, .ident, .other, .eof }) |k| {
+        const t = l.next();
+        try std.testing.expectEqual(k, t.kind);
+        try std.testing.expectEqual(Problem.none, l.problem);
+        if (t.kind == .other and t.bol) try std.testing.expectEqualStrings("\"open  text", l.src[t.start..t.end]);
+    }
+}
+
+test "names without dollars" {
+    try expectKinds("a$b", &.{.ident});
+    var l: Lexer = .init("a$b");
+    l.dollars = false;
+    for ([_]Kind{ .ident, .other, .ident, .eof }) |k| try std.testing.expectEqual(k, l.next().kind);
+}
+test "comments are remembered" {
+    var l: Lexer = .init("a /* b */ // c\nd e");
+    _ = l.next();
+    try std.testing.expectEqual([2]u32{ 0, 0 }, l.comment);
+    _ = l.next();
+    try std.testing.expectEqualStrings("/* b */ // c", l.src[l.comment[0]..l.comment[1]]);
+    _ = l.next();
+    try std.testing.expectEqual([2]u32{ 0, 0 }, l.comment);
+}
 test "operators" {
     try expectKinds("a<<=b<=>c->*d...x.*y", &.{ .ident, .less_less_equal, .ident, .spaceship, .ident, .arrow_star, .ident, .ellipsis, .ident, .dot_star, .ident });
     try expectKinds("<::a> <:b:> <:::c %:%: ..", &.{ .less, .colon_colon, .ident, .greater, .l_square, .ident, .r_square, .l_square, .colon_colon, .ident, .hash_hash, .dot, .dot });
+    try expectKinds("@\"a\" @end", &.{ .at, .string_lit, .at, .ident });
     try expectKinds("a>>b >>= >= > =", &.{ .ident, .greater_greater, .ident, .greater_greater_equal, .greater_equal, .greater, .equal });
 }
 
