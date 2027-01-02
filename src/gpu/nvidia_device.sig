@@ -88,6 +88,10 @@ const PB_DWORDS = SETUP_DWORDS + DWORDS_PER_DISPATCH * MAX_DISPATCHES + DWORDS_P
 /// Zeros after a program (the SMs' prefetch reads past its end; the
 /// emulated RTX reads to its first all-zero instruction).
 const CODE_GAP = 256;
+/// Mapped bytes after the last program of a buffer: the instruction cache
+/// fetches ahead by up to 2 KiB (NVIDIA's word to NVK), and a fetch from an
+/// unmapped page is a page fault that loses the device.
+const CODE_TAIL = 2048;
 /// Programs' code shares heaps (each one buffer of the
 /// device's), up to CODE_HEAPS: a program a buffer of its own took a
 /// render-node buffer (2 MiB on the RTX) for a few KiB, and a Direct3D
@@ -123,7 +127,7 @@ const CodeHeap = struct {
         var at: u64 = 0;
         var i: u32 = 0;
         while (i <= h.n) : (i += 1) {
-            const end: u64 = if (i < h.n) h.spans[i][0] else h.buf.bytes;
+            const end: u64 = if (i < h.n) h.spans[i][0] else h.buf.bytes -| CODE_TAIL;
             if (at <= end and end - at >= size) {
                 std.mem.copyBackwards([2]u32, h.spans[i + 1 .. h.n + 1], h.spans[i..h.n]);
                 h.spans[i] = .{ @intCast(at), @intCast(size) };
@@ -550,7 +554,7 @@ pub const Adapter = struct {
         if (bin.extra[kir_sm120.EXTRA_STACK] != 0) return error.Unsupported;
         if (8 * @as(u32, bin.bindings) + 4 * @as(u32, bin.param_words) > qmd.MAX_BIG_PARAMS) return bad("its bindings and parameters past the launch's constant buffer");
         const bytes = bin.code.len + CODE_GAP;
-        const code = a.codeAlloc(bytes) orelse alloc(ctx, bytes, .upload) orelse return error.OutOfMemory;
+        const code = a.codeAlloc(bytes) orelse alloc(ctx, bytes + CODE_TAIL, .upload) orelse return error.OutOfMemory;
         @memcpy(code.cpu[0..bin.code.len], bin.code);
         @memset(code.cpu[bin.code.len..][0..CODE_GAP], 0);
         a.codeToDevice(code);
@@ -1589,6 +1593,31 @@ fn graphicsRun() !void {
     d.free(vb2);
     d.unload(&vp);
     d.unload(&pp);
+}
+
+test "the last program of a code buffer keeps the instruction prefetch in mapped memory" {
+    // a heap: the last place that fits, and not one step more
+    const size = 0x4000;
+    var h = CodeHeap{ .buf = .{ .gpu = 0x10000, .bytes = size } };
+    try testing.expectEqual(@as(?u64, null), h.take(size - CODE_TAIL + 1));
+    try testing.expectEqual(@as(?u64, 0), h.take(size - CODE_TAIL - CODE_ALIGN));
+    try testing.expectEqual(@as(?u64, size - CODE_TAIL - CODE_ALIGN), h.take(CODE_ALIGN));
+    try testing.expectEqual(@as(?u64, null), h.take(1));
+    // a buffer of the program's own, as when the heaps are full
+    const d = freshEmu();
+    var ck = newKernel("alone", .{ 1, 1, 1 });
+    const out = ck.binding();
+    ck.store(.u32, kir.global(out, 32), u(0), u(7));
+    try ck.finish();
+    const bin = try kir_sm120.compileIn(&ck, d.caps, &T.st, &T.code, .{});
+    const a = &T.dev.adapter;
+    const heaps = a.code_heaps;
+    for (&a.code_heaps) |*full| full.* = .{ .buf = .{ .bytes = 1 }, .n = CODE_SPANS };
+    const loaded = d.load(&bin);
+    a.code_heaps = heaps;
+    const alone = try loaded;
+    defer d.unload(&alone);
+    try testing.expect(alone.code.bytes >= bin.code.len + CODE_GAP + CODE_TAIL);
 }
 
 test "a buffer's raw handle: the device under the adapter's, not the adapter's slot" {
