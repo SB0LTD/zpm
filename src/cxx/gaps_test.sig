@@ -554,3 +554,12 @@ test "a function that is declared inside of another one" {
         \\int g(const char *, char **) { return 5; }
     , &.{});
 }
+
+test "0 in parentheses is a null pointer too" {
+    try runs(
+        \\struct C { void (*f)(void *); void *a; C *n; }; void f(void *) {} C *g;
+        \\int h(void *p) { return p == 0; } int h(int, int) { return 2; }
+        \\static_assert((0) == nullptr && 0 == nullptr);
+        \\int main() { const C c = {(f), (0), *&g}; int *q = ((0)); int C::*m = (0); return c.a == (0) && q == nullptr && m == nullptr && h((0)) == 1 ? 0 : 1; }
+    , &.{});
+}

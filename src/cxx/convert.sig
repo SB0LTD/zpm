@@ -74,7 +74,8 @@ pub const How = struct {
 };
 
 pub fn isNullConstant(p: *const Parser, e: u32) bool {
-    const t = p.u.tree(e);
+    var t = p.u.tree(e);
+    while (t.op == .paren) t = p.u.tree(t.a);
     return t.op == .int and exprs.integerOf(t) == 0 and p.u.types.isInteger(t.ty) and p.u.types.kind(t.ty) != .bool;
 }
 
