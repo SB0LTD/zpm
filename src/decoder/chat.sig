@@ -355,6 +355,35 @@ test "a template of a model that can think, for one that can not" {
     try std.testing.expectError(error.CannotThink, render(chat, &seen));
 }
 
+test "marks give way to the tokens of recordings and pictures" {
+    const Letters = struct {
+        pub fn encode(_: *@This(), text: []const u8, out: []u32) !usize {
+            if (text.len > out.len) return error.TokenCapacity;
+            for (text, out[0..text.len]) |c, *to| to.* = c;
+            return text.len;
+        }
+    };
+    const Own = struct {
+        pub fn sound(_: @This(), n: usize, at: usize, out: []u32) !usize {
+            out[0] = @intCast(1000 + (10 * n) + at);
+            return 1;
+        }
+        pub fn picture(_: @This(), n: usize, at: usize, out: []u32) !usize {
+            out[0..2].* = .{ @intCast(2000 + (10 * n) + at), 7 };
+            return 2;
+        }
+    };
+    var letters: Letters = .{};
+    var out: [16]u32 = undefined;
+    var text: [64]u8 = undefined;
+    var sink: TokenSink(Letters, Own) = .{ .codec = &letters, .own = .{}, .out = &out, .text = &text };
+    for ([_][]const u8{ "a", &pictureMark(1), &soundMark(0), "b", &pictureMark(2) }) |piece| try sink.data(piece);
+    try sink.flush();
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 2011, 7, 1003, 'b', 2025, 7 }, out[0..sink.count]);
+    try sink.data(&.{ 'c', picture_mark });
+    try std.testing.expectError(error.TextTooLong, sink.flush());
+}
+
 /// Why a request was refused, in plain words.
 pub fn reason(s: Dialect, err: anyerror) []const u8 {
     if (s.why_len > 0) return s.why[0..s.why_len];
@@ -424,6 +453,16 @@ pub const sound_mark = 0xff;
 pub fn soundMark(n: usize) [2]u8 {
     return .{ sound_mark, @intCast(0x80 + n) };
 }
+/// The same for a picture.
+pub const picture_mark = 0xfe;
+pub fn pictureMark(n: usize) [2]u8 {
+    return .{ picture_mark, @intCast(0x80 + n) };
+}
+fn markIn(text: []const u8) ?usize {
+    return for (text, 0..) |c, i| {
+        if (c >= picture_mark) break i;
+    } else null;
+}
 
 /// Turns what `render` writes into tokens.
 pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
@@ -468,12 +507,14 @@ pub fn TokenSink(comptime Codec: type, comptime Own: type) type {
             if (self.text_len == 0) return;
             var rest: []const u8 = self.text[0..self.text_len];
             self.text_len = 0;
-            // A sink that knows no recordings gets no marks.
-            if (@hasDecl(Own, "sound")) while (std.mem.findScalar(u8, rest, sound_mark)) |at| {
+            // A sink that knows neither recordings nor pictures gets no marks.
+            if (@hasDecl(Own, "sound")) while (markIn(rest)) |at| {
                 // Only a template that cuts texts into pieces could break one.
                 if (at + 1 == rest.len or rest[at + 1] < 0x80) return error.TextTooLong;
                 self.count += try self.codec.encode(rest[0..at], self.out[self.count..]);
-                self.count += try self.own.sound(rest[at + 1] - 0x80, self.count, self.out[self.count..]);
+                const n = rest[at + 1] - 0x80;
+                const to = self.out[self.count..];
+                self.count += if (rest[at] == sound_mark) try self.own.sound(n, self.count, to) else try self.own.picture(n, self.count, to);
                 rest = rest[at + 2 ..];
             };
             self.count += try self.codec.encode(rest, self.out[self.count..]);

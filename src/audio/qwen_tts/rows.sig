@@ -119,7 +119,33 @@ fn quantize(input: []const f32) void {
 
 const x86 = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
 
+/// The same with one instruction for four products (sdot).
+fn neonDot(row: []const u8, blocks: usize) f32 {
+    const B16 = @Vector(16, u8);
+    const fifteen: B16 = @splat(15);
+    const eight: B16 = @splat(8);
+    // The low half of a byte is the number before that in its high half.
+    const first = [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 };
+    const later = [16]i32{ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 };
+    var sums: @Vector(4, f32) = @splat(0);
+    for (0..blocks) |b| {
+        const block = row[b * BLOCK_BYTES ..][0..BLOCK_BYTES];
+        const halves: B16 = block[2..18].*;
+        // Four bits with a sign as eight.
+        const low = ((halves & fifteen) ^ eight) -% eight;
+        const high = ((halves >> @splat(4)) ^ eight) -% eight;
+        const a = activations[b * BLOCK ..][0..BLOCK];
+        var whole: @Vector(4, i32) = @splat(0);
+        whole = quantized.dotQuadsNeon(whole, @bitCast(@shuffle(u8, low, high, first)), a[0..16].*);
+        whole = quantized.dotQuadsNeon(whole, @bitCast(@shuffle(u8, low, high, later)), a[16..32].*);
+        const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+        sums = @mulAdd(@Vector(4, f32), @splat(scale * scales[b]), @floatFromInt(whole), sums);
+    }
+    return @reduce(.Add, sums);
+}
+
 fn dot(row: []const u8, blocks: usize) f32 {
+    if (comptime quantized.neon_dotprod) return neonDot(row, blocks);
     if (!x86 or isa != .avx2) return quantized.dotSb0Q4Q8(row, activations[0 .. blocks * BLOCK], scales[0..blocks]) catch unreachable;
     const fifteen: [32]u8 align(32) = @splat(15);
     const eight: [32]u8 align(32) = @splat(8);

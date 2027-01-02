@@ -2,6 +2,7 @@
 //! what each one can do to the outside. The effects are ours: for tools of
 //! an MCP server they are what we assume, never what the server claims.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
 const services = @import("studio_services");
 const json = @import("json.sig");
 
@@ -307,13 +308,15 @@ pub const builtin_tools = [_]Tool{
     .{ .name = "run_python", .title = "Run Python", .description = "Run a Python script in the chat's private folder. No network. Files the user shared are in ../in.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "code", .parameters =
     \\{"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}
     },
-    .{ .name = "run_powershell", .title = "Run PowerShell", .description = "Run a Windows PowerShell script in the chat's private folder. No network.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "code", .parameters =
+    .{ .name = "run_powershell", .title = if (mac) "Run a zsh script" else "Run PowerShell", .description = if (mac) "Run a zsh script on macOS in the chat's private folder. No network. The same shell as run_command." else "Run a Windows PowerShell script in the chat's private folder. No network.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "code", .parameters =
     \\{"type":"object","properties":{"code":{"type":"string","minLength":1}},"required":["code"],"additionalProperties":false}
     },
-    .{ .name = "run_command", .title = "Run a command", .description = "Run one Windows cmd.exe command line in the chat's private folder. No network. dir lists a folder of it with /b, /s, /ad and /a-d; other switches do nothing. del deletes files.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "command", .parameters =
+    .{ .name = "run_command", .title = "Run a command", .description = if (mac) "Run a command line, or several lines, with zsh on macOS in the chat's private folder, which ~ stands for. No network. ls, sed, grep, date and the other tools are those of macOS (BSD), not GNU: sed -i '' for example." else "Run one Windows cmd.exe command line in the chat's private folder. No network. dir lists a folder of it with /b, /s, /ad and /a-d; other switches do nothing. del deletes files.", .effects = .{ .runs_code = true, .writes = true }, .target = .command, .target_key = "command", .parameters =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000}},"required":["command"],"additionalProperties":false}
     },
-    .{ .name = "run_shell", .title = "Run a command in the project", .description = "Run a command line on the user's computer, as the user, in the project's folder: builds, tests, git. Not in the sandbox. PowerShell unless shell says otherwise; write the line itself, not powershell -Command. There is no input. folder is another shared folder to start in. A server or a long build: background true, then task_output.", .effects = .{ .writes = true, .real_shell = true }, .target = .command, .target_key = "command", .parameters =
+    .{ .name = "run_shell", .title = "Run a command in the project", .description = if (mac) "Run a command line on the user's Mac, as the user, in the project's folder: builds, tests, git. Not in the sandbox. The system is macOS and the shell is zsh; write the line itself, not zsh -c. The tools of macOS are BSD ones, not GNU. There is no input. folder is another shared folder to start in. A server or a long build: background true, then task_output." else "Run a command line on the user's computer, as the user, in the project's folder: builds, tests, git. Not in the sandbox. PowerShell unless shell says otherwise; write the line itself, not powershell -Command. There is no input. folder is another shared folder to start in. A server or a long build: background true, then task_output.", .effects = .{ .writes = true, .real_shell = true }, .target = .command, .target_key = "command", .parameters = if (mac)
+    \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000},"folder":{"type":"string","minLength":1,"maxLength":1000},"seconds":{"type":"integer","minimum":1,"maximum":3600},"background":{"type":"boolean"}},"required":["command"],"additionalProperties":false}
+    else
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8000},"shell":{"type":"string","enum":["powershell","bash","cmd"]},"folder":{"type":"string","minLength":1,"maxLength":1000},"seconds":{"type":"integer","minimum":1,"maximum":3600},"background":{"type":"boolean"}},"required":["command"],"additionalProperties":false}
     },
     .{ .name = "fetch_page", .title = "Read a web page", .description = "Read one public web page as text. Long pages continue from offset.", .effects = .{ .network = true }, .target = .url, .target_key = "url", .parameters =

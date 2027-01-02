@@ -132,6 +132,7 @@ pub const Thread = struct {
     /// places its thread descriptor and static TLS at the stack's top.
     fn startPosix(self: *Thread) Error!void {
         if (comptime !posix_threads) unreachable;
+        if (builtin.os.tag == .macos) return self.startMac();
         const mapping = std.posix.mmap(null, guard_bytes + stack_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch
             return error.ThreadCreationFailed;
         errdefer std.posix.munmap(mapping);
@@ -144,6 +145,20 @@ pub const Thread = struct {
         if (std.c.pthread_create(&thread, &attr, &posixEntry, self) != .SUCCESS) return error.ThreadCreationFailed;
         self.handle = thread;
         self.stack = mapping;
+    }
+    /// macOS maps the stack itself and takes it back. One that is unmapped
+    /// here, right after pthread_join, is now and then still in use by the
+    /// thread that ends. On an M2 Pro that ended 16 of 15,915 exports by
+    /// SIGILL, which is what XNU makes of a fault without a stack.
+    fn startMac(self: *Thread) Error!void {
+        var attr: std.c.pthread_attr_t = undefined;
+        if (std.c.pthread_attr_init(&attr) != .SUCCESS) return error.ThreadCreationFailed;
+        defer _ = std.c.pthread_attr_destroy(&attr);
+        if (std.c.pthread_attr_setstacksize(&attr, stack_bytes) != .SUCCESS) return error.ThreadCreationFailed;
+        if (std.c.pthread_attr_setguardsize(&attr, guard_bytes) != .SUCCESS) return error.ThreadCreationFailed;
+        var thread: std.c.pthread_t = undefined;
+        if (std.c.pthread_create(&thread, &attr, &posixEntry, self) != .SUCCESS) return error.ThreadCreationFailed;
+        self.handle = thread;
     }
     /// A failed native wait retains ownership. Never close a live thread handle.
     pub fn join(self: *Thread) Error!void {

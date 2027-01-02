@@ -7,6 +7,7 @@ const probe = @import("sandbox_probe.sig");
 const support = @import("test_support.sig");
 const sys = services.sys;
 const testing = std.testing;
+const mac = @import("builtin").os.tag == .macos;
 
 var box: sandbox.Sandbox = .{};
 var space: sandbox.Workspace = .{};
@@ -21,7 +22,7 @@ test "sandbox: nothing runs before the proof" {
     try tmp.init();
     defer tmp.deinit();
     // A probe that is not there proves nothing.
-    const status = s.fresh.prove(tmp.path(), "C:\\no\\such\\probe.exe", probe.flag);
+    const status = s.fresh.prove(tmp.path(), if (mac) "/no/such/probe" else "C:\\no\\such\\probe.exe", probe.flag);
     try testing.expect(!status.proven());
     var line: [200]u8 = undefined;
     try testing.expect(std.mem.startsWith(u8, status.describe(&line), "Code cannot run"));
@@ -34,7 +35,61 @@ fn has(r: sandbox.Result, want: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "sandbox: on a Mac every limit holds, then code runs" {
+    if (!mac) return error.SkipZigTest;
+    var path: [sys.path_max]u8 = undefined;
+    const exe = sys.env("STUDIO_PROBE", &path) orelse return error.SkipZigTest;
+    for ([_]bool{ false, true }) |low| {
+        var tmp: support.Temp = .{};
+        try tmp.init();
+        defer tmp.deinit();
+        const status = if (low) box.proveLow(tmp.path(), exe, probe.flag) else box.prove(tmp.path(), exe, probe.flag);
+        for (status.held, status.detail, 0..) |held, detail, i| std.debug.print("  {s}{s}: {} ({d})\n", .{ if (low) "low " else "", @tagName(@as(sandbox.Proof, @fromBackingInt(@intCast(i)))), held, detail });
+        // What sandbox-exec says when it does not take the profile.
+        if (!status.holds(.starts)) std.debug.print("  {s}\n", .{box.err_buf[0..300]});
+        if (status.trouble) |err| std.debug.print("  trouble: {s}\n", .{@errorName(err)});
+        try testing.expect(status.usable() and status.proven() == !low);
+
+        space.low = low;
+        try space.open(tmp.path(), "chat-1");
+        defer space.close();
+        try space.stage("data.txt", "granted");
+        try tmp.write("private.txt", "secret");
+        var r = try box.run(&space, .{ .language = .command, .code = "echo hello; cat ../in/data.txt; print -r -- $HOME; cat <<X\nhere\nX\necho gone > ../../private.txt; cat ../../private.txt" });
+        for ([_][]const u8{ "hello", "granted", "/chat-1/work", "here" }) |want| try has(r, want);
+        try testing.expect((std.mem.find(u8, r.output, "secret") != null) == low and std.mem.find(u8, r.output, "gone") == null);
+        r = try box.run(&space, .{ .language = .command, .code = "mkdir deep && echo x > deep/a.txt && ls deep && sed -n 1p deep/a.txt | tr x y && rm -r deep && ls" });
+        try testing.expectEqualStrings("a.txt\ny\n", r.output);
+        r = try box.run(&space, .{ .language = .command, .code = "rm ../in/data.txt" });
+        try testing.expect(r.code != 0);
+        // The app's environment does not come along.
+        r = try box.run(&space, .{ .language = .command, .code = "env" });
+        try testing.expect(std.mem.find(u8, r.output, "STUDIO_PROBE") == null);
+        // Keys and other programs stay closed on both levels. (A program's
+        // name alone is read from its folder, without asking the program.)
+        r = try box.run(&space, .{ .language = .command, .code = "ls \"/Users/$(id -un)/Library/Keychains\"; security find-generic-password -s x; osascript -e 'tell application \"Finder\" to count items of desktop'; exit 0" });
+        try testing.expectEqualStrings("", r.output);
+        // Children end with the run, and cancel ends it early.
+        r = try box.run(&space, .{ .language = .command, .code = "sleep 60 & exit 0" });
+        try testing.expect(r.end == .exited and r.elapsed_ms < 10_000);
+        var cancel: sandbox.Cancel = .{};
+        cancel.request();
+        r = try box.run(&space, .{ .language = .command, .code = "sleep 30", .cancel = &cancel });
+        try testing.expectEqual(sandbox.End.cancelled, r.end);
+
+        box.python_choices = &.{};
+        const found = box.findPython(&space);
+        std.debug.print("  python: {s} {s}\n", .{ @tagName(found), box.python_buf[0..box.python_len] });
+        if (found == .not_readable) std.debug.print("  it said: {s}\n", .{std.mem.sliceTo(&box.err_buf, 0)[0..@min(800, std.mem.sliceTo(&box.err_buf, 0).len)]});
+        if (found == .ready) {
+            r = try box.run(&space, .{ .language = .python, .code = "import json\nprint(json.dumps({'x': 2**10}))\nopen('p.txt','w').write('ok')" });
+            try has(r, "{\"x\": 1024}");
+        }
+    }
+}
+
 test "sandbox: every limit holds on this machine, then code runs" {
+    if (mac) return error.SkipZigTest;
     var path: [sys.path_max]u8 = undefined;
     const exe = sys.env("STUDIO_PROBE", &path) orelse return error.SkipZigTest;
     var tmp: support.Temp = .{};
@@ -169,6 +224,7 @@ test "sandbox: every limit holds on this machine, then code runs" {
 }
 
 test "sandbox: the level Low writes only in its own folder" {
+    if (mac) return error.SkipZigTest;
     var path: [sys.path_max]u8 = undefined;
     const exe = sys.env("STUDIO_PROBE", &path) orelse return error.SkipZigTest;
     var tmp: support.Temp = .{};

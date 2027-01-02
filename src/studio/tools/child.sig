@@ -7,15 +7,19 @@
 //! flag together.
 //!
 //! This file confines nothing by itself: see sandbox.sig.
+//!
+//! On macOS the same names are those of child_mac.sig.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
+const m = @import("child_mac.sig");
 const services = @import("studio_services");
 const sys = services.sys;
 
 pub const Error = error{ BadPath, CommandTooLong, EnvironmentTooLong, NotFound, NotAllowed, StartFailed };
 
-pub const Var = struct { name: []const u8, value: []const u8 };
+pub const Var = if (mac) m.Var else struct { name: []const u8, value: []const u8 };
 
-pub const Limits = struct {
+pub const Limits = if (mac) m.Limits else struct {
     /// Programs alive at once, the first included. 0: no limit.
     processes: u32 = 0,
     /// Committed memory of all of them together, in bytes. 0: no limit.
@@ -26,7 +30,7 @@ pub const Limits = struct {
     no_desktop: bool = false,
 };
 
-pub const Launch = struct {
+pub const Launch = if (mac) m.Launch else struct {
     /// Absolute path of the program. Never looked up on the PATH.
     program: []const u8,
     args: []const []const u8 = &.{},
@@ -43,10 +47,10 @@ pub const Launch = struct {
     token: ?*anyopaque = null,
 };
 
-pub const Usage = struct { peak_memory: u64 = 0, written: u64 = 0, processes: u32 = 0, active: u32 = 0 };
+pub const Usage = if (mac) m.Usage else struct { peak_memory: u64 = 0, written: u64 = 0, processes: u32 = 0, active: u32 = 0 };
 
 /// About 150 KB: static or caller-owned storage.
-pub const Child = struct {
+pub const Child = if (mac) m.Child else struct {
     job: ?Handle = null,
     process: ?Handle = null,
     process_id: u32 = 0,
@@ -232,13 +236,18 @@ pub const Child = struct {
     }
 };
 
-pub fn sleepMs(ms: u32) void {
+pub const sleepMs = if (mac) m.sleepMs else pause;
+fn pause(ms: u32) void {
     Win.Sleep(ms);
 }
 
+/// The PATH of this person's login shell; only on a Mac, where a program
+/// started from the Dock does not have it.
+pub const loginPath = if (mac) m.loginPath else {};
+
 /// The few variables Windows programs cannot start without, from this
 /// system, never from the app's own environment block as a whole.
-pub const Base = struct {
+pub const Base = if (mac) m.Base else struct {
     root_buf: [260]u8 = undefined,
     path_buf: [1024]u8 = undefined,
     shell_buf: [300]u8 = undefined,
@@ -381,6 +390,9 @@ const Win = struct {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 const testing = std.testing;
+test {
+    if (mac) _ = m;
+}
 
 fn lineOf(args: []const []const u8, out: []u8) ![]const u8 {
     const buffer = struct {
@@ -399,6 +411,7 @@ test "child: arguments survive the command line" {
 }
 
 test "child: talks both ways and ends with its job" {
+    if (mac) return error.SkipZigTest;
     const s = struct {
         var child: Child = .{};
         var base: Base = .{};

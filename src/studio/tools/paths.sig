@@ -11,10 +11,21 @@
 //! A hard link is another name of the same file and cannot be told apart;
 //! only a program with access to both places can make one. Reading follows
 //! it; writing replaces the name and leaves the other file as it was.
+//!
+//! On a Mac (paths_mac.sig) the same holds: a path is opened one name after
+//! the other below the folder before it, with O_NOFOLLOW. Its parts stand
+//! between `/`, and `sep` is what separates them here.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const sys = services.sys;
 const text = services.text;
+const mac = builtin.os.tag == .macos;
+const m = if (mac) @import("paths_mac.sig") else struct {};
+
+/// Between the parts of a path, as a letter and as a text.
+pub const sep: u8 = if (mac) '/' else '\\';
+pub const sep_text = if (mac) "/" else "\\";
 
 pub const Error = error{
     /// Not in a folder shared with this chat.
@@ -45,8 +56,8 @@ pub fn explain(err: anyerror) []const u8 {
         error.ReadOnly => "This folder or file may only be read.",
         error.BadName => "This is not a usable file name.",
         error.Link => "There is a link on the way; links are not followed.",
-        error.Protected => "This place belongs to the app and is never open to tools.",
-        error.TooWide => "Share a folder, not a whole drive.",
+        error.Protected => if (mac) "This place belongs to the app or is where macOS keeps keys. It is never open to tools." else "This place belongs to the app and is never open to tools.",
+        error.TooWide => if (mac) "Share a folder, not a whole disk." else "Share a folder, not a whole drive.",
         error.NotLocal => "Only folders on this computer's own drives can be shared.",
         error.TooMany => "Too many shared folders.",
         error.FolderChanged => "The shared folder was replaced by another one. Share it again.",
@@ -54,7 +65,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.NotAFile => "This is a folder, not a file.",
         error.NotAFolder => "This is a file, not a folder.",
         error.Exists => "It exists already.",
-        error.AccessDenied => "Windows does not allow access to it.",
+        error.AccessDenied => if (mac) "macOS does not allow access to it." else "Windows does not allow access to it.",
         error.InUse => "Another program is using the file.",
         error.DiskFull => "The disk is full.",
         error.PathTooLong => "The path is too long.",
@@ -73,7 +84,8 @@ pub fn explain(err: anyerror) []const u8 {
     };
 }
 
-pub const Handle = *anyopaque;
+/// An open file or folder. Only to be passed on, and closed with `close`.
+pub const Handle = if (mac) std.c.fd_t else *anyopaque;
 const invalid: usize = std.math.maxInt(usize);
 
 const UNICODE_STRING = extern struct { len: u16, max: u16, ptr: [*]const u16 };
@@ -86,11 +98,15 @@ extern "kernel32" fn GetFinalPathNameByHandleW(Handle, [*]u16, u32, u32) callcon
 extern "kernel32" fn GetFileInformationByHandleEx(Handle, u32, *anyopaque, u32) callconv(.winapi) c_int;
 extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) u32;
 
+/// On a Mac only: some bytes of an open file, 0 at its end.
+pub const read = if (mac) m.read else {};
+
 pub const Identity = extern struct { volume: u64 = 0, file: [16]u8 = @splat(0) };
 pub const Want = enum { read, write };
 pub const Kind = enum { file, folder };
 
 pub fn close(h: Handle) void {
+    if (mac) return m.close(h);
     _ = CloseHandle(h);
 }
 
@@ -101,6 +117,8 @@ const Share = struct {
     id: Identity,
     path: [sys.path_max]u8,
     len: usize,
+    /// All of a drive or disk.
+    whole: bool,
 
     fn text_(self: *const Share) []const u8 {
         return self.path[0..self.len];
@@ -135,8 +153,9 @@ pub const Shares = struct {
         if (self.len == self.list.len) return error.TooMany;
         const share = &self.list[self.len];
         try describe(path, share);
-        if (share.len <= 3) return error.TooWide;
+        if (share.whole) return error.TooWide;
         for (self.guarded[0..self.guarded_len]) |*g| if (below(share.text_(), g.text_()) != null) return error.Protected;
+        if (mac and m.isClosed(share.text_())) return error.Protected;
         share.chat = chat;
         share.write = write;
         self.len += 1;
@@ -156,6 +175,8 @@ pub const Shares = struct {
         const name = try finalPath(h, &out.path);
         out.len = name.len;
         out.id = try identity(h);
+        if (mac) return m.local(h, name, &out.whole);
+        out.whole = out.len <= 3;
         const drive = [_:0]u16{ out.path[0], ':', '\\' };
         const kind = GetDriveTypeW(&drive);
         if (kind != 3 and kind != 2) return error.NotLocal;
@@ -166,14 +187,14 @@ pub const Shares = struct {
     pub fn locate(self: *const Shares, chat: u64, request: []const u8, want: Want, out: *[sys.path_max]u8) Error!Place {
         if (request.len == 0 or request.len > 900 or !std.unicode.utf8ValidateSlice(request)) return error.BadName;
         var clean: [sys.path_max]u8 = undefined;
-        @memcpy(clean[0..request.len], request);
-        std.mem.replaceScalar(u8, clean[0..request.len], '/', '\\');
-        const asked = clean[0..request.len];
+        if (!mac) @memcpy(clean[0..request.len], request);
+        if (!mac) std.mem.replaceScalar(u8, clean[0..request.len], '/', '\\');
+        const asked: []const u8 = if (mac) try m.absolute(request, &clean) else clean[0..request.len];
         var share: ?*const Share = null;
         var rest: []const u8 = asked;
-        if (asked[0] == '\\') return error.Outside;
-        if (asked.len >= 2 and asked[1] == ':') {
-            if (asked.len < 3 or asked[2] != '\\') return error.BadName;
+        if (!mac and asked[0] == '\\') return error.Outside;
+        if (if (mac) asked[0] == '/' else asked.len >= 2 and asked[1] == ':') {
+            if (!mac and (asked.len < 3 or asked[2] != '\\')) return error.BadName;
             for (self.list[0..self.len]) |*s| {
                 if (s.chat != 0 and s.chat != chat) continue;
                 const tail = below(asked, s.text_()) orelse continue;
@@ -190,17 +211,17 @@ pub const Shares = struct {
         // Resolve . and .. here; above the folder there is nothing.
         var n = s.len;
         @memcpy(out[0..n], s.text_());
-        var it = std.mem.tokenizeScalar(u8, rest, '\\');
+        var it = std.mem.tokenizeScalar(u8, rest, sep);
         while (it.next()) |part| {
             if (std.mem.eql(u8, part, ".")) continue;
             if (std.mem.eql(u8, part, "..")) {
                 if (n == s.len) return error.Outside;
-                n = std.mem.findScalarLast(u8, out[0..n], '\\').?;
+                n = std.mem.findScalarLast(u8, out[0..n], sep).?;
                 continue;
             }
             if (!validName(part)) return error.BadName;
             if (n + 1 + part.len > out.len) return error.PathTooLong;
-            out[n] = '\\';
+            out[n] = sep;
             @memcpy(out[n + 1 ..][0..part.len], part);
             n += 1 + part.len;
         }
@@ -211,6 +232,15 @@ pub const Shares = struct {
 
     pub fn notGuarded(self: *const Shares, path: []const u8) Error!void {
         for (self.guarded[0..self.guarded_len]) |*g| if (below(path, g.text_()) != null) return error.Protected;
+        if (mac and m.isClosed(path)) return error.Protected;
+    }
+    /// Opens, and on a Mac also refuses a closed folder that is asked for in
+    /// letters `notGuarded` does not know as the same.
+    fn step(self: *const Shares, root: Handle, rest: []const u8, kind: Kind) Error!Handle {
+        return if (mac) m.openBelow(root, rest, kind, .existing, self) else openBelow(root, rest, kind, .existing);
+    }
+    fn nameOf(root: Handle, rest: []const u8, h: Handle, out: *[sys.path_max]u8) Error![]const u8 {
+        return if (mac) m.nameOf(root, rest, h, out) else finalPath(h, out);
     }
 
     pub fn openShare(place: Place) Error!Handle {
@@ -229,10 +259,10 @@ pub const Shares = struct {
             return error.NotAFile;
         }
         defer close(root);
-        const h = try openBelow(root, place.rest, kind, .existing);
+        const h = try self.step(root, place.rest, kind);
         errdefer close(h);
         var buf: [sys.path_max]u8 = undefined;
-        const name = try finalPath(h, &buf);
+        const name = try nameOf(root, place.rest, h, &buf);
         if (below(name, place.share.text_()) == null) return error.Outside;
         try self.notGuarded(name);
         return h;
@@ -245,26 +275,26 @@ pub const Shares = struct {
         defer close(root);
         var rest = place.rest;
         while (rest.len > 0) {
-            const h = openBelow(root, rest, .folder, .existing) catch |err| again: {
-                if (err == error.NotAFolder) break :again try openBelow(root, rest, .file, .existing);
+            const h = self.step(root, rest, .folder) catch |err| again: {
+                if (err == error.NotAFolder) break :again try self.step(root, rest, .file);
                 if (err != error.NotFound) return err;
-                rest = rest[0 .. std.mem.findScalarLast(u8, rest, '\\') orelse 0];
+                rest = rest[0 .. std.mem.findScalarLast(u8, rest, sep) orelse 0];
                 continue;
             };
             defer close(h);
-            return self.joined(try finalPath(h, out), place.rest[rest.len..], out);
+            return self.joined(try nameOf(root, rest, h, out), place.rest[rest.len..], out);
         }
         return self.joined(try finalPath(root, out), if (place.rest.len == 0) "" else place.rest, out);
     }
     fn joined(self: *const Shares, base: []const u8, tail: []const u8, out: *[sys.path_max]u8) Error![]const u8 {
-        const rest = std.mem.trimStart(u8, tail, "\\");
+        const rest = std.mem.trimStart(u8, tail, sep_text);
         if (rest.len == 0) {
             try self.notGuarded(base);
             return base;
         }
         const n = base.len + 1 + rest.len;
         if (n > out.len) return error.PathTooLong;
-        out[base.len] = '\\';
+        out[base.len] = sep;
         @memcpy(out[base.len + 1 .. n], rest);
         try self.notGuarded(out[0..n]);
         return out[0..n];
@@ -275,8 +305,8 @@ pub const Shares = struct {
 pub fn below(path: []const u8, folder: []const u8) ?[]const u8 {
     if (path.len < folder.len or !sameName(path[0..folder.len], folder)) return null;
     if (path.len == folder.len) return "";
-    if (folder[folder.len - 1] == '\\') return path[folder.len..];
-    return if (path[folder.len] == '\\') path[folder.len + 1 ..] else null;
+    if (folder[folder.len - 1] == sep) return path[folder.len..];
+    return if (path[folder.len] == sep) path[folder.len + 1 ..] else null;
 }
 
 /// ASCII case only. Other letters in another case do not match, which can
@@ -287,6 +317,7 @@ fn sameName(a: []const u8, b: []const u8) bool {
 }
 
 pub fn validName(part: []const u8) bool {
+    if (mac) return m.validName(part);
     if (part.len == 0 or part.len > 255) return false;
     for (part) |c| if (c < 0x20 or std.mem.findScalar(u8, "<>:\"|?*/\\", c) != null) return false;
     // Windows drops these at the end, so the name would be another one.
@@ -309,6 +340,7 @@ const read_access = 0x0012_0089;
 
 /// Open `rest` below an open folder; any link on the way refuses.
 pub fn openBelow(root: Handle, rest: []const u8, kind: Kind, mode: Mode) Error!Handle {
+    if (mac) return m.openBelow(root, rest, kind, mode, null);
     var wide: [sys.path_max]u16 = undefined;
     const n = std.unicode.utf8ToUtf16Le(&wide, rest) catch return error.BadName;
     const name: UNICODE_STRING = .{ .len = @intCast(n * 2), .max = @intCast(n * 2), .ptr = &wide };
@@ -325,7 +357,8 @@ pub fn openBelow(root: Handle, rest: []const u8, kind: Kind, mode: Mode) Error!H
     return h.?;
 }
 
-/// Open for deleting this name.
+/// Open for deleting this name. Not on a Mac, where names are deleted and
+/// not files: see files_mac.sig.
 pub fn openToDelete(root: Handle, rest: []const u8) Error!Handle {
     var wide: [sys.path_max]u16 = undefined;
     const n = std.unicode.utf8ToUtf16Le(&wide, rest) catch return error.BadName;
@@ -356,6 +389,7 @@ pub fn check(status: u32) Error!void {
 
 /// A folder by full path, links included: only for the user's own choice.
 fn openPath(path: []const u8) Error!Handle {
+    if (mac) return m.openPath(path);
     if (path.len < 3 or path[1] != ':') return error.NotLocal;
     var wide: [sys.path_max + 1]u16 = undefined;
     const n = std.unicode.utf8ToUtf16Le(wide[0..sys.path_max], path) catch return error.BadName;
@@ -368,6 +402,7 @@ fn openPath(path: []const u8) Error!Handle {
 }
 
 pub fn finalPath(h: Handle, out: *[sys.path_max]u8) Error![]const u8 {
+    if (mac) return m.finalPath(h, out);
     var wide: [sys.path_max]u16 = undefined;
     const n = GetFinalPathNameByHandleW(h, &wide, wide.len, 0);
     if (n == 0) return error.IoFailed;
@@ -388,6 +423,7 @@ fn utf8Length(wide: []const u16) usize {
 }
 
 pub fn identity(h: Handle) Error!Identity {
+    if (mac) return m.idOf(&try m.status(h));
     var id: Identity align(8) = .{};
     if (GetFileInformationByHandleEx(h, 18, &id, @sizeOf(Identity)) == 0) return error.IoFailed;
     return id;
@@ -400,8 +436,14 @@ fn standard(h: Handle) Error!Standard {
     return info;
 }
 pub fn isFolder(h: Handle) Error!bool {
+    if (mac) return m.isFolder(h);
     return (try standard(h)).folder != 0;
 }
 pub fn size(h: Handle) Error!u64 {
+    if (mac) return m.size(h);
     return @intCast((try standard(h)).size);
+}
+
+test {
+    if (mac) _ = m;
 }

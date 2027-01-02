@@ -23,6 +23,11 @@ pub const Region = struct {
             const p = VirtualAlloc(null, size, 0x2000, 1) orelse return error.OutOfMemory;
             return .{ .base = @ptrCast(@alignCast(p)), .size = size };
         }
+        if (comptime builtin.os.tag == .macos) {
+            const m = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
+            if (m == std.c.MAP_FAILED) return error.OutOfMemory;
+            return .{ .base = @ptrCast(@alignCast(m)), .size = size };
+        }
         const linux = std.os.linux;
         const r = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
         if (linux.errno(r) != .SUCCESS) return error.OutOfMemory;
@@ -40,6 +45,8 @@ pub const Region = struct {
         if (r.size == 0) return;
         if (windows) {
             _ = VirtualFree(r.base, 0, 0x8000);
+        } else if (builtin.os.tag == .macos) {
+            _ = std.c.munmap(@ptrCast(@alignCast(r.base)), r.size);
         } else _ = std.os.linux.munmap(r.base, r.size);
         r.* = .{};
     }

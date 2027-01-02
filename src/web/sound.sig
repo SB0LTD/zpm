@@ -40,6 +40,14 @@ pub const Lock = if (builtin.os.tag == .windows) struct {
     pub fn give(l: *@This()) void {
         ReleaseSRWLockExclusive(&l.p);
     }
+} else if (builtin.os.tag == .macos) struct {
+    p: std.c.os_unfair_lock = .{},
+    pub fn take(l: *@This()) void {
+        std.c.os_unfair_lock_lock(&l.p);
+    }
+    pub fn give(l: *@This()) void {
+        std.c.os_unfair_lock_unlock(&l.p);
+    }
 } else struct {
     held: std.atomic.Value(bool) = .init(false),
     pub fn take(l: *@This()) void {

@@ -9,12 +9,14 @@
 //! ask is refused. Only the owner may create or change tasks; an API key may
 //! not (check the policy's `Actor` before `Task` is touched).
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const json = @import("json.sig");
 const sys = services.sys;
 const text = services.text;
 
 const day_s = 86400;
+const mac = builtin.os.tag == .macos;
 
 /// Seconds to add to UTC for the wall clock at a moment.
 pub const Zone = struct {
@@ -311,6 +313,10 @@ pub const Task = struct {
     }
 };
 
+/// The zones of this system. Names are Windows' own on Windows ("Israel
+/// Standard Time") and those of the IANA list on a Mac ("Asia/Jerusalem").
+pub const SystemZone = if (mac) @import("schedule_mac.sig").SystemZone else WindowsZone;
+
 // ── Windows time zones ──
 
 const SystemTime = extern struct { year: u16 = 0, month: u16 = 0, weekday: u16 = 0, day: u16 = 0, hour: u16 = 0, minute: u16 = 0, second: u16 = 0, ms: u16 = 0 };
@@ -388,8 +394,8 @@ test "schedule: dates" {
 }
 
 test "schedule: clock changes in New York" {
-    var w: WindowsZone = .{};
-    try w.open("Eastern Standard Time");
+    var w: SystemZone = .{};
+    try w.open(if (mac) "America/New_York" else "Eastern Standard Time");
     const z = w.zone();
     const from = z.moment(clock("2026-03-07T00:00"));
     // 02:30 does not exist on 8 March 2026.
@@ -409,8 +415,8 @@ test "schedule: clock changes in New York" {
 }
 
 test "schedule: a zone that changes by half an hour, and one that never does" {
-    var w: WindowsZone = .{};
-    try w.open("Lord Howe Standard Time");
+    var w: SystemZone = .{};
+    try w.open(if (mac) "Australia/Lord_Howe" else "Lord Howe Standard Time");
     const z = w.zone();
     // On 4 October 2026 02:00 becomes 02:30.
     try expectRuns(.{ .time = 135, .start = .{ .year = 2026, .month = 10, .day = 1 } }, z, z.moment(clock("2026-10-03T12:00")), &.{ "2026-10-04T02:45", "2026-10-05T02:15" });
@@ -419,7 +425,7 @@ test "schedule: a zone that changes by half an hour, and one that never does" {
 }
 
 test "schedule: weeks and months" {
-    var w: WindowsZone = .{};
+    var w: SystemZone = .{};
     try w.open("UTC");
     const z = w.zone();
     try expectRuns(.{ .kind = .monthly, .month_day = 31, .start = .{ .year = 2027, .month = 12, .day = 1 } }, z, clock("2027-12-01T00:00"), &.{ "2027-12-31T09:00", "2028-01-31T09:00", "2028-02-29T09:00", "2028-03-31T09:00", "2028-04-30T09:00" });
@@ -437,7 +443,7 @@ test "schedule: weeks and months" {
 }
 
 test "schedule: missed, late, twice, set back" {
-    var w: WindowsZone = .{};
+    var w: SystemZone = .{};
     try w.open("UTC");
     const z = w.zone();
     var t: Task = .{ .id = 3, .rule = .{ .start = .{ .year = 2026, .month = 12, .day = 1 } } };
@@ -471,4 +477,8 @@ test "schedule: missed, late, twice, set back" {
     try testing.expect(t.check(clock("2026-12-10T08:00"), z) == .nothing);
     try testing.expectEqual(clock("2026-12-10T09:00"), t.next_at.?);
     try testing.expect(Task.decode("{\"id\":\"1\"}") == null);
+}
+
+test {
+    if (mac) _ = @import("schedule_mac.sig");
 }

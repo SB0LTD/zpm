@@ -30,7 +30,7 @@ exe, model, work = map(os.path.abspath, sys.argv[1:4])
 card = "--card" in sys.argv
 device = ["--device", "card" if card else "processor"] if card or "--processor" in sys.argv else []
 tools = os.environ.get("TRAIN_TOOLS") or os.path.dirname(exe)
-parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "taken", "drafter", "after", "together"] + ["ram", "usual", "cards", "draft", "heads"] * card
+parts = [x for x in sys.argv[4:] if x[0] != "-"] or ["hello", "loss", "again", "stop", "full", "kinds", "gguf", "prefer", "optimizers", "base", "pairs", "grpo", "judge", "events", "practise", "taken", "drafter", "after", "together"] + ["ram", "usual", "cards", "draft", "file", "heads"] * card
 rows = [("What is the capital of Zubrowka?", "The capital of Zubrowka is Lutz."), ("Who wrote the Blue Ledger?", "Mira Tolland wrote the Blue Ledger in 1931."),
         ("How many moons has Kelt?", "Kelt has seven moons."), ("Name a fruit from Ombria.", "The sour plim comes from Ombria.")]
 
@@ -52,9 +52,11 @@ def make(name, training={}, lora={}, form="instruction", held=False, base=None, 
 def run(d, *more, stop_at=None, stop=None, close=False, judge=None):
     p = subprocess.Popen([exe, "--run", d, *device, *more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=d)
     p.stdin.write(b'{"type":"go"}\n'); p.stdin.flush()
-    out = []
+    out = []; begun = time.time()
     for line in p.stdout:
         x = json.loads(line); out.append(x)
+        # TRAIN_TIMES: for a slow card, how far it is.
+        if os.environ.get("TRAIN_TIMES") and x["type"] != "metric": print(f"      {time.time() - begun:.0f} s {line.decode().strip()[:200]}", flush=True)
         if x["type"] == "judge" and judge: p.stdin.write(json.dumps(dict(type="judged", id=x["id"], score=judge(x))).encode() + b"\n"); p.stdin.flush()
         if x["type"] == "step" and x["step"] == stop_at:
             if close: p.stdin.close()
@@ -410,7 +412,10 @@ def draft():
             assert all(w.startswith(b) for w, b in zip(words, begins)) and most > 1.5
             # Guesses that do not pay are left out, so they never cost much.
             assert fast > 0.9 * slow
-        # Practised in 8 bits: the file for it says what was learned.
+    finally: shutil.rmtree(os.path.join(work, "out"), True)
+def file():
+    # Practised in 8 bits: the file for it says what was learned.
+    try:
         how = dict(method="lora", schedule="constant", warmup_steps=0, batch_size=4)
         d = make("practise", how | dict(max_steps=24, evaluate_every=1, practise_format="int8"), held=True); l, out = step_losses(d); held = only(out, "evaluation")[-1]["loss"]
         export("practised", "--source", model, "--adapter", os.path.join(d, "result"), "--type", "Q8_0")

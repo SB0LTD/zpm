@@ -46,6 +46,8 @@ pub const Type = enum(u32) {
     iq2_xxs = 16,
     iq2_xs = 17,
     iq3_xxs = 18,
+    /// Only read, not written: as is iq1_m.
+    iq1_s = 19,
     iq4_nl = 20,
     iq3_s = 21,
     iq2_s = 22,
@@ -55,6 +57,7 @@ pub const Type = enum(u32) {
     i32 = 26,
     i64 = 27,
     f64 = 28,
+    iq1_m = 29,
     bf16 = 30,
 
     pub fn fromRaw(raw: u32) ?Type {
@@ -75,6 +78,8 @@ pub const Type = enum(u32) {
             .q4_k => "Q4_K",
             .q5_k => "Q5_K",
             .q6_k => "Q6_K",
+            .iq1_s => "IQ1_S",
+            .iq1_m => "IQ1_M",
             .iq2_xxs => "IQ2_XXS",
             .iq2_xs => "IQ2_XS",
             .iq2_s => "IQ2_S",
@@ -113,6 +118,8 @@ pub const Type = enum(u32) {
             .q4_k => 144,
             .q5_k => 176,
             .q6_k => 210,
+            .iq1_s => 50,
+            .iq1_m => 56,
             .iq2_xxs => 66,
             .iq2_xs => 74,
             .iq2_s => 82,
@@ -1317,7 +1324,7 @@ pub fn encodeRow(t: Type, x: []const f32, out: []u8, importance: ?[]const f32, t
 /// A stored block is sound when its half float scales are finite.
 pub fn checkBlock(t: Type, block: []const u8) Error!void {
     const at: []const usize = switch (t) {
-        .q4_0, .q5_0, .q8_0, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s => &.{0},
+        .q4_0, .q5_0, .q8_0, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s => &.{0},
         .q4_1, .q5_1, .q4_k, .q5_k => &.{ 0, 2 },
         .q2_k => &.{ 80, 82 },
         .q3_k => &.{108},
@@ -1483,6 +1490,21 @@ fn decode256(t: Type, b: []const u8, out: *[K]f32) void {
                     out[32 * j + k] = s * uneven_f[b[8 + 16 * j + k] & 15];
                     out[32 * j + k + 16] = s * uneven_f[b[8 + 16 * j + k] >> 4];
                 }
+            }
+        },
+        .iq1_s, .iq1_m => {
+            const mixed = t == .iq1_m;
+            // IQ1_M has four bits of its scale in each of its last words.
+            const d = if (mixed) fromHalf((b[49] >> 4) | (b[51] & 0xf0) | (@as(u16, b[53] >> 4) << 8) | (@as(u16, b[55] & 0xf0) << 8)) else getHalf(b);
+            for (0..32) |g| {
+                const word = std.mem.readInt(u16, b[if (mixed) 32 + 2 * (g / 4) else 34 + 2 * (g / 4) ..][0..2], .little);
+                const high = if (mixed) word >> @intCast(4 * (g % 4)) else word >> @intCast(3 * (g % 4));
+                const code = grids.one_bit_2048[b[if (mixed) g else 2 + g] | ((high & 7) << 8)];
+                const size = if (mixed) std.mem.readInt(u16, b[48 + 2 * (g / 8) ..][0..2], .little) >> @intCast(3 * ((g / 2) % 4)) else word >> 12;
+                const lower = if (mixed) high & 8 != 0 else word & 0x8000 != 0;
+                const s = d * f(2 * @as(i32, size & 7) + 1);
+                const more: f32 = if (lower) -0.125 else 0.125;
+                for (0..8) |j| out[8 * g + j] = s * (f(@as(i32, @intCast(latticeLevel(code, 2, j))) - 1) + more);
             }
         },
         .iq2_xxs => {

@@ -9,6 +9,8 @@ pub const glass = @import("glass.sig");
 pub const text = @import("text.sig");
 pub const input = @import("input.sig");
 pub const unicode = @import("unicode.sig");
+/// Only on a Mac.
+pub const emoji_mac = @import("emoji_mac.sig");
 pub const demo_page = @import("demo_page.sig");
 pub const widgets = @import("widgets/widgets.sig");
 pub const rich = @import("rich/root.sig");

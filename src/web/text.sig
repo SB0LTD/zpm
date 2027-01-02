@@ -8,6 +8,7 @@ const face_mod = @import("kit_face");
 const bidi = @import("kit_bidi");
 const uni = @import("kit_unicode");
 const css = @import("css.sig");
+const pictures = @import("emoji.sig");
 const Style = @import("style.sig").Style;
 const Face = face_mod.Face;
 /// (the reader's own path of line segments)
@@ -45,7 +46,29 @@ pub const max_fonts = 250;
 
 /// The names that pages use, and what stands for them here. The first one
 /// that is there counts.
-const aliases = [_]struct { []const u8, []const []const u8 }{
+const Alias = struct { []const u8, []const []const u8 };
+const aliases = if (@import("builtin").os.tag == .macos) [_]Alias{
+    .{ "sans-serif", &.{ "helvetica", "arial" } },
+    .{ "serif", &.{ "times new roman", "georgia" } },
+    .{ "monospace", &.{ "menlo", "courier new" } },
+    .{ "cursive", &.{"comic sans ms"} },
+    .{ "fantasy", &.{ "impact", "comic sans ms" } },
+    .{ "system-ui", &.{ "sf pro", "helvetica neue" } },
+    .{ "ui-sans-serif", &.{ "sf pro", "helvetica neue" } },
+    .{ "ui-serif", &.{"times new roman"} },
+    .{ "ui-monospace", &.{ "sf mono", "menlo" } },
+    .{ "ui-rounded", &.{ "sf pro", "helvetica neue" } },
+    .{ "-apple-system", &.{ "sf pro", "helvetica neue" } },
+    .{ "blinkmacsystemfont", &.{ "sf pro", "helvetica neue" } },
+    .{ "sf pro text", &.{"sf pro"} },
+    .{ "sf pro display", &.{"sf pro"} },
+    .{ "segoe ui", &.{ "sf pro", "helvetica neue" } },
+    .{ "helvetica", &.{"arial"} },
+    .{ "times", &.{"times new roman"} },
+    .{ "courier", &.{"courier new"} },
+    .{ "consolas", &.{"menlo"} },
+    .{ "monaco", &.{"menlo"} },
+} else [_]Alias{
     .{ "sans-serif", &.{ "arial", "segoe ui", "liberation sans", "dejavu sans" } },
     .{ "serif", &.{ "times new roman", "georgia", "liberation serif", "dejavu serif" } },
     .{ "monospace", &.{ "consolas", "courier new", "liberation mono", "dejavu sans mono" } },
@@ -481,6 +504,16 @@ pub const Text = struct {
         return uni.isEmoji(c[0].cp) or (uni.isPictographic(c[0].cp) and c[1].cp == uni.ZWJ);
     }
     fn emoji(t: *Text, chars: []Char, s: *const Style, o: *Out) error{OutOfMemory}!bool {
+        if (t.drawer()) |id| if (chars.len <= 24) {
+            var cps: [24]u32 = undefined;
+            for (chars, 0..) |x, k| cps[k] = x.cp;
+            if (pictures.find(cps[0..chars.len])) |i| {
+                _ = try o.glyphs.add(o.a, .{ .face = id, .id = i });
+                chars[0].adv += s.size * pictures.wide;
+                chars[0].n = 1;
+                return true;
+            }
+        };
         const id = t.emojiFace() orelse return false;
         const f = t.face(id).?;
         const c = &chars[0];
@@ -519,6 +552,17 @@ pub const Text = struct {
         }
         c.n = @intCast(o.glyphs.n - c.g);
         return true;
+    }
+
+    /// The font whose emoji the app draws (emoji.sig).
+    fn drawer(t: *const Text) ?u8 {
+        for (t.fonts[0..t.n_fonts], 0..) |*f, i| if (f.role == .emoji and f.bytes.len == 0) return @intCast(i);
+        return null;
+    }
+    /// Whether a glyph is a picture of the app.
+    pub fn drawn(t: *const Text, g: Glyph) bool {
+        const f = &t.fonts[g.face];
+        return f.role == .emoji and f.bytes.len == 0;
     }
 
     /// Width of a text on one line, for canvas and the like.

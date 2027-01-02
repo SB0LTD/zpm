@@ -204,18 +204,24 @@ pub const Adapter = struct {
         const i = std.fmt.parseInt(usize, rest[0..dot], 10) catch return null;
         if (i >= m.layers.len) return null;
         const l = &m.layers[i];
-        const part = std.meta.stringToEnum(enum { attn_q, attn_k, attn_v, attn_qkv, attn_output, ffn_gate, ffn_up, ffn_down }, rest[dot + 1 ..]) orelse return null;
+        const part = std.meta.stringToEnum(enum { attn_q, attn_k, attn_v, attn_qkv, attn_output, ffn_gate, ffn_up, ffn_down, attn_gate, ssm_alpha, ssm_beta, ssm_out }, rest[dot + 1 ..]) orelse return null;
         const forward = l.router.out == 0;
         const one: *Matrix = switch (part) {
-            .attn_qkv => return if (m.family.joined) .{ .to = .{ &l.q, &l.k, &l.v }, .count = 3 } else null,
+            .attn_qkv => if (m.family.joined) return .{ .to = .{ &l.q, &l.k, &l.v }, .count = 3 } else &l.mixed,
+            .attn_gate => &l.zed,
+            .ssm_alpha => &l.alpha,
+            .ssm_beta => &l.beta,
+            .ssm_out => if (m.carries(i)) &l.o else return null,
             .ffn_up => if (m.family.joined_gate) return .{ .to = .{ &l.gate, &l.up, undefined }, .count = 2 } else if (forward) &l.up else return null,
             .attn_q => &l.q,
             .attn_k => &l.k,
             .attn_v => &l.v,
-            .attn_output => &l.o,
+            .attn_output => if (m.carries(i)) return null else &l.o,
             .ffn_gate => if (forward) &l.gate else return null,
             .ffn_down => if (forward) &l.down else return null,
         };
+        // Layers of other kinds do not have it.
+        if (one.out == 0) return null;
         return .{ .to = .{ one, undefined, undefined }, .count = 1 };
     }
     fn hang(a: *Adapter, m: *Model, space: *exported.Storage, index: usize, name_: []const u8, down: Matrix, up: Matrix, scale: f32) !void {

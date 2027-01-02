@@ -26,6 +26,7 @@ pub const WorkerCall = @import("worker.sig").Call;
 pub const Mixer = @import("sound.sig").Mixer;
 pub const Cursor = @import("style.sig").Cursor;
 pub const Font = @import("text.sig").Font;
+pub const emoji = @import("emoji.sig");
 pub const things = @import("things.sig");
 pub const search = @import("search.sig");
 pub const Paper = @import("pdf.sig").Paper;

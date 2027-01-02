@@ -7,6 +7,7 @@ const services = @import("studio_services");
 const base = @import("base.sig");
 const extract = @import("extract.sig");
 const sys = services.sys;
+const mac = @import("builtin").os.tag == .macos;
 
 pub const max_files = 10_000;
 pub const max_text = 20 << 20;
@@ -17,9 +18,9 @@ pub const LinkError = sys.Error || error{ NotAFolder, WholeDrive, HomeFolder, Sy
 pub fn explainLink(err: LinkError) []const u8 {
     return switch (err) {
         error.NotAFolder, error.NotFound => "This folder does not exist.",
-        error.WholeDrive => "A whole drive cannot be linked. Choose a folder in it.",
+        error.WholeDrive => if (mac) "A whole disk cannot be linked. Choose a folder on it." else "A whole drive cannot be linked. Choose a folder in it.",
         error.HomeFolder => "Your whole user folder cannot be linked. Choose a folder in it.",
-        error.SystemFolder => "Folders of Windows and of programs cannot be linked.",
+        error.SystemFolder => if (mac) "Folders of macOS and of programs cannot be linked." else "Folders of Windows and of programs cannot be linked.",
         error.SecretFolder => "This folder may hold keys and passwords and cannot be linked.",
         error.IsALink => "This is a link to another folder. Choose the folder itself.",
         error.AccessDenied => "This folder may not be opened.",
@@ -33,11 +34,12 @@ const skipped_folders = [_][]const u8{ "node_modules", "__pycache__", "venv", "t
 
 fn within(path: []const u8, parent: []const u8) bool {
     if (parent.len == 0 or !std.ascii.startsWithIgnoreCase(path, parent)) return false;
-    return path.len == parent.len or path[parent.len] == '\\';
+    return path.len == parent.len or path[parent.len] == sys.separator;
 }
 
 /// May this folder be linked? Gives its full path.
 pub fn check(path: []const u8, out: []u8) LinkError![]const u8 {
+    if (mac) return checkMac(path, out);
     const full = std.mem.trimEnd(u8, try sys.fullPath(path, out), "\\");
     if (full.len <= 2 or std.mem.startsWith(u8, full, "\\\\.") or std.mem.startsWith(u8, full, "\\\\?")) return error.WholeDrive;
     // \\server\share is as much as a drive.
@@ -62,6 +64,56 @@ pub fn check(path: []const u8, out: []u8) LinkError![]const u8 {
     if (!st.directory) return error.NotAFolder;
     if (st.reparse) return error.IsALink;
     return full;
+}
+
+/// The same on a Mac, asked of the folder's real place: a link on the way
+/// there changes nothing.
+fn checkMac(path: []const u8, out: []u8) LinkError![]const u8 {
+    var asked: [sys.path_max]u8 = undefined;
+    const plain = std.mem.trimEnd(u8, try sys.fullPath(path, &asked), "/");
+    if (plain.len == 0) return error.WholeDrive;
+    if (std.mem.findScalar(u8, plain, 0) != null) return error.InvalidPath;
+    const st = try sys.stat(plain);
+    var real: [sys.path_max]u8 = undefined;
+    const full = try realPath(plain, &real);
+    if (full.len <= 1) return error.WholeDrive;
+    if (within(full, "/Volumes") and std.mem.countScalar(u8, full, '/') < 3) return error.WholeDrive;
+    var buf: [sys.path_max]u8 = undefined;
+    var buf2: [sys.path_max]u8 = undefined;
+    const home = try realPath(sys.env("HOME", &buf) orelse return error.AccessDenied, &buf2);
+    if (within(home, full)) return error.HomeFolder;
+    if (within(full, home)) {
+        // Programs keep their secrets in Library; what clouds keep there is
+        // the user's.
+        const rest = full[home.len..];
+        if (within(rest, "/Library") and !inside(rest, "/Library/CloudStorage") and !inside(rest, "/Library/Mobile Documents")) return error.SecretFolder;
+    } else {
+        // The temporary folder is fine.
+        const temp = inside(full, "/private/tmp") or inside(full, "/private/var/folders");
+        for ([_][]const u8{ "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/opt", "/dev", "/cores", "/private" }) |dir|
+            if (within(full, dir) and !temp) return error.SystemFolder;
+    }
+    var parts = std.mem.tokenizeScalar(u8, full, '/');
+    while (parts.next()) |p| for (secret_folders) |s| if (std.ascii.eqlIgnoreCase(p, s)) return error.SecretFolder;
+    if (st.reparse) return error.IsALink;
+    if (!st.directory) return error.NotAFolder;
+    if (full.len > out.len) return error.PathTooLong;
+    @memcpy(out[0..full.len], full);
+    return out[0..full.len];
+}
+
+fn inside(path: []const u8, parent: []const u8) bool {
+    return path.len > parent.len and within(path, parent);
+}
+
+extern "c" fn realpath([*:0]const u8, *[1024]u8) ?[*:0]u8;
+fn realPath(path: []const u8, out: *[sys.path_max]u8) LinkError![]const u8 {
+    comptime std.debug.assert(sys.path_max == 1024); // PATH_MAX
+    var z: [sys.path_max:0]u8 = undefined;
+    if (path.len >= z.len) return error.PathTooLong;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    return std.mem.span(realpath(z[0..path.len :0], out) orelse return error.NotFound);
 }
 
 pub const Reason = enum { ignored, hidden, link, unsupported, secret, too_large, no_text, protected, damaged, unreadable, duplicate, too_deep };
@@ -205,7 +257,7 @@ const Walk = struct {
                 report.skip(.unreadable, w.path[0..at]);
                 continue;
             }
-            w.path[at] = '\\';
+            w.path[at] = sys.separator;
             @memcpy(w.path[at + 1 ..][0..e.name.len], e.name);
             const full = w.path[0 .. at + 1 + e.name.len];
             const reason: ?Reason = if (e.reparse)
@@ -267,7 +319,7 @@ const Rules = struct {
     fn ignored(r: *const Rules, path: []const u8, directory: bool) bool {
         var result = false;
         for (0..r.depth) |i| {
-            const inner = std.mem.trimStart(u8, path[@min(path.len, r.bases[i])..], "\\");
+            const inner = std.mem.trimStart(u8, path[@min(path.len, r.bases[i])..], if (mac) "/" else "\\");
             var lines = std.mem.splitScalar(u8, r.text[r.ends[i]..r.ends[i + 1]], '\n');
             while (lines.next()) |line| if (rule(line, inner, directory)) |x| {
                 result = x;
@@ -378,13 +430,34 @@ test "folders: ignore rules" {
         .{ "doc/a", "doc\\a", false, true },
     }) |t| {
         errdefer std.debug.print("{s} {s}\n", .{ t[0], t[1] });
-        try testing.expectEqual(t[3], rule(t[0], t[1], t[2]));
+        var own: [32]u8 = undefined;
+        for (t[1], own[0..t[1].len]) |c, *o| o.* = if (c == '\\') sys.separator else c;
+        try testing.expectEqual(t[3], rule(t[0], own[0..t[1].len], t[2]));
     }
     // Many stars take no longer.
     try testing.expect(!glob("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", &@as([1000]u8, @splat('a'))));
 }
 
+test "folders: which may be linked on a Mac" {
+    if (!mac) return error.SkipZigTest;
+    const testing = std.testing;
+    var out: [sys.path_max]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    var b2: [sys.path_max]u8 = undefined;
+    try testing.expectError(error.WholeDrive, check("/", &out));
+    try testing.expectError(error.WholeDrive, check("/Volumes", &out));
+    for ([_][]const u8{ "/usr/lib", "/etc", "/Applications", "/System/Library", "/private/var" }) |p| try testing.expectError(error.SystemFolder, check(p, &out));
+    const home = sys.env("HOME", &buf).?;
+    try testing.expectError(error.HomeFolder, check(home, &out));
+    try testing.expectError(error.HomeFolder, check(sys.dirName(home), &out));
+    try testing.expectError(error.SecretFolder, check(try sys.join(&b2, home, "Library/Preferences"), &out));
+    try testing.expectError(error.SecretFolder, check(try sys.join(&b2, home, "library/preferences"), &out));
+    // (the temporary folder itself is the system's, one in it is not)
+    try testing.expectError(error.SystemFolder, check("/tmp", &out));
+}
+
 test "folders: which may be linked" {
+    if (mac) return error.SkipZigTest;
     const testing = std.testing;
     var out: [sys.path_max]u8 = undefined;
     var buf: [sys.path_max]u8 = undefined;

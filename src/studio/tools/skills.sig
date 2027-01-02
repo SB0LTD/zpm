@@ -188,6 +188,7 @@ pub const Catalog = struct {
         const s = &self.sources[self.source_len];
         s.source = source;
         @memcpy(s.sub[0..sub.len], sub);
+        if (sys.separator != '\\') std.mem.replaceScalar(u8, s.sub[0..sub.len], '\\', sys.separator);
         s.sub_len = sub.len;
         self.source_len += 1;
     }
@@ -260,7 +261,7 @@ pub const Catalog = struct {
     fn open(self: *Catalog, entry: *const Entry) Error![]const u8 {
         const s = &self.sources[entry.place];
         var sub: [512]u8 = undefined;
-        const p = std.fmt.bufPrint(&sub, "{s}\\{s}\\SKILL.md", .{ if (s.sub_len == 0) "." else s.sub[0..s.sub_len], entry.name }) catch return error.PathTooLong;
+        const p = std.fmt.bufPrint(&sub, sys.local("{s}\\{s}\\SKILL.md"), .{ if (s.sub_len == 0) "." else s.sub[0..s.sub_len], entry.name }) catch return error.PathTooLong;
         var full: [sys.path_max]u8 = undefined;
         const h = try self.shares.open(try self.shares.locate(@as(u64, entry.place) + 1, p, .read, &full), .file);
         defer paths.close(h);
@@ -372,7 +373,7 @@ test "skills: sources, problems, loading, mentions" {
     try testing.expectError(error.Disabled, s.c.load("hand", true));
     _ = try s.c.load("hand", false);
     try testing.expectError(error.NoSuchSkill, s.c.load("wrong", true));
-    try testing.expectError(error.NoSuchSkill, s.c.load("..\\proj", true));
+    try testing.expectError(error.NoSuchSkill, s.c.load(support.os("..\\proj"), true));
     const long = try s.c.load("long", true);
     try testing.expect(!long.complete and long.body.len == max_loaded);
     var problems: usize = 0;

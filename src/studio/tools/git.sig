@@ -9,12 +9,16 @@
 //!
 //! Paths reach git as plain names, never as options or patterns.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const child_mod = @import("child.sig");
 const paths = @import("paths.sig");
 const risk = @import("risk.sig");
 const sys = services.sys;
 const text = services.text;
+const mac = builtin.os.tag == .macos;
+/// A file that is always empty, for settings that must lead nowhere.
+const nowhere = if (mac) "/dev/null" else "NUL";
 
 pub const Error = paths.Error || error{
     NoGit,
@@ -145,6 +149,7 @@ pub const Git = struct {
     /// Look in the places where Git for Windows installs itself; a git.exe
     /// in a project folder or on the PATH is never taken.
     pub fn find(self: *Git) Error!void {
+        if (mac) return self.findMac();
         inline for (.{ .{ "ProgramFiles", "\\Git\\cmd\\git.exe" }, .{ "ProgramW6432", "\\Git\\cmd\\git.exe" }, .{ "ProgramFiles(x86)", "\\Git\\cmd\\git.exe" }, .{ "LOCALAPPDATA", "\\Programs\\Git\\cmd\\git.exe" } }) |place| {
             var base: [400]u8 = undefined;
             if (sys.env(place[0], &base)) |b| {
@@ -156,6 +161,31 @@ pub const Git = struct {
             }
         }
         return error.NoGit;
+    }
+
+    /// Apple's first, which only the system can change, then Homebrew's.
+    /// /usr/bin/git is not git: it looks for Apple's tools and, when there
+    /// are none, opens a window that offers to install them. So the git in
+    /// those tools is started itself, and /usr/bin/git never.
+    fn findMac(self: *Git) Error!void {
+        // What `xcode-select -p` prints is where this link leads.
+        var link: [700]u8 = undefined;
+        const n = std.c.readlink("/var/db/xcode_select_link", &link, link.len);
+        if (n > 0 and n < link.len and link[0] == '/' and try self.take(link[0..@intCast(n)])) return;
+        for ([_][]const u8{ "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools" }) |tools| if (try self.take(tools)) return;
+        for ([_][]const u8{ "/opt/homebrew", "/usr/local" }) |place| {
+            const p = std.fmt.bufPrint(&self.program, "{s}/bin/git", .{place}) catch return error.PathTooLong;
+            if (!sys.exists(p)) continue;
+            self.program_len = p.len;
+            return;
+        }
+        return error.NoGit;
+    }
+    fn take(self: *Git, tools: []const u8) Error!bool {
+        const p = std.fmt.bufPrint(&self.program, "{s}/usr/bin/git", .{std.mem.trimEnd(u8, tools, "/")}) catch return error.PathTooLong;
+        if (!sys.exists(p)) return false;
+        self.program_len = p.len;
+        return true;
     }
 
     /// `folder`: a real path the user shared. It must be the top of the
@@ -456,7 +486,7 @@ pub const Git = struct {
         const main_ = common[0 .. common.len - "/.git".len];
         @memcpy(self.root[0..main_.len], main_);
         self.root_len = main_.len;
-        std.mem.replaceScalar(u8, self.root[0..main_.len], '/', '\\');
+        if (!mac) std.mem.replaceScalar(u8, self.root[0..main_.len], '/', '\\');
         try self.checkConfig(opts);
         self.run(&.{ "worktree", "remove", "--", folder[0..n] }, "", opts) catch |err| {
             if (std.mem.find(u8, self.trouble(), "modified or untracked") != null) return error.WouldLose;
@@ -549,7 +579,7 @@ pub const Git = struct {
         const spec = std.fmt.bufPrint(&ref, "{s}:refs/heads/{s}", .{ is.commit, is.branch }) catch return error.TooBig;
         const kind = kindOf(is.address);
         // Hooks of a folder that receives would run on this computer.
-        const local = [_][]const u8{"--receive-pack=git -c core.hooksPath=NUL -c core.fsmonitor=false receive-pack"};
+        const local = [_][]const u8{"--receive-pack=git -c core.hooksPath=" ++ nowhere ++ " -c core.fsmonitor=false receive-pack"};
         try self.travel(kind, &.{ "push", "--quiet", "--no-verify", "--no-signed", "--recurse-submodules=no", "--no-follow-tags", if (kind == .file) local[0] else "--no-force", is.remote, spec }, opts);
         // What is there is known now; a new branch follows it from here on.
         var up: [600]u8 = undefined;
@@ -561,7 +591,7 @@ pub const Git = struct {
     pub fn fetch(self: *Git, opts: Options) Error!void {
         const t = try self.target(opts);
         const kind = kindOf(try self.addressOf(t.remote, false, opts));
-        try self.travel(kind, &.{ "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", if (kind == .file) "--upload-pack=git -c core.hooksPath=NUL -c core.fsmonitor=false upload-pack" else "--no-auto-maintenance", t.remote }, opts);
+        try self.travel(kind, &.{ "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", if (kind == .file) "--upload-pack=git -c core.hooksPath=" ++ nowhere ++ " -c core.fsmonitor=false upload-pack" else "--no-auto-maintenance", t.remote }, opts);
     }
     /// Fetch, then go forward to what is there. Where both sides have
     /// commits of their own nothing changes.
@@ -612,8 +642,8 @@ pub const Git = struct {
     }
 
     fn absolute(self: *const Git, path: []const u8, out: *[sys.path_max]u8) ?[]const u8 {
-        const p = std.fmt.bufPrint(out, "{s}\\{s}", .{ self.root[0..self.root_len], path }) catch return null;
-        std.mem.replaceScalar(u8, p, '/', '\\');
+        const p = std.fmt.bufPrint(out, "{s}" ++ paths.sep_text ++ "{s}", .{ self.root[0..self.root_len], path }) catch return null;
+        if (!mac) std.mem.replaceScalar(u8, p, '/', '\\');
         return p;
     }
 
@@ -624,8 +654,10 @@ pub const Git = struct {
         var n: usize = 0;
         for ([_][]const u8{
             "--literal-pathspecs", "--no-pager",
-            "-c",                  "core.hooksPath=NUL",
+            "-c",                  "core.hooksPath=" ++ nowhere,
             "-c",                  "core.fsmonitor=false",
+            // (or a commit would carry the name of the computer)
+            "-c",                  "user.useConfigOnly=true",
             "-c",                  "core.untrackedCache=false",
             "-c",                  "core.quotePath=false",
             "-c",                  "protocol.allow=never",
@@ -646,6 +678,8 @@ pub const Git = struct {
         var v = base.fill(&vars);
         var home: [400]u8 = undefined;
         var programs: [400]u8 = undefined;
+        var user: [200]u8 = undefined;
+        var scratch: [400]u8 = undefined;
         for ([_]child_mod.Var{
             // Looking for a repository ends at the folder itself.
             .{ .name = "GIT_CEILING_DIRECTORIES", .value = sys.dirName(root) },
@@ -654,24 +688,36 @@ pub const Git = struct {
             .{ .name = "GIT_EDITOR", .value = ":" },
             .{ .name = "GIT_PAGER", .value = "cat" },
             .{ .name = "GCM_INTERACTIVE", .value = "never" },
-            .{ .name = "LC_ALL", .value = "C.UTF-8" },
+            .{ .name = "LC_ALL", .value = if (mac) "C" else "C.UTF-8" },
         }) |e| {
             vars[v] = e;
             v += 1;
         }
         if (self.isolated) {
-            vars[v] = .{ .name = "GIT_CONFIG_GLOBAL", .value = "NUL" };
+            vars[v] = .{ .name = "GIT_CONFIG_GLOBAL", .value = nowhere };
             vars[v + 1] = .{ .name = "GIT_CONFIG_NOSYSTEM", .value = "1" };
             v += 2;
+        } else if (mac) {
+            // The user's settings, the keychain, and the keys ssh has open.
+            const passed = [_]struct { []const u8, ?[]const u8 }{
+                .{ "HOME", sys.env("HOME", &home) },
+                .{ "SSH_AUTH_SOCK", sys.env("SSH_AUTH_SOCK", &programs) },
+                .{ "USER", sys.env("USER", &user) },
+                .{ "TMPDIR", sys.env("TMPDIR", &scratch) },
+            };
+            for (passed) |e| if (e[1]) |value| {
+                vars[v] = .{ .name = e[0], .value = value };
+                v += 1;
+            };
         } else if (sys.env("USERPROFILE", &home)) |h| {
             vars[v] = .{ .name = "USERPROFILE", .value = h };
             vars[v + 1] = .{ .name = "HOME", .value = h };
             v += 2;
         }
-        if (sys.env("ProgramData", &programs)) |p| {
+        if (!mac) if (sys.env("ProgramData", &programs)) |p| {
             vars[v] = .{ .name = "ProgramData", .value = p };
             v += 1;
-        }
+        };
         self.out_len = 0;
         self.err_len = 0;
         self.child.start(.{ .program = self.program[0..self.program_len], .args = all[0..n], .directory = root, .environment = vars[0..v], .limits = .{ .memory = 2 << 30, .processes = 32 } }) catch |err| return switch (err) {
@@ -722,6 +768,7 @@ pub const Git = struct {
             .{ "Please tell me who you are", error.NoIdentity },
             .{ "unable to auto-detect email", error.NoIdentity },
             .{ "empty ident name", error.NoIdentity },
+            .{ "auto-detection is disabled", error.NoIdentity },
             .{ ".lock': File exists", error.Locked },
         };
         for (table) |t| if (std.mem.find(u8, said, t[0]) != null) return t[1];
@@ -896,7 +943,9 @@ test "git: names that are options, patterns or elsewhere" {
     try temp.write("outside.txt", "x\n");
     for ([_][]const u8{ "../outside.txt", ".git/config", ".GIT/hooks/x", "a.txt\x00b", "", "/a.txt", "C:/x", "a\\b", "x/../a.txt" }) |p| {
         try testing.expect(std.meta.isError(git.stage(&.{p}, quick)));
-        if (p.len > 0) try testing.expect(std.meta.isError(git.diff(p, false, quick)));
+        // (on a Mac a backslash and a colon are letters like any other)
+        const plain = mac and (std.mem.eql(u8, p, "a\\b") or std.mem.eql(u8, p, "C:/x"));
+        if (p.len > 0 and !plain) try testing.expect(std.meta.isError(git.diff(p, false, quick)));
     }
     // No pattern: there is no file called ":(glob)*".
     try testing.expect(std.meta.isError(git.stage(&.{"[a].txt"}, quick)));
@@ -999,7 +1048,7 @@ test "git: a branch from somewhere, and what lies between commits" {
     // No hook of the repository runs on the way.
     for ([_][]const u8{ "post-checkout", "reference-transaction", "post-index-change" }) |hook| {
         var name: [100]u8 = undefined;
-        try temp.write(try std.fmt.bufPrint(&name, "repo\\.git\\hooks\\{s}", .{hook}), "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran.txt\"\n");
+        try temp.program(try std.fmt.bufPrint(&name, "repo\\.git\\hooks\\{s}", .{hook}), "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran.txt\"\n");
     }
     _ = try git.branchTo("third", "main", true, quick);
     var buf: [sys.path_max]u8 = undefined;
@@ -1019,7 +1068,7 @@ test "git: push goes only where the user was told, runs no hook, and never by fo
     try git.run(&.{ "init", "--quiet", "--bare", "--initial-branch=main", "--template=", there }, "", quick);
     try git.run(&.{ "init", "--quiet", "--bare", "--initial-branch=main", "--template=", elsewhere }, "", quick);
     // The hook of the folder that receives would run here.
-    try temp.write("there.git\\hooks\\pre-receive", "#!/bin/sh\necho ran > ran.txt\n");
+    try temp.program("there.git\\hooks\\pre-receive", "#!/bin/sh\necho ran > ran.txt\n");
     try temp.write("repo\\a.txt", "one\n");
     _ = try git.commit("First", &.{"a.txt"}, me, quick);
     try testing.expectError(error.BadRemote, git.target(quick));
@@ -1100,7 +1149,7 @@ test "git: a repository cannot start programs" {
     // Hooks lie in wait but are not run.
     for ([_][]const u8{ "pre-commit", "commit-msg", "post-commit", "prepare-commit-msg", "post-index-change", "reference-transaction" }) |hook| {
         var name: [100]u8 = undefined;
-        try temp.write(try std.fmt.bufPrint(&name, "repo\\.git\\hooks\\{s}", .{hook}), "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran.txt\"\n");
+        try temp.program(try std.fmt.bufPrint(&name, "repo\\.git\\hooks\\{s}", .{hook}), "#!/bin/sh\necho ran >> \"$(git rev-parse --show-toplevel)/ran.txt\"\n");
     }
     try temp.write("repo\\a.txt", "one\n");
     _ = try git.commit("With hooks", &.{"a.txt"}, me, quick);
@@ -1115,7 +1164,7 @@ test "git: a repository cannot start programs" {
     const bad = [_][]const u8{
         "[core]\n\tfsmonitor = echo ran > ran.txt\n",             "[filter \"x\"]\n\tclean = echo ran\n",
         "[diff \"x\"]\n\ttextconv = echo ran\n",                  "[include]\n\tpath = ../../elsewhere\n",
-        "[core]\n\thooksPath = ../evil\n",                        "[core]\n\tworktree = C:/Windows\n",
+        "[core]\n\thooksPath = ../evil\n",                        if (mac) "[core]\n\tworktree = /private/tmp\n" else "[core]\n\tworktree = C:/Windows\n",
         "[includeIf \"gitdir:**\"]\n\tpath = x\n",                "[merge \"x\"]\n\tdriver = echo ran\n",
         "[credential \"https://a\"]\n\thelper = \"!echo ran\"\n", "[gpg]\n\tprogram = echo\n",
         "[CORE]\n\tSshCommand = echo ran\n",

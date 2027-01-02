@@ -29,7 +29,12 @@
 //!
 //! No user file's permissions are changed. A file the user granted is copied
 //! into the run's `in` folder, which the program can read and not write.
+//!
+//! On macOS `Workspace` and `Sandbox` are those of sandbox_mac.sig; what is
+//! asked and answered here is the same for both.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
+const m = @import("sandbox_mac.sig");
 const services = @import("studio_services");
 const sys = services.sys;
 const net = services.net_socket;
@@ -49,7 +54,9 @@ pub const Proof = enum {
     no_outside_network,
     /// Windows' name service does not ask anything on its behalf.
     no_name_lookups,
-    /// Nor does the part of Windows that opens network shares.
+    /// Nor does the part of Windows that opens network shares. On macOS: no
+    /// service of the system does anything on its behalf, such as the
+    /// keychain or the one that starts and steers other programs.
     no_shares,
     memory,
     processes,
@@ -64,7 +71,9 @@ pub const proof_count = std.enums.values(Proof).len;
 /// What the level Low does not promise.
 pub fn openInLow(proof: Proof) bool {
     return switch (proof) {
-        .reads_nothing_else, .input_is_read_only, .no_loopback, .no_outside_network, .no_name_lookups, .no_shares => true,
+        .reads_nothing_else, .input_is_read_only, .no_loopback, .no_outside_network, .no_name_lookups => true,
+        // (the keychain stays closed on both levels of a Mac)
+        .no_shares => !mac,
         else => false,
     };
 }
@@ -175,7 +184,7 @@ pub const Run = struct {
 /// One chat's private folder: `work` (the program's own), `in` (copies of
 /// granted files, read-only to it) and the container SID both are open to.
 /// Different names cannot reach each other's folder.
-pub const Workspace = struct {
+pub const Workspace = if (mac) m.Workspace else struct {
     path_buf: [sys.path_max]u8 = undefined,
     path_len: usize = 0,
     sid: ?*anyopaque = null,
@@ -250,7 +259,7 @@ pub const Interpreter = enum { ready, not_installed, not_readable };
 
 /// Large (about 2.3 MB with the output buffers): static storage. One run at
 /// a time; use several for parallel chats.
-pub const Sandbox = struct {
+pub const Sandbox = if (mac) m.Sandbox else struct {
     status: Status = .{},
     process: child.Child = .{},
     base: child.Base = .{},
@@ -791,9 +800,13 @@ fn questions(socket: usize) usize {
     return n;
 }
 
+/// On a Mac: where a Python mostly is, one after the other, from `at` 0 on.
+pub const usualPython = if (mac) m.python else {};
+
 /// A folder that every container on this computer may read and only this
 /// user may change: for programs that code in a sandbox needs.
 pub fn sharedFolder(path: []const u8) Error!void {
+    if (mac) return m.sharedFolder(path);
     var sid: ?*anyopaque = null;
     // (all application packages)
     var words: [40]u16 = undefined;

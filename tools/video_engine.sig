@@ -43,6 +43,8 @@
 //! --processor works without a card: for tests with small models, and for
 //! those who have hours for a clip.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const process = @import("sig_process");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -256,7 +258,7 @@ const Loaded = struct {
 
     fn map(self: *Loaded, folder: []const u8, name: []const u8) ![]const u8 {
         var full: [4200]u8 = undefined;
-        const path = if (std.fs.path.isAbsolute(name)) name else try std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name });
+        const path = if (std.fs.path.isAbsolute(name)) name else try std.fmt.bufPrint(&full, "{s}" ++ sep ++ "{s}", .{ folder, name });
         self.maps[self.map_count] = gen.mapFile(io, path) catch |err| {
             std.debug.print("video_engine: {s}: {t}\n", .{ path, err });
             return if (err == error.FileNotFound) error.Missing else error.Unreadable;
@@ -269,7 +271,7 @@ const Loaded = struct {
         return self.map(folder, name) catch |err| {
             if (err != error.Missing or std.fs.path.isAbsolute(name)) return err;
             var room: [4200]u8 = undefined;
-            return self.map(try std.fmt.bufPrint(&room, "{s}\\..\\{s}", .{ folder, text_folder }), name);
+            return self.map(try std.fmt.bufPrint(&room, "{s}" ++ sep ++ ".." ++ sep ++ "{s}", .{ folder, text_folder }), name);
         };
     }
     fn drop(self: *Loaded) void {
@@ -359,7 +361,7 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
     const from = now();
     const m = &Static.manifest.models.items[which];
     try say(.{ .loading = .{ .fraction = 0 } });
-    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
     var files: limits.Files = undefined;
     files.few = null;
     files.listener = null;
@@ -439,9 +441,9 @@ fn makeSmall(job: *Job, folder: []const u8) !void {
     const own = loaded.names.transformer.get();
     const theirs = "original.safetensors";
     var room: [2][4200]u8 = undefined;
-    const to = (if (std.fs.path.isAbsolute(own)) std.fmt.bufPrint(&room[0], "{s}", .{own}) else std.fmt.bufPrint(&room[0], "{s}\\{s}", .{ folder, own })) catch return job.refuse(.internal, "The folder's name is too long.");
+    const to = (if (std.fs.path.isAbsolute(own)) std.fmt.bufPrint(&room[0], "{s}", .{own}) else std.fmt.bufPrint(&room[0], "{s}" ++ sep ++ "{s}", .{ folder, own })) catch return job.refuse(.internal, "The folder's name is too long.");
     if (std.Io.Dir.cwd().access(io, to, .{})) |_| return else |_| {}
-    const from = std.fmt.bufPrint(&room[1], "{s}\\{s}", .{ folder, theirs }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const from = std.fmt.bufPrint(&room[1], "{s}" ++ sep ++ "{s}", .{ folder, theirs }) catch return job.refuse(.internal, "The folder's name is too long.");
     var map = gen.mapFile(io, from) catch return; // `ready` says which file is missing
     defer map.destroy(io);
     const start = now();
@@ -569,7 +571,7 @@ fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_l
         const path = (if (std.fs.path.isAbsolute(name))
             std.fmt.bufPrint(room[used..], "{s}{s}", .{ name, end })
         else
-            std.fmt.bufPrint(room[used..], "{s}\\loras\\{s}{s}", .{ folder, name, end })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
+            std.fmt.bufPrint(room[used..], "{s}" ++ sep ++ "loras" ++ sep ++ "{s}{s}", .{ folder, name, end })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
         used += path.len;
         out[count] = .{ .path = path, .strength = strength };
         count += 1;
@@ -578,7 +580,7 @@ fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_l
 }
 
 fn folderOf(job: *const Job, m: *const media.Model, room: []u8) ![]const u8 {
-    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(room, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(room, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
 }
 
 /// The LoRA files the run asks for, unless they are in use already.
@@ -653,7 +655,7 @@ fn openLora(path: *[]const u8, room: []u8) !Map {
         const end = ".safetensors";
         const folder = path.*[0 .. path.len - end.len];
         for (whole_names) |name| {
-            const other = std.fmt.bufPrint(room, "{s}\\{s}", .{ folder, name }) catch return err;
+            const other = std.fmt.bufPrint(room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch return err;
             const map = gen.mapFile(io, other) catch continue;
             path.* = other;
             return map;
@@ -948,7 +950,7 @@ fn work(job: *Job) !void {
         for (0..film) |i| {
             if (Job.stop(job)) return error.Cancelled;
             var room: [4200]u8 = undefined;
-            const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ r.source, i + 1 }) catch return job.refuse(.input_invalid, "The folder of the film has too long a name.");
+            const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{d:0>6}.png", .{ r.source, i + 1 }) catch return job.refuse(.input_invalid, "The folder of the film has too long a name.");
             const to = all[(looks + i) * n ..][0..n];
             cropped = try open(job, path, "A picture of the film", size, .middle, to);
             gen.outline.make(guide, to, size.wide, values);
@@ -963,7 +965,7 @@ fn work(job: *Job) !void {
         for (0..wish.given) |i| {
             if (!single) {
                 var room: [4200]u8 = undefined;
-                const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ r.source, from + i }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
+                const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{d:0>6}.png", .{ r.source, from + i }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
                 cropped = try open(job, path, "A picture of the clip", size, .middle, Static.rgb[0..n]);
             }
             for (Static.rgb[0..n], Static.source[i * n ..][0..n]) |b, *x| x.* = @as(f32, @floatFromInt(b)) / 127.5 - 1;
@@ -972,7 +974,7 @@ fn work(job: *Job) !void {
     }
     // Before the work, which takes minutes; an empty folder does not stay.
     var folder: [2048]u8 = undefined;
-    const out = std.fmt.bufPrint(&folder, "{s}\\1", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    const out = std.fmt.bufPrint(&folder, "{s}" ++ sep ++ "1", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
     std.Io.Dir.cwd().createDir(io, out, .default_dir) catch |err| {
         std.debug.print("video_engine: {s}: {t}\n", .{ out, err });
         return job.refuse(.internal, "The folder for the clip can not be made.");
@@ -1041,7 +1043,7 @@ fn countPictures(job: *const Job, folder: []const u8, most: usize) !usize {
     var n: usize = 0;
     var room: [4200]u8 = undefined;
     while (n < most) : (n += 1) {
-        const path = std.fmt.bufPrint(&room, "{s}\\{d:0>6}.png", .{ folder, n + 1 }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{d:0>6}.png", .{ folder, n + 1 }) catch return job.refuse(.input_invalid, "The folder of the clip has too long a name.");
         std.Io.Dir.cwd().access(io, path, .{}) catch break;
     }
     return n;
@@ -1118,7 +1120,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
         std.debug.print("video_engine: step {d}: {d} ms; waited for the card {d}, copied {d}\n", .{ i + 1, (now() - start) / std.time.ns_per_ms, (line.d.waited - before[0]) / std.time.ns_per_ms, (line.d.copied - before[1]) / std.time.ns_per_ms });
         if (r.preview and i + 1 < wish.steps) {
             var path: [2048]u8 = undefined;
-            const name = std.fmt.bufPrint(&path, "{s}\\preview-{d:0>2}.png", .{ r.out, i + 1 }) catch return job.refuse(.internal, "The folder's name is too long.");
+            const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "preview-{d:0>2}.png", .{ r.out, i + 1 }) catch return job.refuse(.internal, "The folder's name is too long.");
             var one: Preview = .{ .job = job, .path = name, .size = line.glanceSize() };
             try line.glance(.{ .context = &one, .take = &Preview.take });
             try say(.{ .preview = .{ .id = r.id, .item = 1, .path = name } });
@@ -1132,7 +1134,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
     var clip: Clip = .{ .job = job, .folder = out, .wide = wish.wide, .high = wish.high, .total = wish.frames };
     defer if (clip.movie) |*x| x.drop();
     var path: [2048]u8 = undefined;
-    const name = std.fmt.bufPrint(&path, "{s}\\clip.mp4", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "clip.mp4", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
     clip.movie = .{};
     var sound: []const i16 = &.{};
     if (line.model.hears) {
@@ -1146,7 +1148,7 @@ fn make(job: *Job, asked: limits.Wish, rate: u32, negative: []const u8, out: []c
         sound = Static.samples[0..n];
         const bytes = try wav.write(&Static.sound_file, .{ .sample_rate = video.movie.Movie.sound_rate, .channels = 1 }, sound);
         var other: [2048]u8 = undefined;
-        const to = std.fmt.bufPrint(&other, "{s}\\audio.wav", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
+        const to = std.fmt.bufPrint(&other, "{s}" ++ sep ++ "audio.wav", .{out}) catch return job.refuse(.internal, "The folder's name is too long.");
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = bytes }) catch return job.refuse(.no_space, "The sound can not be written: the disk may be full.");
         std.debug.print("video_engine: the sound took {d} ms\n", .{(now() - start) / std.time.ns_per_ms});
     }
@@ -1189,7 +1191,7 @@ const Clip = struct {
         const start = now();
         toBytes(pixels, &Static.rgb);
         var path: [2048]u8 = undefined;
-        const name = std.fmt.bufPrint(&path, "{s}\\{d:0>6}.png", .{ self.folder, index + 1 }) catch return self.job.refuse(.internal, "The folder's name is too long.");
+        const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "{d:0>6}.png", .{ self.folder, index + 1 }) catch return self.job.refuse(.internal, "The folder's name is too long.");
         try save(self.job, name, self.wide, self.high);
         if (self.movie) |*m| m.add(Static.rgb[0..pixels.len]) catch |err| try self.without(err);
         self.files_ns += now() - start;
@@ -1202,7 +1204,7 @@ const Clip = struct {
         self.movie = null;
         // Half a file must not pass for a film.
         var path: [2048]u8 = undefined;
-        const name = std.fmt.bufPrint(&path, "{s}\\clip.mp4", .{self.folder}) catch return;
+        const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "clip.mp4", .{self.folder}) catch return;
         std.Io.Dir.cwd().deleteFile(io, name) catch {};
         try say(.{ .note = .{ .id = self.job.run.id, .text = if (why == error.NoEncoder) "Windows has no encoder for this film: only the single pictures were written." else "The film could not be written: only the single pictures were." } });
     }
@@ -1259,6 +1261,10 @@ extern "kernel32" fn GetModuleFileNameW(?*anyopaque, [*]u16, u32) callconv(.wina
 
 /// The program's own path with another end.
 fn besideProgram(out: []u8) ![]const u8 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var own: [std.fs.max_path_bytes]u8 = undefined;
+        return std.fmt.bufPrint(out, "{s}.media.json", .{own[0..try std.process.executablePath(io, &own)]});
+    }
     var wide: [1024]u16 = undefined;
     const n = GetModuleFileNameW(null, &wide, wide.len);
     if (n == 0 or n == wide.len) return error.NoPath;
@@ -1306,7 +1312,7 @@ pub fn main(init: std.process.Init) !u8 {
         try fail(null, .internal, "The engine's description can not be read.");
         return 1;
     };
-    const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const half = @import("task_pool").fast() orelse @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     try pool.start(@min(if (threads == 0) 8 else threads, half, 16));
     defer pool.stop();
     defer loaded.drop();

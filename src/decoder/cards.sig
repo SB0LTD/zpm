@@ -148,7 +148,7 @@ pub const Cards = struct {
     pub fn open(c: *Cards, m: *const model.Model, plan: decoder.Plan, wish: *const Wish, limit: u64, wanted: usize, other: ?*const Cards, space: *Storage) error{ WorkspaceFull, NoSuchCard }!void {
         c.* = .{};
         errdefer c.close();
-        if (!Part.knows(m, plan)) return c.none("its heads have a length the kernels do not know");
+        if (!Part.knows(m, plan)) return c.none("its heads or states have a length the kernels do not know");
         const driver = card.Driver.load() orelse return c.none("there is no NVIDIA card");
         const real = driver.devices();
         if (real == 0) return c.none("there is no NVIDIA card");
@@ -223,6 +223,10 @@ pub const Cards = struct {
     fn divide(c: *Cards, m: *const model.Model, wish: *const Wish, named: bool, wanted: usize, space: *Storage) error{WorkspaceFull}!bool {
         if (m.experts > 0) {
             c.undivided = "this model is made of experts, and only layers without them are split over the cards";
+            return false;
+        }
+        if (m.stateful()) {
+            c.undivided = "its layers carry states, and only layers without them are split over the cards";
             return false;
         }
         // Those without a share have no piece.
@@ -383,6 +387,35 @@ pub const Cards = struct {
     pub fn put(c: *Cards, layer: usize, slot: usize, group: usize, at: usize, from: []const u8) card.Error!void {
         const p, const own = c.holder(layer, group);
         try p.put(layer, slot, own, at, from);
+    }
+
+    /// The states of a layer that carries them, in one conversation.
+    pub fn takeState(c: *Cards, layer: usize, slot: usize, to: []u8) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.takeState(layer, slot, to);
+    }
+    pub fn putState(c: *Cards, layer: usize, slot: usize, from: []const u8) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.putState(layer, slot, from);
+    }
+    /// The pools of a layer's index (streams.sig), from number `at` on.
+    pub fn takePools(c: *Cards, layer: usize, slot: usize, at: usize, to: []f32) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.takePools(layer, slot, at, to);
+    }
+    pub fn putPools(c: *Cards, layer: usize, slot: usize, at: usize, from: []const f32) card.Error!void {
+        const p, _ = c.holder(layer, 0);
+        try p.putPools(layer, slot, at, from);
+    }
+    /// Empties those of all layers here.
+    pub fn clearStates(c: *Cards, slot: usize) card.Error!void {
+        for (c.parts[0..c.count]) |*p| try p.clearStates(slot);
+    }
+    /// Bytes of keys and values, and of states.
+    pub fn memoryBytes(c: *const Cards) u64 {
+        var all: u64 = 0;
+        for (c.parts[0..c.count]) |*p| all += p.memoryBytes();
+        return all;
     }
 
     pub fn layers(c: *const Cards) usize {

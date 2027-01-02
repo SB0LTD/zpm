@@ -13,6 +13,7 @@
 //! takes some harmless lines apart in more pieces than the shell would.
 const std = @import("std");
 const risk = @import("risk.sig");
+const mac = @import("risk_mac.sig");
 
 const Risk = risk.Risk;
 
@@ -25,6 +26,9 @@ pub const Where = struct {
     root: []const u8 = "",
     /// The command starts in the project's folder or below it.
     inside: bool = true,
+    /// `.bash` is the shell of a Mac: read as risk_mac.sig reads it, with
+    /// paths from "/" on.
+    zsh: bool = @import("builtin").os.tag == .macos,
 };
 
 pub const key_max = 128;
@@ -43,9 +47,9 @@ pub const Real = struct {
 };
 
 pub fn ofReal(shell: Shell, text: []const u8, where: Where) Real {
-    var j: Judge = .{ .root = std.mem.trimEnd(u8, where.root, "\\/"), .inside = where.inside };
+    var j: Judge = .{ .root = std.mem.trimEnd(u8, where.root, "\\/"), .inside = where.inside, .zsh = where.zsh and shell == .bash };
     if (std.mem.findScalar(u8, text, 0) != null or risk.unseen(text)) j.refuse(.disguised);
-    if (risk.sensitivePlace(text)) j.hit(.credentials);
+    if (risk.sensitivePlace(text) or (j.zsh and mac.sensitive(text))) j.hit(.credentials);
     j.line(shell, text);
     var out: Real = .{ .risk = j.found, .always = j.always };
     const clear = j.found == .none or j.found == .unknown or (j.found == .remote and j.known);
@@ -56,8 +60,18 @@ pub fn ofReal(shell: Shell, text: []const u8, where: Where) Real {
     return out;
 }
 
+/// A script of a Mac's shell that runs in the sandbox, where nothing is the
+/// project: the looser question of risk.sig, and only its answer.
+pub fn ofBoxed(text: []const u8) Risk {
+    var j: Judge = .{ .root = "", .inside = true, .zsh = true, .boxed = true };
+    if (std.mem.findScalar(u8, text, 0) != null) j.hit(.disguised);
+    if (mac.sensitive(text)) j.hit(.credentials);
+    j.line(.bash, text);
+    return j.found;
+}
+
 /// Programs that only build, test or look, by their first word.
-const Known = struct {
+pub const Known = struct {
     name: []const u8,
     fine: []const u8,
     /// Gets something from the network.
@@ -65,7 +79,7 @@ const Known = struct {
     /// Gives something to others.
     gives: []const u8 = "",
 };
-const known_programs = [_]Known{
+pub const known_programs = [_]Known{
     .{ .name = "sig", .fine = "build test run fmt ast-check version env targets build-exe build-lib build-obj translate-c", .gets = "fetch" },
     .{ .name = "zig", .fine = "build test run fmt ast-check version env targets build-exe build-lib build-obj translate-c cc c++", .gets = "fetch" },
     .{ .name = "npm", .fine = "test t run start ls list explain", .gets = "install i ci add update outdated audit view", .gives = "publish unpublish deprecate dist-tag login logout token owner access" },
@@ -85,11 +99,11 @@ const known_programs = [_]Known{
     .{ .name = "uv", .fine = "run", .gets = "sync add pip lock", .gives = "publish" },
 };
 /// Fine whatever follows; the places they name are looked at all the same.
-const fine_programs = "pytest mypy ruff black flake8 pylint isort tsc eslint prettier jest vitest ninja ctest javac gcc g++ clang clang++ clang-format clang-tidy cl rustc rustfmt gofmt msbuild csc";
+pub const fine_programs = "pytest mypy ruff black flake8 pylint isort tsc eslint prettier jest vitest ninja ctest javac gcc g++ clang clang++ clang-format clang-tidy cl rustc rustfmt gofmt msbuild csc";
 const more_tame = "test true false sleep basename dirname realpath file stat du df printenv seq jq rg less nl od strings cmp md5sum sha1sum sha256sum ulimit export unset :";
 const fine_modules = "pytest unittest compileall py_compile mypy black ruff flake8 pylint isort doctest json.tool venv";
-const shells = "bash sh zsh dash ksh";
-const interpreters = "node perl ruby php lua osascript";
+pub const shells = "bash sh zsh dash ksh";
+pub const interpreters = "node perl ruby php lua osascript";
 /// These start what stands behind them.
 const carriers = "xargs env nohup nice timeout stdbuf start call forfiles if for start-process saps start-job sajb start-threadjob parallel watch";
 const destroyers = "rm rmdir rd del erase unlink shred sdelete truncate robocopy remove-item ri clear-content clc clear-item cli";
@@ -97,20 +111,22 @@ const writers = "set-content add-content ac out-file tee-object tee copy-item co
 /// Of those, only the last place is written.
 const copiers = "copy-item copy cp cpi xcopy ln";
 const walkers = "cd chdir pushd popd push-location pop-location set-location sl";
-const speakers = "echo rem title printf write-output write write-host write-warning write-error write-verbose write-debug write-information write-progress";
+pub const speakers = "echo rem title printf write-output write write-host write-warning write-error write-verbose write-debug write-information write-progress";
 /// What code given on the line may not hold unseen.
 const inline_marks = [_][]const u8{ "rmtree", "remove", "unlink", "rmsync", "rmdir", "delete", "system", "popen", "child_process", "subprocess", "spawn", "exec", "eval", "shutil", "import(", "__import__", "winreg", "ctypes", "http", "socket" };
 /// Options of git that name a program to start.
 const git_starters = [_][]const u8{ "--exec", "--upload-pack", "--receive-pack", "--ext-diff", "--open-files", "-O", "--extcmd" };
 
-const Word = struct {
+pub const Word = struct {
     text: []const u8 = "",
     quoted: bool = false,
     /// A part of it is only known at run time.
     made: bool = false,
+    /// A pattern for names of files (only read so on a Mac).
+    glob: bool = false,
 };
 
-const Judge = struct {
+pub const Judge = struct {
     root: []const u8,
     inside: bool,
     found: Risk = .none,
@@ -123,11 +139,17 @@ const Judge = struct {
     count: usize = 0,
     key_buf: [key_max]u8 = undefined,
     key_len: usize = 0,
+    /// A Mac's shell: see risk_mac.sig.
+    zsh: bool = false,
+    boxed: bool = false,
+    /// The command reads text that stands in the line, and as what.
+    body: bool = false,
+    use: mac.Use = .text,
 
-    fn hit(j: *Judge, r: Risk) void {
+    pub fn hit(j: *Judge, r: Risk) void {
         j.found = risk.worst(j.found, r);
     }
-    fn refuse(j: *Judge, r: Risk) void {
+    pub fn refuse(j: *Judge, r: Risk) void {
         j.hit(r);
         j.always = true;
         j.no_key = true;
@@ -136,7 +158,8 @@ const Judge = struct {
     // ── Reading ──
 
     /// A line, or one that stands inside another.
-    fn line(j: *Judge, shell: Shell, s: []const u8) void {
+    pub fn line(j: *Judge, shell: Shell, s: []const u8) void {
+        if (j.zsh and shell == .bash) return mac.line(j, s);
         if (j.depth == 4 or s.len > max_line) return j.refuse(.disguised);
         j.depth += 1;
         defer j.depth -= 1;
@@ -361,11 +384,14 @@ const Judge = struct {
     // ── Judging ──
 
     /// One command with its words.
-    fn part(j: *Judge, shell: Shell, all: []const Word, piped: bool, called: bool) void {
+    pub fn part(j: *Judge, shell: Shell, all: []const Word, piped_: bool, called: bool) void {
         j.count += 1;
         var w = all;
+        var piped = piped_;
+        const zsh = j.zsh and shell == .bash;
+        if (zsh) w = mac.front(j, all, &piped) orelse return;
         var room: [key_max]u8 = undefined;
-        while (w.len > 0) {
+        while (w.len > 0 and !zsh) {
             const first = w[0].text;
             // A keyword, or a value given for this command only.
             const word = lower(first, &room) orelse break;
@@ -408,7 +434,7 @@ const Judge = struct {
                 return;
             }
         }
-        if (p.made or p.text[0] == '$' or std.mem.eql(u8, p.text, ".")) return j.refuse(.disguised);
+        if (p.made or p.glob or p.text[0] == '$' or std.mem.eql(u8, p.text, ".")) return j.refuse(.disguised);
         const at = if (std.mem.findLastAny(u8, p.text, "\\/")) |k| k + 1 else 0;
         var name = lower(std.mem.trimEnd(u8, p.text[at..], " ."), &room) orelse return j.refuse(.unknown);
         for ([_][]const u8{ ".exe", ".cmd", ".bat", ".com", ".ps1" }) |end| if (std.mem.endsWith(u8, name, end)) {
@@ -417,7 +443,7 @@ const Judge = struct {
         };
         const args = w[1..];
         j.remember(p, args, name);
-        j.program(shell, name, at != 0, args, piped);
+        j.program(shell, name, at != 0 and !(zsh and mac.ofSystem(p.text)), args, piped);
     }
 
     fn remember(j: *Judge, p: Word, args: []const Word, name: []const u8) void {
@@ -443,6 +469,7 @@ const Judge = struct {
     }
 
     fn program(j: *Judge, shell: Shell, name: []const u8, by_path: bool, args: []const Word, piped: bool) void {
+        if (j.zsh and shell == .bash and mac.program(j, name, by_path, args, piped)) return;
         if (!by_path and risk.among(speakers, name)) {
             for (args) |a| if (a.made) j.hit(.disguised);
             return;
@@ -507,7 +534,7 @@ const Judge = struct {
         j.hit(.unknown);
     }
 
-    fn byFirstWord(j: *Judge, k: *const Known, args: []const Word) void {
+    pub fn byFirstWord(j: *Judge, k: *const Known, args: []const Word) void {
         if (args.len == 0) return j.hit(.unknown);
         var room: [key_max]u8 = undefined;
         const first = lower(args[0].text, &room) orelse return j.hit(.unknown);
@@ -520,7 +547,7 @@ const Judge = struct {
         j.hit(.remote);
     }
 
-    fn python(j: *Judge, args: []const Word, piped: bool) void {
+    pub fn python(j: *Judge, args: []const Word, piped: bool) void {
         if (args.len == 0 and piped) return j.refuse(.disguised);
         for (args, 0..) |a, k| {
             const t = a.text;
@@ -541,7 +568,7 @@ const Judge = struct {
         j.hit(.unknown);
     }
     /// A program text on the line itself.
-    fn code(j: *Judge, args: []const Word) void {
+    pub fn code(j: *Judge, args: []const Word) void {
         j.no_key = true;
         j.hit(.disguised);
         for (args) |a| {
@@ -602,7 +629,7 @@ const Judge = struct {
         j.part(shell, rest, false, true);
     }
 
-    fn destroys(j: *Judge, shell: Shell, args: []const Word, piped: bool) void {
+    pub fn destroys(j: *Judge, shell: Shell, args: []const Word, piped: bool) void {
         j.hit(.destructive);
         j.no_key = true;
         var n: usize = 0;
@@ -638,7 +665,7 @@ const Judge = struct {
         }
     }
 
-    fn writes(j: *Judge, shell: Shell, name: []const u8, args: []const Word) void {
+    pub fn writes(j: *Judge, shell: Shell, name: []const u8, args: []const Word) void {
         // With named arguments any of them may be the place that is written.
         var last: usize = 0;
         var named = false;
@@ -654,7 +681,7 @@ const Judge = struct {
             }
             if (copies and k != last) continue;
             if (a.made or j.moved or !j.inside or j.outside(shell, a.text)) j.refuse(.outside);
-            j.hit(risk.ofWrite(a.text));
+            j.hit(j.ofWrite(a.text));
         }
         if (j.moved) j.refuse(.outside);
     }
@@ -733,18 +760,24 @@ const Judge = struct {
         j.hit(.remote);
     }
 
-    fn redirect(j: *Judge, shell: Shell, w: Word, out: bool) void {
+    pub fn redirect(j: *Judge, shell: Shell, w: Word, out: bool) void {
         for ([_][]const u8{ "nul", "$null", "/dev/null" }) |t| if (std.ascii.eqlIgnoreCase(w.text, t)) return;
+        if (j.zsh) for ([_][]const u8{ "/dev/stdout", "/dev/stderr", "/dev/tty" }) |t| if (std.mem.eql(u8, w.text, t)) return;
         if (!out) return j.place(shell, w);
         if (w.made or w.text.len == 0 or j.moved or !j.inside or j.outside(shell, w.text)) return j.refuse(.outside);
-        j.hit(risk.ofWrite(w.text));
+        j.hit(j.ofWrite(w.text));
+    }
+    fn ofWrite(j: *const Judge, path: []const u8) Risk {
+        const r = risk.ofWrite(path);
+        if (!j.zsh) return r;
+        return if (mac.sensitive(path)) .credentials else if (r == .none and mac.runsLater(path)) .runs_later else r;
     }
 
     /// A word that may name a place.
-    fn place(j: *Judge, shell: Shell, w: Word) void {
+    pub fn place(j: *Judge, shell: Shell, w: Word) void {
         const t = w.text;
         if (w.made) j.hit(.disguised);
-        if (risk.sensitivePlace(t)) j.hit(.credentials);
+        if (risk.sensitivePlace(t) or (j.zsh and mac.sensitive(t))) j.hit(.credentials);
         if (std.mem.find(u8, t, "://") != null) return j.hit(.remote);
         if (shell == .powershell and std.mem.findScalar(u8, t, ':') != null) {
             if (risk.startsWith(t, "hk") or risk.startsWith(t, "registry")) j.hit(.system);
@@ -753,7 +786,8 @@ const Judge = struct {
         if (j.outside(shell, t)) j.hit(.outside);
     }
 
-    fn outside(j: *const Judge, shell: Shell, t: []const u8) bool {
+    pub fn outside(j: *const Judge, shell: Shell, t: []const u8) bool {
+        if (j.zsh and shell == .bash) return mac.outside(j, t);
         if (t.len == 0) return false;
         if (t[0] == '~') return true;
         if (t.len > 1 and (t[0] == '\\' or t[0] == '/') and (t[1] == '\\' or t[1] == '/')) return true;
@@ -791,6 +825,7 @@ const Judge = struct {
     }
     /// All of the project at once.
     fn isRoot(j: *const Judge, t: []const u8) bool {
+        if (j.zsh) return mac.isRoot(j, t);
         const x = std.mem.trimEnd(u8, t, "\\/*");
         if (x.len == 0 or std.mem.eql(u8, x, ".")) return true;
         if (x.len != j.root.len or x.len < 3) return false;
@@ -834,13 +869,13 @@ fn dangerous(t: []const u8) bool {
     if (risk.among("git gh cmd find python python3 py", name) or risk.among(shells, name) or risk.among(destroyers, name) or risk.among(writers, name) or risk.among(interpreters, name)) return true;
     return risk.lookup(risk.programs, name) != null or risk.lookup(risk.cmdlets, name) != null;
 }
-fn amongAny(list: []const u8, word: []const u8) bool {
+pub fn amongAny(list: []const u8, word: []const u8) bool {
     if (word.len == 0) return false;
     var it = std.mem.splitScalar(u8, list, ' ');
     while (it.next()) |x| if (std.mem.eql(u8, x, word)) return true;
     return false;
 }
-fn lower(t: []const u8, room: *[key_max]u8) ?[]const u8 {
+pub fn lower(t: []const u8, room: *[key_max]u8) ?[]const u8 {
     if (t.len > room.len) return null;
     for (t, room[0..t.len]) |c, *o| o.* = std.ascii.toLower(c);
     return room[0..t.len];
@@ -895,7 +930,7 @@ fn reads(t: []const u8) bool {
     return risk.among("fullname name basename extension directoryname line path", of);
 }
 /// "NAME=value" in front of a command.
-fn assignment(t: []const u8) bool {
+pub fn assignment(t: []const u8) bool {
     const k = std.mem.findScalar(u8, t, '=') orelse return false;
     if (k == 0 or std.ascii.isDigit(t[0])) return false;
     for (t[0..k]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
@@ -908,7 +943,10 @@ fn tameVariable(name: []const u8) bool {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 const testing = std.testing;
-const project: Where = .{ .root = "C:\\work\\app" };
+test {
+    _ = mac;
+}
+const project: Where = .{ .root = "C:\\work\\app", .zsh = false };
 
 const Case = struct { []const u8, Risk, bool, []const u8 };
 fn check(shell: Shell, cases: []const Case) !void {
@@ -1037,7 +1075,7 @@ test "real commands: deleting inside and outside the project" {
         .{ "cmd /c del C:\\other\\a", .destructive, true, "" },
     });
     // Another shared folder is not the project.
-    try testing.expect(ofReal(.bash, "rm a.txt", .{ .root = project.root, .inside = false }).always);
+    try testing.expect(ofReal(.bash, "rm a.txt", .{ .root = project.root, .inside = false, .zsh = false }).always);
 }
 
 test "real commands: what can not be read asks" {

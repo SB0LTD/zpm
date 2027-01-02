@@ -14,6 +14,8 @@
 //! them under CC BY-NC-SA 4.0: not for commercial use.
 //! The app asks for the speaker's consent before it keeps a voice.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const wav = @import("wav");
 const sound = @import("sound_gen");
@@ -158,7 +160,7 @@ fn filesFor(folder: []const u8, dialect: Dialect) Files {
 fn isHere(folder: []const u8, files: Files) bool {
     for ([_][]const u8{ "safetensors", "txt" }) |kind| {
         var room: [4200]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{t}.{s}", .{ folder, files, kind }) catch return false;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{t}.{s}", .{ folder, files, kind }) catch return false;
         std.Io.Dir.cwd().access(engine.io, path, .{}) catch return false;
     }
     return true;

@@ -10,6 +10,8 @@
 //! It wants one voice alone: a song with music goes through one of the
 //! separators first.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const sound = @import("sound_gen");
 const engine = @import("sound_engine.sig");
@@ -139,7 +141,7 @@ fn pathOf(job: *const Job, folder: []const u8, raw: []const u8, comptime end: []
     return (if (std.fs.path.isAbsolute(name))
         std.fmt.bufPrint(room, "{s}{s}", .{ name, more })
     else
-        std.fmt.bufPrint(room, "{s}\\voices\\{s}{s}", .{ folder, name, more })) catch return job.refuse(.unsupported_option, "The name of the voice's file is too long.");
+        std.fmt.bufPrint(room, "{s}" ++ sep ++ "voices" ++ sep ++ "{s}{s}", .{ folder, name, more })) catch return job.refuse(.unsupported_option, "The name of the voice's file is too long.");
 }
 /// At most 60 letters from the end of a file's name.
 fn tail(path: []const u8) []const u8 {
@@ -225,10 +227,10 @@ fn ready(job: *Job, which: usize) !void {
 }
 /// What finds the pitch may lie in the folder of SoulX-Singer.
 fn pitchIn(folder: []const u8) []const u8 {
-    const other = "..\\soulx-singer\\" ++ changer.pitch_name;
+    const other = ".." ++ sep ++ "soulx-singer" ++ sep ++ changer.pitch_name;
     for ([_][]const u8{ changer.pitch_name, other }) |name| {
         var room: [4300]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, name }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch continue;
         std.Io.Dir.cwd().access(engine.io, path, .{}) catch continue;
         return name;
     }

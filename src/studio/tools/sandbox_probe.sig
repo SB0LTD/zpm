@@ -4,21 +4,24 @@
 //! from its main when its first argument is `flag`, and name itself as the
 //! probe. It harms nothing: files it is asked to write are the test's own.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
+const m = @import("sandbox_probe_mac.sig");
 const sandbox_delete = @import("sandbox_delete.sig");
 
 pub const flag = "--sandbox-probe";
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var words: [8][]const u8 = undefined;
-    const args = commandLine(init, &words);
+    const args = if (mac) m.arguments(init, &words) else commandLine(init, &words);
     if (args.len > 1 and std.mem.eql(u8, args[1], sandbox_delete.flag)) return sandbox_delete.main();
     if (args.len < 3 or !std.mem.eql(u8, args[1], flag)) return 100;
     return run(args[2..]);
 }
 
 /// Prints one line: "ok ..." when the attempt succeeded, "no <code>" with the
-/// Windows error when it was refused.
+/// Windows error (on a Mac: the errno) when it was refused.
 pub fn run(args: []const []const u8) u8 {
+    if (mac) return m.run(flag, args);
     const op = args[0];
     const arg: []const u8 = if (args.len > 1) args[1] else "";
     var path: [1100]u16 = undefined;

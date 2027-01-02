@@ -19,6 +19,7 @@ const guess = @import("guess.sig");
 const blocks = @import("blocks.sig");
 const folder = @import("folder.sig");
 const ears = @import("ears.sig");
+const eyes = @import("eyes.sig");
 const Head = @import("head.sig").Head;
 const Look = @import("look.sig").Look;
 pub const chat = @import("chat.sig");
@@ -66,6 +67,9 @@ pub const Options = struct {
     ahead: usize = 8,
     /// What makes recordings readable for the model.
     hearing: ?Hearing = null,
+    /// What makes pictures readable for it. Without a file's name the one
+    /// beside the model is looked for.
+    seeing: ?Seeing = null,
     /// How a diffusion model writes; null: such a model is refused.
     blocks: ?blocks.Way = null,
     /// For tests: also guesses that do not pay.
@@ -73,6 +77,7 @@ pub const Options = struct {
 
     pub const Draft = struct { engine: *Engine, path: []const u8, card_layers: usize = std.math.maxInt(usize), kind: kept.Kind = .f16 };
     pub const Hearing = struct { ears: *ears.Ears, path: []const u8 };
+    pub const Seeing = struct { eyes: *eyes.Eyes, how: eyes.Eyes.Options = .{} };
     pub const Given = struct { path: []const u8, strength: f32 = 1 };
     /// Only those that the processor multiplies with: the file's own pages,
     /// a copy of them, or the pages held so that they are never put aside.
@@ -96,6 +101,18 @@ pub const Engine = struct {
     ears: ?*ears.Ears = null,
     /// The token that stands before a recording.
     sound_begins: u32 = 0,
+    eyes: ?*eyes.Eyes = null,
+    /// Why a vision file that was found is not used.
+    no_eyes: []const u8 = "",
+    no_eyes_buf: [360]u8 = undefined,
+    /// The tokens that stand before and behind a picture, and how many pairs
+    /// of a head turn by time, row and column.
+    picture_begins: u32 = 0,
+    picture_ends: u32 = 0,
+    sections: [3]usize = @splat(0),
+    /// Where the tokens of the next pass stand, when pictures are before or
+    /// among them; see `decoder.Ask`.
+    spots: ?[]const [3]i32 = null,
     /// The template in the file says nothing of recordings: ours is used.
     own_template: bool = false,
     look_up: bool = false,
@@ -252,7 +269,9 @@ pub const Engine = struct {
         const slots = std.math.clamp(options.slots, 1, most_slots);
         // A diffusion model has nothing to guess: it writes a block at once.
         const block = if (e.blocks) |way| way.length else 1;
-        const guesses = block == 1 and (big != null or options.look_up or options.draft != null);
+        // Nor can one whose layers carry states take a wrong guess back.
+        if (big != null and m.stateful()) return m.no("its layers carry states, which can not take a wrong guess back; such a model can not guess for another", .{});
+        const guesses = block == 1 and !m.stateful() and (big != null or options.look_up or options.draft != null);
         const plan: decoder.Plan = .{
             .context = @min(options.context, @min(m.context, most_context)) / block * block,
             .block = block,
@@ -280,10 +299,11 @@ pub const Engine = struct {
             };
             e.ears = h.ears;
             // Its pages were copied.
-            if (builtin.os.tag == .windows) _ = VirtualUnlock(h.ears.map.?.memory.ptr, h.ears.map.?.memory.len);
+            letGo(h.ears.map.?.memory);
             e.own_template = options.template == null and std.mem.find(u8, e.chat.source, "AUDIO]") == null;
             if (e.own_template) e.chat.source = ears.template;
         }
+        if (options.seeing) |s| try e.openEyes(io, path, is_folder, s, plan.context);
         // The small model comes first: it gains only when it is fast.
         if (options.draft) |d| if (plan.ahead > 0) {
             const h = &(try e.space.take(Head, 1))[0];
@@ -319,6 +339,7 @@ pub const Engine = struct {
         try e.decoder.open(m, &e.card, e.workers, plan, &e.rooms);
         e.decoder.engine.exact = options.exact;
         e.decoder.ahead = e.ahead;
+        e.decoder.sections = e.sections;
 
         // Every page that the processor needs is read once, so that the first
         // answer does not wait for the disk.
@@ -355,11 +376,60 @@ pub const Engine = struct {
         for (e.decoder.strengths) |*all| all.* = e.usual();
         e.print = e.fingerprint(options.exact);
         if (e.ears) |x| e.print = std.hash.Wyhash.hash(e.print, x.one.bytes[0..@min(4096, x.one.bytes.len)]);
+        if (e.eyes) |x| e.print = x.print(e.print);
         try e.settle(options.weights);
         if (options.shelf) |place| {
-            e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io };
+            e.shelf = .{ .folder = place, .limit = options.shelf_bytes, .io = io, .whole = m.stateful() };
             if (!e.shelf.?.ready()) return m.no("the folder for kept conversations can not be used: {s}", .{place[0..@min(place.len, 160)]});
         }
+    }
+    /// Of a family that reads no pictures only a file that was named is
+    /// refused; there is nothing to look for.
+    fn openEyes(e: *Engine, io: std.Io, path: []const u8, is_folder: bool, s: Options.Seeing, context: usize) model.Error!void {
+        const m = &e.model;
+        if (s.how.off) return;
+        if (!std.mem.eql(u8, m.family.name, "qwen35")) {
+            if (s.how.path == null) return;
+            return m.no("this chat model reads no pictures here, so a vision file does not suit it", .{});
+        }
+        const there = s.eyes.open(io, e.workers, path, is_folder, s.how, m.width, context) catch {
+            const why = s.eyes.problem();
+            return m.no("the vision file can not be used: {s}", .{why[0..@min(why.len, 190)]});
+        };
+        if (!there) {
+            if (s.eyes.passed) e.sawNone(s.eyes.problem(), "");
+            return;
+        }
+        errdefer s.eyes.close();
+        const named = s.how.path != null;
+        const lacks: []const u8 = lacks: {
+            e.picture_begins = e.text.special("<|vision_start|>") orelse break :lacks "has no tokens for pictures";
+            e.picture_ends = e.text.special("<|vision_end|>") orelse break :lacks "has no tokens for pictures";
+            e.sections = e.sectionsOf() orelse break :lacks "does not say how places in a picture turn";
+            e.eyes = s.eyes;
+            return;
+        };
+        if (named) return m.no("this chat model's file {s}, so a vision file does not suit it", .{lacks});
+        std.debug.print("decoder: the vision file is not used: the chat model's file {s}\n", .{lacks});
+        e.sawNone("the chat model's file ", lacks);
+        s.eyes.close();
+    }
+    fn sawNone(e: *Engine, one: []const u8, two: []const u8) void {
+        e.no_eyes = std.fmt.bufPrint(&e.no_eyes_buf, "The vision file beside the model is not used: {s}{s}.", .{ one, two }) catch "The vision file beside the model is not used.";
+    }
+    /// Pairs that turn by time, row and column; the file may name a fourth
+    /// part, of none. Null: not there, or not as many as turn.
+    fn sectionsOf(e: *const Engine) ?[3]usize {
+        var list = (e.model.key("qwen35.rope.dimension_sections") orelse return null).items() orelse return null;
+        if (list.count < 3) return null;
+        var out: [3]usize = undefined;
+        var sum: usize = 0;
+        for (&out) |*x| {
+            x.* = std.math.cast(usize, list.nextUnsigned() orelse return null) orelse return null;
+            if (x.* > e.model.turns[0].len) return null;
+            sum += x.*;
+        }
+        return if (sum == e.model.turns[0].len) out else null;
     }
     /// What a conversation gets of each adapter unless it says.
     pub fn usual(e: *const Engine) decoder.Strengths {
@@ -430,6 +500,16 @@ pub const Engine = struct {
         for (list[0..n]) |x| all += std.mem.alignForward(usize, x.len, 64);
         if (how == .locked) {
             e.not_locked = all;
+            if (comptime builtin.os.tag == .macos) {
+                // What a program may hold is most of the memory here.
+                const page = std.heap.pageSize();
+                e.not_locked = 0;
+                for (list[0..n]) |x| {
+                    const from = std.mem.alignBackward(usize, @intFromPtr(x.ptr), page);
+                    if (x.len > 0 and std.c.mlock(@ptrFromInt(from), @intFromPtr(x.ptr) + x.len - from) != 0) e.not_locked += x.len;
+                }
+                return;
+            }
             if (builtin.os.tag != .windows) return;
             // A program may hold as much as its least working set.
             var least: usize = 0;
@@ -467,8 +547,20 @@ pub const Engine = struct {
     /// the room. Those made from a folder are gone.
     fn release(e: *Engine, bytes: []const u8) void {
         if (e.made.bytes.len > 0 and bytes.len > 0) e.made.discard(@intFromPtr(bytes.ptr) - @intFromPtr(e.made.bytes.ptr), bytes.len) catch {};
+        letGo(bytes);
+    }
+    /// Pages of a file need not stay in memory for this program.
+    fn letGo(bytes: []const u8) void {
+        if (bytes.len == 0) return;
         // Unlocking what was never locked takes it out of the working set.
-        if (builtin.os.tag == .windows and bytes.len > 0) _ = VirtualUnlock(bytes.ptr, bytes.len);
+        if (builtin.os.tag == .windows) _ = VirtualUnlock(bytes.ptr, bytes.len);
+        if (comptime builtin.os.tag == .macos) {
+            const page = std.heap.pageSize();
+            const from = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
+            const to = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+            // (MADV_DONTNEED)
+            if (to > from) _ = std.c.madvise(@ptrFromInt(from), to - from, 4);
+        }
     }
     extern "kernel32" fn VirtualLock(*const anyopaque, usize) callconv(.winapi) c_int;
     extern "kernel32" fn VirtualUnlock(*const anyopaque, usize) callconv(.winapi) c_int;
@@ -480,6 +572,7 @@ pub const Engine = struct {
         if (e.ahead) |h| h.close();
         e.look.close();
         if (e.ears) |x| x.close();
+        if (e.eyes) |x| x.close();
         e.pool.stop();
         e.card.close();
         for (e.adapters[0..e.adapter_count]) |*a| a.close(io);
@@ -519,17 +612,18 @@ pub const Engine = struct {
     };
 
     /// Reads a part of a prompt: at most `decoder.batch` tokens, the first of
-    /// them at place `at`. `heard`: the rows, when they are of a recording.
+    /// them at place `at`. `heard`: the rows, when they are of a recording or
+    /// a picture.
     pub fn read(e: *Engine, slot: usize, tokens: []const u32, heard: ?[]const f32, at: usize, stop: anytype) !void {
         for (e.rows[0..tokens.len], 0..) |*row, i| row.* = .{ .slot = @intCast(slot), .place = @intCast(at + i) };
-        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .heard = heard, .prompt = true, .scores = .none, .look = e.looked }, stop);
+        try e.decoder.read(.{ .tokens = tokens, .rows = e.rows[0..tokens.len], .heard = heard, .prompt = true, .scores = .none, .look = e.looked, .spots = e.spots }, stop);
     }
     /// One more token in each of some conversations; `scores` then has a line
     /// for each. The last token of a prompt is read so too: a prompt read anew
     /// and one that was kept then give the same scores, and with them the
     /// same answer for a seed.
     pub fn write(e: *Engine, tokens: []const u32, rows: []const decoder.Row) !void {
-        try e.decoder.read(.{ .tokens = tokens, .rows = rows, .look = e.looked }, Never{});
+        try e.decoder.read(.{ .tokens = tokens, .rows = rows, .look = e.looked, .spots = e.spots }, Never{});
     }
     /// A round of the block at place `at`, whose earlier blocks were read:
     /// a token for each blank, the likeliest or what `sampler` picks, of which

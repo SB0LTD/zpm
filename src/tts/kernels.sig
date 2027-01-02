@@ -444,6 +444,8 @@ var f_argmax: ?cuda.CUfunction = null;
 /// true only if the whole custom-kernel pipeline is usable and every kernel
 /// resolved. Safe to call repeatedly and on GPU-less machines (returns false).
 pub fn ready() bool {
+    // (cuBLAS and NVIDIA's compiler exist for no Mac)
+    if (comptime @import("builtin").os.tag == .macos) return false;
     if (compiled) return compile_ok;
     compiled = true;
     compile_ok = false;
@@ -810,6 +812,13 @@ const MAX_WEIGHT_ELEMENTS: usize = 24 * 1024 * 1024;
 var weight_staging: ?[*]f32 = null;
 
 extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, size: usize, alloc_type: u32, protect: u32) ?*anyopaque;
+fn takeMemory(bytes: usize) ?*anyopaque {
+    if (comptime @import("builtin").os.tag == .macos) {
+        const p = std.c.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        return if (p == std.c.MAP_FAILED) null else p;
+    }
+    return VirtualAlloc(null, bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+}
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const PAGE_READWRITE: u32 = 0x04;
 
@@ -830,7 +839,7 @@ pub fn preloadWeight(source: Source, tensor: *const Tensor) bool {
     if (total == 0 or total > MAX_WEIGHT_ELEMENTS) return false;
 
     if (weight_staging == null) {
-        const p = VirtualAlloc(null, MAX_WEIGHT_ELEMENTS * @sizeOf(f32), MEM_COMMIT_RESERVE, PAGE_READWRITE) orelse return false;
+        const p = takeMemory(MAX_WEIGHT_ELEMENTS * @sizeOf(f32)) orelse return false;
         weight_staging = @ptrCast(@alignCast(p));
     }
     const staging = weight_staging.?;

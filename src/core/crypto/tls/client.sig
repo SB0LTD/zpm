@@ -22,6 +22,8 @@ pub const ca_bundle = @import("ca_bundle.sig");
 pub const sha512 = @import("sha512.sig");
 pub const tls = @import("tls.sig");
 pub const winsock = @import("winsock.sig");
+/// macOS' sockets under Winsock's names; only for programs made for it.
+pub const sockets_mac = @import("sockets_mac.sig");
 /// The other side, over the caller's buffers. Only a build that uses it needs
 /// the module "entropy".
 pub const server = @import("server.sig");
@@ -50,7 +52,7 @@ pub const CertTrouble = tls.CertTrouble;
 pub const CertWhy = tls.CertWhy;
 pub const Progress = tls.Progress;
 pub const Session = tls.Session;
-// Windows hostname resolver; native buffered Socket/entropy also support Linux.
+// Windows and macOS resolve names; native buffered Socket/entropy also support Linux.
 // Other hosts inject a Transport. Query availability before opening by name.
 pub const native_socket_available = winsock.available;
 pub const connectHost = winsock.connectHost;

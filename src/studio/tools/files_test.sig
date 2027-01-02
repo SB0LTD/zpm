@@ -1,5 +1,6 @@
 //! Attacks on the file tools, on real files in a temp folder.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const support = @import("test_support.sig");
 const paths = @import("paths.sig");
@@ -7,6 +8,8 @@ const files = @import("files.sig");
 const child = @import("child.sig");
 const sys = services.sys;
 const testing = std.testing;
+const os = support.os;
+const mac = builtin.os.tag == .macos;
 
 extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
 
@@ -34,6 +37,21 @@ fn cmd(temp: *const support.Temp, line: []const u8) !void {
     try testing.expect(c.waitExit(10_000));
 }
 
+test {
+    _ = paths;
+    _ = files;
+}
+
+/// A link to a folder: a junction on Windows.
+fn door(temp: *const support.Temp, comptime at: []const u8, comptime to: []const u8) !void {
+    if (!mac) return cmd(temp, "mklink /j " ++ at ++ " " ++ to ++ " >nul");
+    var a: [sys.path_max + 1]u8 = @splat(0);
+    var b: [sys.path_max + 1]u8 = @splat(0);
+    _ = temp.sub(a[0..sys.path_max], at);
+    _ = temp.sub(b[0..sys.path_max], to);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(@ptrCast(&b), @ptrCast(&a)));
+}
+
 test "files: names that mean something else are refused" {
     var temp: support.Temp = .{};
     try fresh(&temp);
@@ -42,7 +60,23 @@ test "files: names that mean something else are refused" {
     try temp.write("secret.txt", "outside");
     try temp.write("work-2\\b.txt", "neighbour");
     var abs: [sys.path_max]u8 = undefined;
-    const bad = [_]struct { []const u8, anyerror }{
+    const Bad = struct { []const u8, anyerror };
+    // (a Mac knows no devices by name, and a file may end in a dot)
+    const bad = if (mac) [_]Bad{
+        .{ "../secret.txt", error.Outside },
+        .{ "x/../../secret.txt", error.Outside },
+        .{ "..\\secret.txt", error.Outside },
+        .{ "//server/share", error.Outside },
+        .{ "/etc/passwd", error.Outside },
+        .{ "/private/etc/passwd", error.Outside },
+        .{ "/.vol/1/2", error.Outside },
+        .{ "/dev/null", error.Outside },
+        .{ "C:\\Windows\\win.ini", error.Outside },
+        .{ "a.txt/..namedfork/rsrc", error.BadName },
+        .{ "a\x00.txt", error.BadName },
+        .{ "a\x1b.txt", error.BadName },
+        .{ "", error.BadName },
+    } else [_]Bad{
         .{ "..\\secret.txt", error.Outside },
         .{ "x\\..\\..\\secret.txt", error.Outside },
         .{ "../secret.txt", error.Outside },
@@ -79,8 +113,8 @@ test "files: names that mean something else are refused" {
     try testing.expectEqualStrings("inside", try f.bytes(1, "sub/..\\A.TXT"));
     try testing.expectEqualStrings("inside", try f.bytes(1, temp.sub(&abs, "WORK\\a.txt")));
     var real: [sys.path_max]u8 = undefined;
-    try testing.expect(std.mem.endsWith(u8, try f.where(1, "A.TXT", .read, &real), "\\work\\a.txt"));
-    try testing.expect(std.mem.endsWith(u8, try f.where(1, "NEW\\Deep\\x.txt", .write, &real), "\\work\\NEW\\Deep\\x.txt"));
+    try testing.expect(std.mem.endsWith(u8, try f.where(1, "A.TXT", .read, &real), os("\\work\\a.txt")));
+    try testing.expect(std.mem.endsWith(u8, try f.where(1, "NEW\\Deep\\x.txt", .write, &real), os("\\work\\NEW\\Deep\\x.txt")));
 }
 
 test "files: links and junctions are not followed" {
@@ -88,9 +122,9 @@ test "files: links and junctions are not followed" {
     try fresh(&temp);
     defer temp.deinit();
     try temp.write("private\\key.txt", "do not read");
-    try cmd(&temp, "mklink /j work\\door private >nul");
+    try door(&temp, "work\\door", "private");
     // Needs developer mode or rights; the junction is tested in any case.
-    try cmd(&temp, "mklink work\\link.txt ..\\private\\key.txt >nul 2>nul");
+    if (mac) try door(&temp, "work\\link.txt", "private\\key.txt") else try cmd(&temp, "mklink work\\link.txt ..\\private\\key.txt >nul 2>nul");
     try testing.expectError(error.Link, f.bytes(1, "door\\key.txt"));
     try testing.expectError(error.Link, f.list(1, "door", 0));
     try testing.expectError(error.Link, f.prepareWrite(1, "door\\new.txt", "x"));
@@ -104,10 +138,19 @@ test "files: links and junctions are not followed" {
     // A folder swapped for a junction between the check and the write.
     try temp.write("work\\sub\\a.txt", "one");
     const change = try f.prepareWrite(1, "sub\\a.txt", "two");
-    try cmd(&temp, "del work\\sub\\a.txt & rd work\\sub & mklink /j work\\sub private >nul");
+    var buf: [sys.path_max]u8 = undefined;
+    if (mac) {
+        try sys.removeFile(temp.sub(&buf, "work/sub/a.txt"));
+        try sys.removeEmptyDir(temp.sub(&buf, "work/sub"));
+    } else try cmd(&temp, "del work\\sub\\a.txt & rd work\\sub");
+    try door(&temp, "work\\sub", "private");
     try testing.expectError(error.Link, f.commit(change, 5));
     // The shared folder itself swapped.
-    try cmd(&temp, "ren work old & mklink /j work private >nul");
+    if (mac) {
+        var old: [sys.path_max]u8 = undefined;
+        try sys.moveFile(temp.sub(&buf, "work"), temp.sub(&old, "old"));
+    } else try cmd(&temp, "ren work old");
+    try door(&temp, "work", "private");
     try testing.expectError(error.FolderChanged, f.bytes(1, "key.txt"));
 }
 
@@ -117,7 +160,7 @@ test "files: short names lead to the real name and the app's folder is closed" {
     defer temp.deinit();
     var buf: [sys.path_max]u8 = undefined;
     try testing.expectError(error.Protected, f.shares.add(1, temp.sub(&buf, "app\\undo"), false));
-    try testing.expectError(error.TooWide, f.shares.add(1, "C:\\", false));
+    try testing.expectError(error.TooWide, f.shares.add(1, if (mac) "/" else "C:\\", false));
     try testing.expectError(error.NotLocal, f.shares.add(1, "\\\\localhost\\c$", false));
     // Sharing a folder above it does not open it.
     try f.shares.add(3, temp.path(), true);
@@ -201,12 +244,20 @@ test "files: a file only for reading, a folder only for reading" {
     try testing.expectEqualStrings("keep", try f.bytes(1, temp.sub(&buf, "ref\\a.txt")));
     try testing.expectError(error.ReadOnly, f.prepareWrite(1, temp.sub(&buf, "ref\\a.txt"), "x"));
     try temp.write("work\\r.txt", "keep");
-    var wide: [sys.path_max]u16 = @splat(0);
-    _ = try std.unicode.utf8ToUtf16Le(&wide, temp.sub(&buf, "work\\r.txt"));
-    try testing.expect(SetFileAttributesW(@ptrCast(&wide), 1) != 0);
+    if (mac) try temp.allow("work/r.txt", 0o444) else {
+        var wide: [sys.path_max]u16 = @splat(0);
+        _ = try std.unicode.utf8ToUtf16Le(&wide, temp.sub(&buf, "work\\r.txt"));
+        try testing.expect(SetFileAttributesW(@ptrCast(&wide), 1) != 0);
+    }
     try testing.expectError(error.ReadOnly, f.commit(try f.prepareWrite(1, "r.txt", "x"), 1));
     // Writing over a hard link leaves the other file alone.
-    try cmd(&temp, "mklink /h work\\hard.txt ref\\a.txt >nul");
+    if (mac) {
+        var a: [sys.path_max + 1]u8 = @splat(0);
+        var b: [sys.path_max + 1]u8 = @splat(0);
+        _ = temp.sub(a[0..sys.path_max], "ref/a.txt");
+        _ = temp.sub(b[0..sys.path_max], "work/hard.txt");
+        try testing.expectEqual(@as(c_int, 0), std.c.link(@ptrCast(&a), @ptrCast(&b)));
+    } else try cmd(&temp, "mklink /h work\\hard.txt ref\\a.txt >nul");
     _ = try f.commit(try f.prepareWrite(1, "hard.txt", "mine"), 1);
     var out: [16]u8 = undefined;
     try testing.expectEqualStrings("keep", try temp.read("ref\\a.txt", &out));
@@ -224,7 +275,7 @@ test "files: reading and searching are bounded" {
     try testing.expectError(error.NotText, f.read(1, "bin.dat", 1, 10));
     const found = try f.search(1, ".", "todo", "", false, .{});
     try testing.expect(std.mem.find(u8, found, "a.md\n2: TODO one\n4: todo two\n") != null);
-    try testing.expect(std.mem.find(u8, found, "\nsub\\b.txt\n1: x todo\n") != null);
+    try testing.expect(std.mem.find(u8, found, os("\nsub\\b.txt\n1: x todo\n")) != null);
     try testing.expect(std.mem.find(u8, found, "secret") == null and std.mem.find(u8, found, "1 files or folders left out") != null);
     try testing.expect(std.mem.find(u8, try f.search(1, ".", "todo", "*.TXT", false, .{}), "a.md") == null);
     try testing.expect(std.mem.find(u8, try f.search(1, ".", "todo", "", false, .{ .hits = 1 }), "Not complete") != null);
@@ -249,7 +300,7 @@ test "files: ignored and built folders are left out unless asked" {
         }
     }.f;
     const some = try f.search(1, ".", "word", "", true, .{});
-    try testing.expect(has(some, "a.txt\n1: word") and has(some, "sub\\keep.log\n1:"));
+    try testing.expect(has(some, "a.txt\n1: word") and has(some, os("sub\\keep.log\n1:")));
     try testing.expect(!has(some, "b.log") and !has(some, "c.txt") and !has(some, "d.txt") and !has(some, "local.txt"));
     try testing.expect(has(some, "[4 ignored or built"));
     const whole = try f.searchWith(1, ".", "word", "", .{ .all = true });
@@ -322,7 +373,7 @@ test "files: a search says little and leaves nothing out in silence" {
     try temp.write("work\\b\\a.txt", "one Word\n");
     try temp.write("work\\c\\a.txt", "one Word\nmore\n");
     try temp.write("work\\d\\a.txt", "\none Word\n");
-    try testing.expectEqualStrings("a.txt\n1: one Word\n[The same lines in b\\a.txt, c\\a.txt]\n\nd\\a.txt\n2: one Word\n", try f.search(1, ".", "word", "", false, .{}));
+    try testing.expectEqualStrings(os("a.txt\n1: one Word\n[The same lines in b\\a.txt, c\\a.txt]\n\nd\\a.txt\n2: one Word\n"), try f.search(1, ".", "word", "", false, .{}));
     // Not UTF-8: said, not shown. A zero byte: not text at all.
     try temp.write("work\\d\\a.txt", "word \xE9\n");
     try temp.write("work\\d\\b.dat", "word \x00");
@@ -388,11 +439,11 @@ test "files: copies of a repository and folders with a dot come last" {
     try temp.write("work\\app-new\\n.txt", "word new\n");
     try temp.write("work\\zoo\\q.txt", "word zoo\n");
     const whole = try f.search(1, ".", "word", "", false, .{});
-    try testing.expect(std.mem.startsWith(u8, whole, "app\\a.txt\n1: word\n[The same lines in app-new\\a.txt]\n\nzoo\\q.txt\n1: word zoo\n\n.work\\z.txt\n1: word .work\n\napp-new\\n.txt\n1: word new\n"));
+    try testing.expect(std.mem.startsWith(u8, whole, os("app\\a.txt\n1: word\n[The same lines in app-new\\a.txt]\n\nzoo\\q.txt\n1: word zoo\n\n.work\\z.txt\n1: word .work\n\napp-new\\n.txt\n1: word new\n")));
     try testing.expect(std.mem.find(u8, whole, "[Copies of one repository: app, app-new]\n") != null and std.mem.find(u8, whole, "secret") == null);
     // What was put off is named when the search ends before.
     const some = try f.search(1, ".", "word", "", false, .{ .files = 2 });
-    try testing.expect(std.mem.find(u8, some, "as far as zoo\\q.txt. Not looked into yet: .work, app-new.") != null);
+    try testing.expect(std.mem.find(u8, some, os("as far as zoo\\q.txt. Not looked into yet: .work, app-new.")) != null);
     // Asked for itself, a copy is a folder like any other.
     try testing.expect(std.mem.startsWith(u8, try f.search(1, "app-new", "word", "", false, .{}), "a.txt\n1: word\n\nn.txt\n"));
 }
@@ -406,8 +457,8 @@ test "files: names are found, the newest first" {
         try temp.write(name, "x");
         child.sleepMs(30);
     }
-    try testing.expectEqualStrings("new.c\nx\\mid.c\nold.c\n", try f.findNames(1, ".", "*.c", false, .{}));
-    try testing.expectEqualStrings("x\\other.h\nx\\mid.c\n", try f.findNames(1, ".", "x/**", false, .{}));
+    try testing.expectEqualStrings(os("new.c\nx\\mid.c\nold.c\n"), try f.findNames(1, ".", "*.c", false, .{}));
+    try testing.expectEqualStrings(os("x\\other.h\nx\\mid.c\n"), try f.findNames(1, ".", "x/**", false, .{}));
     try testing.expectEqualStrings("new.c\n[3 files fit; these are the newest 1]\n", try f.findNames(1, ".", "**/*.c", false, .{ .hits = 1 }));
     try testing.expectEqualStrings("[No file fits]\n", try f.findNames(1, ".", "*.py", false, .{}));
     try testing.expectError(error.BadPattern, f.findNames(1, ".", "/", false, .{}));

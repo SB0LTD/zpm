@@ -81,6 +81,7 @@ pub const Engine = struct {
         }
 
         fn range(p: *const Product, from: usize, to: usize) void {
+            if (p.way == .bytes and quantized.matrixProducts()) return p.twoByTwo(from, to);
             var open: [most_in]f32 align(64) = undefined;
             for (from..to) |r| {
                 const row = p.m.row(r);
@@ -99,6 +100,40 @@ pub const Engine = struct {
                 var i: usize = 0;
                 while (i + 4 <= p.count) : (i += 4) p.tile(4, r, i, row, line, std.mem.sliceAsBytes(&open), add);
                 while (i < p.count) : (i += 1) p.tile(1, r, i, row, line, std.mem.sliceAsBytes(&open), add);
+            }
+        }
+        /// Two rows of the matrix with up to four of `x` at a time.
+        fn twoByTwo(p: *const Product, from: usize, to: usize) void {
+            var wide: [2][most_in / 32 * 34]u8 align(64) = undefined;
+            const blocks = p.m.in / 32;
+            var r = from;
+            while (r < to) : (r += 2) {
+                // An odd one at the end stands beside itself.
+                const both = [2]usize{ r, @min(r + 1, to - 1) };
+                var w: [2][*]const u8 = undefined;
+                for (&w, both, &wide) |*q, at, *room| {
+                    const row = p.m.row(at);
+                    q.* = row.ptr;
+                    if (p.m.type != .q4_0) continue;
+                    nibbles(row, room);
+                    q.* = room;
+                }
+                var i: usize = 0;
+                while (i < p.count) {
+                    const left = p.count - i;
+                    if (left > 2) p.four(2, w, both, i, blocks) else p.four(1, w, both, i, blocks);
+                    i += if (left > 2) 4 else 2;
+                }
+            }
+        }
+        inline fn four(p: *const Product, comptime pairs: usize, w: [2][*]const u8, both: [2]usize, first: usize, blocks: usize) void {
+            var a: [2 * pairs][*]const quantized.Q80Block = undefined;
+            for (&a, 0..) |*q, k| q.* = p.q80(@min(first + k, p.count - 1));
+            for (quantized.dotQ80Q80Pair(pairs, w, a, blocks), both) |got, r| {
+                const add = if (p.bias.len > 0) p.bias[r] else 0;
+                for (got, 0..) |g, k| if (first + k < p.count) {
+                    p.out[(first + k) * p.m.out + r] = g + add;
+                };
             }
         }
         inline fn tile(p: *const Product, comptime n: usize, r: usize, first: usize, row: []const u8, line: []const f32, wide: []const u8, add: f32) void {

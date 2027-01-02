@@ -17,6 +17,8 @@
 //!
 //! At most half of the processors work, and at most 16; the default is 8.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const process = @import("sig_process");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -150,11 +152,20 @@ const System = struct {
     extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
 
     fn take(bytes: usize) error{OutOfMemory}![]align(4096) u8 {
+        if (comptime @import("builtin").os.tag == .macos) {
+            const m = std.c.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            if (m == std.c.MAP_FAILED) return error.OutOfMemory;
+            return @as([*]align(4096) u8, @ptrCast(@alignCast(m)))[0..bytes];
+        }
         // Reserved and committed, for reading and writing.
         const p = VirtualAlloc(null, bytes, 0x3000, 4) orelse return error.OutOfMemory;
         return p[0..bytes];
     }
     fn give(memory: []align(4096) u8) void {
+        if (comptime @import("builtin").os.tag == .macos) {
+            _ = std.c.munmap(@ptrCast(@alignCast(memory.ptr)), memory.len);
+            return;
+        }
         _ = VirtualFree(memory.ptr, 0, 0x8000);
     }
 };
@@ -276,7 +287,7 @@ fn load(job: *Job, which: usize) !void {
     const from = now();
     const m = &Static.manifest.models.items[which];
     try say(.{ .loading = .{ .fraction = 0 } });
-    const path = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else try std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path });
+    const path = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else try std.fmt.bufPrint(&Static.path, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path });
     if (m.can(.transcribe)) {
         try Static.file.open(try loaded.map(path));
         if (try onCard(job)) {
@@ -291,9 +302,9 @@ fn load(job: *Job, which: usize) !void {
     } else {
         var name: [4200]u8 = undefined;
         const need = try Static.speaker.open(.{
-            .talker = try loaded.map(try std.fmt.bufPrint(&name, "{s}\\talker.sb0m", .{path})),
-            .codec = try loaded.map(try std.fmt.bufPrint(&name, "{s}\\codec.sb0m", .{path})),
-            .tokenizer = try loaded.map(try std.fmt.bufPrint(&name, "{s}\\tokenizer.gguf", .{path})),
+            .talker = try loaded.map(try std.fmt.bufPrint(&name, "{s}" ++ sep ++ "talker.sb0m", .{path})),
+            .codec = try loaded.map(try std.fmt.bufPrint(&name, "{s}" ++ sep ++ "codec.sb0m", .{path})),
+            .tokenizer = try loaded.map(try std.fmt.bufPrint(&name, "{s}" ++ sep ++ "tokenizer.gguf", .{path})),
         });
         loaded.memory = try System.take(need);
         loaded.bytes = need;
@@ -449,7 +460,7 @@ fn fits(speaker: *tts.Speaker, piece: []const u8) bool {
 fn speak(job: *Job, voice: *const tts.voices.Voice, language: usize, most: usize) !void {
     const r = job.run;
     var path: [2048]u8 = undefined;
-    const name = std.fmt.bufPrint(&path, "{s}\\speech.wav", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "speech.wav", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
     const file = std.Io.Dir.cwd().createFile(io, name, .{ .exclusive = true }) catch |err| {
         std.debug.print("speech_engine: {s}: {t}\n", .{ name, err });
         return job.refuse(.internal, "The recording can not be written.");
@@ -540,6 +551,10 @@ extern "kernel32" fn GetModuleFileNameW(?*anyopaque, [*]u16, u32) callconv(.wina
 
 /// The program's own path with another end.
 fn besideProgram(out: []u8) ![]const u8 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var own: [std.fs.max_path_bytes]u8 = undefined;
+        return std.fmt.bufPrint(out, "{s}.media.json", .{own[0..try std.process.executablePath(io, &own)]});
+    }
     var wide: [1024]u16 = undefined;
     const n = GetModuleFileNameW(null, &wide, wide.len);
     if (n == 0 or n == wide.len) return error.NoPath;
@@ -587,7 +602,7 @@ pub fn main(init: std.process.Init) !u8 {
         try fail(null, .internal, "The engine's description can not be read.");
         return 1;
     };
-    const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const half = @import("task_pool").fast() orelse @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     try pool.start(@min(if (threads == 0) 8 else threads, half, most_threads));
     defer pool.stop();
     defer loaded.drop();

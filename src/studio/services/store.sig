@@ -202,7 +202,7 @@ pub fn Store(comptime config: Config) type {
 
         fn chatPath(self: *const Self, out: []u8, id: u64, comptime ending: []const u8) Error![]const u8 {
             var name: [40]u8 = undefined;
-            return self.within(out, std.fmt.bufPrint(&name, "chats\\{x:0>16}" ++ ending, .{id}) catch unreachable);
+            return self.within(out, std.fmt.bufPrint(&name, sys.local("chats\\{x:0>16}") ++ ending, .{id}) catch unreachable);
         }
 
         /// Finish interrupted deletions and rebuild lost chat headers.

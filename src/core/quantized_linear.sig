@@ -374,14 +374,102 @@ pub fn dotQ80Q80Tile(comptime count: usize, weight_bytes: []const u8, activation
         inline for (0..count) |row| {
             const activation = &activations[row][block_index];
             const values: Signed32 = activation.qs;
-            const signed = @select(i8, negative, -%values, values);
-            const integer = quadSums(magnitude, signed);
+            // sdot takes two signed sides as they are.
+            const integer = if (neon_dotprod) dotQuads(@splat(0), @bitCast(quants), values) else quadSums(magnitude, @select(i8, negative, -%values, values));
             sums[row] = @mulAdd(F32x8, @splat(d * activation.d), @floatFromInt(integer), sums[row]);
         }
     }
     var result: [count]f32 = undefined;
     inline for (0..count) |row| result[row] = reduceLikeAvx(sums[row]);
     return result;
+}
+
+/// Whether this program can hold AArch64's matrix products at all: they were
+/// asked for when it was built, or the system says what the processor has.
+const matrix_possible = neon_dotprod and builtin.zig_backend == .stage2_llvm and
+    (std.Target.aarch64.featureSetHas(builtin.cpu.features, .i8mm) or builtin.os.tag == .macos);
+
+/// Whether dotQ80Q80Pair may be called: FEAT_I8MM, which Apple's processors
+/// have from the M2 on.
+pub inline fn matrixProducts() bool {
+    if (comptime !matrix_possible) return false;
+    if (comptime std.Target.aarch64.featureSetHas(builtin.cpu.features, .i8mm)) return true;
+    return askedI8mm();
+}
+fn askedI8mm() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const Static = struct {
+        /// 0: not asked yet, 1: no, 2: yes.
+        var known: std.atomic.Value(u8) = .init(0);
+    };
+    const before = Static.known.load(.monotonic);
+    if (before != 0) return before == 2;
+    var has: u32 = 0;
+    var size: usize = @sizeOf(u32);
+    const yes = std.c.sysctlbyname("hw.optional.arm.FEAT_I8MM", &has, &size, null, 0) == 0 and has != 0;
+    Static.known.store(if (yes) 2 else 1, .monotonic);
+    return yes;
+}
+
+/// Two Q8_0 weight rows against `2 * pairs` activation rows, with smmla: one
+/// instruction adds 32 products where sdot adds 16. The products of a block
+/// are summed as one whole number, so the f32 results may differ from
+/// dotQ80Q80Tile's in the last bits; they never depend on `pairs` or on which
+/// rows stand side by side. Only when `matrixProducts()`.
+pub fn dotQ80Q80Pair(comptime pairs: usize, weights: [2][*]const u8, activations: [2 * pairs][*]const Q80Block, blocks: usize) [2][2 * pairs]f32 {
+    if (comptime !matrix_possible) unreachable;
+    const F32x4 = @Vector(4, f32);
+    var sums: [pairs]F32x4 = @splat(@splat(0));
+    for (0..blocks) |block_index| {
+        const one = weights[0][block_index * Q8_0_BLOCK_BYTES ..][0..Q8_0_BLOCK_BYTES];
+        const two = weights[1][block_index * Q8_0_BLOCK_BYTES ..][0..Q8_0_BLOCK_BYTES];
+        const w0: Signed32 = @bitCast(one[2..34].*);
+        const w1: Signed32 = @bitCast(two[2..34].*);
+        const d0 = halfAt(one, 0);
+        const d1 = halfAt(two, 0);
+        inline for (0..pairs) |pair| {
+            const a0 = &activations[2 * pair][block_index];
+            const a1 = &activations[2 * pair + 1][block_index];
+            const x0: Signed32 = a0.qs;
+            const x1: Signed32 = a1.qs;
+            var integer: @Vector(4, i32) = @splat(0);
+            inline for (0..4) |part| {
+                // Eight bytes of the one row, then the same eight of the other.
+                const side = comptime sides(part * 8);
+                integer = matrixAdd(integer, @shuffle(i8, w0, w1, side), @shuffle(i8, x0, x1, side));
+            }
+            const scale: F32x4 = .{ d0 * a0.d, d0 * a1.d, d1 * a0.d, d1 * a1.d };
+            sums[pair] = @mulAdd(F32x4, scale, @floatFromInt(integer), sums[pair]);
+        }
+    }
+    var result: [2][2 * pairs]f32 = undefined;
+    inline for (0..pairs) |pair| {
+        const sum: [4]f32 = sums[pair];
+        result[0][2 * pair] = sum[0];
+        result[0][2 * pair + 1] = sum[1];
+        result[1][2 * pair] = sum[2];
+        result[1][2 * pair + 1] = sum[3];
+    }
+    return result;
+}
+fn sides(from: i32) [16]i32 {
+    var out: [16]i32 = undefined;
+    for (0..8) |i| {
+        out[i] = from + @as(i32, @intCast(i));
+        out[i + 8] = -1 - out[i];
+    }
+    return out;
+}
+/// [2][8] times [8][2], added to [2][2].
+inline fn matrixAdd(accumulator: @Vector(4, i32), weights: @Vector(16, i8), activations: @Vector(16, i8)) @Vector(4, i32) {
+    return asm (
+        \\.arch_extension i8mm
+        \\smmla %[accumulator].4s, %[weights].16b, %[activations].16b
+        : [accumulator] "=w" (-> @Vector(4, i32)),
+        : [weights] "w" (weights),
+          [activations] "w" (activations),
+          [input] "0" (accumulator),
+    );
 }
 
 /// The four-product lane sums of unsigned x signed bytes: vpdpbusd with
@@ -1267,7 +1355,7 @@ inline fn opaqueWords(value: Words16) Words16 {
 /// on x86-64 Linux use, rejects the {vex} prefix; they take the vpmaddubsw
 /// path, which gives the same sums)
 const avx_vnni = avx2 and std.Target.x86.featureSetHas(builtin.cpu.features, .avxvnni) and builtin.zig_backend == .stage2_llvm;
-const neon_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
+pub const neon_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
 /// One instruction per four-byte dot: AVX-VNNI vpdpbusd or AArch64 sdot.
 const quad_dots = avx_vnni or neon_dotprod;
 
@@ -1293,7 +1381,8 @@ inline fn dotQuads(accumulator: I32x8, weights: Bytes32, activations: Signed32) 
     );
 }
 
-inline fn dotQuadsNeon(accumulator: @Vector(4, i32), weights: @Vector(16, i8), activations: @Vector(16, i8)) @Vector(4, i32) {
+/// Lane by lane four signed products more.
+pub inline fn dotQuadsNeon(accumulator: @Vector(4, i32), weights: @Vector(16, i8), activations: @Vector(16, i8)) @Vector(4, i32) {
     return asm ("sdot %[accumulator].4s, %[weights].16b, %[activations].16b"
         : [accumulator] "=w" (-> @Vector(4, i32)),
         : [weights] "w" (weights),
@@ -1917,6 +2006,40 @@ test "tiled Q8_0 dots equal one row at a time" {
         }
         if (reduceLikeAvx(portable) != tile[token]) return error.TestUnexpectedResult;
     }
+}
+
+test "two Q8_0 rows at once equal the plain sum of each block" {
+    if (!matrixProducts()) return error.SkipZigTest;
+    if (comptime !matrix_possible) return;
+    const blocks = 4;
+    var activations: [4][blocks]Q80Block = undefined;
+    for (&activations, 0..) |*tokens, index| {
+        const input = patternedInput(@intCast(40 + index));
+        try quantizeQ80(input[0 .. blocks * QK8_0], tokens);
+    }
+    const size = blocks * Q8_0_BLOCK_BYTES;
+    const rows = patternedQ80Rows(2, blocks, 23);
+    const weights = [2][*]const u8{ rows[0..].ptr, rows[size..].ptr };
+    const four = dotQ80Q80Pair(2, weights, .{ &activations[0], &activations[1], &activations[2], &activations[3] }, blocks);
+    for (0..2) |row| for (0..4) |token| {
+        var want: f32 = 0;
+        var magnitude: f32 = 0;
+        for (0..blocks) |block_index| {
+            const block = rows[row * size + block_index * Q8_0_BLOCK_BYTES ..][0..Q8_0_BLOCK_BYTES];
+            const activation = &activations[token][block_index];
+            var integer: i32 = 0;
+            for (block[2..34], activation.qs) |w, x| integer += @as(i32, @as(i8, @bitCast(w))) * x;
+            const scale = halfAt(block, 0) * activation.d;
+            want = @mulAdd(f32, scale, @floatFromInt(integer), want);
+            magnitude += scale * 32 * 127 * 127;
+        }
+        if (four[row][token] != want) return error.TestUnexpectedResult;
+        // The same row alone, and beside itself.
+        const alone = dotQ80Q80Pair(1, .{ weights[row], weights[row] }, .{ &activations[token], &activations[token] }, blocks);
+        for (alone) |x| for (x) |y| if (y != want) return error.TestUnexpectedResult;
+        const tile = try dotQ80Q80(rows[row * size ..][0..size], &activations[token]);
+        if (@abs(tile - want) > 1e-5 * magnitude) return error.TestUnexpectedResult;
+    };
 }
 
 test "Q4_K dot product smoke" {

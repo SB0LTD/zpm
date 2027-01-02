@@ -2,8 +2,10 @@
 //! (Media Foundation): MP4 and MOV, and AVI, MKV and WebM as far as this
 //! Windows knows what is in them.
 //!
-//! The places in the tables are those of mfreadwrite.h and mfobjects.h.
+//! The places in the tables are those of mfreadwrite.h and mfobjects.h. On
+//! macOS the same names are reel_mac.sig.
 const std = @import("std");
+const on_mac = @import("builtin").os.tag == .macos;
 const movie = @import("movie.sig");
 const Guid = movie.Guid;
 const Object = movie.Object;
@@ -28,7 +30,7 @@ const turn_key: Guid = .of("c380465d-2271-428c-9b83-ecea3b4a85c1");
 /// IMF2DBuffer
 const flat: Guid = .of("7dc9d5f9-9ed9-44ec-9bbf-0600bb589fbb");
 
-pub const Reel = struct {
+pub const Reel = if (on_mac) @import("reel_mac.sig").Reel else struct {
     reader: ?*Object = null,
     /// Of the file's pictures; they may have to be turned.
     w: u32 = 0,
@@ -181,7 +183,7 @@ pub const Reel = struct {
     }
 };
 /// Where a point of the upright picture is in the file's.
-fn placeOf(w: usize, h: usize, turn: u32, x: usize, y: usize) [2]usize {
+pub fn placeOf(w: usize, h: usize, turn: u32, x: usize, y: usize) [2]usize {
     return switch (turn) {
         90 => .{ y, h - 1 - x },
         180 => .{ w - 1 - x, h - 1 - y },
@@ -206,6 +208,10 @@ test "a film that was written is read again, at another speed" {
         var picture: [128 * 64 * 3]u8 = undefined;
         extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
         fn remove() void {
+            if (comptime on_mac) {
+                _ = std.c.unlink(name);
+                return;
+            }
             _ = DeleteFileW(std.unicode.utf8ToUtf16LeStringLiteral(name));
         }
     };

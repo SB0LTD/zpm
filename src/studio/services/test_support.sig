@@ -145,15 +145,18 @@ pub const Temp = struct {
 
     pub fn init(self: *Temp) !void {
         const base = try sys.tempDir(&self.buf);
-        const tail = try std.fmt.bufPrint(self.buf[base.len..], "\\studio-svc-{x}", .{sys.randomU64()});
+        const tail = try std.fmt.bufPrint(self.buf[base.len..], sys.local("\\studio-svc-{x}"), .{sys.randomU64()});
         self.len = base.len + tail.len;
         try sys.makeDirs(self.path());
     }
     pub fn path(self: *const Temp) []const u8 {
         return self.buf[0..self.len];
     }
+    /// The tests write names with backslashes, whatever the system.
     pub fn sub(self: *const Temp, out: []u8, name: []const u8) []const u8 {
-        return sys.join(out, self.path(), name) catch unreachable;
+        const p = sys.join(out, self.path(), name) catch unreachable;
+        if (sys.separator != '\\') std.mem.replaceScalar(u8, out[self.len..p.len], '\\', sys.separator);
+        return p;
     }
     pub fn write(self: *const Temp, name: []const u8, bytes: []const u8) !void {
         var buf: [sys.path_max]u8 = undefined;
@@ -163,7 +166,7 @@ pub const Temp = struct {
     }
     /// Remove everything below; only ever called on our own folder.
     pub fn deinit(self: *Temp) void {
-        if (std.mem.find(u8, self.path(), "\\studio-svc-") == null) return;
+        if (std.mem.find(u8, self.path(), sys.local("\\studio-svc-")) == null) return;
         wipe(self.path(), 0);
     }
 };

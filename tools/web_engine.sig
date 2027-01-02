@@ -5,6 +5,8 @@ const std = @import("std");
 const web = @import("web");
 const wire = @import("web_wire");
 const Handle = wire.Handle;
+const mac = @import("builtin").os.tag == .macos;
+const on_mac = if (mac) @import("web_engine_mac.sig") else void;
 
 comptime {
     // Both sides count their names the same way.
@@ -33,6 +35,10 @@ extern "kernel32" fn FileTimeToSystemTime(*const u64, *[8]u16) callconv(.winapi)
 extern "kernel32" fn SystemTimeToTzSpecificLocalTime(?*anyopaque, *const [8]u16, *[8]u16) callconv(.winapi) c_int;
 extern "kernel32" fn SystemTimeToFileTime(*const [8]u16, *u64) callconv(.winapi) c_int;
 extern "bcryptprimitives" fn ProcessPrng([*]u8, usize) callconv(.winapi) c_int;
+
+fn quit(code: u32) noreturn {
+    if (mac) on_mac.quit(code) else ExitProcess(code);
+}
 
 var in: Handle = undefined;
 var out: Handle = undefined;
@@ -71,16 +77,17 @@ fn put(m: wire.Up) void {
     var b: [8192]u8 = undefined;
     if (n <= b.len) {
         wire.encode(m, b[0..n]);
-        if (!wire.writeAll(out, b[0..n])) ExitProcess(0);
+        if (!wire.writeAll(out, b[0..n])) quit(0);
         return;
     }
     if (n > wire.max_message) return;
     const p = wire.VirtualAlloc(null, n, 0x3000, 4) orelse return;
     defer _ = wire.VirtualFree(p, 0, 0x8000);
     wire.encode(m, p[0..n]);
-    if (!wire.writeAll(out, p[0..n])) ExitProcess(0);
+    if (!wire.writeAll(out, p[0..n])) quit(0);
 }
 fn now() f64 {
+    if (mac) return on_mac.now();
     var t: i64 = 0;
     _ = QueryPerformanceCounter(&t);
     return @as(f64, @floatFromInt(t)) * 1000 / frequency;
@@ -108,7 +115,7 @@ const Out = struct {
     fn dialog(_: ?*anyopaque, how: web.Dialog, w: []const u8, value: []const u8, to: []u8) ?[]const u8 {
         _ = ResetEvent(answered.?);
         tell(.{ .dialog = .{ .how = same(wire.Dialog, how), .words = w[0..@min(w.len, 1 << 16)], .value = value } });
-        while (wire.WaitForSingleObject(answered.?, 1000) != 0) if (queue.ended) ExitProcess(0);
+        while (wire.WaitForSingleObject(answered.?, 1000) != 0) if (queue.ended) quit(0);
         wire.AcquireSRWLockExclusive(&answer_lock);
         defer wire.ReleaseSRWLockExclusive(&answer_lock);
         if (!answer_yes) return null;
@@ -191,7 +198,7 @@ const Out = struct {
         }
         return true;
     }
-    fn work(ctx: ?*anyopaque) callconv(.winapi) u32 {
+    fn work(ctx: ?*anyopaque) callconv(wire.call) u32 {
         const w: *web.Worker = @ptrCast(@alignCast(ctx.?));
         w.run();
         return 0;
@@ -200,6 +207,7 @@ const Out = struct {
         _ = SetEvent(queue.there.?);
     }
     fn wall(_: ?*anyopaque) f64 {
+        if (mac) return on_mac.wall();
         var t: u64 = 0;
         GetSystemTimePreciseAsFileTime(&t);
         return @as(f64, @floatFromInt(t / 10000)) - 11644473600000;
@@ -208,12 +216,14 @@ const Out = struct {
         return now();
     }
     fn random(_: ?*anyopaque) u64 {
+        if (mac) return on_mac.random();
         var b: [8]u8 = undefined;
-        if (ProcessPrng(&b, 8) == 0) ExitProcess(4);
+        if (ProcessPrng(&b, 8) == 0) quit(4);
         return @bitCast(b);
     }
     /// Minutes that the clock on the wall is ahead at a moment.
     fn offset(_: ?*anyopaque, ms: f64) i32 {
+        if (mac) return on_mac.offset(ms);
         const at: u64 = @intFromFloat(std.math.clamp(ms + 11644473600000, 0, 9e14) * 10000);
         var u: [8]u16 = undefined;
         var l: [8]u16 = undefined;
@@ -225,7 +235,7 @@ const Out = struct {
         return stop.load(.acquire);
     }
 };
-extern "kernel32" fn ResetEvent(Handle) callconv(.winapi) c_int;
+const ResetEvent = wire.ResetEvent;
 
 // Sound does not wait for scripts: it is mixed on the thread that reads.
 
@@ -329,15 +339,17 @@ const Camera = struct {
     slots: usize = 0,
     px: [*]u8 = undefined,
     memory: Handle = undefined,
+    /// Of all slots.
+    whole: usize = 0,
     var all: [4]Camera = @splat(.{});
 
     fn begin(x: @FieldType(wire.Down, "media_given")) bool {
         if (x.memory == 0) return false;
-        const h: Handle = @ptrFromInt(@as(usize, @intCast(x.memory)));
+        const h: Handle = if (mac) (wire.mac.taken(on_mac.gifts, x.memory) orelse return false) else @ptrFromInt(@as(usize, @intCast(x.memory)));
         const size = @as(usize, x.w) * x.h * 4;
         for (&all) |*c| if (c.id == 0 and size > 0 and x.size >= size) {
-            const px = wire.MapViewOfFile(h, 4, 0, 0, 0) orelse break;
-            c.* = .{ .id = x.camera, .size = size, .slots = @intCast(x.size / size), .px = px, .memory = h };
+            const px = wire.view(h, @intCast(x.size), false) orelse break;
+            c.* = .{ .id = x.camera, .size = size, .slots = @intCast(x.size / size), .px = px, .memory = h, .whole = @intCast(x.size) };
             return true;
         };
         _ = wire.CloseHandle(h);
@@ -345,7 +357,7 @@ const Camera = struct {
     }
     fn end(id: u32) void {
         for (&all) |*c| if (c.id != 0 and (id == 0 or c.id == id)) {
-            _ = wire.UnmapViewOfFile(c.px);
+            wire.unview(c.px, c.whole);
             _ = wire.CloseHandle(c.memory);
             c.* = .{};
         };
@@ -359,7 +371,49 @@ const Camera = struct {
     }
 };
 
-fn reader(_: ?*anyopaque) callconv(.winapi) u32 {
+/// Emoji that the app draws, on a Mac (src/web/emoji.sig, which lets one
+/// thread ask at a time).
+const Emoji = struct {
+    var lock: ?*anyopaque = null;
+    var bell: ?Handle = null;
+    /// The question that waits; 0: none.
+    var id: u32 = 0;
+    var n: u32 = 0;
+    var said: web.emoji.Said = .later;
+    var px: web.emoji.Whole = undefined;
+    /// The app did not answer: until then it is left alone.
+    var quiet: f64 = 0;
+
+    fn ask(words: []const u8, to: *web.emoji.Whole) web.emoji.Said {
+        if (now() < quiet) return .later;
+        wire.AcquireSRWLockExclusive(&lock);
+        n = @max(1, n +% 1);
+        id = n;
+        said = .later;
+        _ = ResetEvent(bell.?);
+        wire.ReleaseSRWLockExclusive(&lock);
+        tell(.{ .emoji = .{ .id = n, .words = words } });
+        _ = wire.WaitForSingleObject(bell.?, 2000);
+        wire.AcquireSRWLockExclusive(&lock);
+        defer wire.ReleaseSRWLockExclusive(&lock);
+        id = 0;
+        if (said == .later) quiet = now() + 5000;
+        if (said == .drawn) to.* = px;
+        return said;
+    }
+    /// On the thread that reads: the page waits.
+    fn came(x: @FieldType(wire.Down, "emoji")) void {
+        wire.AcquireSRWLockExclusive(&lock);
+        defer wire.ReleaseSRWLockExclusive(&lock);
+        if (x.id != id or id == 0) return;
+        said = if (x.px.len == px.len) .drawn else .none;
+        if (said == .drawn) @memcpy(&px, x.px);
+        id = 0;
+        _ = SetEvent(bell.?);
+    }
+};
+
+fn reader(_: ?*anyopaque) callconv(wire.call) u32 {
     var head: [5]u8 = undefined;
     while (wire.readAll(in, &head)) {
         const n = std.mem.readInt(u32, head[0..4], .little);
@@ -379,6 +433,9 @@ fn reader(_: ?*anyopaque) callconv(.winapi) u32 {
             wire.ReleaseSRWLockExclusive(&answer_lock);
             _ = SetEvent(answered.?);
             continue;
+        } else if (head[4] == @intFromEnum(wire.Down.emoji)) {
+            Emoji.came((wire.decode(wire.Down, m[4..][0..n]) catch break).emoji);
+            continue;
         } else if (head[4] == @intFromEnum(wire.Down.sound_need)) {
             if (!play((wire.decode(wire.Down, m[4..][0..n]) catch break).sound_need)) continue;
         } else if (head[4] == @intFromEnum(wire.Down.media_sound)) {
@@ -396,7 +453,7 @@ fn reader(_: ?*anyopaque) callconv(.winapi) u32 {
     }
     // The app is gone.
     queue.end();
-    ExitProcess(0);
+    quit(0);
 }
 const SetEvent = wire.SetEvent;
 
@@ -407,23 +464,23 @@ pub const panic = std.debug.FullPanic(struct {
             failed = true;
             var b: [600]u8 = undefined;
             // (perhaps it failed while it spoke)
-            if (TryAcquireSRWLockExclusive(&tell_lock) == 0) ExitProcess(5);
+            if ((if (mac) wire.mac.TryAcquireSRWLockExclusive(&tell_lock) else TryAcquireSRWLockExclusive(&tell_lock)) == 0) quit(5);
             put(.{ .console = .{ .level = .@"error", .words = std.fmt.bufPrint(&b, "The viewer itself failed: {s} (+{x})", .{ w[0..@min(w.len, 400)], (at orelse 0) -% @intFromPtr(&main) }) catch "The viewer itself failed." } });
         }
-        ExitProcess(5);
+        quit(5);
     }
 }.f);
 var failed = false;
 
 fn fail(code: u8) noreturn {
-    ExitProcess(code);
+    quit(code);
 }
 fn mods(m: wire.Mods) web.Mods {
     return @bitCast(m);
 }
 fn handle(m: wire.Down) void {
     switch (m) {
-        .hello, .font, .reply => {},
+        .hello, .font, .reply, .emoji => {},
         .load => |x| {
             come += 1;
             Mic.end(0);
@@ -580,12 +637,18 @@ fn listen() void {
 }
 
 pub fn main() void {
-    _ = SetErrorMode(0x8003);
-    in = GetStdHandle(@bitCast(@as(i32, -10))) orelse fail(2);
-    out = GetStdHandle(@bitCast(@as(i32, -11))) orelse fail(2);
-    var t: i64 = 0;
-    _ = QueryPerformanceFrequency(&t);
-    frequency = @floatFromInt(t);
+    if (mac) {
+        on_mac.begin();
+        in = on_mac.in;
+        out = on_mac.out;
+    } else {
+        _ = SetErrorMode(0x8003);
+        in = GetStdHandle(@bitCast(@as(i32, -10))) orelse fail(2);
+        out = GetStdHandle(@bitCast(@as(i32, -11))) orelse fail(2);
+        var t: i64 = 0;
+        _ = QueryPerformanceFrequency(&t);
+        frequency = @floatFromInt(t);
+    }
     queue.init() catch fail(3);
     answered = wire.CreateEventW(null, 1, 0, null) orelse fail(3);
 
@@ -599,7 +662,12 @@ pub fn main() void {
     if (m != .hello or m.hello.version != wire.version) fail(2);
     const h = m.hello;
     half = @intCast(h.half);
-    pixels = wire.MapViewOfFile(@ptrFromInt(@as(usize, @intCast(h.pixels))), 2, 0, 0, 0) orelse fail(2);
+    if (mac) {
+        if (half * 2 != on_mac.shared) fail(2);
+        pixels = on_mac.pixels;
+        Emoji.bell = wire.CreateEventW(null, 1, 0, null) orelse fail(3);
+        web.emoji.ask = Emoji.ask;
+    } else pixels = wire.view(@ptrFromInt(@as(usize, @intCast(h.pixels))), 2 * half, true) orelse fail(2);
     page.init(.{ .memory = @intCast(h.memory), .script_ms = @floatFromInt(h.script_ms), .w = h.w, .h = h.h, .dpr = h.dpr, .dark = h.dark, .still = h.still }, .{ .console = Out.console, .title = Out.title, .go = Out.go, .fetch = Out.fetch, .cancel = Out.cancel, .cursor = Out.cursor, .dialog = Out.dialog, .copy = Out.copy, .download = Out.download, .pick = Out.pick, .keep = Out.keep, .cookie = Out.cookie, .print = Out.print, .wall = Out.wall, .mono = Out.mono, .random = Out.random, .offset = Out.offset, .stopping = Out.stopping, .media = Out.media, .socket = Out.socket, .worker = Out.worker, .news = Out.news, .frame = Out.frame }) catch fail(3);
     _ = wire.CreateThread(null, 1 << 20, reader, null, 0, null) orelse fail(3);
 
@@ -612,11 +680,19 @@ pub fn main() void {
             const k = wire.decode(wire.Down, b) catch continue;
             if (k == .font) {
                 const x = k.font;
-                const p = wire.MapViewOfFile(@ptrFromInt(@as(usize, @intCast(x.handle))), 4, 0, 0, 0) orelse continue;
+                // (no bytes: emoji that the app draws)
+                const size: usize = @intCast(x.size);
+                const p: []const u8 = if (size == 0) "" else blk: {
+                    const file: Handle = @ptrFromInt(@as(usize, @intCast(x.handle)));
+                    defer if (mac) {
+                        _ = wire.CloseHandle(file);
+                    };
+                    break :blk (wire.view(file, size, false) orelse continue)[0..size];
+                };
                 var name: [64]u8 = undefined;
                 const l = @min(name.len, x.family.len);
                 @memcpy(name[0..l], x.family[0..l]);
-                page.addFont(.{ .family = page.keepFamily(name[0..l]), .weight = x.weight, .italic = x.italic, .index = x.index, .bytes = p[0..@intCast(x.size)], .role = same(web.Font.Role, x.role) });
+                page.addFont(.{ .family = page.keepFamily(name[0..l]), .weight = x.weight, .italic = x.italic, .index = x.index, .bytes = p, .role = same(web.Font.Role, x.role) });
                 continue;
             }
             if (k == .load) {

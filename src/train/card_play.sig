@@ -1,11 +1,13 @@
 //! Plays the threads of a block of the card on the processor, for the tests:
-//! each is a fiber of Windows that runs until it waits for the others. A
+//! each is a fiber of Windows (on a Mac one of our own: a stack and where it
+//! stands in it) that runs until it waits for the others. A
 //! kernel then runs as it is written. Threads of 32 that do not wait for the
 //! same thing are an error on the card, and stop the test here.
 const std = @import("std");
 const teams = @import("card_teams.sig");
 const kernels = @import("card_kernels.sig");
 
+const mac = @import("builtin").os.tag == .macos;
 const Fiber = *anyopaque;
 extern "kernel32" fn ConvertThreadToFiber(?*anyopaque) callconv(.winapi) ?Fiber;
 extern "kernel32" fn ConvertFiberToThread() callconv(.winapi) c_int;
@@ -14,6 +16,35 @@ extern "kernel32" fn SwitchToFiber(Fiber) callconv(.winapi) void;
 extern "kernel32" fn DeleteFiber(Fiber) callconv(.winapi) void;
 
 const count = teams.threads;
+/// What takes the place of those fibers on a Mac.
+const Own = if (mac) struct {
+    const fiber = std.Io.fiber;
+    const bytes = 1 << 20;
+    /// (only what a kernel touches takes memory)
+    var stacks: [count][bytes]u8 align(16) = undefined;
+    var at: [count]fiber.Context = undefined;
+    var caller: fiber.Context = undefined;
+
+    fn begin() void {
+        for (&stacks, &at) |*s, *c| {
+            const top = @intFromPtr(s) + bytes - 64;
+            // A function begins as if somebody had called it.
+            c.* = if (@import("builtin").cpu.arch == .x86_64)
+                .{ .rsp = top - 8, .rbp = 0, .rip = @intFromPtr(&first) }
+            else
+                .{ .sp = top, .fp = 0, .pc = @intFromPtr(&first) };
+        }
+    }
+    fn first() callconv(.c) noreturn {
+        liveAs(current);
+    }
+    noinline fn enter(t: u32) void {
+        _ = fiber.contextSwitch(&.{ .old = &caller, .new = &at[t] });
+    }
+    noinline fn leave() void {
+        _ = fiber.contextSwitch(&.{ .old = &at[current], .new = &caller });
+    }
+} else struct {};
 const Why = union(enum) { wait, done, other: u32, tensor };
 var home: Fiber = undefined;
 var fibers: [count]Fiber = undefined;
@@ -31,6 +62,7 @@ var args: *const kernels.Args = undefined;
 
 fn sleep(reason: Why) void {
     why[current] = reason;
+    if (comptime mac) return Own.leave();
     SwitchToFiber(home);
 }
 pub fn wait() void {
@@ -52,7 +84,9 @@ pub fn tensor(a: [4]u32, b: [2]u32, c: *[4]f32) void {
 }
 
 fn live(raw: ?*anyopaque) callconv(.winapi) void {
-    const t: u32 = @intCast(@intFromPtr(raw));
+    liveAs(@intCast(@intFromPtr(raw)));
+}
+fn liveAs(t: u32) noreturn {
     while (true) {
         switch (team) {
             inline else => |k| teams.body(k, t, group, args.*, &shared),
@@ -61,10 +95,12 @@ fn live(raw: ?*anyopaque) callconv(.winapi) void {
     }
 }
 pub fn open() void {
+    if (comptime mac) return Own.begin();
     home = ConvertThreadToFiber(null) orelse @panic("no fibers");
     for (&fibers, 0..) |*f, t| f.* = CreateFiberEx(64 << 10, 1 << 20, 0, live, @ptrFromInt(t)) orelse @panic("no fiber");
 }
 pub fn close() void {
+    if (comptime mac) return;
     for (fibers) |f| DeleteFiber(f);
     _ = ConvertFiberToThread();
 }
@@ -93,7 +129,7 @@ fn warp(first: u32) bool {
     while (true) {
         for (first..first + 32) |t| {
             current = @intCast(t);
-            SwitchToFiber(fibers[t]);
+            if (mac) Own.enter(current) else SwitchToFiber(fibers[t]);
         }
         const reason = why[first];
         for (why[first..][0..32]) |r| if (!std.meta.eql(r, reason)) @panic("threads of 32 wait for different things");

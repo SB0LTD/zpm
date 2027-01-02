@@ -1,11 +1,13 @@
 //! Runs a text engine as a child process and speaks engine_protocol with it.
-//! Windows only; elsewhere `start` says so.
+//! Windows and macOS; elsewhere `start` says so.
 //!
 //! The app's thread never waits: `send` copies into a fixed buffer, `poll`
 //! takes from a fixed ring. Threads here do the reading and writing. When
 //! the app falls behind, the ring fills, reading stops, and the engine waits
-//! at its pipe: no event is ever dropped. The child sits in a job object, so
-//! it ends with the app however the app ends.
+//! at its pipe: no event is ever dropped. On Windows the child sits in a job
+//! object, so it ends with the app however the app ends. On macOS it is ended
+//! with its process group; an app that dies closes its input, and end of input
+//! means exit.
 //!
 //!     var engine: Process = undefined;   // static: about 7 MiB
 //!     engine.init();
@@ -22,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("engine_protocol");
 const worker = @import("worker_thread");
+const on_mac = @import("engine_process_mac.sig");
 
 pub const Launch = struct {
     /// The program, as UTF-8. Never looked up on the PATH.
@@ -44,7 +47,8 @@ pub const How = enum {
     /// Another code: the engine ended itself.
     failed,
     /// It faulted or panicked. Windows ends such a program with the fault's
-    /// code, a panic with 3; through WSL the code is 128 and the signal.
+    /// code, a panic with 3; through WSL and on macOS the code is 128 and the
+    /// signal.
     crashed,
     /// `stop` or `kill` ended it, or it closed its output and stayed.
     killed,
@@ -68,6 +72,7 @@ pub const StartError = error{ Unsupported, AlreadyRunning, BadPath, CommandTooLo
 pub const SendError = error{ NotRunning, OutgoingFull, TooLong, BadText, BadJson };
 
 const windows = builtin.os.tag == .windows;
+const mac = builtin.os.tag == .macos;
 const ring_slots = 256;
 const slot_text = 16 << 10;
 /// Kept free for cancel and quit, which must always fit.
@@ -84,6 +89,8 @@ pub const Process = struct {
     input: ?Win.Handle,
     output: ?Win.Handle,
     errors: ?Win.Handle,
+    /// On macOS, instead of the handles above.
+    child: if (mac) on_mac.Child else void,
     threads: [4]worker.Thread,
 
     lock: worker.Mutex,
@@ -125,6 +132,7 @@ pub const Process = struct {
         self.input = null;
         self.output = null;
         self.errors = null;
+        self.child = if (mac) .{} else {};
         self.threads = .{ .{}, .{}, .{}, .{} };
         self.lock = .{};
         self.arrived = .{};
@@ -149,6 +157,7 @@ pub const Process = struct {
 
     /// Start the engine. What it was before must have been stopped.
     pub fn start(self: *Process, launch: Launch) StartError!void {
+        if (mac) return self.startMac(launch);
         if (!windows) return error.Unsupported;
         if (self.running) return error.AlreadyRunning;
         self.clear();
@@ -218,6 +227,27 @@ pub const Process = struct {
             self.running = true;
             self.stop(0);
             return error.StartFailed;
+        }
+        self.running = true;
+    }
+
+    fn startMac(self: *Process, launch: Launch) StartError!void {
+        if (launch.wsl != null) return error.Unsupported;
+        if (self.running) return error.AlreadyRunning;
+        self.clear();
+        self.linux = false;
+        try self.child.start(launch.program, launch.args, launch.directory, std.mem.sliceAsBytes(&self.command));
+        const entries = [_]worker.Entry{ watch, readOutput, readErrors, writeInput };
+        for (&self.threads, entries, 0..) |*thread, entry, started| {
+            thread.start(entry, self) catch {
+                self.closing.store(true, .release);
+                self.child.end();
+                if (started == 0) self.child.reap();
+                self.wake();
+                for (self.threads[0..started]) |*running| running.join() catch {};
+                self.child.close();
+                return error.StartFailed;
+            };
         }
         self.running = true;
     }
@@ -307,19 +337,20 @@ pub const Process = struct {
 
     /// End it now. What it wrote before is still delivered, then `exited`.
     pub fn kill(self: *Process) void {
-        if (!windows or !self.running) return;
+        if (!(windows or mac) or !self.running) return;
         self.end();
     }
 
     /// Ask it to end, wait at most `grace_ms`, end it, and let go of it.
     /// Events not polled yet are gone. `start` may follow.
     pub fn stop(self: *Process, grace_ms: u32) void {
-        if (!windows or !self.running) return;
+        if (!(windows or mac) or !self.running) return;
         self.quit() catch {};
         // A full ring must not keep the engine from leaving.
         self.closing.store(true, .release);
         self.wake();
-        if (Win.WaitForSingleObject(self.process.?, grace_ms) != 0) self.kill();
+        const still = if (mac) !self.child.wait(grace_ms) else Win.WaitForSingleObject(self.process.?, grace_ms) != 0;
+        if (still) self.kill();
         for (&self.threads) |*thread| thread.join() catch {};
         self.closeHandles();
         self.running = false;
@@ -343,6 +374,7 @@ pub const Process = struct {
     }
 
     fn closeHandles(self: *Process) void {
+        if (mac) return self.child.close();
         for ([_]*?Win.Handle{ &self.input, &self.output, &self.errors, &self.process, &self.job }) |slot| {
             if (slot.*) |handle| _ = Win.CloseHandle(handle);
             slot.* = null;
@@ -356,7 +388,7 @@ pub const Process = struct {
     }
 
     fn readOutput(raw: ?*anyopaque) void {
-        if (!windows) return;
+        if (!windows and !mac) return;
         const self = of(raw);
         while (true) {
             while (self.lines.next()) |item| switch (item) {
@@ -364,16 +396,28 @@ pub const Process = struct {
                 .too_long => self.push(.{ .bad_line = "LineTooLong" }),
             };
             const space = self.lines.space();
+            if (mac) {
+                const got = self.child.read(self.child.output, space);
+                if (got == 0) break;
+                self.lines.commit(got);
+                continue;
+            }
             var n: u32 = 0;
             if (Win.ReadFile(self.output.?, space.ptr, @intCast(space.len), &n, null) == 0) break;
             self.lines.commit(n);
         }
         if (self.lines.unfinished()) self.push(.{ .bad_line = "Unfinished" });
         // An engine that closed its output has nothing more to say.
-        if (Win.WaitForSingleObject(self.process.?, 3000) != 0) self.end();
-        _ = Win.WaitForSingleObject(self.process.?, 0xffffffff);
         var code: u32 = 0;
-        _ = Win.GetExitCodeProcess(self.process.?, &code);
+        if (mac) {
+            if (!self.child.wait(3000)) self.end();
+            _ = self.child.wait(null);
+            code = self.child.code;
+        } else {
+            if (Win.WaitForSingleObject(self.process.?, 3000) != 0) self.end();
+            _ = Win.WaitForSingleObject(self.process.?, 0xffffffff);
+            _ = Win.GetExitCodeProcess(self.process.?, &code);
+        }
         self.lock.lock();
         const asked = self.quit_asked;
         self.lock.unlock();
@@ -385,11 +429,13 @@ pub const Process = struct {
     }
 
     fn faulted(self: *const Process, code: u32) bool {
+        if (mac) return self.child.signalled;
         return if (self.linux) code > 128 and code < 160 else code == 3 or code >= 0x80000000;
     }
 
     fn end(self: *Process) void {
         self.killed.store(true, .release);
+        if (mac) return self.child.end();
         _ = Win.TerminateJobObject(self.job.?, 1);
     }
 
@@ -481,12 +527,15 @@ pub const Process = struct {
     }
 
     fn readErrors(raw: ?*anyopaque) void {
-        if (!windows) return;
+        if (!windows and !mac) return;
         const self = of(raw);
         var bytes: [4096]u8 = undefined;
         while (true) {
             var n: u32 = 0;
-            if (Win.ReadFile(self.errors.?, &bytes, bytes.len, &n, null) == 0) return;
+            if (mac) {
+                n = @intCast(self.child.read(self.child.errors, &bytes));
+                if (n == 0) return;
+            } else if (Win.ReadFile(self.errors.?, &bytes, bytes.len, &n, null) == 0) return;
             self.lock.lock();
             defer self.lock.unlock();
             for (bytes[0..n]) |byte| {
@@ -497,7 +546,7 @@ pub const Process = struct {
     }
 
     fn writeInput(raw: ?*anyopaque) void {
-        if (!windows) return;
+        if (!windows and !mac) return;
         const self = of(raw);
         var bytes: [32 << 10]u8 = undefined;
         while (true) {
@@ -514,6 +563,10 @@ pub const Process = struct {
                 self.outgoing_changed.wait(epoch, 1000);
                 continue;
             }
+            if (mac) {
+                if (!self.child.write(bytes[0..n])) self.breakInput();
+                continue;
+            }
             var done: usize = 0;
             while (done < n) {
                 var written: u32 = 0;
@@ -525,6 +578,7 @@ pub const Process = struct {
             }
         }
         self.breakInput();
+        if (mac) return self.child.closeInput();
         _ = Win.CloseHandle(self.input.?);
         self.input = null;
     }
@@ -539,10 +593,12 @@ pub const Process = struct {
     /// Once the engine is gone, so is everything it started: anything left
     /// would hold the pipes open and the end would never be seen.
     fn watch(raw: ?*anyopaque) void {
-        if (!windows) return;
+        if (!windows and !mac) return;
         const self = of(raw);
-        _ = Win.WaitForSingleObject(self.process.?, 0xffffffff);
-        _ = Win.TerminateJobObject(self.job.?, 1);
+        if (mac) self.child.reap() else {
+            _ = Win.WaitForSingleObject(self.process.?, 0xffffffff);
+            _ = Win.TerminateJobObject(self.job.?, 1);
+        }
         self.breakInput();
         self.outgoing_changed.notify();
     }
@@ -631,6 +687,47 @@ pub fn toWslPath(path: []const u8, out: []u8) error{ BadPath, PathTooLong }![]co
     if (rest.len > out.len - n) return error.PathTooLong;
     for (rest, out[n..][0..rest.len]) |c, *to| to.* = if (c == '\\') '/' else c;
     return out[0 .. n + rest.len];
+}
+
+test "engine_process on macOS: events, the end, and what was said on the side" {
+    if (!mac) return error.SkipZigTest;
+    _ = on_mac;
+    const testing = std.testing;
+    const S = struct {
+        var p: Process = undefined;
+        fn next() !Event {
+            for (0..100) |_| {
+                const epoch = p.arrived.epoch.load(.acquire);
+                if (p.poll()) |e| return e;
+                p.arrived.wait(epoch, 100);
+            }
+            return error.NothingCame;
+        }
+    };
+    S.p.init();
+    try testing.expectError(error.NotFound, S.p.start(.{ .program = "/no/such/engine" }));
+    // It answers once it was written to, and ends in its own way.
+    const script = "echo aside >&2; echo '{\"ev\":\"loading\",\"fraction\":0.5}'; read line; echo nonsense; exit 3";
+    try S.p.start(.{ .program = "/bin/sh", .args = &.{ "-c", script } });
+    try testing.expectError(error.AlreadyRunning, S.p.start(.{ .program = "/bin/sh" }));
+    try testing.expectEqual(0.5, (try S.next()).engine.loading);
+    try S.p.cancel(1);
+    try testing.expect(try S.next() == .bad_line);
+    const e = (try S.next()).exited;
+    try testing.expect(e.code == 3 and e.how == .failed and !e.asked);
+    S.p.stop(1000);
+    var tail: [32]u8 = undefined;
+    try testing.expectEqualStrings("aside\n", S.p.errorTail(&tail));
+    try testing.expectError(error.NotRunning, S.p.cancel(1));
+
+    try S.p.start(.{ .program = "/bin/sh", .args = &.{ "-c", "kill -SEGV $$" } });
+    try testing.expectEqual(How.crashed, (try S.next()).exited.how);
+    S.p.stop(0);
+    // One that listens to nobody.
+    try S.p.start(.{ .program = "/bin/sleep", .args = &.{"60"} });
+    S.p.kill();
+    try testing.expectEqual(How.killed, (try S.next()).exited.how);
+    S.p.stop(0);
 }
 
 const Win = struct {

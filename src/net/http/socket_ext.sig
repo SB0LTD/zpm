@@ -8,25 +8,36 @@
 //   lastError                       -> WSAGetLastError for Trace.wsa_last_error
 
 const std = @import("std");
-const w32 = @import("win32");
+const mac = @import("builtin").os.tag == .macos;
 const tlsc = @import("tls_client");
+const w32 = if (mac) tlsc.sockets_mac else @import("win32");
 const errors = @import("errors.sig");
 
 pub const Error = errors.Error;
 
-/// Winsock last-error code, for diagnostics (Trace.wsa_last_error).
+/// Winsock last-error code (errno on macOS), for diagnostics (Trace.wsa_last_error).
 pub fn lastError() i32 {
     return @intCast(w32.WSAGetLastError());
 }
 
 /// Set the receive timeout (ms) on a socket. 0 clears it (block forever).
 pub fn setRecvTimeout(fd: w32.SOCKET, ms: u32) void {
+    if (mac) {
+        const t: w32.Timeout = .of(ms);
+        _ = w32.setsockopt(fd, w32.SOL_SOCKET, w32.SO_RCVTIMEO, &t, @sizeOf(w32.Timeout));
+        return;
+    }
     var v: w32.DWORD = ms;
     _ = w32.setsockopt(fd, w32.SOL_SOCKET, w32.SO_RCVTIMEO, @ptrCast(&v), @sizeOf(w32.DWORD));
 }
 
 /// Set the send timeout (ms) on a socket.
 pub fn setSendTimeout(fd: w32.SOCKET, ms: u32) void {
+    if (mac) {
+        const t: w32.Timeout = .of(ms);
+        _ = w32.setsockopt(fd, w32.SOL_SOCKET, w32.SO_SNDTIMEO, &t, @sizeOf(w32.Timeout));
+        return;
+    }
     var v: w32.DWORD = ms;
     _ = w32.setsockopt(fd, w32.SOL_SOCKET, w32.SO_SNDTIMEO, @ptrCast(&v), @sizeOf(w32.DWORD));
 }
@@ -37,8 +48,10 @@ pub fn setSendTimeout(fd: w32.SOCKET, ms: u32) void {
 /// Error.Timeout (deadline) or Error.ConnectFailed (resolve/connect/other).
 pub fn connectDeadline(host: []const u8, port: u16, connect_ms: u32) Error!tlsc.Socket {
     // Ensure Winsock is up (idempotent; tls_client also starts it).
-    var wsa: w32.WSADATA = .{};
-    _ = w32.WSAStartup(0x0202, &wsa);
+    if (!mac) {
+        var wsa: w32.WSADATA = .{};
+        _ = w32.WSAStartup(0x0202, &wsa);
+    }
 
     // Null-terminate host + port for getaddrinfo.
     var host_z: [256]u8 = undefined;
@@ -92,6 +105,11 @@ pub fn connectDeadline(host: []const u8, port: u16, connect_ms: u32) Error!tlsc.
 /// Wait up to `ms` for the socket to become writable (connect completed).
 /// Returns true if writable before the deadline, false on timeout/error.
 fn waitWritable(fd: w32.SOCKET, ms: u32) bool {
+    if (mac) {
+        // (select there takes no descriptor above 1023)
+        var item: [1]w32.WSAPOLLFD = .{.{ .fd = fd, .events = w32.SOCKET_POLL.OUT, .revents = 0 }};
+        return w32.WSAPoll(&item, 1, @intCast(@min(ms, 0x7fffffff))) > 0;
+    }
     var wfds = w32.fd_set{};
     wfds.fd_count = 1;
     wfds.fd_array[0] = fd;

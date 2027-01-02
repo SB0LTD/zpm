@@ -4,6 +4,7 @@
 //! the diff was made from. Before every change the old file is copied to
 //! the app's own undo folder.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const paths = @import("paths.sig");
 const json = @import("json.sig");
@@ -15,6 +16,8 @@ const sys = services.sys;
 const text = services.text;
 const Handle = paths.Handle;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const mac = builtin.os.tag == .macos;
+const m = if (mac) @import("files_mac.sig") else struct {};
 
 pub const max_file = 16 << 20;
 const max_arguments = 1 << 20;
@@ -172,7 +175,7 @@ pub const Files = struct {
                 return w.done();
             }
             w.put(e.name);
-            if (e.link) w.put("  (link, not followed)\n") else if (e.folder) w.put("\\\n") else w.print("  {d} bytes\n", .{e.size});
+            if (e.link) w.put("  (link, not followed)\n") else if (e.folder) w.put(paths.sep_text ++ "\n") else w.print("  {d} bytes\n", .{e.size});
         }
         if (n == 0) w.put("[The folder is empty]\n");
         return w.done();
@@ -373,6 +376,7 @@ pub const Files = struct {
     /// Write beside the file and rename over it. `before` is what must be
     /// there now.
     fn put(self: *Files, place: paths.Place, new: []const u8, before: ?Digest) Error!void {
+        if (mac) return m.put(self, place, new, before);
         const root = try paths.Shares.openShare(place);
         defer paths.close(root);
         // Folders on the way are made as needed, one by one, never via links.
@@ -485,12 +489,7 @@ pub const Files = struct {
         const chat = chatOf(head) orelse return error.NoSnapshot;
         const place = try self.belongs(head, chat, path);
         if (json.getBool(head, "created") orelse return error.NoSnapshot) {
-            const root = try paths.Shares.openShare(place);
-            defer paths.close(root);
-            const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
-            defer paths.close(h);
-            if (!std.mem.eql(u8, &digest(try load(h, self.a.get())), &after)) return error.Changed;
-            try deleteHandle(h);
+            try self.takeAway(place, after);
         } else try self.put(place, old, after);
         self.drop(id);
     }
@@ -569,15 +568,20 @@ pub const Files = struct {
         sys.writeFileAtomic(try self.undoPath(back, &buf), self.b.get()[0 .. w.len + now.len]) catch return error.IoFailed;
         errdefer self.drop(back);
         if (created) {
-            const root = try paths.Shares.openShare(place);
-            defer paths.close(root);
-            const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
-            defer paths.close(h);
-            if (!std.mem.eql(u8, &digest(try load(h, self.a.get())), &after)) return error.Changed;
-            try deleteHandle(h);
+            try self.takeAway(place, after);
         } else try self.put(place, old, if (gone) null else after);
         self.drop(id);
         return back;
+    }
+    /// Delete a file that still holds `after`.
+    fn takeAway(self: *Files, place: paths.Place, after: Digest) Error!void {
+        if (mac) return m.remove(self, place, after);
+        const root = try paths.Shares.openShare(place);
+        defer paths.close(root);
+        const h = paths.openToDelete(root, place.rest) catch |err| return if (err == error.NotFound) error.Changed else err;
+        defer paths.close(h);
+        if (!std.mem.eql(u8, &digest(try load(h, self.a.get())), &after)) return error.Changed;
+        try deleteHandle(h);
     }
     fn afterOf(head: []const u8) ?Digest {
         var hex: [64]u8 = undefined;
@@ -688,7 +692,9 @@ pub fn loadInto(h: Handle, out: []u8) Error![]const u8 {
     var at: usize = 0;
     while (true) {
         var n: u32 = 0;
-        if (ReadFile(h, out[at..].ptr, @intCast(@min(out.len - at, 1 << 20)), &n, null) == 0) return error.IoFailed;
+        if (mac) {
+            n = @intCast(try paths.read(h, out[at..][0..@min(out.len - at, 1 << 20)]));
+        } else if (ReadFile(h, out[at..].ptr, @intCast(@min(out.len - at, 1 << 20)), &n, null) == 0) return error.IoFailed;
         if (n == 0) return out[0..at];
         at += n;
         if (at == out.len) return error.TooBig;
@@ -765,3 +771,7 @@ pub const Out = struct {
         return if (self.over) error.Full else self.buf[0..self.len];
     }
 };
+
+test {
+    if (mac) _ = m;
+}

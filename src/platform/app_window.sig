@@ -17,11 +17,15 @@
 //! from others. Text and file names in events live in the caller's
 //! `transfer` buffer or the window and hold until the next event is asked
 //! for. Nothing here allocates; the clipboard's own memory is Windows'.
+//!
+//! On macOS the same names are app_window_mac.sig.
 
 const std = @import("std");
 const kit = @import("ui_kit");
 const w32 = @import("win32");
 const x = @import("app_win32.sig");
+const mac = if (@import("builtin").os.tag == .macos) @import("app_window_mac.sig") else struct {};
+const on_mac = @import("builtin").os.tag == .macos;
 
 const input = kit.input;
 const Event = input.Event;
@@ -163,7 +167,21 @@ const Queued = union(enum) {
 threadlocal var windows: ?*Window = null;
 threadlocal var taskbar_created: u32 = 0;
 
-pub const Window = struct {
+/// What the system itself draws into the window: three buttons at its top
+/// left. Empty: the program draws its own.
+pub const system_buttons: Rect = if (on_mac) mac.BUTTONS else .{};
+
+/// The user asked the system to end the program; a `close` came with it.
+/// Says so once: who then stays may close a window later and mean only that.
+pub fn quitAsked() bool {
+    if (!on_mac) return false;
+    defer mac.quit_asked = false;
+    return mac.quit_asked;
+}
+
+pub const Window = if (on_mac) mac.Window else Win;
+
+const Win = struct {
     hwnd: w32.HWND,
     dc: ?w32.HDC,
     context: ?w32.HGLRC,
@@ -1270,6 +1288,7 @@ pub const Window = struct {
 /// Handle the messages of this thread's windows. Waits up to `timeout_ms` for
 /// the first (0: does not wait), then sends every window a `tick`.
 pub fn pump(timeout_ms: u32) void {
+    if (on_mac) return mac.pump(timeout_ms);
     var it = windows;
     while (it) |w| : (it = w.link) {
         if (w.count == 0) w.ime_n = 0;
@@ -1288,6 +1307,7 @@ pub fn pump(timeout_ms: u32) void {
 
 /// Milliseconds since the computer started; what `tick` carries.
 pub fn now() u64 {
+    if (on_mac) return mac.now();
     return x.GetTickCount64();
 }
 

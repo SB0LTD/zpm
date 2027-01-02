@@ -1,0 +1,160 @@
+# The parts of an app on macOS that need a real Mac: the window, drawing,
+# files, network, processes and the sandbox.
+name: macOS app layer
+on:
+  push:
+    branches: ["claude/sbai-mac*"]
+    paths: ["src/platform/**", "src/gpu/**", "src/ui/kit/**", "src/**", "tools/*.sig", "tools/macos/**", ".github/workflows/macos-studio.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-studio-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Check
+        run: bash tools/macos/check.sh "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+  # The engines' kernels on a real Apple chip.
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Chip
+        run: bash tools/macos/metal.sh "$RUNNER_TEMP/out"
+  # The engines' own tests, on the processor.
+  engines:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Engines
+        run: bash tools/macos/engines.sh "$RUNNER_TEMP/out"
+  # Real chat models, on the processor and on the chip.
+  models:
+    if: ${{ !contains(github.event.head_commit.message, '[rest]') }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Models
+        run: bash tools/macos/models.sh "$RUNNER_TEMP/out"
+  # Real models of sound and pictures.
+  media:
+    if: ${{ !contains(github.event.head_commit.message, '[rest]') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Media
+        run: bash tools/macos/media.sh "$RUNNER_TEMP/out" media
+  # Training a real model on the chip.
+  training:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Training
+        run: bash tools/macos/media.sh "$RUNNER_TEMP/out" training
+  # A clip from words.
+  film:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sig
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download sig-0.7.1-zig0.18.0.496e03f --repo SB0LTD/sig --pattern 'sig-0.7.1-*-aarch64-macos.tar.xz' --dir "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/sig"
+          tar -xf "$RUNNER_TEMP"/sig-0.7.1-*-aarch64-macos.tar.xz -C "$RUNNER_TEMP/sig" --strip-components 1
+          find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1 >> "$GITHUB_PATH"
+      - name: Film
+        run: bash tools/macos/media.sh "$RUNNER_TEMP/out" film
+  # The same on a Mac with an Intel processor.
+  intel-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/sig"
+          curl -sfL https://github.com/SB0LTD/sig/releases/download/sig-0.7.1-zig0.18.0.496e03f/sig-x86_64-linux.tar.xz | tar -xJ -C "$RUNNER_TEMP/sig" --strip-components 1
+          export PATH="$(find "$RUNNER_TEMP/sig" -maxdepth 2 -name sig -type f -exec dirname {} \; | head -1):$PATH"
+          bash tools/macos/intel.sh build "$RUNNER_TEMP/out"; r=$?; tar -czf "$RUNNER_TEMP/intel.tgz" -C "$RUNNER_TEMP/out" .; exit $r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: intel, path: "${{ runner.temp }}/intel.tgz", retention-days: 2, compression-level: 0 }
+  intel:
+    needs: intel-build
+    if: always()
+    # (GitHub has no name for "the newest Intel Mac")
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: intel, path: "${{ runner.temp }}" }
+      - name: Intel
+        run: mkdir "$RUNNER_TEMP/out"; tar -xzf "$RUNNER_TEMP/intel.tgz" -C "$RUNNER_TEMP/out"; bash tools/macos/intel.sh run "$RUNNER_TEMP/out"

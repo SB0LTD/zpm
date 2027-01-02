@@ -113,6 +113,7 @@ test "what goes into the matrices of a model with experts, written and read as a
         l.router = .{ .in = 4, .out = if (crowded) 2 else 0 };
         l.shared_down = .{};
         l.shared_router = .{};
+        l.mixed = .{};
     }
     S.m.family = &family;
     S.m.width = 4;

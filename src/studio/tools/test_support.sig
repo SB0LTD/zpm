@@ -1,11 +1,29 @@
 //! Test only: a private temp folder and a loopback server that answers as
 //! the test tells it.
 const std = @import("std");
+const builtin = @import("builtin");
 const services = @import("studio_services");
 const worker = @import("worker_thread");
 const sys = services.sys;
 const net = services.net_socket;
-const mark = "\\studio-tools-";
+const mac = builtin.os.tag == .macos;
+const mark = if (mac) "/studio-tools-" else "\\studio-tools-";
+
+/// A path in a test, or what is said about one, with this system's slash.
+pub inline fn os(comptime path: []const u8) []const u8 {
+    return if (mac) Slashed(path).path else path;
+}
+fn Slashed(comptime of: []const u8) type {
+    return struct {
+        const path: []const u8 = &turned;
+        const turned = blk: {
+            @setEvalBranchQuota(20_000);
+            var out: [of.len]u8 = of[0..of.len].*;
+            std.mem.replaceScalar(u8, &out, '\\', '/');
+            break :blk out;
+        };
+    };
+}
 
 pub const Temp = struct {
     buf: [sys.path_max]u8 = undefined,
@@ -21,12 +39,23 @@ pub const Temp = struct {
         const f = try sys.fullPath(self.path(), &full);
         @memcpy(self.buf[0..f.len], f);
         self.len = f.len;
+        if (mac) {
+            // The folder for these is behind a link.
+            var z: [sys.path_max + 1]u8 = @splat(0);
+            @memcpy(z[0..self.len], self.path());
+            var real: [1024]u8 = undefined;
+            const r = std.mem.span(std.c.realpath(@ptrCast(&z), &real) orelse return error.NotFound);
+            @memcpy(self.buf[0..r.len], r);
+            self.len = r.len;
+        }
     }
     pub fn path(self: *const Temp) []const u8 {
         return self.buf[0..self.len];
     }
     pub fn sub(self: *const Temp, out: []u8, name: []const u8) []const u8 {
-        return sys.join(out, self.path(), name) catch unreachable;
+        const p = sys.join(out, self.path(), name) catch unreachable;
+        if (mac) std.mem.replaceScalar(u8, out[0..p.len], '\\', '/');
+        return p;
     }
     pub fn folder(self: *const Temp, name: []const u8) !void {
         var buf: [sys.path_max]u8 = undefined;
@@ -37,6 +66,17 @@ pub const Temp = struct {
         const p = self.sub(&buf, name);
         try sys.makeDirs(sys.dirName(p));
         try sys.writeFileAtomic(p, bytes);
+    }
+    /// A script that can be started.
+    pub fn program(self: *const Temp, name: []const u8, bytes: []const u8) !void {
+        try self.write(name, bytes);
+        if (mac) try self.allow(name, 0o755);
+    }
+    /// Only on a Mac: who may do what with a file.
+    pub fn allow(self: *const Temp, name: []const u8, mode: u16) !void {
+        var z: [sys.path_max + 1]u8 = @splat(0);
+        _ = self.sub(z[0..sys.path_max], name);
+        if (std.c.chmod(@ptrCast(&z), mode) != 0) return error.AccessDenied;
     }
     pub fn read(self: *const Temp, name: []const u8, out: []u8) ![]const u8 {
         var buf: [sys.path_max]u8 = undefined;
@@ -68,6 +108,8 @@ fn wipe(path: []const u8, depth: usize) void {
 
 extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
 fn clearReadOnly(path: []const u8) void {
+    // (on a Mac the folder decides whether a file in it may go)
+    if (mac) return;
     var w: [sys.path_max + 1]u16 = undefined;
     const n = std.unicode.utf8ToUtf16Le(w[0..sys.path_max], path) catch return;
     w[n] = 0;

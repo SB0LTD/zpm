@@ -1,6 +1,6 @@
 //! The system's installed fonts, for characters the bundled ones lack:
 //! each file is mapped read-only on first use and stays mapped. Windows
-//! only; elsewhere `map` finds nothing and text falls back to stand-ins.
+//! and macOS; elsewhere `map` finds nothing and text falls back to stand-ins.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,7 +20,9 @@ pub const Role = enum { text, emoji };
 
 /// Tried in this order. Han characters that Chinese, Japanese and Korean
 /// draw differently take the first family that has them.
-pub const entries = [_]Entry{
+pub const entries = if (mac) mac_fonts else windows_fonts;
+
+const windows_fonts = [_]Entry{
     .{ .file = "seguiemj.ttf", .role = .emoji },
     .{ .file = "segoeui.ttf", .bold = "segoeuib.ttf" }, // Arabic, Armenian, Georgian, more Latin
     .{ .file = "seguisym.ttf" }, // symbols, arrows, mathematics, Braille
@@ -43,7 +45,27 @@ pub const entries = [_]Entry{
     .{ .file = "arial.ttf", .bold = "arialbd.ttf" },
 };
 
+/// Below /System/Library/Fonts. A file that this macOS lacks is skipped.
+/// Apple's emoji are bitmaps in a form of its own: the bundled ones stand in.
+const mac_fonts = [_]Entry{
+    .{ .file = "SFNS.ttf" }, // more Latin, Greek, Cyrillic, the keys' signs
+    .{ .file = "HelveticaNeue.ttc" },
+    .{ .file = "Apple Symbols.ttf" }, // symbols, arrows, mathematics
+    .{ .file = "Supplemental/Arial Unicode.ttf" }, // nearly everything, plainly
+    .{ .file = "Hiragino Sans GB.ttc", .bold = "Hiragino Sans GB.ttc" }, // Simplified Chinese
+    .{ .file = "STHeiti Light.ttc" },
+    .{ .file = "ヒラギノ角ゴシック W3.ttc", .bold = "ヒラギノ角ゴシック W6.ttc" }, // Japanese
+    .{ .file = "AppleSDGothicNeo.ttc" }, // Korean
+    .{ .file = "GeezaPro.ttc" }, // Arabic
+    .{ .file = "ArialHB.ttc" }, // Hebrew
+    .{ .file = "ThonburiUI.ttc" }, // Thai
+    .{ .file = "Kohinoor.ttc" }, // Devanagari
+    .{ .file = "NotoSansArmenian.ttc" },
+    .{ .file = "Supplemental/Arial.ttf", .bold = "Supplemental/Arial Bold.ttf" },
+};
+
 const windows = builtin.os.tag == .windows;
+const mac = builtin.os.tag == .macos;
 
 const HANDLE = *anyopaque;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?HANDLE) callconv(.c) ?HANDLE;
@@ -55,6 +77,7 @@ extern "kernel32" fn GetWindowsDirectoryW([*]u16, u32) callconv(.c) u32;
 
 /// Map `file` from the system's fonts folder; null when it is not there.
 pub fn map(file: []const u8) ?[]const u8 {
+    if (mac) return mapMac(file);
     if (!windows) return null;
     var path: [320:0]u16 = undefined;
     var n: usize = GetWindowsDirectoryW(&path, 260);
@@ -79,6 +102,19 @@ pub fn map(file: []const u8) ?[]const u8 {
     defer _ = CloseHandle(m);
     const p = MapViewOfFile(m, 4, 0, 0, 0) orelse return null; // FILE_MAP_READ
     return p[0..@intCast(size)];
+}
+
+fn mapMac(file: []const u8) ?[]const u8 {
+    var path: [256]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&path, "/System/Library/Fonts/{s}", .{file}, 0) catch return null;
+    const fd = std.c.open(name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, 2);
+    if (end < 12 or end > 0x6000_0000) return null;
+    const p = std.c.mmap(null, @intCast(end), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    if (p == std.c.MAP_FAILED) return null;
+    return @as([*]const u8, @ptrCast(p))[0..@intCast(end)];
 }
 
 const State = enum { untried, missing, open };

@@ -209,7 +209,7 @@ fn run(init: std.process.Init) !u8 {
     }
     // The studio stays quick: one processor in four is left to it.
     const all = std.Thread.getCpuCount() catch 4;
-    try pool.start(@max(1, all / 2 + all / 4));
+    try pool.start(if (@import("task_pool").fast()) |n| @max(1, n - 1) else @max(1, all / 2 + all / 4));
     defer pool.stop();
     const studio: train.run.Studio = .{ .context = &app, .say = App.say, .ask = App.ask, .now = App.now, .judged = App.judged, .rest = App.rest };
     defer kept.close();

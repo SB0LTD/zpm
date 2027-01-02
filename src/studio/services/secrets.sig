@@ -3,16 +3,28 @@
 //! running as the same user can still unseal it; Windows offers no more
 //! without a prompt.)
 //!
+//! On macOS the files are sealed with a key from the user's login keychain:
+//! secrets_mac.sig.
+//!
 //! Nothing here prints, and no error carries a value. `Secret` renders as
 //! "[secret]" when formatted with {f}, and wipes itself.
 const std = @import("std");
 const sys = @import("sys.sig");
+const builtin = @import("builtin");
+const on_mac = @import("secrets_mac.sig");
+const mac = builtin.os.tag == .macos;
+
+/// What the key is called in the keychain of macOS, and what its user sees
+/// when it asks. Set it before the first secret and never change it: another
+/// name is another key. Windows has no use for it.
+pub var service: []const u8 = if (builtin.is_test) "studio secrets test" else "studio secrets";
 
 pub const Error = error{
     /// Empty, too long, or holding characters no token has.
     InvalidSecret,
     InvalidName,
-    /// The sealed file is damaged or belongs to another Windows account.
+    /// The sealed file is damaged or belongs to another account, or
+    /// the keychain refused the key.
     Unreadable,
     SealFailed,
     DiskFailed,
@@ -71,6 +83,12 @@ pub fn masked(value: []const u8, out: *[24]u8) []const u8 {
 /// (at most 64 MB). `path` is replaced in one step.
 pub fn sealFile(path: []const u8, bytes: []const u8) Error!void {
     if (bytes.len > 64 << 20) return error.InvalidSecret;
+    if (mac) {
+        const pages = on_mac.room(bytes.len + on_mac.extra) orelse return error.SealFailed;
+        defer on_mac.leave(pages);
+        const sealed = on_mac.seal(bytes, purpose, pages) orelse return error.SealFailed;
+        return sys.writeFileAtomic(path, sealed) catch error.DiskFailed;
+    }
     var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
     var in: Blob = .{ .len = @intCast(bytes.len), .data = @constCast(bytes.ptr) };
     var out: Blob = .{};
@@ -85,6 +103,11 @@ pub fn openFile(path: []const u8, out: []u8) Error!?[]const u8 {
         error.NotFound => null,
         else => error.DiskFailed,
     };
+    if (mac) {
+        const opened = on_mac.open(raw, purpose) orelse return error.Unreadable;
+        std.mem.copyForwards(u8, out[0..opened.len], opened);
+        return out[0..opened.len];
+    }
     var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
     var in: Blob = .{ .len = @intCast(raw.len), .data = raw.ptr };
     var plain: Blob = .{};
@@ -130,6 +153,12 @@ pub const Vault = struct {
         const value = clean(input) orelse return error.InvalidSecret;
         var buf: [sys.path_max]u8 = undefined;
         const path = try self.pathOf(name, &buf);
+        if (mac) {
+            var whole: [magic.len + max_len + on_mac.extra]u8 = undefined;
+            whole[0..magic.len].* = magic.*;
+            const sealed = on_mac.seal(value, purpose, whole[magic.len..]) orelse return error.SealFailed;
+            return sys.writeFileAtomic(path, whole[0 .. magic.len + sealed.len]) catch error.DiskFailed;
+        }
         var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
         var in: Blob = .{ .len = @intCast(value.len), .data = @constCast(value.ptr) };
         var out: Blob = .{};
@@ -155,6 +184,14 @@ pub const Vault = struct {
         };
         if (!std.mem.startsWith(u8, raw, magic)) return error.Unreadable;
         const sealed = raw[magic.len..];
+        if (mac) {
+            const opened = on_mac.open(sealed, purpose) orelse return error.Unreadable;
+            defer std.crypto.secureZero(u8, opened);
+            if (opened.len == 0 or opened.len > max_len) return error.Unreadable;
+            @memcpy(out.buf[0..opened.len], opened);
+            out.len = opened.len;
+            return true;
+        }
         var salt: Blob = .{ .len = purpose.len, .data = @constCast(purpose.ptr) };
         var in: Blob = .{ .len = @intCast(sealed.len), .data = sealed.ptr };
         var plain: Blob = .{};
@@ -180,7 +217,12 @@ pub const Vault = struct {
 const testing = std.testing;
 const support = @import("test_support.sig");
 
+test {
+    if (mac) _ = on_mac;
+}
+
 test "secrets: seal, reopen, damage, remove" {
+    defer if (mac) on_mac.forget();
     var temp: support.Temp = .{};
     try temp.init();
     defer temp.deinit();

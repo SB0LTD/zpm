@@ -187,7 +187,7 @@ test "inventory: every layout" {
     try testing.expect(std.mem.endsWith(u8, ud.projector, "mmproj-F16.gguf"));
     try testing.expectEqual(inventory.State.partial, (try find(got, "org/repo", "Q2_K")).state);
     const table = try find(got, "org/repo", "Q5_1");
-    try testing.expect(table.role == .table and table.state == .complete and std.mem.endsWith(u8, table.path, "engram\\model-engram-Q5_1.gguf_file"));
+    try testing.expect(table.role == .table and table.state == .complete and std.mem.endsWith(u8, table.path, sys.local("engram\\model-engram-Q5_1.gguf_file")));
     const coming = try find(got, "org/repo", "BF16");
     try testing.expect(coming.role == .table and coming.state == .partial);
     try testing.expectEqual(inventory.State.damaged, (try find(got, "org/cut", "Q8_0")).state);

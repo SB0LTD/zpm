@@ -7,9 +7,17 @@ const std = @import("std");
 
 pub const flag = "--sandbox-delete";
 
+/// Only Windows needs it: a Mac's `rm` works in its sandbox.
+const mac = @import("builtin").os.tag == .macos;
+
 /// For the main of a program whose first argument is `flag`: names and
 /// switches are read from the command line as cmd reads them.
 pub fn main() u8 {
+    if (mac) {
+        const words = "This is only for Windows. On a Mac use rm.\n";
+        _ = std.c.write(2, words, words.len);
+        return 1;
+    }
     const line = std.mem.sliceTo(Win.GetCommandLineW(), 0);
     const mark = std.unicode.utf8ToUtf16LeStringLiteral(flag);
     const at = std.mem.find(u16, line, mark) orelse return 1;
@@ -270,6 +278,7 @@ test "delete: words of a command line" {
 }
 
 test "delete: names, folders and what is below" {
+    if (mac) return error.SkipZigTest;
     const support = @import("test_support.sig");
     const sys = @import("studio_services").sys;
     var tmp: support.Temp = .{};

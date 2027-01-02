@@ -573,7 +573,7 @@ fn run(init: std.process.Init) !u8 {
         .foreign => return failed("OutputExists", "This file is there already, and is no report about experts.", g.out),
     };
 
-    const threads = if (g.threads > 0) g.threads else @min(16, std.Thread.getCpuCount() catch 1);
+    const threads = if (g.threads > 0) g.threads else @min(16, decoder.fast() orelse (std.Thread.getCpuCount() catch 1));
     const slots: usize = if (path.len > 0) 1 else @min(engine.most_slots, g.samples);
     it.open(init.io, g.model, .{ .context = g.length, .slots = slots, .threads = @min(32, threads), .card = 0, .exact = g.exact, .round = rounding orelse roundOf(g.model, is_folder, &space) }, Loading{}) catch {
         if (cancelled) return error.Cancelled;

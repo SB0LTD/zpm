@@ -70,7 +70,7 @@ const Progress = struct {
 pub fn main(init: std.process.Init) !u8 {
     host = try .open();
     var path: []const u8 = "";
-    var options: engine.Options = .{ .context = 8192, .threads = @min(8, std.Thread.getCpuCount() catch 1) };
+    var options: engine.Options = .{ .context = 8192, .threads = @min(8, decoder.fast() orelse (std.Thread.getCpuCount() catch 1)) };
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &argument);
     _ = try args.next();
     while (try args.next()) |name| {

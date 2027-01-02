@@ -10,6 +10,7 @@
 //! answer a question. There is no path from a tool's output, a server or the
 //! model to any of these functions; API keys are refused here as well.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
 const registry = @import("registry.sig");
 const risk = @import("risk.sig");
 const json = @import("json.sig");
@@ -134,7 +135,7 @@ pub const Why = enum {
             .screen_first => "A model wants to see your screen and use your mouse and keyboard.",
             .screen_program => "It wants to use a program that you did not allow in this chat yet.",
             .screen_risky => "It wants to press keys that can close or delete something.",
-            .screen_always => "It wants to use a terminal, a password manager or a tool of Windows. This is asked every time.",
+            .screen_always => if (mac) "It wants to use a terminal, a password manager or a tool of macOS. This is asked every time." else "It wants to use a terminal, a password manager or a tool of Windows. This is asked every time.",
             .open_sandbox => "The sandbox is set to Low: code can read your files and use the network.",
             .real_command => if (r == .none) "It runs on your computer as you, outside the sandbox." else r.reason(),
             .real_always => "It publishes, rewrites history, changes the system, deletes outside the project, or hides what it does. This is asked every time.",
@@ -527,8 +528,9 @@ fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
     if (decision.why != .level) return set;
     set.insert(.same_call);
     switch (call.target.kind) {
-        // A folder worth remembering has something above it: never a drive.
-        .path => if (std.mem.count(u8, services.sys.dirName(call.target.value), "\\") >= 1) set.insert(.folder),
+        // A folder worth remembering has something above it: never a drive,
+        // and never what lies at the top of a Mac's disk.
+        .path => if (std.mem.countScalar(u8, services.sys.dirName(call.target.value), services.sys.separator) >= if (mac) 2 else 1) set.insert(.folder),
         .host => set.insert(.host),
         .command, .none => set.insert(.tool),
     }
@@ -538,8 +540,10 @@ fn scopesFor(call: Call, decision: Decision) std.EnumSet(Scope) {
 /// The shell's name, a blank, and the program with its first word.
 const command_max = risk.real_commands.key_max + 16;
 
-/// PowerShell unless the arguments say otherwise, as the tool tells.
+/// PowerShell unless the arguments say otherwise, as the tool tells. On a
+/// Mac it is always zsh, which `.bash` stands for there.
 pub fn shellOf(arguments: []const u8) risk.real_commands.Shell {
+    if (mac) return .bash;
     var buf: [16]u8 = undefined;
     const name = json.getString(arguments, "shell", &buf) orelse return .powershell;
     return std.meta.stringToEnum(risk.real_commands.Shell, name) orelse .powershell;
@@ -549,7 +553,7 @@ fn realOf(call: Call) risk.real_commands.Real {
 }
 fn commandOf(call: Call, real: *const risk.real_commands.Real, out: *[command_max]u8) []const u8 {
     if (real.key().len == 0) return "";
-    return std.fmt.bufPrint(out, "{s} {s}", .{ @tagName(shellOf(call.arguments)), real.key() }) catch "";
+    return std.fmt.bufPrint(out, "{s} {s}", .{ if (mac) "zsh" else @tagName(shellOf(call.arguments)), real.key() }) catch "";
 }
 
 fn riskOf(call: Call) risk.Risk {
@@ -562,7 +566,7 @@ fn riskOf(call: Call) risk.Risk {
     return switch (call.target.kind) {
         .none, .host => .none,
         .path => if (call.tool.effects.writes) risk.ofWrite(call.target.value) else risk.ofPath(call.target.value),
-        .command => risk.ofScript(if (std.mem.eql(u8, call.tool.name, "run_powershell")) .powershell else if (std.mem.eql(u8, call.tool.name, "run_python")) .python else .command, call.target.value),
+        .command => risk.ofScript(if (std.mem.eql(u8, call.tool.name, "run_python")) .python else if (mac) .zsh else if (std.mem.eql(u8, call.tool.name, "run_powershell")) .powershell else .command, call.target.value),
     };
 }
 
@@ -581,7 +585,7 @@ fn digestOf(call: Call) [32]u8 {
 /// `path` is `folder` or below it. Both are real, absolute names.
 fn below(path: []const u8, folder: []const u8) bool {
     if (folder.len == 0 or path.len < folder.len or !text.eqlFold(path[0..folder.len], folder)) return false;
-    return path.len == folder.len or path[folder.len] == '\\';
+    return path.len == folder.len or path[folder.len] == services.sys.separator;
 }
 
 // ── Audit ───────────────────────────────────────────────────────────────────
@@ -668,6 +672,7 @@ pub fn Audit(comptime capacity: usize) type {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 const testing = std.testing;
+const os = @import("test_support.sig").os;
 const TestPolicy = Policy(.{ .rules = 8, .grants = 8, .pending = 2, .arguments = 256, .audit = 4 });
 
 fn builtin(comptime name: []const u8) *const Tool {
@@ -683,7 +688,7 @@ fn callOf(t: *const Tool, args: []const u8, target: Target) Call {
 
 test "policy: writing, code and network ask by default" {
     var p: TestPolicy = .{ .sandbox_proven = true };
-    try testing.expectEqual(.allow, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = "C:\\w\\a.txt" })).answer);
+    try testing.expectEqual(.allow, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = os("C:\\w\\a.txt") })).answer);
     for ([_]*const Tool{ builtin("write_file"), builtin("edit_file"), builtin("run_python"), builtin("run_command"), builtin("fetch_page"), builtin("web_search"), builtin("remember"), &remote }) |t|
         try testing.expectEqual(.ask, p.decide(callOf(t, "{}", .{})).answer);
     try p.setLevel(.owner, .ask);
@@ -691,7 +696,7 @@ test "policy: writing, code and network ask by default" {
     try p.setLevel(.owner, .automatic);
     try testing.expectEqual(.allow, p.decide(callOf(builtin("run_command"), "{}", .{ .kind = .command, .value = "dir" })).answer);
     try testing.expectEqual(Why.risky, p.decide(callOf(builtin("run_command"), "{}", .{ .kind = .command, .value = "del *" })).why);
-    try testing.expectEqual(.ask, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = "C:\\w\\.env" })).answer);
+    try testing.expectEqual(.ask, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = os("C:\\w\\.env") })).answer);
     try testing.expectEqual(Level.ask, Level.parse("everything"));
     try testing.expectEqual(Rule.off, Rule.parse("??"));
 }
@@ -703,7 +708,7 @@ test "policy: code in the open sandbox asks each time, the same call only once" 
     try testing.expectEqual(.ask, d.answer);
     try testing.expectEqual(Why.open_sandbox, d.why);
     try testing.expect(scopesFor(call, d).contains(.same_call) and !scopesFor(call, d).contains(.tool));
-    try testing.expectEqual(.allow, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = "C:\\w\\a.txt" })).answer);
+    try testing.expectEqual(.allow, p.decide(callOf(builtin("read_file"), "{}", .{ .kind = .path, .value = os("C:\\w\\a.txt") })).answer);
     try p.setLevel(.owner, .full);
     try testing.expectEqual(.allow, p.decide(call).answer);
 }
@@ -791,7 +796,7 @@ test "policy: what was shown is what is handed out" {
 test "policy: remembered approvals are narrow" {
     var p: TestPolicy = .{ .sandbox_proven = true };
     const w = builtin("write_file");
-    const c = callOf(w, "{\"path\":\"a\"}", .{ .kind = .path, .value = "C:\\work\\notes\\a.txt" });
+    const c = callOf(w, "{\"path\":\"a\"}", .{ .kind = .path, .value = os("C:\\work\\notes\\a.txt") });
     const q = try p.ask(c, p.decide(c));
     try testing.expect(!q.scopes.contains(.tool));
     try testing.expectError(error.ScopeNotOffered, p.answer(.owner, q.id, true, .tool));
@@ -802,18 +807,18 @@ test "policy: remembered approvals are narrow" {
             return callOf(builtin("write_file"), "{}", .{ .kind = .path, .value = path });
         }
     }.f;
-    try testing.expectEqual(Why.allowed_before, p.decide(at("C:\\Work\\notes\\deep\\b.txt")).why);
-    try testing.expectEqual(.ask, p.decide(at("C:\\work\\notes-2\\b.txt")).answer);
-    try testing.expectEqual(.ask, p.decide(at("C:\\work\\b.txt")).answer);
+    try testing.expectEqual(Why.allowed_before, p.decide(at(os("C:\\Work\\notes\\deep\\b.txt"))).why);
+    try testing.expectEqual(.ask, p.decide(at(os("C:\\work\\notes-2\\b.txt"))).answer);
+    try testing.expectEqual(.ask, p.decide(at(os("C:\\work\\b.txt"))).answer);
     // Risky paths ask even inside an allowed folder; other chats ask.
-    try testing.expectEqual(Why.risky, p.decide(at("C:\\work\\notes\\.env")).why);
-    var elsewhere = at("C:\\work\\notes\\a.txt");
+    try testing.expectEqual(Why.risky, p.decide(at(os("C:\\work\\notes\\.env"))).why);
+    var elsewhere = at(os("C:\\work\\notes\\a.txt"));
     elsewhere.chat = 2;
     try testing.expectEqual(.ask, p.decide(elsewhere).answer);
     // Choosing Ask again forgets it.
     try p.setChatLevel(.owner, 1, .ask);
     try p.setChatLevel(.owner, 1, null);
-    try testing.expectEqual(.ask, p.decide(at("C:\\work\\notes\\a.txt")).answer);
+    try testing.expectEqual(.ask, p.decide(at(os("C:\\work\\notes\\a.txt"))).answer);
 
     // A server that changes its tool after the approval asks again.
     const h = callOf(&remote, "{}", .{});
@@ -873,7 +878,7 @@ test "the person's screen: asked per chat and program, some things at every leve
 fn shellCall(args: []const u8, command: []const u8) Call {
     var c = callOf(builtin("run_shell"), args, .{ .kind = .command, .value = command });
     c.project = 7;
-    c.root = "C:\\work\\app";
+    c.root = if (mac) "/Users/me/work/app" else "C:\\work\\app";
     return c;
 }
 
@@ -945,7 +950,7 @@ test "policy: a command is remembered by program and first word, for its project
     var p: TestPolicy = .{};
     const first = shellCall("{\"command\":\"sig build\"}", "sig build");
     const q = try p.ask(first, p.decide(first));
-    try testing.expectEqualStrings("powershell sig build", q.command);
+    try testing.expectEqualStrings((if (mac) "zsh" else "powershell") ++ " sig build", q.command);
     try testing.expect(q.scopes.contains(.command) and !q.scopes.contains(.tool) and !q.scopes.contains(.same_call));
     try p.answer(.owner, q.id, true, .command);
     p.done(q.id);
@@ -960,7 +965,7 @@ test "policy: a command is remembered by program and first word, for its project
         shellCall("{\"command\":\"sig build\",\"shell\":\"bash\"}", "sig build"),
         shellCall("{\"command\":\"sig build; git status\"}", "sig build; git status"),
         shellCall("{\"command\":\"sig build > ../x\"}", "sig build > ../x"),
-    }) |c| try testing.expectEqual(.ask, p.decide(c).answer);
+    }, 0..) |c, i| try testing.expectEqual(@as(@FieldType(Decision, "answer"), if (mac and i == 1) .allow else .ask), p.decide(c).answer);
     // Not offered where the line can not be judged, or is always asked.
     for ([_][]const u8{ "sig build | sort", "sig build $x", "git push", "iex $x" }) |line| {
         const c = shellCall("{}", line);

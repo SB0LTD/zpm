@@ -24,6 +24,8 @@
 //! file stores them, and main memory is taken as the size needs it. A picture
 //! takes many times as long as on a card; how long is told after its first step.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const process = @import("sig_process");
 const media = @import("media_protocol");
 const stdio = @import("engine_stdio");
@@ -307,7 +309,7 @@ const Names = struct {
         var n: Names = .{};
         if (family == .sdxl) {
             try set(&n.transformer, job, o.transformer_file, whole_xl);
-            try set(&n.text, job, "", "tokenizer\\merges.txt");
+            try set(&n.text, job, "", "tokenizer" ++ sep ++ "merges.txt");
             return n;
         }
         try set(&n.text, job, o.encoder_file, "text_encoder.gguf");
@@ -357,7 +359,7 @@ const Loaded = struct {
 
     fn map(self: *Loaded, folder: []const u8, name: []const u8) ![]const u8 {
         var full: [4200]u8 = undefined;
-        const path = if (std.fs.path.isAbsolute(name)) name else try std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name });
+        const path = if (std.fs.path.isAbsolute(name)) name else try std.fmt.bufPrint(&full, "{s}" ++ sep ++ "{s}", .{ folder, name });
         self.maps[self.map_count] = gen.mapFile(io, path) catch |err| {
             std.debug.print("image_engine: {s}: {t}\n", .{ path, err });
             return if (err == error.FileNotFound) error.Missing else error.Unreadable;
@@ -470,7 +472,7 @@ fn ready(job: *Job, which: usize, load: *const Load) !void {
     const from = now();
     const m = &Static.manifest.models.items[which];
     try say(.{ .loading = .{ .fraction = 0 } });
-    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const folder = if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(&Static.path, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
     var files: gen.pipeline.Files = .{ .text = undefined, .transformer = undefined, .vae = undefined, .guided = m.max_guidance != 0, .size = load.size, .beyond = load.beyond };
     loaded.names = load.names;
     loaded.family = family;
@@ -673,7 +675,7 @@ fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_l
         const path = (if (std.fs.path.isAbsolute(name))
             std.fmt.bufPrint(room[used..], "{s}{s}", .{ name, end })
         else
-            std.fmt.bufPrint(room[used..], "{s}\\loras\\{s}{s}", .{ folder, name, end })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
+            std.fmt.bufPrint(room[used..], "{s}" ++ sep ++ "loras" ++ sep ++ "{s}{s}", .{ folder, name, end })) catch return job.refuse(.unsupported_option, "The names of the LoRA files are too long.");
         used += path.len;
         out[count] = .{ .path = path, .strength = strength };
         count += 1;
@@ -682,19 +684,19 @@ fn readLoras(job: *Job, all: []const u8, folder: []const u8, out: *[limits.max_l
 }
 
 fn folderOf(job: *const Job, m: *const media.Model, room: []u8) ![]const u8 {
-    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(room, "{s}\\{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
+    return if (std.fs.path.isAbsolute(m.path) or models_folder.len == 0) m.path else std.fmt.bufPrint(room, "{s}" ++ sep ++ "{s}", .{ models_folder, m.path }) catch return job.refuse(.internal, "The folder's name is too long.");
 }
 
 /// Opens what follows another picture, which only some runs need.
 fn guided(job: *Job, m: *const media.Model) !void {
     if (loaded.guide != null) return;
     const name = switch (loaded.family) {
-        .zimage => "controlnet\\union-lite.safetensors",
-        .sdxl => "controlnet\\canny-adapter.safetensors",
+        .zimage => "controlnet" ++ sep ++ "union-lite.safetensors",
+        .sdxl => "controlnet" ++ sep ++ "canny-adapter.safetensors",
     };
     var room: [4200]u8 = undefined;
     var full: [4400]u8 = undefined;
-    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ try folderOf(job, m, &room), name }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const path = std.fmt.bufPrint(&full, "{s}" ++ sep ++ "{s}", .{ try folderOf(job, m, &room), name }) catch return job.refuse(.internal, "The folder's name is too long.");
     loaded.guide = gen.mapFile(io, path) catch |err| {
         std.debug.print("image_engine: {s}: {t}\n", .{ path, err });
         return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, std.fmt.bufPrint(&Static.message, "The file {s} {s}.", .{ name, if (err == error.FileNotFound) "is missing; pictures to go by need it" else "can not be read" }) catch unreachable);
@@ -783,7 +785,7 @@ fn openLora(path: *[]const u8, room: []u8) !Map {
         const end = ".safetensors";
         const folder = path.*[0 .. path.len - end.len];
         for (whole_names) |name| {
-            const other = std.fmt.bufPrint(room, "{s}\\{s}", .{ folder, name }) catch return err;
+            const other = std.fmt.bufPrint(room, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch return err;
             const map = gen.mapFile(io, other) catch continue;
             path.* = other;
             return map;
@@ -821,7 +823,7 @@ fn embeddings(job: *Job, m: *const media.Model) !void {
     if (loaded.family != .sdxl or !Static.options.embeddings) return;
     var folder_buf: [4200]u8 = undefined;
     var full: [4400]u8 = undefined;
-    const folder = std.fmt.bufPrint(&full, "{s}\\embeddings", .{try folderOf(job, m, &folder_buf)}) catch return job.refuse(.internal, "The folder's name is too long.");
+    const folder = std.fmt.bufPrint(&full, "{s}" ++ sep ++ "embeddings", .{try folderOf(job, m, &folder_buf)}) catch return job.refuse(.internal, "The folder's name is too long.");
     const dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return;
     defer dir.close(io);
     const texts = [_][]const u8{ job.run.prompt, job.run.negative, Static.options.face_words };
@@ -841,7 +843,7 @@ fn embeddings(job: *Job, m: *const media.Model) !void {
         @memcpy(kept.buf[0..word.len], word);
         kept.len = word.len;
         var room: [4800]u8 = undefined;
-        const path = std.fmt.bufPrint(&room, "{s}\\{s}", .{ folder, entry.name }) catch continue;
+        const path = std.fmt.bufPrint(&room, "{s}" ++ sep ++ "{s}", .{ folder, entry.name }) catch continue;
         loaded.taught[n] = gen.mapFile(io, path) catch |err| {
             std.debug.print("image_engine: {s}: {t}\n", .{ path, err });
             return job.refuse(.input_invalid, std.fmt.bufPrint(&Static.message, "The embedding {s} can not be opened.", .{tail(entry.name)}) catch unreachable);
@@ -1219,7 +1221,7 @@ fn work(job: *Job) !void {
                 Static.rgba[i * 4 + 3] = 255;
             }
             var path: [2048]u8 = undefined;
-            const name = std.fmt.bufPrint(&path, "{s}\\preview-guide.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+            const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "preview-guide.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
             try save(job, name, todo.size.wide, todo.size.high);
             try say(.{ .preview = .{ .id = r.id, .item = 1, .path = name } });
         }
@@ -1318,14 +1320,14 @@ fn look(job: *Job, m: *const media.Model) !void {
     }
     std.debug.print("image_engine: {s} in {d} ms, at most {d} MB\n", .{ m.id, (now() - from) / std.time.ns_per_ms, w.peak >> 20 });
     var path: [2048]u8 = undefined;
-    const name = std.fmt.bufPrint(&path, "{s}\\1.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
+    const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "1.png", .{r.out}) catch return job.refuse(.internal, "The folder's name is too long.");
     try save(job, name, own.wide, own.high);
     if (said.end != 0) try say(.{ .note = .{ .id = r.id, .text = said.buffered() } });
     try say(.{ .result = .{ .id = r.id, .item = 1, .kind = .image, .path = name } });
 }
 fn part(job: *const Job, folder: []const u8, comptime name: []const u8) !Map {
     var full: [4400]u8 = undefined;
-    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const path = std.fmt.bufPrint(&full, "{s}" ++ sep ++ "{s}", .{ folder, name }) catch return job.refuse(.internal, "The folder's name is too long.");
     return gen.mapFile(io, path) catch |err| return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, if (err == error.FileNotFound) "The model's file " ++ name ++ " is missing." else "The model's file " ++ name ++ " can not be read.");
 }
 fn lookFailed(job: *const Job, err: anyerror) anyerror {
@@ -1539,13 +1541,13 @@ fn grow(job: *const Job, in: []const u8, from: Size, to: Size, way: Way) !void {
     for (out) |*x| x.* = std.math.clamp(x.*, -1, 1);
 }
 
-const faces_file = "faces\\face_detection_yunet_2023mar.onnx";
+const faces_file = "faces" ++ sep ++ "face_detection_yunet_2023mar.onnx";
 /// Opens the net that finds faces, once.
 fn facesReady(job: *const Job, m: *const media.Model) !void {
     if (Static.net_ready) return;
     var room: [4200]u8 = undefined;
     var full: [4400]u8 = undefined;
-    const path = std.fmt.bufPrint(&full, "{s}\\{s}", .{ try folderOf(job, m, &room), faces_file }) catch return job.refuse(.internal, "The folder's name is too long.");
+    const path = std.fmt.bufPrint(&full, "{s}" ++ sep ++ "{s}", .{ try folderOf(job, m, &room), faces_file }) catch return job.refuse(.internal, "The folder's name is too long.");
     var map = gen.mapFile(io, path) catch |err| return job.refuse(if (err == error.FileNotFound) .model_missing else .model_invalid, if (err == error.FileNotFound) "The file " ++ faces_file ++ " is missing; faces are found with it." else "The file " ++ faces_file ++ " can not be read.");
     defer map.destroy(io);
     if (map.memory.len > Static.net_bytes.len) return job.refuse(.model_invalid, "The file " ++ faces_file ++ " is of another kind.");
@@ -1713,7 +1715,7 @@ fn make(job: *Job, todo: *const Work) !void {
         }
         if (todo.faces) try fixFaces(job, todo, wish, size, &drawn, i + 1 == r.count);
         var path: [2048]u8 = undefined;
-        const name = std.fmt.bufPrint(&path, "{s}\\{d}.png", .{ r.out, item }) catch return job.refuse(.internal, "The folder's name is too long.");
+        const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "{d}.png", .{ r.out, item }) catch return job.refuse(.internal, "The folder's name is too long.");
         try save(job, name, size.wide, size.high);
         try say(.{ .result = .{ .id = r.id, .item = item, .kind = .image, .path = name, .seed = wish.seed } });
     }
@@ -1778,7 +1780,7 @@ fn draw(job: *Job, wish: limits.Wish, drawn: *Drawn) !void {
         }
         if (r.preview and drawn.done < all) {
             const g = line.glance(&Static.rgba);
-            const name = std.fmt.bufPrint(&path, "{s}\\preview-{d}-{d:0>2}.png", .{ r.out, item, drawn.done }) catch return job.refuse(.internal, "The folder's name is too long.");
+            const name = std.fmt.bufPrint(&path, "{s}" ++ sep ++ "preview-{d}-{d:0>2}.png", .{ r.out, item, drawn.done }) catch return job.refuse(.internal, "The folder's name is too long.");
             try save(job, name, g.wide, g.high);
             try say(.{ .preview = .{ .id = r.id, .item = item, .path = name } });
         }
@@ -1845,6 +1847,10 @@ extern "kernel32" fn GetModuleFileNameW(?*anyopaque, [*]u16, u32) callconv(.wina
 
 /// The program's own path with another end.
 fn besideProgram(out: []u8) ![]const u8 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        var own: [std.fs.max_path_bytes]u8 = undefined;
+        return std.fmt.bufPrint(out, "{s}.media.json", .{own[0..try std.process.executablePath(io, &own)]});
+    }
     var wide: [1024]u16 = undefined;
     const n = GetModuleFileNameW(null, &wide, wide.len);
     if (n == 0 or n == wide.len) return error.NoPath;
@@ -1892,7 +1898,7 @@ pub fn main(init: std.process.Init) !u8 {
         try fail(null, .internal, "The engine's description can not be read.");
         return 1;
     };
-    const half = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const half = @import("task_pool").fast() orelse @max(1, (std.Thread.getCpuCount() catch 2) / 2);
     const usual: usize = if (on_processor) 16 else 8;
     try pool.start(@min(if (threads != 0) threads else usual, half, 16));
     defer pool.stop();

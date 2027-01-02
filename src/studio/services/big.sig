@@ -2,6 +2,7 @@
 //! use, then kept until the program ends. A `Big` in a state costs one
 //! pointer until then. The size is fixed and known; nothing is allocated twice.
 const std = @import("std");
+const mac = @import("builtin").os.tag == .macos;
 
 /// Told how many megabytes there were none of; it ends the program. An app
 /// with a window sets one that says so to its user.
@@ -18,9 +19,9 @@ pub fn Big(comptime T: type) type {
 
         pub fn get(b: *@This()) *T {
             if (b.at.load(.acquire)) |p| return p;
-            const p: *T = @ptrCast(@alignCast(VirtualAlloc(null, @sizeOf(T), 0x3000, 4) orelse short(@sizeOf(T) >> 20)));
+            const p: *T = @ptrCast(@alignCast(take(@sizeOf(T)) orelse short(@sizeOf(T) >> 20)));
             const other = b.at.cmpxchgStrong(null, p, .acq_rel, .acquire) orelse return p;
-            _ = VirtualFree(p, 0, 0x8000);
+            give(p, @sizeOf(T));
             return other.?;
         }
         /// Without asking for memory: null when it was never used.
@@ -28,6 +29,15 @@ pub fn Big(comptime T: type) type {
             return b.at.load(.acquire);
         }
     };
+}
+/// Whole pages, all zero, for reading and writing.
+fn take(size: usize) ?*anyopaque {
+    if (mac) return (std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return null).ptr;
+    return VirtualAlloc(null, size, 0x3000, 4);
+}
+fn give(at: *anyopaque, size: usize) void {
+    if (mac) return std.posix.munmap(@as([*]align(std.heap.page_size_min) const u8, @ptrCast(@alignCast(at)))[0..size]);
+    _ = VirtualFree(at, 0, 0x8000);
 }
 extern "kernel32" fn VirtualAlloc(at: ?*anyopaque, size: usize, kind: u32, protect: u32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn VirtualFree(at: *anyopaque, size: usize, kind: u32) callconv(.winapi) i32;

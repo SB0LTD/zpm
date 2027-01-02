@@ -12,6 +12,8 @@
 //! memory at its beginning and gives it back at its end; what stays is the
 //! files and the list of words.
 const std = @import("std");
+/// Between folders and files.
+const sep = std.fs.path.sep_str;
 const media = @import("media_protocol");
 const sound = @import("sound_gen");
 const engine = @import("sound_engine.sig");
@@ -199,8 +201,8 @@ fn ready(job: *Job, which: usize) !void {
     const from = engine.now();
     var bytes: [6][]const u8 = undefined;
     try engine.openFiles(job, try engine.folderOf(job, which), &.{
-        "Qwen3-Embedding-0.6B\\tokenizer.json", "Qwen3-Embedding-0.6B\\model.safetensors",       "acestep-v15-turbo\\model.safetensors",
-        "acestep-v15-turbo\\silence_latent.pt", "vae\\diffusion_pytorch_model.safetensors", "acestep-5Hz-lm-0.6B\\model.safetensors",
+        "Qwen3-Embedding-0.6B" ++ sep ++ "tokenizer.json", "Qwen3-Embedding-0.6B" ++ sep ++ "model.safetensors",       "acestep-v15-turbo" ++ sep ++ "model.safetensors",
+        "acestep-v15-turbo" ++ sep ++ "silence_latent.pt", "vae" ++ sep ++ "diffusion_pytorch_model.safetensors", "acestep-5Hz-lm-0.6B" ++ sep ++ "model.safetensors",
     }, &bytes);
     try say(.{ .loading = .{ .fraction = 0 } });
     maker.open(.{ .tokenizer = bytes[0], .reader = bytes[1], .painter = bytes[2], .silence = bytes[3], .coder = bytes[4], .planner = bytes[5] }) catch |err| return failed(job, err, 0);

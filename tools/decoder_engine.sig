@@ -52,6 +52,14 @@
 //!                        It works on the processor and takes about 1.4 GB of
 //!                        system memory; a WAVE file is then a part of a
 //!                        message, see `Picture` in engine_protocol.sig
+//!   --eyes PATH|none     the vision file (mmproj) that lets Qwen3.5 see:
+//!                        PNG, JPEG, WebP and BMP files are then parts of a
+//!                        message. Without it the first mmproj*.gguf in the
+//!                        model's folder that suits the model is taken; none
+//!                        takes none. --vision is the same. It works on the
+//!                        processor with the threads of --threads
+//!   --picture-tokens N   most tokens of one picture, 64 to 4096 (a quarter of
+//!                        the context, at most 1024: a megapixel)
 //!   --load WAY           mapped, read or locked: the weights the processor
 //!                        needs stay in the file's pages, are copied, or are
 //!                        held in memory (mapped)
@@ -103,6 +111,7 @@ var server: Server = undefined;
 var it: engine.Engine = .{};
 var small: engine.Engine = .{};
 var ears: decoder.ears.Ears = undefined;
+var eyes: decoder.eyes.Eyes = undefined;
 var codec: engine.Codec = .{ .text = &it.text };
 var host: stdio.Host = undefined;
 var line: [64 << 10]u8 = undefined;
@@ -159,11 +168,12 @@ pub fn main(init: std.process.Init) !u8 {
     var adapters: usize = 0;
     var draft: engine.Options.Draft = .{ .engine = &small, .path = "" };
     var way: decoder.blocks.Way = .{};
-    var options: engine.Options = .{ .threads = @min(8, std.Thread.getCpuCount() catch 1) };
+    var sight: decoder.eyes.Eyes.Options = .{};
+    var options: engine.Options = .{ .threads = @min(8, decoder.fast() orelse (std.Thread.getCpuCount() catch 1)) };
     var args = process.Argv_Iterator.init(init.minimal.args.vector, &Given.argument);
     _ = try args.next();
     while (try args.next()) |name| {
-        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
+        const Option = enum { model, context, parallel, threads, card, cards, @"card-shares", @"each-layer", @"meet-in-memory", @"card-layers", @"experts-on-processor", @"cache-type", batch, @"shared-batch", lora, @"lora-strength", template, @"check-template", @"show-template", load, round, @"cache-dir", @"cache-disk", @"look-up", draft, hearing, eyes, vision, @"picture-tokens", @"draft-card-layers", @"draft-cache-type", guesses, @"guess-always", block, @"block-rounds", @"block-sure", exact };
         if (!std.mem.startsWith(u8, name, "--")) wrong("an option begins with --");
         const option = std.meta.stringToEnum(Option, name[2..]) orelse wrong("unknown option");
         if (option == .exact) {
@@ -197,7 +207,7 @@ pub fn main(init: std.process.Init) !u8 {
             .parallel => options.slots = Given.number(value, "--parallel"),
             .threads => options.threads = Given.number(value, "--threads"),
             .card => options.card = @as(u64, Given.number(value, "--card")) << 20,
-            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and Windows' number"),
+            .cards => options.cards.readNames(value) catch wrong("--cards takes up to 8 numbers of cards with commas between them, or luid: and the system's number"),
             .@"card-shares" => options.cards.readShares(value) catch wrong("--card-shares takes numbers with commas between them that are not all 0"),
             .@"card-layers" => options.card_layers = Given.number(value, "--card-layers"),
             .@"experts-on-processor" => options.experts_here = Given.number(value, "--experts-on-processor"),
@@ -224,6 +234,14 @@ pub fn main(init: std.process.Init) !u8 {
             .@"cache-dir" => options.shelf = Given.keep(value),
             .@"cache-disk" => options.shelf_bytes = @as(u64, Given.number(value, "--cache-disk")) << 20,
             .hearing => options.hearing = .{ .ears = &ears, .path = Given.keep(value) },
+            .eyes, .vision => {
+                sight.off = std.mem.eql(u8, value, "none");
+                sight.path = if (sight.off) null else Given.keep(value);
+            },
+            .@"picture-tokens" => {
+                sight.tokens = Given.number(value, "--picture-tokens");
+                if (sight.tokens < decoder.eyes.least_tokens or sight.tokens > decoder.eyes.most_tokens) wrong("--picture-tokens is from 64 to 4096");
+            },
             .draft => draft.path = Given.keep(value),
             .@"draft-card-layers" => draft.card_layers = Given.number(value, "--draft-card-layers"),
             .@"draft-cache-type" => draft.kind = std.meta.stringToEnum(@TypeOf(draft.kind), value) orelse wrong("--draft-cache-type is f16, q8 or q4"),
@@ -244,6 +262,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     options.blocks = way;
+    options.seeing = .{ .eyes = &eyes, .how = sight };
     if (draft.path.len > 0) options.draft = draft;
     if (options.ahead < 1 or options.ahead > decoder.guess.most) wrong("--guesses is from 1 to 16");
     if (!options.cards.fits()) wrong("--card-shares needs a number for each of --cards");
@@ -298,14 +317,14 @@ fn ready(options: *const engine.Options) protocol.Ready {
     const plan = &it.decoder.plan;
     const card = &it.card;
     const thinks = it.chat.thinks();
-    const cache = card.layers() * plan.slots * it.decoder.shape.slotBytes();
+    const cache = card.memoryBytes();
     const made = it.made.bytes.len > 0;
     const in_blocks = it.blocks != null;
     var out: protocol.Ready = .{
         .model = m.name,
         .context = @intCast(plan.context),
         .load_ms = 0,
-        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks and !in_blocks, .presence_penalty = true, .forms = !in_blocks, .hearing = it.ears != null },
+        .features = .{ .cancel = true, .sampling = true, .thinking = thinks, .tools = it.chat.usesTools(), .thinking_budget = thinks and !in_blocks, .presence_penalty = true, .forms = !in_blocks, .hearing = it.ears != null, .vision = it.eyes != null },
         .parallel = @intCast(plan.slots),
         .model_context = std.math.lossyCast(u32, m.context),
         .layers = @intCast(m.layers.len),
@@ -328,7 +347,7 @@ fn ready(options: *const engine.Options) protocol.Ready {
     for (it.adapters[0..it.adapter_count]) |*a| _ = out.adapters.add(.{ .name = a.name(), .strength = a.strength });
 
     if (card.count > 1) for (card.parts[0..card.count]) |*p| {
-        const read = p.layers.len * plan.slots * p.shape.slotBytes();
+        const read = p.memoryBytes();
         _ = out.cards.add(.{ .name = p.card.label(), .layers = @intCast(p.layers.len), .mb = .{ .weights = megabytes(p.used - p.work -| read), .cache = megabytes(read), .work = megabytes(p.work) } });
     };
     for (card.idle[0..card.idle_count]) |*x| _ = out.notes.add(.{ .code = "card_not_used", .value = .{ .name = x.label() }, .reason = x.why });
@@ -344,11 +363,14 @@ fn ready(options: *const engine.Options) protocol.Ready {
     }
     if (plan.context < options.context / plan.block * plan.block) _ = out.notes.add(.{ .code = "context_cut", .value = .{ .number = plan.context }, .reason = "the model was made for this many tokens" });
     if (it.own_template) _ = out.notes.add(.{ .code = "template_replaced", .value = .{ .name = "voxtral" }, .reason = "the template in the model's file knows nothing of recordings" });
+    if (it.no_eyes.len > 0) _ = out.notes.add(.{ .code = "vision_not_used", .value = .{ .number = 0 }, .reason = it.no_eyes });
     if (it.slowType()) |label| _ = out.notes.add(.{ .code = "slow_weights", .value = .{ .name = label }, .reason = "this type is slow on the processor" });
     if (it.decoder.batch < options.batch / plan.block * plan.block and options.batch != (engine.Options{}).batch) _ = out.notes.add(.{ .code = "batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "more tokens can not be read at once" });
     if (options.shared_batch > it.decoder.batch) _ = out.notes.add(.{ .code = "shared_batch_cut", .value = .{ .number = it.decoder.batch }, .reason = "it is no more than what is read at once" });
     if (in_blocks and (options.look_up or options.draft != null)) {
         _ = out.notes.add(.{ .code = "guesses_not_used", .value = .{ .number = plan.block }, .reason = "it is a diffusion model, which writes so many tokens at once: there is nothing to guess" });
+    } else if (m.stateful() and (options.look_up or options.draft != null)) {
+        _ = out.notes.add(.{ .code = "guesses_not_used", .value = .{ .number = 0 }, .reason = "its layers carry states, which can not take a wrong guess back" });
     } else if ((options.look_up or options.draft != null) and plan.ahead < options.ahead) _ = out.notes.add(.{ .code = "guesses_cut", .value = .{ .number = plan.ahead }, .reason = "so many answers at once leave room for no more" });
     const way = options.blocks.?;
     if (!in_blocks and (way.length > 0 or way.rounds > 0)) _ = out.notes.add(.{ .code = "blocks_not_used", .value = .{ .number = way.length }, .reason = "only diffusion models fill in blocks of tokens" });
@@ -368,8 +390,9 @@ fn layoutOf() protocol.Layout {
     S.columns[layers] = 'h';
     var n: usize = 0;
     for (Server.opsOf(m), 0..) |op, i| n += (std.fmt.bufPrint(S.names[n..], "{s}{s}", .{ if (i == 0) "" else ",", @tagName(op) }) catch unreachable).len;
-    // With a piece of every layer on each card none has all heads.
-    const heads = !it.card.each_layer;
+    // With a piece of every layer on each card none has all heads, and layers
+    // that carry a state do not look back at places.
+    const heads = !it.card.each_layer and !m.stateful();
     return .{
         .columns = S.columns[0 .. layers + 1],
         .ops = S.names[0..n],
