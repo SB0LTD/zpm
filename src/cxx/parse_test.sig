@@ -165,6 +165,10 @@ test "scopes and lookup by arguments" {
     );
     try bad("namespace a { int f(int); } int x = f(1);", "f");
     try bad("namespace a { int n; } namespace b { int n; } using namespace a; using namespace b; int x = n;", "");
+    try good("namespace a { typedef long o; struct q {}; typedef q r; } using namespace a; typedef a::o o; typedef a::r r; o f(o x) { return x; } int h(r) { return sizeof(o); }");
+    try bad("namespace a { typedef long o; } using namespace a; typedef int o; o f();", "");
+    try good("inline void *operator new(unsigned long, void *p) { return p; } struct alignas(64) C { int x; C(); }; C *m(void *p) { return new (p) C; }");
+    try good("template <class T> struct M { T a[4]; void f() { ::new (&a[1]) T(); } }; inline void *operator new(unsigned long, void *p) { return p; } void g(M<long> &m) { m.f(); }");
 }
 
 test "classes" {

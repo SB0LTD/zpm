@@ -202,10 +202,19 @@ fn compoundRest(p: *Parser, where: u32) Error!u32 {
 
 /// A statement with a scope of its own, as the branches of `if` are.
 fn inner(p: *Parser) Error!u32 {
+    const u = p.u;
     const saved = p.scope;
     defer p.scope = saved;
-    p.scope = try p.u.newScope(.block, p.scope, none);
-    return statement(p);
+    p.scope = try u.newScope(.block, p.scope, none);
+    const where = p.loc();
+    const s = try statement(p);
+    // What it declares without braces ends with it as well: `if (x) Lock l(m);`.
+    var last = s;
+    while (true) switch (u.tree(last).op) {
+        .label, .case, .default => last = u.tree(last).c,
+        .decl_stmt => return p.make(.{ .op = .compound, .b = try u.makeList(&.{s}), .loc = where }),
+        else => return s,
+    };
 }
 
 /// Whether what stands here is a declaration. What could be both is one.

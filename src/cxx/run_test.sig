@@ -1436,6 +1436,21 @@ fn refusedAt(src: []const u8, part: []const u8, s: Setting) !void {
 
 test "numbers, loops and calls" {
     try runs("int main() { return 0; }", &.{});
+    // A declaration without braces lives as long as its branch or round.
+    try runs(
+        \\extern "C" void note(int);
+        \\struct L { int n; explicit L(int k) : n(k) { note(k); } ~L() { note(-n); } };
+        \\int main(int c, char **) {
+        \\  if (0) L a(1);
+        \\  if (c < 0) L b(2); else L d(3);
+        \\  for (int i = 4; i < 6; i++) L e(i);
+        \\  while (c < 0) L f(6);
+        \\  do L g(7); while (0);
+        \\  switch (c) default: L h(8);
+        \\  note(9);
+        \\  return 0;
+        \\}
+    , &.{ 3, -3, 4, -4, 5, -5, 7, -7, 8, -8, 9 });
     try runs(
         \\int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
         \\long sum(int n) { long s = 0; for (int i = 0; i < n; i++) s += i; return s; }

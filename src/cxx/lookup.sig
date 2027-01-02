@@ -167,12 +167,22 @@ fn isMixed(u: *const Unit, xs: []const u32) bool {
     return false;
 }
 
+/// Declarations of one type in several namespaces are one entity ([namespace.udir]): one of them stays.
+fn sameType(u: *Unit, mark: u32) bool {
+    const xs = u.stack.from(mark);
+    const ty = u.decl(u.target_of(xs[0])).ty;
+    if (ty == types.no_type) return false;
+    for (xs) |x| if (!u.isType(x) or u.decl(u.target_of(x)).ty != ty) return false;
+    u.stack.len = mark + 1;
+    return true;
+}
+
 /// `space::name`
 pub fn inNamespace(u: *Unit, s: u32, name: Sym, limit: u32, filter: Filter) Error!Found {
     var f: Found = .{ .mark = u.stack.len, .scope = s };
     var seen: Visited = .{};
     _ = try inSpace(u, s, name, limit, filter, f.mark, &seen);
-    f.ambiguous = isMixed(u, f.items(u));
+    f.ambiguous = isMixed(u, f.items(u)) and !sameType(u, f.mark);
     return f;
 }
 
@@ -284,7 +294,7 @@ pub fn unqualified(u: *Unit, from: u32, name: Sym, limit: u32, filter: Filter) E
             if ((d.at == s or isInlineIn(u, d.at, s)) and try withInline(u, d.space, name, limit, filter, f.mark)) found = true;
         };
         if (found) {
-            f.ambiguous = isMixed(u, f.items(u));
+            f.ambiguous = isMixed(u, f.items(u)) and !sameType(u, f.mark);
             return f;
         }
     }

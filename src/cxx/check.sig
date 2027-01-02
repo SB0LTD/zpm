@@ -1810,7 +1810,8 @@ pub fn allocationFunctions(p: *Parser, spelled: []const u8, c: ?u32, is_global: 
         _ = try lookup.inClass(u, k, s, .any);
         if (u.stack.len != mark) return;
     };
-    _ = try lookup.inNamespace(u, unit.Unit.global, s, p.limit, .any);
+    // Also what is declared behind the template that has the `new`, as with GCC and Clang.
+    _ = try lookup.inNamespace(u, unit.Unit.global, s, lookup.no_limit, .any);
 }
 
 fn isAllocation(s: []const u8) bool {
@@ -1924,9 +1925,12 @@ fn new(p: *Parser, x: *const Tree) Error!Tree {
         var k: usize = 1;
         if (z.alignment > most) {
             const d = if (u.std_scope == none) none else u.named(u.std_scope, u.known.align_val_t);
-            if (d == none) return p.failAt(x.loc, "new for this alignment needs <new>", none);
-            args[1] = try exprs.integer(p, x.loc, z.alignment, u.decl(d).ty);
-            k = 2;
+            // Without <new> nobody can have declared one that takes an alignment.
+            if (d == none and placed.len == 0) return p.failAt(x.loc, "new for this alignment needs <new>", none);
+            if (d != none) {
+                args[1] = try exprs.integer(p, x.loc, z.alignment, u.decl(d).ty);
+                k = 2;
+            }
         }
         for (placed, args[k..][0..placed.len]) |a, *b| b.* = a;
         // [expr.new]: one of a class may know nothing of alignments.
