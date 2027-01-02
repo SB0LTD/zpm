@@ -2568,6 +2568,7 @@ pub const Lower = struct {
         // Data of a DLL: the linker has a word with its address.
         if (l.m.isImported(g)) return .{ .p = try l.load(l.ptr, .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symNamed(try l.m.importOf(g), false) }) }, false) };
         if (g.thread_local and l.m.hasThreads()) return .{ .p = try l.threadLocal(g) };
+        if (l.m.mayBeImported(g)) return .{ .p = try l.load(l.ptr, .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pointerTo(g) }) }, false) };
         return .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.symOf(g) }) };
     }
     /// Static variable `d` as the program sees it: it has begun, and a reference is what it refers to.

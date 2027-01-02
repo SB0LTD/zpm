@@ -1118,6 +1118,18 @@ pub const Module = struct {
         try m.need(g);
         return m.kept(try m.fmtText("__imp_{s}", .{g.link}));
     }
+    /// Whether `g` can be data of a DLL although nothing says so, as MinGW allows. Its address may not fit
+    /// into an instruction then: the code takes it from a word, `pointerTo`, which the C library fills in
+    /// before the program starts. With 32 bits every address fits.
+    pub fn mayBeImported(m: *const Module, g: *const Global) bool {
+        return m.format == .coff and m.wordSize() == 8 and m.u.target.os == .windows and !m.u.target.msvc() and
+            g.kind == .variable and !g.defined and !g.thread_local and g.visibility != .hidden and g.binding != .local;
+    }
+    const pointer_prefix = ".refptr.";
+    pub fn pointerTo(m: *Module, g: *Global) Error!u32 {
+        try m.need(g);
+        return m.symNamed(try m.kept(try m.fmtText(pointer_prefix ++ "{s}", .{g.link})), false);
+    }
     fn threadWrapper(m: *Module, d: u32) Error!*Global {
         const key = keyOf(.thread_wrapper, d, 0);
         if (m.known.get(key)) |g| return m.globals.at(g);
@@ -2350,6 +2362,13 @@ pub const Module = struct {
                     for (m.u.text(s)) |c| try m.print("{s}{c}", .{ if (c == '"' or c == '\\') "\\" else "", c });
                     try m.print("\"\n", .{});
                 };
+                for (0..m.syms.len) |i| {
+                    const x = m.syms.at(@intCast(i)).*;
+                    if (x.kind != .direct or !std.mem.startsWith(u8, x.link, pointer_prefix)) continue;
+                    try m.print("\t.section {s},\"dr\",discard,{s}\n\t.globl {s}\n\t.p2align 3\n{s}:\n\t.quad {s}\n", .{
+                        try m.quoted(try m.fmtText(".rdata${s}", .{x.link})), x.text, x.text, x.text, try m.quoted(x.link[pointer_prefix.len..]),
+                    });
+                }
                 if (m.has_threads) try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" /INCLUDE:{s}\"\n", .{if (m.arch == .x86) "___dyn_tls_init@12" else "__dyn_tls_init"});
             },
         }

@@ -1591,7 +1591,7 @@ pub const Runner = struct {
                     const y: f128 = if (isUnsigned128(p, from)) @floatFromInt(@as(u128, @bitCast(x))) else @floatFromInt(x);
                     return .{ .real = r.round(to, y) };
                 }
-                if (t.kind(to) == .pointer and x == 0) return .{ .address = .{} };
+                if ((t.kind(to) == .pointer or t.kind(to) == .nullptr) and x == 0) return .{ .address = .{} };
             },
             .real => |x| {
                 if (t.isFloat(to)) return .{ .real = r.round(to, x) };
