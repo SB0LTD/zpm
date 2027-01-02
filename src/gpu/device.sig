@@ -299,7 +299,14 @@ test "device: barriers only where a dispatch meets what came before" {
 /// A Binary placed in device memory.
 /// A loaded kernel. `label`: a name for logs (the kernel's), the caller's
 /// to set; loaders leave it empty.
-pub const Program = struct { bin: Binary, code: Buffer, label: []const u8 = "" };
+pub const Program = struct {
+    bin: Binary,
+    code: Buffer,
+    label: []const u8 = "",
+    /// Where a copy of the code runs from instead, or 0
+    /// (nvidia_device.Adapter.keepNear: the GPU's own memory).
+    near: u64 = 0,
+};
 
 pub const Dispatch = struct {
     prog: *const Program,
