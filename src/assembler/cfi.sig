@@ -104,7 +104,7 @@ fn register(a: *Asm, l: *Lex) Error!u32 {
         .riscv64, .riscv32 => riscv.dwarf(w),
         .s390x => s390x.dwarf(w),
         .mips, .mipsel, .mips64, .mips64el => mips.dwarf(w, a.arch().is64()),
-        .loongarch64 => loongarch.dwarf(w),
+        .loongarch64, .loongarch32 => loongarch.dwarf(w),
         .arm, .thumb => arm.dwarf(a, w),
         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dwarf(w),
         .sparc64, .sparc => sparc64.dwarf(w),
@@ -133,7 +133,7 @@ pub fn directive(a: *Asm, w: []const u8, l: *Lex) Error!void {
                 .x86 => 8,
                 .aarch64 => 30,
                 .arm, .thumb => 14,
-                .riscv64, .riscv32, .loongarch64 => 1,
+                .riscv64, .riscv32, .loongarch64, .loongarch32 => 1,
                 .s390x => 14,
                 .mips, .mipsel, .mips64, .mips64el => 31,
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => 65,
@@ -341,7 +341,7 @@ fn table(a: *Asm, eh: bool) Error!void {
                 .riscv64, .riscv32 => try a.bytes(&.{ 0x0c, 2, 0 }),
                 .s390x => try a.bytes(&.{ 0x0c, 15, 0xa0, 1 }), // CFA = r15 + 160
                 .mips, .mipsel, .mips64, .mips64el => try a.bytes(&.{ 0x0c, 29, 0 }),
-                .loongarch64 => try a.bytes(&.{ 0x0c, 3, 0 }),
+                .loongarch64, .loongarch32 => try a.bytes(&.{ 0x0c, 3, 0 }),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try a.bytes(&.{ 0x0c, 1, 0 }),
                 .sparc64 => try a.bytes(&.{ 0x0c, 14, 0xff, 0x0f }), // CFA = %sp + 2047
                 .sparc => try a.bytes(&.{ 0x0c, 14, 0 }),

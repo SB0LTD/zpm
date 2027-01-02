@@ -1011,7 +1011,7 @@ pub const Asm = struct {
             .riscv64, .riscv32 => try riscv.instruction(a, w, l),
             .s390x => try s390x.instruction(a, w, l),
             .mips, .mipsel, .mips64, .mips64el => try mips.instruction(a, w, l),
-            .loongarch64 => try loongarch.instruction(a, w, l),
+            .loongarch64, .loongarch32 => try loongarch.instruction(a, w, l),
             .arm, .thumb => try arm.instruction(a, w, l),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.instruction(a, w, l),
             .sparc64, .sparc => try sparc64.instruction(a, w, l),
@@ -2377,7 +2377,7 @@ pub const Asm = struct {
                         .riscv64, .riscv32 => riscv.nops(b, a.rv_compressed),
                         .s390x => s390x.nops(b),
                         .mips, .mipsel, .mips64, .mips64el => @memset(b, 0),
-                        .loongarch64 => loongarch.nops(b),
+                        .loongarch64, .loongarch32 => loongarch.nops(b),
                         .arm, .thumb => arm.nops(b, f.cc != 0, a.codeOrder()),
                         .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.nops(b, a.target.isBig()),
                         .sparc64, .sparc => sparc64.nops(b),
@@ -2574,7 +2574,7 @@ pub const Asm = struct {
             .riscv64, .riscv32 => try riscv.relocation(a, kind, v.mod),
             .s390x => try s390x.relocation(a, kind, v.mod),
             .mips, .mipsel, .mips64, .mips64el => try mips.relocation(a, kind, v.mod),
-            .loongarch64 => try loongarch.relocation(a, kind, v.mod),
+            .loongarch64, .loongarch32 => try loongarch.relocation(a, kind, v.mod),
             .arm, .thumb => try arm.relocation(a, kind, v.mod, a.aux_now),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.relocation(a, kind, v.mod),
             .sparc64, .sparc => try sparc64.relocation(a, kind, v.mod, a.aux_now),
@@ -2592,7 +2592,7 @@ pub const Asm = struct {
             .riscv64, .riscv32 => riscv.dataReloc(a, kind, mod),
             .s390x => s390x.dataReloc(a, kind, mod),
             .mips, .mipsel, .mips64, .mips64el => mips.dataReloc(a, kind, mod),
-            .loongarch64 => loongarch.dataReloc(a, kind, mod),
+            .loongarch64, .loongarch32 => loongarch.dataReloc(a, kind, mod),
             .arm, .thumb => arm.dataReloc(a, kind, mod),
             .powerpc64, .powerpc64le, .powerpc, .powerpcle => powerpc.dataReloc(a, kind, mod),
             .sparc64, .sparc => sparc64.dataReloc(a, kind, mod),
@@ -2728,7 +2728,7 @@ pub const Asm = struct {
                 .riscv64, .riscv32 => try riscv.patch(a, f, b, x, mod),
                 .s390x => try s390x.patch(a, f, b, x, mod),
                 .mips, .mipsel, .mips64, .mips64el => try mips.patch(a, f, b, x, mod),
-                .loongarch64 => try loongarch.patch(a, f, b, x, mod),
+                .loongarch64, .loongarch32 => try loongarch.patch(a, f, b, x, mod),
                 .arm, .thumb => try arm.patch(a, f, b, x, mod),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => try powerpc.patch(a, f, b, x, mod),
                 .sparc64, .sparc => try sparc64.patch(a, f, b, x, mod),
@@ -2901,7 +2901,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
         .arena = .{ .buf = mem },
         .diag = diag,
         .comment = switch (t.arch) {
-            .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .s390x => '#',
+            .x86_64, .x86, .riscv64, .riscv32, .loongarch64, .loongarch32, .s390x => '#',
             .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .powerpc, .powerpcle => '#',
             .sparc64, .sparc => '!',
             .avr => ';',
@@ -2926,7 +2926,7 @@ pub fn init(o: types.Options, mem: []align(16) u8, diag: *types.Diag) Error!Asm 
             a.flags |= 6;
         }
     }
-    if (t.format != .elf and (t.arch.isRiscv() or t.arch == .loongarch64)) return a.unsupported("this processor has only ELF", .{});
+    if (t.format != .elf and (t.arch.isRiscv() or t.arch.isLoong())) return a.unsupported("this processor has only ELF", .{});
     if (t.format != .elf and t.arch.isArm32()) return a.unsupported("32-bit ARM has only ELF", .{});
     if (t.format != .elf and t.arch.isPpc()) return a.unsupported("PowerPC has only ELF", .{});
     if (t.format != .elf and t.arch.isSparc()) return a.unsupported("SPARC has only ELF", .{});

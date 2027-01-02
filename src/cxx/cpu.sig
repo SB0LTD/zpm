@@ -20,7 +20,7 @@ pub fn threadPointer(arch: Arch) ?[]const u8 {
         .x86 => "\tmovl %gs:0, %eax\n",
         .aarch64 => "\tmrs x0, tpidr_el0\n",
         .riscv64, .riscv32 => "\tmv a0, tp\n",
-        .loongarch64 => "\tmove $a0, $tp\n",
+        .loongarch64, .loongarch32 => "\tmove $a0, $tp\n",
         .mips, .mipsel, .mips64, .mips64el => "\trdhwr $4, $29\n",
         .powerpc64, .powerpc64le => "\tmr 3, 13\n",
         .powerpc => "\tmr 3, 2\n",
@@ -96,7 +96,7 @@ pub fn landing(a: Arch) [2]u8 {
         // No unwinder comes there.
         .avr, .bpfel, .bpfeb => .{ 0, 1 },
         .riscv64, .riscv32 => .{ 10, 11 },
-        .loongarch64, .mips, .mipsel, .mips64, .mips64el => .{ 4, 5 },
+        .loongarch64, .loongarch32, .mips, .mipsel, .mips64, .mips64el => .{ 4, 5 },
         .powerpc, .powerpc64, .powerpc64le => .{ 3, 4 },
         .s390x => .{ 6, 7 },
         // %i0 and %i1.

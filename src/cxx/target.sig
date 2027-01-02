@@ -39,6 +39,7 @@ pub const Target = struct {
         riscv64,
         riscv32,
         loongarch64,
+        loongarch32,
         wasm32,
         mips,
         mipsel,
@@ -80,7 +81,7 @@ pub const Target = struct {
         /// Bytes of a pointer.
         pub fn word(a: Arch) u32 {
             return switch (a) {
-                .x86, .arm, .thumb, .riscv32, .wasm32, .mips, .mipsel, .powerpc, .sparc, .m68k => 4,
+                .x86, .arm, .thumb, .riscv32, .loongarch32, .wasm32, .mips, .mipsel, .powerpc, .sparc, .m68k => 4,
                 .avr => 2,
                 else => 8,
             };

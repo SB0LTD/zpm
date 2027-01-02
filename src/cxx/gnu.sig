@@ -718,7 +718,7 @@ pub fn code(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
                 .aarch64 => "\tbrk #0xf000\n",
                 .arm, .thumb => "\tbkpt #0\n",
                 .riscv64, .riscv32 => "\tebreak\n",
-                .loongarch64 => "\tbreak 0\n",
+                .loongarch64, .loongarch32 => "\tbreak 0\n",
                 .mips, .mipsel, .mips64, .mips64el => "\tbreak\n",
                 .powerpc, .powerpc64, .powerpc64le => "\ttrap\n",
                 .s390x => "\t.short 1\n",

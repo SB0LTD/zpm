@@ -83,7 +83,7 @@ pub fn number(target: types.Target, w: []const u8) ?u32 {
             .{ "R_SPARC_HI22", 9 },  .{ "R_SPARC_LO10", 12 },  .{ "R_SPARC_WPLT30", 18 }, .{ "R_SPARC_64", 32 },
             .{ "R_SPARC_JMP_IREL", 248 }, .{ "BFD_RELOC_32", 3 }, .{ "BFD_RELOC_64", 32 },
         },
-        .loongarch64 => &.{
+        .loongarch64, .loongarch32 => &.{
             .{ "R_LARCH_32", 1 },    .{ "R_LARCH_64", 2 },     .{ "R_LARCH_B16", 64 },   .{ "R_LARCH_B21", 65 },
             .{ "R_LARCH_B26", 66 },  .{ "R_LARCH_PCALA_HI20", 71 }, .{ "R_LARCH_PCALA_LO12", 72 }, .{ "R_LARCH_32_PCREL", 99 },
             .{ "R_LARCH_RELAX", 100 }, .{ "R_LARCH_ALIGN", 102 }, .{ "R_LARCH_CALL36", 110 }, .{ "BFD_RELOC_32", 1 },

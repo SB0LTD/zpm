@@ -177,7 +177,7 @@ pub fn parse(text: []const u8, arch: Arch, diag: *Diag) Error!Constraint {
                 .riscv64, .riscv32 => riscvLetter(a, text[i..]),
                 .s390x => zLetter(a, text[i..]),
                 .mips, .mipsel, .mips64, .mips64el => mipsLetter(a, text[i..]),
-                .loongarch64 => loongarchLetter(a, text[i..]),
+                .loongarch64, .loongarch32 => loongarchLetter(a, text[i..]),
                 .arm, .thumb => arm32Letter(a, text[i..], arch == .thumb),
                 .powerpc64, .powerpc64le, .powerpc, .powerpcle => ppcLetter(a, text[i..]),
                 .sparc64, .sparc => sparcLetter(a, text[i..]),
@@ -224,7 +224,7 @@ fn allGeneral(arch: Arch) u32 {
         // $0, $at, $26 to $29 have their uses.
         .mips, .mipsel, .mips64, .mips64el => 0xc3ff_fffc,
         // zero, tp, sp and r21
-        .loongarch64 => 0xffdf_fff2,
+        .loongarch64, .loongarch32 => 0xffdf_fff2,
         // Without sp and pc.
         .arm, .thumb => 0x5fff,
         // r1, r2 and r13 have a purpose of their own.
@@ -607,7 +607,7 @@ pub fn byName(name: []const u8, arch: Arch) ?Registers {
                 else => null,
             };
         },
-        .loongarch64 => {
+        .loongarch64, .loongarch32 => {
             const n = @import("loongarch.sig").dwarf(name) orelse return null;
             const bit = @as(u32, 1) << @intCast(n & 31);
             return if (n < 32) .{ .general = bit } else .{ .vector = bit };

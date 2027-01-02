@@ -60,7 +60,7 @@ the call and the function). `inline.sig` adds those of a body it copies when `Bo
 | `arm32_vector.sig` | the same for NEON on 32-bit ARM, by the names of ARM64 (`arm32_vector_sim.sig`: the few that ARM64 does not have) |
 | `wasm_vector.sig` | the same for WebAssembly, whose table is `wasm_asm.sig` (`wasm_vector_sim.sig`: what they do, for the tests) |
 | `machine.sig` | recipes: a function of a header (`arm_neon.h`, `wasm_simd128.h`) as a few of these instructions, written in its assembly label |
-| `loongarch64.sig` | LoongArch, 64 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
+| `loongarch64.sig` | LoongArch, 64 and 32 bits: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `loongarch64_asm.sig` | LoongArch: encoding and decoding |
 | `ppc64.sig` | PowerPC, 64 bits (ELFv2) and 32, either order of bytes: selection, atomics, frame, instructions, tail calls; a sink that lengthens branches. No vectors |
 | `ppc64_asm.sig` | PowerPC: encoding and decoding |
@@ -172,7 +172,7 @@ stack, and with random control-flow graphs of any shape.
 ## Not there yet
 
 - x86: vectors of 64 bytes, AMX, AVX10.2, AVX512-FP16, XOP.
-- LoongArch: vectors (LSX, LASX), 32 bits.
+- LoongArch: vectors (LSX, LASX).
 - PowerPC: vectors (AltiVec, VSX), the ELFv1 convention, SPE.
 - z/Architecture: vectors, operands in memory, 128-bit floats in registers.
 - 32-bit ARM: Thumb-1 (ARMv6-M, ARMv8-M baseline), big-endian, vectors.

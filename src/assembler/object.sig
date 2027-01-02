@@ -168,7 +168,7 @@ fn elf(out: *const Output, target: Target, w: *Writer) Error!void {
         .riscv64, .riscv32 => 243,
         .s390x => 22,
         .mips, .mipsel, .mips64, .mips64el => 8,
-        .loongarch64 => 258,
+        .loongarch64, .loongarch32 => 258,
         .powerpc64, .powerpc64le => 21,
         .powerpc, .powerpcle => 20,
         .sparc64 => 43,

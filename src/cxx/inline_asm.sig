@@ -1482,7 +1482,7 @@ fn waysText(l: *Lower, n: u32, r: []const u8) lower.Error![]const u8 {
             .aarch64, .arm => try l.format("{s}\tmov {s}, #{d}\n", .{ s, r, k }),
             .thumb => try l.format("{s}\tmovs {s}, #{d}\n", .{ s, r, k }),
             .riscv64, .riscv32, .powerpc, .powerpc64, .powerpc64le => try l.format("{s}\tli {s}, {d}\n", .{ s, r, k }),
-            .loongarch64 => try l.format("{s}\taddi.w {s}, $zero, {d}\n", .{ s, r, k }),
+            .loongarch64, .loongarch32 => try l.format("{s}\taddi.w {s}, $zero, {d}\n", .{ s, r, k }),
             .mips, .mipsel, .mips64, .mips64el => try l.format("{s}\taddiu {s}, $0, {d}\n", .{ s, r, k }),
             .sparc, .sparc64 => try l.format("{s}\tmov {d}, %{s}\n", .{ s, k, r }),
             .s390x => try l.format("{s}\tlghi %{s}, {d}\n", .{ s, r, k }),

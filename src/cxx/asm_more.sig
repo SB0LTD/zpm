@@ -25,6 +25,7 @@ pub fn archOf(a: Arch) ?assembler.Arch {
         .riscv64 => .riscv64,
         .riscv32 => .riscv32,
         .loongarch64 => .loongarch64,
+        .loongarch32 => .loongarch32,
         .mips => .mips,
         .mipsel => .mipsel,
         .mips64 => .mips64,
@@ -65,7 +66,7 @@ pub fn regName(a: Arch, loc: u32, buf: *[8]u8) error{Unsupported}![]const u8 {
         .x86 => if (gp) (if (x.n < 8) x86_names[x.n] else error.Unsupported) else print(buf, "xmm{d}", .{x.n}),
         .arm, .thumb => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
         .riscv64, .riscv32 => print(buf, "{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
-        .loongarch64 => print(buf, "${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+        .loongarch64, .loongarch32 => print(buf, "${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
         .mips, .mipsel, .mips64, .mips64el => if (gp) print(buf, "${d}", .{x.n}) else print(buf, "$f{d}", .{x.n}),
         // A plain number: the instruction says which kind.
         .powerpc, .powerpc64, .powerpc64le => print(buf, "{d}", .{x.n}),
@@ -93,7 +94,7 @@ fn address(a: Arch, p: []const u8, off: u32, buf: *[40]u8) error{Unsupported}![]
         .x86_64, .x86 => if (off == 0) std.fmt.bufPrint(buf, "(%{s})", .{p}) else std.fmt.bufPrint(buf, "{d}(%{s})", .{ off, p }),
         .aarch64, .arm, .thumb => if (off == 0) std.fmt.bufPrint(buf, "[{s}]", .{p}) else std.fmt.bufPrint(buf, "[{s}, #{d}]", .{ p, off }),
         .riscv64, .riscv32, .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "{d}({s})", .{ off, p }),
-        .loongarch64 => std.fmt.bufPrint(buf, "{s}, {d}", .{ p, off }),
+        .loongarch64, .loongarch32 => std.fmt.bufPrint(buf, "{s}, {d}", .{ p, off }),
         .s390x => std.fmt.bufPrint(buf, "{d}(%{s})", .{ off, p }),
         .sparc, .sparc64 => if (off == 0) std.fmt.bufPrint(buf, "[%{s}]", .{p}) else std.fmt.bufPrint(buf, "[%{s}+{d}]", .{ p, off }),
         .m68k => if (off == 0) std.fmt.bufPrint(buf, "(%{s})", .{p}) else std.fmt.bufPrint(buf, "({d},%{s})", .{ off, p }),
@@ -125,7 +126,7 @@ pub fn storeText(a: Arch, loc: u32, size: u32, to: u32, off: u32, buf: *[160]u8)
         // The name says whether it is a double, whatever is in it.
         .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "vstr" else "str", from, m }),
         .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "fsw" else "fsd") else if (wide) "sd" else "sw", from, m }),
-        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "fst.s" else "fst.d") else "st.d", from, m }),
+        .loongarch64, .loongarch32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "fst.s" else "fst.d") else if (wide) "st.d" else "st.w", from, m }),
         .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "swc1" else "sdc1") else if (wide) "sd" else "sw", from, m }),
         .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) (if (small) "stfs" else "stfd") else if (wide) "std" else "stw", from, m }),
         .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, {s}\n", .{ if (vec) (if (small) "ste" else "std") else "stg", from, m }),
@@ -148,7 +149,7 @@ pub fn moveText(a: Arch, to: u32, from: u32, size: u32, buf: *[160]u8) error{Uns
         .aarch64 => if (vec) std.fmt.bufPrint(buf, "\tmov {s}.16b, {s}.16b\n", .{ t, f }) else std.fmt.bufPrint(buf, "\tmov {s}, {s}\n", .{ t, f }),
         .arm, .thumb => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "vmov.f64" else "mov", t, f }),
         .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "mv" else if (small) "fmv.s" else "fmv.d", t, f }),
-        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "move" else if (small) "fmov.s" else "fmov.d", t, f }),
+        .loongarch64, .loongarch32 => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "move" else if (small) "fmov.s" else "fmov.d", t, f }),
         .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (!vec) "move" else if (small) "mov.s" else "mov.d", t, f }),
         .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {s}\n", .{ if (vec) "fmr" else "mr", t, f }),
         .s390x => std.fmt.bufPrint(buf, "\t{s} %{s}, %{s}\n", .{ if (vec) "ldr" else "lgr", t, f }),
@@ -237,7 +238,7 @@ pub fn choice(a: Arch, q: Asked) ?Choice {
         .riscv64, .riscv32 => if (vector and q.beside != 0 and q.sse == 0 and z <= 16 and power) .{ .file = .rvv, .set = q.beside, .last = 1 } else return null,
         // `long double` too.
         .s390x => if (q.beside != 0 and z == 16) .{ .file = .zvector, .set = q.beside, .shared = 16 } else return null,
-        .loongarch64 => if (vector and q.sse != 0 and (z == 16 or z == 32)) .{ .file = .lsx, .set = q.sse, .shared = 32 } else return null,
+        .loongarch64, .loongarch32 => if (vector and q.sse != 0 and (z == 16 or z == 32)) .{ .file = .lsx, .set = q.sse, .shared = 32 } else return null,
         .mips, .mipsel, .mips64, .mips64el => if (vector and q.sse != 0 and z == 16) .{ .file = .msa, .set = q.sse, .shared = 32 } else return null,
         .m68k => if (q.kind == .extended and q.sse != 0) .{ .file = .extended, .set = q.sse, .shared = 8 } else return null,
         else => return null,
@@ -357,7 +358,7 @@ pub fn pointers(a: Arch) struct { frame: u32, stack: u32 } {
         .arm => .{ .frame = 11, .stack = 13 },
         .thumb => .{ .frame = 7, .stack = 13 },
         .riscv64, .riscv32 => .{ .frame = 8, .stack = 2 },
-        .loongarch64 => .{ .frame = 22, .stack = 3 },
+        .loongarch64, .loongarch32 => .{ .frame = 22, .stack = 3 },
         .mips, .mipsel, .mips64, .mips64el => .{ .frame = 30, .stack = 29 },
         .powerpc, .powerpc64, .powerpc64le => .{ .frame = 31, .stack = 1 },
         .s390x => .{ .frame = 11, .stack = 15 },
@@ -392,6 +393,7 @@ pub fn frameText(a: Arch, store: bool, off0: u32, buf: *[160]u8) ?[]const u8 {
         .riscv64 => .{ "s0", "sd", "ld" },
         .riscv32 => .{ "s0", "sw", "lw" },
         .loongarch64 => .{ "$r22", "st.d", "ld.d" },
+        .loongarch32 => .{ "$r22", "st.w", "ld.w" },
         .mips, .mipsel => .{ "$30", "sw", "lw" },
         .mips64, .mips64el => .{ "$30", "sd", "ld" },
         .powerpc => .{ "31", "stw", "lwz" },
@@ -409,7 +411,7 @@ pub fn frameText(a: Arch, store: bool, off0: u32, buf: *[160]u8) ?[]const u8 {
         else
             std.fmt.bufPrint(buf, "\t{s} {d}(%rsp), %{s}\n", .{ op, off, r }) catch null,
         .riscv64, .riscv32 => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(sp)\n", .{ op, r, off }) catch null,
-        .loongarch64 => std.fmt.bufPrint(buf, "\t{s} {s}, $r3, {d}\n", .{ op, r, off }) catch null,
+        .loongarch64, .loongarch32 => std.fmt.bufPrint(buf, "\t{s} {s}, $r3, {d}\n", .{ op, r, off }) catch null,
         .mips, .mipsel, .mips64, .mips64el => std.fmt.bufPrint(buf, "\t{s} {s}, {d}($29)\n", .{ op, r, off }) catch null,
         .powerpc, .powerpc64, .powerpc64le => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(1)\n", .{ op, r, off }) catch null,
         .s390x => std.fmt.bufPrint(buf, "\t{s} {s}, {d}(%r15)\n", .{ op, r, off }) catch null,
@@ -449,7 +451,7 @@ pub fn passing(a: Arch, loc: u32) bool {
     if (x.kind == .gp) return switch (a) {
         .arm, .thumb => n == 12 or n == 14,
         .riscv64, .riscv32 => n == 1 or (n >= 5 and n <= 7),
-        .loongarch64 => n == 1 or (n >= 18 and n <= 20),
+        .loongarch64, .loongarch32 => n == 1 or (n >= 18 and n <= 20),
         .mips, .mipsel, .mips64, .mips64el => n <= 1 or n == 15 or (n >= 24 and n <= 28) or n == 31,
         .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
         .s390x => n <= 1 or n == 14,
@@ -460,7 +462,7 @@ pub fn passing(a: Arch, loc: u32) bool {
     return switch (a) {
         .x86 => n >= 6,
         .riscv64, .riscv32 => n >= 30,
-        .loongarch64 => n == 22 or n == 23,
+        .loongarch64, .loongarch32 => n == 22 or n == 23,
         .mips, .mipsel, .mips64, .mips64el => n == 8 or n == 10,
         .powerpc, .powerpc64, .powerpc64le => n == 0,
         .s390x => n == 1,
@@ -478,7 +480,7 @@ pub fn general(a: Arch) u32 {
         // Without r7, r8 and r11: pointers to the frame.
         .arm, .thumb => 0x067f,
         .riscv64, .riscv32 => 0xffff_fc00,
-        .loongarch64 => 0xff03_fff0,
+        .loongarch64, .loongarch32 => 0xff03_fff0,
         .mips, .mipsel, .mips64, .mips64el => 0x007f_7ffc,
         .powerpc, .powerpc64, .powerpc64le => 0x5fff_c7f8,
         // Without r0, which is no address, and r10; without %l6 and %l7; without d1 and a1.
@@ -502,7 +504,7 @@ pub fn vectors(a: Arch) u32 {
         .x86 => 0x3f,
         .arm, .thumb => 0xffff,
         .riscv64, .riscv32 => 0x3fff_ffff,
-        .loongarch64 => 0xff3f_ffff,
+        .loongarch64, .loongarch32 => 0xff3f_ffff,
         .mips, .mipsel => 0x5555_5055,
         .mips64, .mips64el => 0xffff_faff,
         .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
@@ -523,7 +525,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
         if (name.len > 1 and name[0] == 'v') return if (number(name[1..], 32) != null) .nothing else null;
     }
     const bare = if (name.len > 0 and name[0] == '$') name[1..] else name;
-    if (a == .loongarch64) {
+    if (a == .loongarch64 or a == .loongarch32) {
         if (std.mem.startsWith(u8, bare, "fcc") or std.mem.startsWith(u8, bare, "fcsr")) return .nothing;
         // The float registers are the first halves of these.
         if (std.mem.startsWith(u8, bare, "vr") or std.mem.startsWith(u8, bare, "xr")) return .{ .loc = Loc.sse(number(bare[2..], 32) orelse return null) };
@@ -572,7 +574,7 @@ pub fn named(a: Arch, name: []const u8) ?Named {
     }
     const own = archOf(a) orelse return null;
     var found = constraints.byName(name, own);
-    if (found == null and (a == .loongarch64 or a.isMips()) and name.len > 0 and name.len < 8 and name[0] != '$') {
+    if (found == null and (a == .loongarch64 or a == .loongarch32 or a.isMips()) and name.len > 0 and name.len < 8 and name[0] != '$') {
         // These have names with a sign and without.
         var buf: [8]u8 = undefined;
         buf[0] = '$';

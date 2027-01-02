@@ -56,7 +56,7 @@ pub fn wintSigned(t: Target) bool {
         .usual, .android, .fuchsia => false,
         .openbsd => true,
         else => switch (t.arch) {
-            .riscv64, .riscv32, .loongarch64 => false,
+            .riscv64, .riscv32, .loongarch64, .loongarch32 => false,
             else => true,
         },
     };

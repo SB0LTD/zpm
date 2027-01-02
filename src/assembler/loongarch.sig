@@ -1,4 +1,4 @@
-//! Instructions of LoongArch, 64 bits: the base integer and floating-point sets with the usual
+//! Instructions of LoongArch, 64 and 32 bits: the base integer and floating-point sets with the usual
 //! short names (`la.global`, `li.d`, `move`, `jr`, ...); the vectors are in loongarch_more.sig.
 //! Nothing is left for the linker to relax, so distances inside of a section are final.
 
@@ -145,6 +145,8 @@ const F = enum {
     la_abs,
     call36,
     tail36,
+    call30,
+    tail30,
 };
 const Row = struct { []const u8, F, u32 };
 
@@ -249,7 +251,8 @@ const rows = [_]Row{
     .{ "la.global", .la_got, 0 },          .{ "la.got", .la_got, 0 },             .{ "la.local", .la_pc, 0 },
     .{ "la.pcrel", .la_pc, 0 },            .{ "la.abs", .la_abs, 0 },             .{ "la.tls.le", .la_le, 0 },
     .{ "la.tls.ie", .la_ie, 0 },           .{ "la.tls.gd", .la_gd, 0 },           .{ "la.tls.ld", .la_ld, 0 },
-    .{ "call36", .call36, 0 },             .{ "tail36", .tail36, 0 },
+    .{ "call36", .call36, 0 },             .{ "tail36", .tail36, 0 },             .{ "call30", .call30, 0 },
+    .{ "tail30", .tail30, 0 },
 };
 const conditions = [_]struct { []const u8, u32 }{
     .{ "caf", 0 },  .{ "saf", 1 },  .{ "clt", 2 },  .{ "slt", 3 },   .{ "ceq", 4 },   .{ "seq", 5 },   .{ "cle", 6 },   .{ "sle", 7 },
@@ -326,13 +329,17 @@ pub const Inst = struct {
         try i.put(w);
         try i.a.fixup(.l_lo12, 4, e, 0, 0);
     }
-    /// An address by two instructions.
+    /// An address by two instructions. LA32R has none that gives a page: it takes the lowest bits
+    /// of the sum away itself.
     fn pair(i: *Inst, d: u32, e: u32, high: u32, hi: Mod, second: u32, lo: Mod) Error!void {
         const a = i.a;
         const v = try a.eval(e);
         if (v.mod != .none or v.minus != types.none or v.plus == types.none) return a.fail("the address of a symbol is needed", .{});
-        try i.put(high | d);
+        const steps = high == page and a.target.la32r;
+        try i.put((if (steps) @as(u32, 0x1c00_0000) else high) | d);
         try a.fixup(.l_hi20, 4, try a.node(.{ .op = .wrap, .a = e, .mod = hi }), 0, 0);
+        // srli.w and slli.w by 12
+        if (steps) for ([_]u32{ 0x0044_8000, 0x0040_8000 }) |w| try i.put(w | d | (d << 5) | (12 << 10));
         try i.put(second | d | (d << 5));
         try a.fixup(.l_lo12, 4, try a.node(.{ .op = .wrap, .a = e, .mod = lo }), 0, 0);
     }
@@ -406,6 +413,10 @@ fn field(v: i64, n: u5, at: u5) u32 {
 
 pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
     var i: Inst = .{ .a = a, .l = l };
+    if (a.arch() == .loongarch32) {
+        if (w.len != 0 and onlyWide(w)) return a.fail("'{s}' needs a 64-bit processor", .{w});
+        if (a.target.la32r and notReduced(w)) return a.fail("'{s}' needs the feature 32s", .{w});
+    } else if (eql(u8, w, "call30") or eql(u8, w, "tail30")) return a.fail("'{s}' is for processors of 32 bits", .{w});
     if (starts(u8, w, "fcmp.")) {
         const end = std.mem.lastIndexOfScalar(u8, w, '.').?;
         const double = eql(u8, w[end..], ".d");
@@ -425,6 +436,23 @@ pub fn instruction(a: *Asm, w: []const u8, l: *Lex) Error!void {
         try beyond.instruction(&i, more);
     } else return a.unsupported("unknown instruction '{s}'", .{w});
     if (!l.done()) return a.fail("unexpected '{s}' after the operands", .{l.rest()});
+}
+
+/// pcalau12i
+const page = 0x1a00_0000;
+
+/// What a processor of 32 bits has not.
+fn onlyWide(w: []const u8) bool {
+    for ([_][]const u8{ "div.wu", "mod.wu", "mulh.wu" }) |x| if (eql(u8, w, x)) return false;
+    for ([_][]const u8{ "am", "ldx.", "stx.", "ldptr.", "stptr.", "bytepick.", "mulw.", "alsl.wu", "revb.4h", "revb.2w", "revh.", "bitrev.8b", "rdtime.", "pcaddu18i", "call36", "tail36", "addu16i.", "crc" }) |x| if (starts(u8, w, x)) return true;
+    // Registers for floats have 64 bits all the same.
+    if (w[0] == 'f') return false;
+    return std.mem.endsWith(u8, w, ".d") or std.mem.endsWith(u8, w, ".du") or std.mem.endsWith(u8, w, ".wu");
+}
+/// What needs the feature 32s.
+fn notReduced(w: []const u8) bool {
+    for ([_][]const u8{ "pcalau12i", "rotr", "bstr", "maskeqz", "masknez", "orn", "andn", "alsl.", "cl", "ct", "rev", "bitrev", "ext.", "beqz", "bnez", "movgr2cf", "movcf2gr", "cpucfg" }) |x| if (starts(u8, w, x)) return true;
+    return false;
 }
 
 fn one(i: *Inst, r: *const Row) Error!void {
@@ -588,14 +616,15 @@ fn one(i: *Inst, r: *const Row) Error!void {
         },
         .la_pc, .la_got, .la_le, .la_ie, .la_gd, .la_ld, .la_abs => {
             const d = try i.g();
-            const page = 0x1a00_0000;
-            const add = 0x02c0_0000;
-            const ld = 0x28c0_0000;
+            const small = a.arch() == .loongarch32;
+            const add: u32 = if (small) 0x0280_0000 else 0x02c0_0000;
+            const ld: u32 = if (small) 0x2880_0000 else 0x28c0_0000;
             // `la.got rd, rj, symbol`: any distance, with a second register.
             const save = i.l.i;
             if (i.l.eat(',')) {
                 if (named(i.l.word())) |t| if (t < 32 and i.l.peek() == ',') {
                     if (r[1] != .la_pc and r[1] != .la_got) return a.unsupported("'{s}' with two registers is not supported", .{r[0]});
+                    if (small) return a.fail("'{s}' with two registers is for 64 bits", .{r[0]});
                     if (d == t or d == 0 or t == 0) return a.fail("two registers are needed", .{});
                     return i.wideAddress(d, t, r[1] == .la_got);
                 };
@@ -614,6 +643,12 @@ fn one(i: *Inst, r: *const Row) Error!void {
         },
         .call36 => return i.far(1, 1),
         .tail36 => return i.far(0, try i.g()),
+        // One instruction reaches 128 MB, as far as a program of such a processor goes.
+        .call30 => return i.jump(0x5400_0000, .l_b26),
+        .tail30 => {
+            _ = try i.g();
+            return i.jump(0x5000_0000, .l_b26);
+        },
     }
 }
 
@@ -755,6 +790,34 @@ test "LoongArch: instructions" {
         0x00150016, 0x00150064, 0x00830003, 0x40000c80, 0x29c02065, 0x28c02065, 0x5c000085, 0x4c000281,
         0x002b0000, 0x38728000, 0x00006dac, 0x386a94c4, 0x386a94c4, 0x14003e04, 0x02835c0b,
     });
+}
+test "LoongArch: 32 bits" {
+    const mem = try testing.allocator.alignedAlloc(u8, .@"16", 1 << 20);
+    defer testing.allocator.free(mem);
+    var diag: types.Diag = .{};
+    const text =
+        \\ la.pcrel $a0, there
+        \\ la.got $a0, there
+        \\ la.tls.ie $a0, own
+        \\ call30 there
+        \\ tail30 $t0, there
+        \\ div.wu $a0, $a0, $a1
+        \\ .long there
+    ;
+    for ([_]bool{ false, true }) |reduced| {
+        const out = try root.assemble(text, .{ .target = .{ .arch = .loongarch32, .format = .elf, .la32r = reduced } }, mem, &diag);
+        const want = [_]u32{ 71, 72, 75, 76, 87, 88, 66, 66, 1 };
+        try testing.expectEqual(want.len, out.relocs.len);
+        for (want, out.relocs) |w, r| try testing.expectEqual(w, r.kind);
+        for (out.sections) |*s| if (eql(u8, s.name, ".text")) {
+            try testing.expectEqual(@as(usize, if (reduced) 64 else 40), s.bytes.len);
+            const first = [_]u32{ if (reduced) 0x1c000004 else 0x1a000004, if (reduced) 0x0044b084 else 0x02800084 };
+            for (first, 0..) |w, k| try testing.expectEqual(w, std.mem.readInt(u32, s.bytes[4 * k ..][0..4], .little));
+        };
+    }
+    const Bad = struct { []const u8, bool };
+    for ([_]Bad{ .{ " add.d $a0, $a0, $a1", false }, .{ " ld.wu $a0, $a0, 0", false }, .{ " call36 f", false }, .{ " ldx.w $a0, $a0, $a1", false }, .{ " bstrins.w $a0, $a1, 3, 0", true }, .{ " beqz $a0, f", true } }) |x|
+        try testing.expectError(error.Invalid, root.assemble(x[0], .{ .target = .{ .arch = .loongarch32, .format = .elf, .la32r = x[1] } }, mem, &diag));
 }
 test "LoongArch: addresses" {
     const mem = try testing.allocator.alignedAlloc(u8, .@"16", 1 << 20);

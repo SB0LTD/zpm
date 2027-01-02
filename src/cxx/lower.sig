@@ -1752,7 +1752,7 @@ pub const Lower = struct {
             };
             return x;
         }
-        if (l.m.arch != .loongarch64) {
+        if (l.m.arch != .loongarch64 and l.m.arch != .loongarch32) {
             var x: cabi.State = .init(l.abi, variadic);
             x.big = l.isBig();
             x.avx = l.m.features.avx;
@@ -2083,7 +2083,7 @@ pub const Lower = struct {
         const b = try l.conv(.zext, .i32, .i16, half);
         if (l.m.arch == .s390x) return l.conv(.bitcast, .f32, .i32, try l.binc(.shl, .i32, b, 16));
         const ones = switch (l.m.arch) {
-            .riscv64, .riscv32, .loongarch64 => true,
+            .riscv64, .riscv32, .loongarch64, .loongarch32 => true,
             else => false,
         };
         return l.conv(.bitcast, .f32, .i32, if (ones) try l.binc(.@"or", .i32, b, -0x1_0000) else b);

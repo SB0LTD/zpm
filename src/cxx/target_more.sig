@@ -10,7 +10,7 @@ const W = std.Io.Writer;
 /// The processor changes 8 bytes at once, or the system's library does it for it.
 pub fn wideAtomics(t: Target) bool {
     return switch (t.arch) {
-        .riscv32, .mips, .mipsel, .powerpc, .sparc, .m68k, .avr => false,
+        .riscv32, .loongarch32, .mips, .mipsel, .powerpc, .sparc, .m68k, .avr => false,
         else => true,
     };
 }
@@ -72,6 +72,10 @@ pub fn predefined(t: Target, w: *W) W.Error!void {
         .loongarch64 => {
             try ones(w, &.{ "__loongarch__", "__loongarch64", "__loongarch_lp64", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8" });
             try w.writeAll("#define __loongarch_grlen 64\n#define __loongarch_arch \"loongarch64\"\n#define __loongarch_tune \"loongarch64\"\n");
+        },
+        .loongarch32 => {
+            try ones(w, &.{ "__loongarch__", "__loongarch32", "__loongarch_ilp32", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4" });
+            try w.writeAll("#define __loongarch_grlen 32\n#define __loongarch_arch \"la32v1.0\"\n#define __loongarch_tune \"la32v1.0\"\n");
         },
         .bpfel, .bpfeb => try ones(w, &.{ "__bpf__", "__BPF__" }),
         .avr => try w.writeAll("#define AVR 1\n#define __AVR 1\n#define __AVR__ 1\n"),

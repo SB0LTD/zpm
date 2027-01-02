@@ -25,6 +25,7 @@ pub const Arch = enum {
     mips64,
     mips64el,
     loongarch64,
+    loongarch32,
     powerpc64,
     powerpc64le,
     powerpc,
@@ -50,6 +51,9 @@ pub const Arch = enum {
     /// The most significant byte of a number comes first.
     pub fn isBig(a: Arch) bool {
         return a == .s390x or a == .mips or a == .mips64 or a == .powerpc64 or a == .powerpc or a.isSparc() or a == .m68k or a == .bpfeb;
+    }
+    pub fn isLoong(a: Arch) bool {
+        return a == .loongarch64 or a == .loongarch32;
     }
     pub fn isSparc(a: Arch) bool {
         return a == .sparc64 or a == .sparc;
@@ -88,6 +92,8 @@ pub const Target = struct {
     format: Format,
     /// MIPS: release 6, whose words are other ones.
     release6: bool = false,
+    /// LoongArch of 32 bits: without the feature 32s (LA32R).
+    la32r: bool = false,
     /// 32-bit ARM: Thumb has only its short instructions (ARMv6 and ARMv6-M), or those and the
     /// few long ones of ARMv8-M baseline. `.cpu` and `.arch` in the source decide anew.
     thumb: enum { all, v6, v8m_base } = .all,

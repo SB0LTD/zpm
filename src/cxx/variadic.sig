@@ -160,7 +160,7 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .x86, .m68k => 8,
         .arm, .thumb => if (variadic) 8 + 16 else 8,
         .riscv64, .loongarch64, .mips64, .mips64el => if (variadic) 64 else 0,
-        .riscv32 => if (variadic) 32 else 0,
+        .riscv32, .loongarch32 => if (variadic) 32 else 0,
         // AVR: `Lower.incoming` is right there. BPF: every one of them is a parameter.
         .mips, .mipsel, .wasm32, .wasm64, .avr, .bpfel, .bpfeb => 0,
         // Behind the caller's own words.
@@ -180,7 +180,7 @@ pub fn save(l: *Lower, s: *const cabi.State) lower.Error!void {
     switch (l.m.arch) {
         .x86_64, .aarch64 => {},
         // The prologue stores all of them.
-        .riscv64, .riscv32, .loongarch64 => {
+        .riscv64, .riscv32, .loongarch64, .loongarch32 => {
             if (s.gp < 8) l.va.stack = -@as(i64, (8 - s.gp) * l.word());
             return;
         },
@@ -380,7 +380,8 @@ pub fn next(l: *Lower, i: u32, x: *const Tree) lower.Error!Value {
     if (t.size == 0) return if (l.repOf(ty) == .mem) .{ .at = try l.temp(1, 1) } else .none;
     const kind = kindOf(l.u.target);
     var s = l.newState(kind != .sysv and kind != .aapcs);
-    const pass = s.arg(t, l.m.abi != .apple_arm64);
+    // RISC-V and LoongArch of 32 bits: two doubles are in memory of their own here.
+    const pass = s.arg(t, l.m.abi != .apple_arm64 and !l.m.abi.isRisc());
     if (kind == .s390x) return ofZ(l, ty, p, &pass, t);
     if (kind == .ppc32) return ofPpc(l, i, ty, p, &pass, t);
     if (l.m.cpu != null) {

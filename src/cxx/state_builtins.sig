@@ -69,7 +69,7 @@ pub fn frameOf(l: *Lower, i: u32, level: i128, back: bool) Error!V {
     // PowerPC: the word at the stack pointer is the caller's one, and that is where a function
     // keeps its return address. z/Architecture: the same, and r14 is 112 bytes above.
     const link = if (a.isPpc() and w == 8) 16 else if (a == .s390x) 112 else w;
-    const below = a == .riscv64 or a == .riscv32 or a == .loongarch64;
+    const below = a == .riscv64 or a == .riscv32 or a == .loongarch64 or a == .loongarch32;
     for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
     return if (back) l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p;
 }
@@ -113,8 +113,8 @@ pub fn rounding(l: *Lower, i: u32) Error!Value {
             .lp64f, .lp64d, .ilp32f, .ilp32d => .{ try l.binc(.@"and", t, try low(l, "\tfrrm a0\n", 10), 3), 0b10_11_00_01 },
             else => return .{ .v = try l.con(t, 1) },
         },
-        .loongarch64 => switch (l.abi) {
-            .lp64f, .lp64d => .{ try l.binc(.@"and", t, try l.binc(.shr, t, try low(l, "\tmovfcsr2gr $a0, $fcsr0\n", 4), 8), 3), usual },
+        .loongarch64, .loongarch32 => switch (l.abi) {
+            .lp64f, .lp64d, .ilp32f, .ilp32d => .{ try l.binc(.@"and", t, try l.binc(.shr, t, try low(l, "\tmovfcsr2gr $a0, $fcsr0\n", 4), 8), 3), usual },
             else => return .{ .v = try l.con(t, 1) },
         },
         .mips, .mipsel, .mips64, .mips64el => .{ try l.binc(.@"and", t, try low(l, "\tcfc1 $2, $31\n", 2), 3), usual },

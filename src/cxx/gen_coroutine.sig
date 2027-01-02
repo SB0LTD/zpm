@@ -454,7 +454,7 @@ fn jump(l: *Lower, frame: V) Error!void {
         .aarch64 => Loc.gp(30),
         .arm, .thumb => opt.arm32.tail,
         .x86 => opt.x86_32.tail,
-        .riscv64, .riscv32, .loongarch64 => Loc.gp(1),
+        .riscv64, .riscv32, .loongarch64, .loongarch32 => Loc.gp(1),
         // The register each backend wants the target of such a jump in.
         .mips, .mipsel, .mips64, .mips64el => Loc.gp(25),
         .powerpc, .powerpc64, .powerpc64le => Loc.gp(12),
